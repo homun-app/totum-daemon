@@ -63,3 +63,10 @@ La prova col vecchio lettore aperto e quella dei venti salvataggi concorrenti so
 ## Verifica aggiuntiva dell’osservatore POSIX
 
 Il [nuovo harness di ciclo di vita](process-lifecycle.md) rende riproducibile la perdita dello stato con `SIGCHLD` ignorato e verifica il ripristino nel padre. I tre casi e la mutazione negativa sono verificati localmente senza elevazione. Due job aggiuntivi eseguono anche il confronto tra UID su macOS e Linux nei soli runner; il loro esito richiede la nuova CI. Nessuna modifica ai segnali del daemon e nessun account locale creato. Il tentativo locale precedente resta non conclusivo: non aveva raccolto i dati necessari per attribuirne retroattivamente la causa.
+
+
+## Journal D4 e soglia operativa
+
+Il [run 46173713652](https://github.com/homun-app/totum-daemon/actions/runs/46173713652), commit `843d47c` del branch `fabio/d4-redb`, ha superato tutti i 12 job su macOS, Linux e Windows. Il [job Windows con token non elevato](https://github.com/homun-app/totum-daemon/actions/runs/46173713652/job/141067607538) ha eseguito 11 test di integrazione journal con esito positivo e 4 helper ignorati dalla suite principale. I test di libreria hanno registrato 120 passati, 5 ignorati e 2 filtrati. Fra i test superati c'è la simulazione di un annullamento fallito, che impone la riapertura del journal.
+
+Questo run verifica la soglia operativa. Il tetto rigido di crescita e la durabilità dopo perdita di alimentazione restano fuori dalla copertura. Il caso di `state.lock` o `identity.json` con proprietario estraneo resta da verificare separatamente.
