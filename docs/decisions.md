@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2 e per i passi da P1 a P9 di D3 e per P10-A; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -737,3 +737,44 @@ spazio riutilizzabile interno non riduce la lunghezza, e un file già oltre la
 soglia resta scrivibile solo senza crescita. La durabilità alla perdita di
 alimentazione non è provata; le suite `journal` su Windows e Linux restano da
 eseguire sui runner nativi.
+
+## AD-015 — Canale amministrativo locale su socket Unix (D5.1, macOS)
+
+**Data:** 28 novembre 2026. **Stato:** accettata per D5.1, autorizzata dall'utente. **Ambito:** modulo `admin`, primitive del socket in `platform`, `startup`, i binari `totum-daemon` e `totum`; soltanto macOS.
+
+**Contesto.** `totum status` doveva riportare la versione e lo stato reale di un daemon già in esecuzione, senza un protocollo di rete e senza dare al comando la possibilità di leggere o modificare lo stato persistito. Serviva un trasporto locale, per account, coerente con la radice 0700 verificata e con il lock già esistenti, capace di distinguere un daemon assente da un endpoint occupato o residuo, e di non trasformare una connessione fallita in un successo presunto.
+
+**Alternative valutate.**
+
+- **TCP su loopback con token.** Richiede un segreto, una porta e una superficie di rete non necessaria; un altro processo dello stesso account può comunque leggere la porta e il token non aggiunge isolamento rispetto all'UID.
+- **Named pipe o protocollo HTTP.** Windows non ha un equivalente del socket Unix nello stesso passo; HTTP aggiungerebbe superfici (headi, chunking, errori) senza vantaggio per un solo messaggio.
+- **Stato ricavato dalla CLI leggendo i file.** Duplicherebbe la logica del daemon, leggerebbe il journal e confonderebbe «file presente» con «daemon in esecuzione».
+- **Socket di dominio Unix nella radice, protetto 0600, con credenziali del peer.** Scelto: il filesystem dell'account è l'unico canale, la verifica UID è fornita dal sistema, il framing è minimo e non introduce campi nel contratto.
+
+**Decisione.**
+
+- **Un solo endpoint.** `admin.sock` nella radice di stato già verificata, creato dopo lock, identità, configurazione e journal; la prontezza arriva soltanto se il socket è in ascolto e protetto. Nessun TCP, nessuna directory condivisa, nessun fallback. Linux e Windows non hanno il canale e mantengono il comportamento precedente.
+- **Framing di trasporto.** Quattro byte unsigned big-endian di lunghezza, poi un documento JSON del contratto (`totum-contract`). Zero e valori oltre `MAX_MESSAGE_BYTES` sono rifiutati **prima** dell'allocazione; lettura e scrittura condividono una scadenza assoluta di 5 secondi. Il prefisso non è envelope e non aggiunge campi.
+- **Un solo scambio.** Superficie A, soltanto `getStatus`, versione di lavoro della superficie; risposta `statusReport` con `hubVersion` del daemon e `correlationId` uguale all'`id` della richiesta. Nessun handshake, nessun `getHubIdentity`, nessun nuovo messaggio.
+- **Verifica dell'account in entrambe le direzioni.** `getpeereid` sull'endpoint accettato e sulla connessione del client; un UID diverso o non leggibile chiude soltanto quella connessione, con una riga su standard error, e non arresta il daemon. Due processi dello stesso account restano indistinguibili: l'identità è dell'account.
+- **Scoperta in sola lettura.** `totum status` apre la radice con la variante non mutante di `platform`, non crea nulla, non apre `state.lock`, non repara protezioni e non legge il journal. Radice assente ed endpoint assente sono diagnosi distinte; l'uscita è 0 soltanto dopo una risposta valida, 1 per ogni altro esito, 2 per argomenti non validi.
+- **Evidenza di provenienza persistita.** Il solo stato del socket (tipo, proprietario, modalità, rifiuto della connessione) non dimostra che Totum lo abbia creato. Subito dopo il `bind`, e prima della protezione, il daemon scrive e sincronizza `admin.sock.evidence` (formato `totum-admin-sock v1 <dispositivo> <inode>`, al massimo 128 byte, 0600, creato nuovo) e la rimuove insieme al socket. Senza evidenza, con evidenza invalida o con identità discordante il socket resta intatto e l'avvio fallisce; la stessa regola vale per la pulizia dopo un errore di `bind` o di protezione. Se il processo muore prima della persistenza, il socket di provenienza incerta viene preservato e richiede un intervento esplicito. Un'evidenza rimasta senza socket viene rimossa prima del nuovo `bind` soltanto dopo la stessa apertura protetta, lo stesso limite e la stessa convalida del formato usati nel recupero: un contenuto illeggibile o estraneo resta al suo posto e l'avvio fallisce. Ogni rimozione dell'evidenza ricontrolla l'identità del descrittore da cui i byte sono stati letti o che è stato scritto, e un'evidenza sostituita nel frattempo resta.
+- **Recupero del residuo limitato.** Solo sotto il lock esclusivo, con voce socket dell'utente a 0600, sonda di connessione da 250 ms senza listener (`ConnectionRefused` o `NotFound`), evidenza valida con dispositivo e inode coincidenti e rimozione che ricontrolla tipo, proprietario, modalità, dispositivo e inode, sia del socket sia dell'evidenza letta. Un file, un collegamento, un proprietario o una modalità diversi, un'evidenza assente o invalida, un'identità discordante, una sonda riuscita (`ServerAlreadyListening`) o una sonda ambigua sono rifiuti senza cancellazione; una connessione fallita da sola non basta. Il controllo dell'identità e l'`unlink` sono due operazioni distinte: il codice non presume atomicità fra loro.
+- **Risorse limitate.** Al massimo 8 connessioni servite contemporaneamente, ognuna con un thread e una richiesta; un frame non valido chiude la connessione senza risposta di successo e il listener resta attivo. Un client lento occupa un solo slot.
+- **Percorso troppo lungo.** Su macOS `sun_path` è 103 byte e la libreria standard rifiuta il caso con un errore senza errno di sistema: il controllo esplicito prima di `bind` riporta byte e limite (`PlatformError::SocketPathTooLong` → `AdminError::PathTooLong`) e nessun nome viene accorciato.
+- **Dipendenze.** Nessuna nuova crate. Il daemon dipende da `totum-contract` per il documento e la CLI, su macOS soltanto, dalla libreria del daemon per la scoperta e lo scambio: il perimetro delle dipendenze dirette ammette questi due archi interni e li verifica nei metadati di Cargo.
+
+**Conseguenze.**
+
+- La versione riportata è quella del processo, non della CLI, e la prima esecuzione è resa come «non inizializzata» senza impronte inventate.
+- Un arresto non ordinato lascia un socket e la sua evidenza, che il riavvio recupera solo se l'identità coincide; un file, un collegamento o un socket senza evidenza al suo posto bloccano l'avvio prima della prontezza e restano intatti. Un residuo di una versione precedente al criterio, privo di evidenza, richiede un intervento esplicito.
+- L'endpoint è un oggetto dello stesso account: chi può sostituire la voce o leggere il socket è coperto soltanto dal lock consultivo e dai permessi, non da una crittografia o da un'autenticazione dell'eseguibile.
+- La prontezza su macOS nomina ora l'endpoint e il limite di connessioni; le prove e gli harness che la confrontano includono `admin.sock` fra i nomi persistenti.
+
+**Prove.** Dieci test di unità sul framing e sulla classificazione; tredici prove d'integrazione che avviano il binario reale con radici sotto `/tmp` (versione e identità, richiesta frammentata, frame ostili con richiesta valida successiva, client lento, `SIGKILL` e recupero con evidenza riscritta, file e collegamento preesistenti intatti, socket senza evidenza, evidenza invalida, identità discordante ed evidenza orfana estranea preservati con avvio rifiutato, percorso oltre `sun_path`, seconda istanza, stato invariato dopo tre interrogazioni); cinque prove sulla CLI per output esatto, `SIGKILL` seguito da un nuovo processo `totum status` dopo il riavvio, evidenza orfana valida che consente il riavvio con `totum status` funzionante, correlazione o versione errate e scadenza. La suite `startup` verifica il socket fra i nomi persistenti su macOS.
+
+**Limiti.** Processi dello stesso account sono indistinguibili e possono leggere o riscrivere l'evidenza; il rifiuto fra account reali è provato con fixture e non con un secondo utente; gli 8 slot non sono saturati da una prova; un errore di `accept` non è forzato; la sonda può risultare ambigua con il backlog pieno e richiede un intervento manuale; `sun_path` limita la profondità della radice; un processo interrotto fra `bind` ed evidenza lascia un socket di provenienza incerta che richiede un intervento esplicito; un'evidenza orfana illeggibile o estranea resta e richiede un intervento del proprietario; l'identità dell'evidenza è dispositivo e inode, quindi un riuso dell'inode da parte dello stesso account non è escluso; Linux e Windows non hanno il canale; nulla è stato eseguito sui runner CI per D5.1 e la durabilità dopo un riavvio o una perdita di alimentazione non è provata.
+
+**Revisione.** Da rivedere quando esisterà un secondo account di prova nelle CI, quando il canale sarà esteso a Linux e Windows, o quando un'autenticazione dell'eseguibile e non solo dell'account diventerà un requisito.
+
+**Fonti primarie:** [macOS `getpeereid(3)`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/getpeereid.3.html), [POSIX `sun_path` e `sockaddr_un`](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/sys_un.h.html), [Rust 1.95.0, controllo di lunghezza di `SUN_LEN`](https://github.com/rust-lang/rust/blob/1.95.0/library/std/src/sys/net/connection/socket/unix.rs), [docs/protocol.md](protocol.md).

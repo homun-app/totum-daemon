@@ -139,6 +139,9 @@ dependencies = [
 [[package]]
 name = "totum-cli"
 version = "0.1.0"
+dependencies = [
+ "totum-daemon",
+]
 
 [[package]]
 name = "totum-contract"
@@ -156,6 +159,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "totum-contract",
  "windows-sys",
 ]
 

@@ -94,16 +94,20 @@ pub(crate) enum EntryKind {
     Regular,
     Directory,
     Symlink,
+    /// Socket locale del dominio Unix.
+    Socket,
     Other,
 }
 
 /// Metadati minimi di una voce, letti senza seguirla.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EntryInfo {
     pub kind: EntryKind,
     pub mode: u32,
     pub uid: u32,
+    pub device: u64,
+    pub inode: u64,
 }
 
 /// Tipo di voce di una DACL di registro Windows.
@@ -220,6 +224,43 @@ pub fn prepare_root(nominal: &Path) -> Result<VerifiedRoot, PlatformError> {
     }
 }
 
+/// Verifica una radice di stato esistente senza creare nulla.
+///
+/// È la scoperta in sola lettura usata dal client `totum status`: la radice e
+/// gli antenati devono essere già conformi alla politica di
+/// [`prepare_root`], compreso il rifiuto di collegamenti e la modalità 0700
+/// della radice, ma nessun componente viene creato, nessuna ACL viene riparata
+/// e `state.lock` non viene aperto. `Ok(None)` è l'assenza osservata del solo
+/// componente finale: una radice più in alto mancante o non sicura produce un
+/// errore, mai una creazione.
+///
+/// L'esecuzione elevata non viene rifiutata: la funzione non scrive e non
+/// modifica lo stato.
+pub fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, PlatformError> {
+    #[cfg(unix)]
+    {
+        unix::open_root_readonly(nominal)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = nominal;
+        Ok(None)
+    }
+}
+
+/// Identificativo effettivo dell'utente che ha aperto l'altro estremo di una
+/// connessione di dominio Unix.
+///
+/// Su macOS usa `getpeereid`, l'unica primitiva documentata per l'UID e il GID
+/// del peer. Non restituisce un identificativo di processo né prova la firma
+/// dell'eseguibile: due processi dello stesso account sono indistinguibili.
+/// Un descrittore che non è un socket o un errore del sistema produce un
+/// errore esplicito, mai un UID predefinito.
+#[cfg(target_os = "macos")]
+pub(crate) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    unix::peer_uid(stream)
+}
+
 /// Sincronizza i dati e i metadati di un file già scritto.
 ///
 /// Su macOS usa `fcntl(F_FULLFSYNC)`, l'unica primitiva che la documentazione
@@ -281,16 +322,22 @@ pub struct LockedRoot {
 /// Configurazione e journal possono coesistere perché occupano due slot
 /// distinti; due istanze dello stesso componente no, perché ognuna avrebbe la
 /// propria serializzazione interna e non vedrebbe le scritture dell'altra.
+/// Su macOS esiste inoltre lo slot dell'endpoint amministrativo, che impedisce
+/// due listener amministrativi sulla stessa radice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consumer {
     Config,
     Journal,
+    #[cfg(target_os = "macos")]
+    Admin,
 }
 
 #[derive(Debug, Default)]
 struct Consumers {
     config: bool,
     journal: bool,
+    #[cfg(target_os = "macos")]
+    admin: bool,
 }
 
 impl Consumers {
@@ -298,6 +345,8 @@ impl Consumers {
         match consumer {
             Consumer::Config => &mut self.config,
             Consumer::Journal => &mut self.journal,
+            #[cfg(target_os = "macos")]
+            Consumer::Admin => &mut self.admin,
         }
     }
 }

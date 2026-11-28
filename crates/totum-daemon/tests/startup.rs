@@ -36,17 +36,50 @@ const POLL: Duration = Duration::from_millis(10);
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
+/// Base delle radici temporanee.
+///
+/// Su macOS `sun_path` è limitato a 103 byte: una base profonda sotto `target/`
+/// renderebbe troppo lungo il percorso di `admin.sock` e il daemon
+/// rifiuterebbe l'avvio. `/tmp` (canonico `/private/tmp`) lascia margine.
+fn scratch_base() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let base = Path::new("/tmp/totum-st");
+        fs::create_dir_all(base).expect("directory base creabile");
+        base.canonicalize().expect("base canonica")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("radice del workspace")
+            .join("target/startup-tests")
+    }
+}
+
+/// Voci confrontabili per contenuto e inode: il socket amministrativo e la sua
+/// evidenza, dove esistono, vengono ricreati a ogni avvio e non sono documenti
+/// persistiti.
+fn persistent_name(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        name != totum_daemon::admin::SOCKET_FILE && name != totum_daemon::admin::EVIDENCE_FILE
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        true
+    }
+}
+
 struct Scratch {
     path: PathBuf,
 }
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("radice del workspace")
-            .join("target/startup-tests");
+        let base = scratch_base();
         fs::create_dir_all(&base).expect("directory base creabile");
         let path = base.join(format!(
             "{label}-{}-{}",
@@ -362,17 +395,46 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
     assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
     assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
     assert!(state.join(JOURNAL_FILE).is_file());
-    assert_eq!(
-        names(&state),
-        vec![
-            CONFIG_FILE.to_owned(),
-            CONTROLLERS_FILE.to_owned(),
-            IDENTITY_FILE.to_owned(),
-            JOURNAL_FILE.to_owned(),
-            LOCK_FILE.to_owned(),
-        ],
-        "nessun temporaneo o file inatteso"
-    );
+    let mut expected = vec![
+        CONFIG_FILE.to_owned(),
+        CONTROLLERS_FILE.to_owned(),
+        IDENTITY_FILE.to_owned(),
+        JOURNAL_FILE.to_owned(),
+        LOCK_FILE.to_owned(),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        let socket = state.join(totum_daemon::admin::SOCKET_FILE);
+        let metadata =
+            fs::symlink_metadata(&socket).expect("endpoint presente dopo la terminazione");
+        assert!(
+            metadata.file_type().is_socket(),
+            "l'endpoint è un socket di dominio Unix"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o600,
+            "l'endpoint è protetto con modalità 0600"
+        );
+        expected.push(totum_daemon::admin::SOCKET_FILE.to_owned());
+        let evidence = state.join(totum_daemon::admin::EVIDENCE_FILE);
+        let metadata =
+            fs::symlink_metadata(&evidence).expect("evidenza presente dopo la terminazione");
+        assert!(
+            metadata.file_type().is_file(),
+            "l'evidenza della creazione è un file regolare"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o600,
+            "l'evidenza è protetta con modalità 0600"
+        );
+        expected.push(totum_daemon::admin::EVIDENCE_FILE.to_owned());
+    }
+    expected.sort();
+    assert_eq!(names(&state), expected, "nessun temporaneo o file inatteso");
     #[cfg(unix)]
     let before = inodes(&state);
 
@@ -401,6 +463,7 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
 fn inodes(directory: &Path) -> Vec<(String, u64)> {
     names(directory)
         .into_iter()
+        .filter(|name| persistent_name(name))
         .map(|name| {
             let value = inode(&directory.join(&name));
             (name, value)
@@ -937,11 +1000,11 @@ fn snapshot(directory: &Path) -> Vec<(String, Vec<u8>)> {
         .into_iter()
         .map(|name| {
             let path = directory.join(&name);
-            // `journal.redb` è posseduto dal motore: una riapertura dopo una
-            // terminazione non pulita può riscrivere pagine interne. Contano
-            // il percorso e l'inode, non i byte; per gli altri file i byte
-            // restano confrontabili.
-            let compared = name != LOCK_FILE && name != JOURNAL_FILE;
+            // `journal.redb` è posseduto dal motore e l'evidenza dell'endpoint
+            // descrive la voce effimera creata a ogni avvio: i loro byte non
+            // sono persistenti. Contano il percorso e, per il journal, l'inode;
+            // per gli altri file i byte restano confrontabili.
+            let compared = name != LOCK_FILE && name != JOURNAL_FILE && persistent_name(&name);
             let bytes = if compared && fs::symlink_metadata(&path).unwrap().is_file() {
                 fs::read(&path).expect("file leggibile")
             } else {

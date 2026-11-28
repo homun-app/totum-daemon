@@ -25,6 +25,42 @@ fn main() -> ExitCode {
     reject(&args)
 }
 
+/// Chiede lo stato al daemon in esecuzione.
+///
+/// L'uscita è `0` soltanto dopo una risposta valida; la radice di stato viene
+/// solo verificata, mai creata, e il daemon non viene avviato né svegliato. La
+/// versione riportata è quella del daemon.
+#[cfg(target_os = "macos")]
+fn report_status() -> ExitCode {
+    use totum_daemon::admin::{IdentityState, query_status, status_endpoint};
+
+    let endpoint = match status_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            eprintln!("totum: stato non disponibile: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match query_status(&endpoint) {
+        Ok(report) => {
+            println!("Daemon: raggiungibile");
+            println!("Versione del daemon: {}", report.hub_version);
+            match &report.identity {
+                IdentityState::NotInitialized => println!("Identità: non inizializzata"),
+                IdentityState::Present { fingerprint } => {
+                    println!("Identità: presente, impronta {fingerprint}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("totum: stato non disponibile: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn report_status() -> ExitCode {
     println!("totum {}", env!("CARGO_PKG_VERSION"));
     println!("Collegamento al daemon: non implementato.");

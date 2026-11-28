@@ -34,6 +34,19 @@ pub enum PlatformError {
     NotARegularFile { path: PathBuf },
     /// Il percorso esiste ma non è un collegamento simbolico.
     NotASymlink { path: PathBuf },
+    /// Il percorso esiste ma non è un socket locale.
+    NotASocket { path: PathBuf },
+    /// Il percorso di un socket locale supera `sun_path`.
+    SocketPathTooLong {
+        path: PathBuf,
+        bytes: usize,
+        limit: usize,
+    },
+    /// La voce nominata non coincide più con quella classificata.
+    ///
+    /// È il rifiuto della rimozione quando, fra la classificazione e l'unlink,
+    /// il nome indica un altro oggetto. Nessuna cancellazione viene eseguita.
+    EntryChanged { path: PathBuf },
     /// Il proprietario non è quello atteso.
     WrongOwner {
         path: PathBuf,
@@ -118,6 +131,19 @@ impl fmt::Display for PlatformError {
             PlatformError::NotASymlink { path } => {
                 write!(f, "atteso un collegamento simbolico: {}", path.display())
             }
+            PlatformError::NotASocket { path } => {
+                write!(f, "atteso un socket locale: {}", path.display())
+            }
+            PlatformError::SocketPathTooLong { path, bytes, limit } => write!(
+                f,
+                "percorso del socket troppo lungo per il sistema: {bytes} byte, limite {limit} ({})",
+                path.display()
+            ),
+            PlatformError::EntryChanged { path } => write!(
+                f,
+                "la voce {} non coincide più con quella classificata",
+                path.display()
+            ),
             PlatformError::WrongOwner {
                 path,
                 expected,

@@ -25,24 +25,61 @@ fn main() -> ExitCode {
 }
 
 fn run_daemon() -> ExitCode {
-    match start() {
-        Ok(startup) => {
-            report(&startup);
-            eprintln!(
-                "totum-daemon {} pronto: radice di stato {}; nessun listener di rete",
-                env!("CARGO_PKG_VERSION"),
-                startup.root().display()
-            );
-            // Lo Startup trattiene store, journal, radice e lock per tutta la
-            // vita del processo.
-            let _startup = startup;
-            wait_resident()
-        }
+    let startup = match start() {
+        Ok(startup) => startup,
         Err(message) => {
             eprintln!("totum-daemon: avvio non riuscito: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    report(&startup);
+    announce(&startup);
+    serve(startup)
+}
+
+/// Dichiara la prontezza soltanto dopo che configurazione, journal e, su macOS,
+/// endpoint amministrativo sono aperti. La riga contiene `" pronto:"`, marker
+/// usato dalle prove e dall'harness del ciclo di vita.
+#[cfg(target_os = "macos")]
+fn announce(startup: &Startup) {
+    let admin = startup.admin();
+    eprintln!(
+        "totum-daemon {} pronto: radice di stato {}; endpoint amministrativo {} (al massimo {} connessioni contemporanee); nessun listener di rete",
+        env!("CARGO_PKG_VERSION"),
+        startup.root().display(),
+        admin.endpoint_path().display(),
+        admin.max_connections()
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn announce(startup: &Startup) {
+    eprintln!(
+        "totum-daemon {} pronto: radice di stato {}; nessun listener di rete",
+        env!("CARGO_PKG_VERSION"),
+        startup.root().display()
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn serve(startup: Startup) -> ExitCode {
+    // Lo Startup trattiene store, journal, radice, lock ed endpoint per tutta
+    // la vita del processo. Il ciclo di accettazione non termina con successo.
+    match startup.admin().serve() {
+        Ok(never) => match never {},
+        Err(error) => {
+            eprintln!("totum-daemon: servizio amministrativo interrotto: {error}");
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn serve(startup: Startup) -> ExitCode {
+    // Lo Startup trattiene store, journal, radice e lock per tutta la vita del
+    // processo.
+    let _startup = startup;
+    wait_resident()
 }
 
 fn start() -> Result<Startup, String> {
@@ -199,7 +236,9 @@ fn failure_label(failure: &GenerationFailure) -> &'static str {
 /// Non esistono gestori di segnale: la terminazione è quella predefinita del
 /// sistema (segnale su Unix, chiusura della console o del processo su Windows)
 /// e il sistema operativo rilascia il lock alla morte del processo. Un risveglio
-/// non richiesto riprende l'attesa.
+/// non richiesto riprende l'attesa. È il comportamento dei sistemi senza
+/// endpoint amministrativo.
+#[cfg(not(target_os = "macos"))]
 fn wait_resident() -> ExitCode {
     loop {
         std::thread::park();
