@@ -71,7 +71,12 @@ def worker(binary, case, uid):
 
     # Sotto uno sticky bit il primo componente deve essere dell'UID corrente.
     # Per il figlio con UID diverso si usa un antenato root non condiviso.
-    parent = ("/private/var" if sys.platform == "darwin" else "/var/lib") if privileged else None
+    # Fuori dal runner macOS la HOME sintetica sotto $TMPDIR sarebbe troppo
+    # profonda per sun_path: il caso non privilegiato usa /tmp, corto e unico.
+    if privileged:
+        parent = "/private/var" if sys.platform == "darwin" else "/var/lib"
+    else:
+        parent = "/tmp" if sys.platform == "darwin" else None
     base = Path(tempfile.mkdtemp(prefix="totum-process-ci-", dir=parent)).resolve()
     child = None
     result = {"case": case, "parent_euid": os.geteuid(), "child_uid": uid,
@@ -81,6 +86,13 @@ def worker(binary, case, uid):
         base.chmod(0o755 if privileged else 0o700)
         home = base / "home"
         home.mkdir(mode=0o700)
+        if sys.platform == "darwin" and not privileged:
+            # sun_path accetta 104 byte inclusa la terminazione: l'endpoint
+            # effettivo, dopo la risoluzione della radice, deve entrare in 103.
+            endpoint = home / "Library" / "Application Support" / "Totum" / "admin.sock"
+            measured = len(os.fsencode(str(endpoint)))
+            require(measured <= 103, "percorso effettivo di admin.sock troppo lungo: "
+                    + str(measured) + " byte: " + str(endpoint))
         native = base / "totum-daemon"
         shutil.copyfile(binary, native)
         native.chmod(0o755)

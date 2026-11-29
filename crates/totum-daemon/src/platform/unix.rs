@@ -622,6 +622,7 @@ impl VerifiedRoot {
     /// letti immediatamente prima dell'unlink; un nome assente o diverso
     /// produce un rifiuto e nessuna cancellazione. La stessa verifica è usata
     /// per recuperare un socket residuo e per la pulizia in uscita.
+    #[cfg(target_os = "macos")]
     pub(crate) fn remove_entry_if(
         &self,
         name: &OsStr,
