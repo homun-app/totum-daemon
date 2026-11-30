@@ -1,6 +1,6 @@
 # Evidenze CI e correzioni dell'harness
 
-Stato al 27 novembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata.
+Stato al 29 novembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4 e D5.1 hanno evidenze di CI nei run citati sotto.
 
 ## Esecuzioni osservate
 
@@ -71,6 +71,15 @@ Il [run 46173713652](https://github.com/homun-app/totum-daemon/actions/runs/4617
 
 Questo run verifica la soglia operativa. Il tetto rigido di crescita e la durabilità dopo perdita di alimentazione restano fuori dalla copertura. Il caso di `state.lock` o `identity.json` con proprietario estraneo resta da verificare separatamente.
 
-## Canale amministrativo D5.1 (non ancora in CI)
+## Canale amministrativo D5.1 verificato in CI
 
-Le 10 prove di libreria e le 13 prove d'integrazione del canale amministrativo, insieme alle 5 prove della CLI su `totum status`, sono state eseguite soltanto su macOS con radici temporanee sotto `/tmp`; la suite `startup` è stata aggiornata per attendere `admin.sock`. Fra le prove figurano il recupero di un residuo con evidenza persistita, la conservazione di un socket senza evidenza, con evidenza invalida o discordante, l'evidenza orfana estranea preservata e il riavvio con un'evidenza orfana valida seguito da `totum status`. Su Windows e Linux i file di prova sono vuoti per `cfg` e il crate `totum-cli` non dipende dal daemon: nessun comportamento nuovo è esercitato da quei job. Non esiste ancora un run che esegua D5.1 nei runner, quindi il canale non va dichiarato verde; il job macOS dovrà confermare che le radici corte sotto `/tmp` rispettano `sun_path`. Gli esiti e i limiti del canale sono in [admin.md](admin.md) e nella decisione AD-015.
+Il [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304) sul commit `cf976bb` del branch `fabio/d4-redb` ha superato tutti i **12 job**: `whitespace`, matrice `rust` su Ubuntu, macOS e Windows, verificatore systemd reale, registro Windows su chiavi isolate, TB-08 con due account su Linux, self-test TB-08 su macOS e Linux, job Windows con token non elevato e i due job di ciclo di vita su macOS e Linux.
+
+Il canale amministrativo e `totum status` sono stati eseguiti e **validati su macOS**, dove il canale è attivo, con radici temporanee sotto `/tmp`: 10 prove di libreria e 13 d'integrazione del canale, più le 5 prove della CLI, oltre alla suite `startup` aggiornata per attendere `admin.sock`. I casi coperti includono il recupero del residuo con evidenza persistita, la conservazione di un socket senza evidenza o con evidenza invalida o discordante e il riavvio con un'evidenza orfana valida seguito da `totum status`. Su Linux e Windows i job compilano ed eseguono il workspace con il comportamento precedente a D5.1: i file del canale sono vuoti per `cfg`, il crate `totum-cli` non dipende dal daemon e la riga di prontezza non nomina l'endpoint. La **CI Linux e Windows verifica quindi la compatibilità del workspace**, non il canale.
+
+Il run precedente [46186637385](https://github.com/homun-app/totum-daemon/actions/runs/46186637385), sullo stesso branch al commit `fcb0de8`, falliva in due job, entrambi ora verdi:
+
+- `rust (ubuntu-latest)` rifiutava `remove_entry_if` come metodo mai usato: la rimozione ricontrollata era compilata soltanto sul percorso macOS. Il commit `cf976bb` la compila soltanto dove è usata.
+- `SIGTERM e stato del processo (macos-latest)` falliva perché la radice di prova produceva un `admin.sock` di 132 byte, oltre il limite `sun_path` di 103, e il daemon rifiutava l'avvio prima della prontezza. Il commit `cf976bb` accorcia la radice del ciclo di vita sotto `/tmp`.
+
+Le correzioni non aumentano timeout né aggiungono ritentativi. Esiti e limiti del canale sono in [admin.md](admin.md) e nella decisione AD-015; restano fuori copertura la verifica del canale fra due account reali, l'interruzione esattamente fra `bind` ed evidenza, la saturazione degli otto slot e la durabilità alla perdita di alimentazione. Il controllo dell'identità e la rimozione restano operazioni distinte.

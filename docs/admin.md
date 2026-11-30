@@ -1,6 +1,6 @@
 # Canale amministrativo locale (D5.1, macOS)
 
-**Stato al 28 novembre 2026: implementato e provato su macOS; attivo soltanto nel percorso operativo macOS.** Linux e Windows conservano il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
+**Stato al 29 novembre 2026: implementato, provato su macOS e verificato dalla CI macOS; attivo soltanto nel percorso operativo macOS.** Linux e Windows conservano il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
 
 ## Endpoint
 
@@ -143,7 +143,7 @@ Tutte le prove usano radici temporanee e `HOME` reindirizzata; nessun profilo o 
 - **Uscita del ciclo di servizio.** Un errore di `accept` termina il processo con codice 1, ma nessuna prova forza native quell'errore.
 - **Limite di percorso.** `sun_path` su macOS è 103 byte: radici più profonde non possono ospitare l'endpoint. Linux (`sun_path` più ampio, semantica diversa) e Windows (named pipe) non hanno un canale equivalente in D5.1.
 - **Durabilità e riavvio del sistema.** Il recupero del residuo è provato dopo `SIGKILL`, non dopo un riavvio o una perdita di alimentazione.
-- **Nessuna esecuzione in CI.** La suite D5.1 non è ancora stata eseguita dai runner; non dichiarare verde questo incremento prima di un run. La matrice macOS usa le stesse radici corte, ma il job non è stato osservato.
+- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); Linux e Windows compilano ed eseguono il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
 
 ## Cosa questo canale non fa
 
