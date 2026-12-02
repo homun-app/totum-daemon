@@ -125,7 +125,11 @@ impl Running {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let stderr = read_text(&self.stderr);
-            if stderr.contains(" pronto:") {
+            // La scrittura su standard error può essere letta a metà: la
+            // prontezza vale solo quando la riga che la contiene è completa.
+            if let Some(marker) = stderr.find(" pronto:")
+                && stderr[marker..].contains('\n')
+            {
                 return stderr;
             }
             if let Some(status) = self.child.try_wait().expect("stato del figlio") {

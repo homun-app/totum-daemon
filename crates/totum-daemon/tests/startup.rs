@@ -200,7 +200,10 @@ impl Running {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let stderr = read_text(&self.stderr);
-            if stderr.contains(" pronto:") {
+            // La lettura può avvenire a metà scrittura: la riga deve essere completa.
+            if let Some(marker) = stderr.find(" pronto:")
+                && stderr[marker..].contains('\n')
+            {
                 return stderr;
             }
             if let Some(status) = self.child.try_wait().expect("stato del figlio") {
