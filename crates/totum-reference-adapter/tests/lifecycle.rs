@@ -69,6 +69,10 @@ fn session_id(value: &str) -> SessionId {
 
 #[test]
 fn d7_lifecycle_keeps_totum_identifiers_and_replays_the_same_catalog() {
+    if totum_daemon::platform::is_elevated().expect("rilevamento dell'elevazione") {
+        eprintln!("prova saltata: esecuzione elevata, la radice di stato verrebbe rifiutata");
+        return;
+    }
     let scratch = Scratch::new();
     let root = scratch.0.join("state");
     let mut registry = Registry::new();

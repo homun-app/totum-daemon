@@ -107,6 +107,10 @@ non registra l'esito di un comando.
   operativo e resta aperta.
 - Il processo adapter non è una sandbox dello stesso account; valgono i limiti
   di [adapter-host.md](adapter-host.md).
+- La prova di ciclo di vita con journal viene saltata quando il processo è
+  elevato, perché la radice di stato verrebbe rifiutata: il runner Windows
+  della matrice Rust è elevato, quindi lì restano valide le prove separate di
+  journal e host, mentre la prova completa gira su macOS e Linux.
 
 ## Prove
 
