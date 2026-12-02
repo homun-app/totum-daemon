@@ -57,7 +57,7 @@ campo e appartengono al `registry`, così il journal di D7 resta leggibile.
 - Lo stato vive in memoria; la persistenza è il journal, riletto dal replay.
 - Nessuna identità né autorizzazione: la decisione arriva già ammessa, il
   modulo non conosce controller e grant.
-- Nessun canale e nessun comando: il dispatcher di D8-P4 collegherà
-  `Authorization` alle transizioni di questo modulo.
+- Nessun canale: il dispatcher di D8-P4 collega `Authorization` alle
+  transizioni; le prove dei contratti sono in [d8-contracts.md](d8-contracts.md).
 - `stop` non è ancora modellato come transizione: la superficie B lo
   definisce, ma il ciclo di vita delle richieste non lo riceve.

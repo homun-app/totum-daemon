@@ -80,3 +80,4 @@ journal segue l'applicazione in memoria, come per le richieste di D8-P3.
 - Gli esiti incerti del riferimento sintetico vengono dalla modalità
   `crash-after-ack`; gli stati `accepted` e `dispatched` senza esito sono
   provati dalla riconciliazione.
+- Le prove dei contratti sono in [d8-contracts.md](d8-contracts.md).
