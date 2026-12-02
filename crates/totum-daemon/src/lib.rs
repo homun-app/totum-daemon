@@ -25,7 +25,9 @@
 //! nel journal) e [`lifecycle`] (il collegamento fra host, catalogo e journal).
 //! D8-P2 aggiunge [`authz`]: policy e grant in memoria, classe effettiva
 //! secondo AD-019 e sospensione delle decisioni remote; non è collegato al
-//! binario residente.
+//! binario residente. D8-P3 aggiunge [`requests`]: ciclo di vita delle
+//! richieste e persistenza nel journal condiviso, anch'esso non collegato al
+//! binario.
 
 pub mod adapter_host;
 pub mod authz;
@@ -37,6 +39,7 @@ pub mod journal;
 pub mod lifecycle;
 pub mod platform;
 pub mod registry;
+pub mod requests;
 pub mod startup;
 
 #[cfg(all(target_os = "macos", unix))]

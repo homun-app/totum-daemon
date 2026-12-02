@@ -2,13 +2,19 @@
 //!
 //! Ogni evento del registry viene scritto nel journal come documento JSON
 //! versionato di al massimo 64 KiB, con lo stesso limite dei record del
-//! journal. Il replay applica gli stessi eventi nell'ordine di sequenza e
-//! ricostruisce il catalogo; un evento duplicato è già un no-op nel registry.
+//! journal. Il documento porta il dominio `registry`: il journal è condiviso
+//! con altri domini (D8 usa `requests`) e il replay applica soltanto i
+//! documenti propri. Il replay applica gli stessi eventi nell'ordine di
+//! sequenza e ricostruisce il catalogo; un evento duplicato è già un no-op nel
+//! registry.
 
 use serde::{Deserialize, Serialize};
 
 use crate::journal::{Journal, JournalError, Position};
 use crate::registry::{Registry, RegistryError, RegistryEvent};
+
+/// Dominio del documento nel journal condiviso.
+pub const DOMAIN: &str = "registry";
 
 /// Stesso limite dei record del journal.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
@@ -18,8 +24,36 @@ const REPLAY_PAGE: usize = 16;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
+    #[serde(default = "default_domain")]
+    domain: String,
     schema_version: u32,
     event: RegistryEvent,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HeaderProbe {
+    #[serde(default = "default_domain")]
+    domain: String,
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+}
+
+fn default_domain() -> String {
+    // I documenti scritti prima del dominio appartengono al registry.
+    DOMAIN.to_owned()
+}
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+/// Esito della decodifica di un record: un evento del dominio `registry`
+/// oppure un documento di un altro dominio, da ignorare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    Event(RegistryEvent),
+    Foreign,
 }
 
 #[derive(Debug)]
@@ -70,6 +104,7 @@ impl From<RegistryError> for NormalizerError {
 
 pub fn encode(event: &RegistryEvent) -> Result<Vec<u8>, NormalizerError> {
     let payload = serde_json::to_vec(&Document {
+        domain: DOMAIN.to_owned(),
         schema_version: SCHEMA_VERSION,
         event: event.clone(),
     })
@@ -83,21 +118,26 @@ pub fn encode(event: &RegistryEvent) -> Result<Vec<u8>, NormalizerError> {
     Ok(payload)
 }
 
-pub fn decode(payload: &[u8]) -> Result<RegistryEvent, NormalizerError> {
+pub fn decode(payload: &[u8]) -> Result<Decoded, NormalizerError> {
     if payload.len() > MAX_EVENT_BYTES {
         return Err(NormalizerError::TooLarge {
             found: payload.len(),
             limit: MAX_EVENT_BYTES,
         });
     }
-    let document: Document = serde_json::from_slice(payload)
+    let probe: HeaderProbe = serde_json::from_slice(payload)
         .map_err(|error| NormalizerError::Decode(error.to_string()))?;
-    if document.schema_version != SCHEMA_VERSION {
+    if probe.domain != DOMAIN {
+        return Ok(Decoded::Foreign);
+    }
+    if probe.schema_version != SCHEMA_VERSION {
         return Err(NormalizerError::UnsupportedSchema {
-            found: document.schema_version,
+            found: probe.schema_version,
         });
     }
-    Ok(document.event)
+    let document: Document = serde_json::from_slice(payload)
+        .map_err(|error| NormalizerError::Decode(error.to_string()))?;
+    Ok(Decoded::Event(document.event))
 }
 
 /// Scrive l'evento nel journal e restituisce la sequenza assegnata.
@@ -120,7 +160,9 @@ pub fn replay(journal: &Journal, registry: &mut Registry) -> Result<(), Normaliz
             break;
         }
         for event in &page.events {
-            registry.apply(decode(&event.payload)?)?;
+            if let Decoded::Event(event) = decode(&event.payload)? {
+                registry.apply(event)?;
+            }
             position.seq = event.sequence;
         }
         high_water = page.high_water;
@@ -189,12 +231,33 @@ mod tests {
     fn events_round_trip_with_a_schema_and_a_bounded_size() {
         let encoded = encode(&event()).expect("codifica");
         assert!(encoded.len() <= MAX_EVENT_BYTES);
-        assert_eq!(decode(&encoded).expect("decodifica"), event());
+        assert_eq!(
+            decode(&encoded).expect("decodifica"),
+            Decoded::Event(event())
+        );
+    }
+
+    #[test]
+    fn a_document_of_another_domain_is_ignored() {
+        let payload = br#"{"domain":"requests","schemaVersion":1,"event":{"kind":"opened"}}"#;
+        assert_eq!(
+            decode(payload).expect("documento estraneo"),
+            Decoded::Foreign
+        );
+    }
+
+    #[test]
+    fn a_document_without_a_domain_belongs_to_the_registry() {
+        let legacy = br#"{"schemaVersion":1,"event":{"kind":"session","adapterInstanceId":"a","providerSessionId":"s","revision":1,"change":{"kind":"ended","completion":"completed"}}}"#;
+        match decode(legacy) {
+            Ok(Decoded::Event(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
     fn a_future_schema_is_refused() {
-        let payload = br#"{"schemaVersion":2,"event":{"kind":"session","adapterInstanceId":"a","providerSessionId":"s","revision":1,"change":{"kind":"ended","completion":"completed"}}}"#;
+        let payload = br#"{"domain":"registry","schemaVersion":2,"event":{"kind":"session","adapterInstanceId":"a","providerSessionId":"s","revision":1,"change":{"kind":"ended","completion":"completed"}}}"#;
         match decode(payload) {
             Err(NormalizerError::UnsupportedSchema { found: 2 }) => {}
             other => panic!("unexpected {other:?}"),
@@ -241,9 +304,10 @@ mod tests {
 
         let mut replayed = Registry::new();
         for item in [first, second] {
-            replayed
-                .apply(decode(&encode(&item).expect("codifica")).expect("decodifica"))
-                .expect("applicazione");
+            match decode(&encode(&item).expect("codifica")).expect("decodifica") {
+                Decoded::Event(event) => replayed.apply(event).expect("applicazione"),
+                Decoded::Foreign => panic!("un evento proprio è stato ignorato"),
+            }
         }
         let live_sessions: Vec<_> = live.sessions().cloned().collect();
         let replayed_sessions: Vec<_> = replayed.sessions().cloned().collect();
