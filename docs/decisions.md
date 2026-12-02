@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1, e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -835,3 +835,21 @@ Le fixture `discovery-result.json` e `discovery-result-legacy.json` coprono risp
 **Esito implementativo (2 dicembre 2026).** D7-P2 calcola l'intersezione nel `registry`, dove un runtime senza `declaredCapabilities` eredita le capacità dell'adapter; la revisione della sessione avanza una sola volta per evento applicato. D7-P3 journala discovery e differenze in documenti con schema 1, e D7-P4 collega host, catalogo e journal nel modulo `lifecycle`, con una prova sul riferimento sintetico. Nessun modulo è collegato al binario residente.
 
 **Revisione.** Con D7 e quando un adapter di prodotto dichiarerà capacità di runtime reali.
+
+## AD-019 — Classe di rischio effettiva e sospensione delle decisioni remote (Q33, D8)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `authz` e `requests` di D8 e la documentazione del modello di fiducia.
+
+La fondazione rinvia a Q33 la classe di rischio nell'hub, il trattamento di classi e provenienze non verificabili e la sospensione delle decisioni remote di un adapter in violazione. Il proprietario adotta il pacchetto prudente già proposto in `docs/architecture/api-surfaces.md` del monorepo, rendendolo vincolante.
+
+**Decisione.**
+
+- La classe effettiva di una richiesta è il più alto fra la classe riportata dall'adapter, la classe assegnata dalla policy all'azione strutturata e il minimo che la policy fissa per quel tipo di operazione. Un adapter può alzare il rischio, mai abbassarlo.
+- Le classi sono `low`, `medium` e `high`. Una classe assente, sconosciuta o non interpretabile vale come `high`, con conferma esplicita del controller; `high` richiede sempre conferma, `low` e `medium` no.
+- La richiesta porta la provenienza della classificazione, così che l'interfaccia non presenti come dichiarato dal runtime un rischio dedotto dall'hub. Una classe riportata inferiore a quella della policy produce la più alta e una voce nei log redatti.
+- Senza provenienza verificata — mittente del canale locale non verificato, sessione o superficie ignote, ruolo inadatto — l'evento non apre una richiesta decidibile da remoto ed è segnalato all'amministrazione locale.
+- Le decisioni remote di un adapter sono sospese alla prima violazione di provenienza e dopo tre discrepanze di classe in dieci minuti per lo stesso adapter. Le sessioni restano osservabili e marcate non verificate; la riattivazione avviene soltanto tramite l'amministrazione locale.
+
+**Conseguenze.** D8 implementa la semantica e la soglia come sopra; il confine preciso delle azioni di policy e le voci di log redatte saranno completati con D10. Nessuna nuova dipendenza e nessun cambio di versione del contratto di lavoro. Nessuna crittografia, nessun canale remoto e nessun adapter di prodotto sono inclusi: D8 usa il riferimento sintetico e un controller simulato.
+
+**Revisione.** Con D10, quando esisterà l'amministrazione locale che riattiva le decisioni, e con il primo adapter di prodotto.
