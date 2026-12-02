@@ -152,6 +152,7 @@ impl Peer {
         match message.body {
             Body::Adapter(body) => Ok(body),
             Body::Admin(_) => Err("admin-surface message on the adapter channel".into()),
+            Body::Controller(_) => Err("controller-surface message on the adapter channel".into()),
         }
     }
 }

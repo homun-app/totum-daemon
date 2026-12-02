@@ -1,17 +1,23 @@
-//! Contratti wire di lavoro per le superfici A (amministrazione locale) e
-//! C (adapter–hub) del daemon Totum.
+//! Contratti wire di lavoro per le superfici A (amministrazione locale),
+//! B (controllo operativo da controller associati) e C (adapter–hub) del
+//! daemon Totum.
 //!
 //! Questo crate è deliberatamente minimo e non è un protocollo stabile:
-//! contiene envelope, versioni e negoziazione, i messaggi delle superfici A e
-//! C, gli errori strutturati, la codifica JSON e le regole di validazione. Non
-//! contiene trasporti, socket, listener, hub, registry, journal, autorizzazione
-//! operativa, pairing, crittografia o adapter. Il modulo `frame` fornisce
-//! soltanto la cornice di lunghezza condivisa dai canali locali, senza timeout,
-//! processi o scadenze proprie.
+//! contiene envelope, versioni e negoziazione, i messaggi delle superfici A,
+//! B e C, gli errori strutturati, la codifica JSON e le regole di validazione.
+//! Non contiene trasporti, socket, listener, hub, registry, journal,
+//! autorizzazione operativa, pairing, crittografia o adapter. Il modulo
+//! `frame` fornisce soltanto la cornice di lunghezza condivisa dai canali
+//! locali, senza timeout, processi o scadenze proprie.
 //!
-//! La codifica scelta per i contratti di lavoro A/C è JSON UTF-8, un documento
-//! per messaggio. La scelta non fissa la codifica del futuro protocollo mobile
-//! né quella del relay.
+//! I tipi della superficie B non sono un canale: in questa revisione sono
+//! documenti di lavoro per i gestori del daemon e per il controller simulato
+//! dei test. La classe di rischio effettiva delle richieste è decisa dall'hub
+//! secondo AD-019 e viaggia con la richiesta insieme alla sua base.
+//!
+//! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
+//! documento per messaggio. La scelta non fissa la codifica del futuro
+//! protocollo mobile né quella del relay.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +28,7 @@ pub mod ids;
 pub mod limits;
 pub mod message;
 pub mod surface_a;
+pub mod surface_b;
 pub mod surface_c;
 pub mod version;
 pub mod wire;
@@ -29,14 +36,19 @@ pub mod wire;
 pub use envelope::{ApiSurface, Envelope, MessageType};
 pub use error::{DecodeError, EncodeError, ErrorCode, ProtocolError, ValidationError};
 pub use ids::{
-    AdapterInstanceId, CapabilityId, ConversationId, CorrelationId, DiscoveryId, ExecutionId,
-    InvalidValue, MessageId, OperationId, ProductId, ProjectId, RequestId, RuntimeInstanceId,
-    SessionId, TechnicalSurfaceId,
+    AdapterInstanceId, CapabilityId, CommandId, ConversationId, CorrelationId, DiscoveryId,
+    ExecutionId, InvalidValue, MessageId, OperationId, ProductId, ProjectId, RequestId,
+    RuntimeInstanceId, SessionId, TechnicalSurfaceId,
 };
 pub use limits::MAX_MESSAGE_BYTES;
-pub use message::{AdapterMessage, AdminMessage, Body, Message};
+pub use message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 pub use surface_a::{
     Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, IdentityState, StatusReport,
+};
+pub use surface_b::{
+    ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,
+    CommandReceipt, CommandState, CommandSubmit, RequestDescriptor, RequestKind, RequestState,
+    RequestUpdate, RiskBasis, RiskClass, StructuredAction,
 };
 pub use surface_c::{
     AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryResult,

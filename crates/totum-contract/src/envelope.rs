@@ -11,6 +11,8 @@ use crate::version::{ADAPTER_SUPPORTED_RANGE, ADMIN_SUPPORTED_RANGE, ProtocolRan
 pub enum ApiSurface {
     /// Superficie A, amministrazione locale.
     Admin,
+    /// Superficie B, controllo operativo da controller associati.
+    Controller,
     /// Superficie C, contratto adapter–hub.
     Adapter,
 }
@@ -20,6 +22,7 @@ impl ApiSurface {
     pub const fn wire_name(self) -> &'static str {
         match self {
             Self::Admin => "admin",
+            Self::Controller => "controller",
             Self::Adapter => "adapter",
         }
     }
@@ -28,15 +31,17 @@ impl ApiSurface {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "admin" => Some(Self::Admin),
+            "controller" => Some(Self::Controller),
             "adapter" => Some(Self::Adapter),
             _ => None,
         }
     }
 
     /// Intervallo di versioni supportate da questo crate per la superficie.
+    /// Le superfici A e B condividono la versione di lavoro del protocollo.
     pub const fn supported_range(self) -> ProtocolRange {
         match self {
-            Self::Admin => ADMIN_SUPPORTED_RANGE,
+            Self::Admin | Self::Controller => ADMIN_SUPPORTED_RANGE,
             Self::Adapter => ADAPTER_SUPPORTED_RANGE,
         }
     }
@@ -65,6 +70,11 @@ pub enum MessageType {
     Pong,
     Shutdown,
     Error,
+    RequestUpdate,
+    CommandSubmit,
+    CommandReceipt,
+    CommandLookup,
+    CommandLookupResult,
 }
 
 impl MessageType {
@@ -91,6 +101,11 @@ impl MessageType {
             Self::Pong => "pong",
             Self::Shutdown => "shutdown",
             Self::Error => "error",
+            Self::RequestUpdate => "requestUpdate",
+            Self::CommandSubmit => "commandSubmit",
+            Self::CommandReceipt => "commandReceipt",
+            Self::CommandLookup => "commandLookup",
+            Self::CommandLookupResult => "commandLookupResult",
         }
     }
 
@@ -101,6 +116,11 @@ impl MessageType {
             | Self::StatusReport
             | Self::GetHubIdentity
             | Self::HubIdentityReport => ApiSurface::Admin,
+            Self::RequestUpdate
+            | Self::CommandSubmit
+            | Self::CommandReceipt
+            | Self::CommandLookup
+            | Self::CommandLookupResult => ApiSurface::Controller,
             _ => ApiSurface::Adapter,
         }
     }
@@ -129,6 +149,11 @@ impl MessageType {
             "pong" => Self::Pong,
             "shutdown" => Self::Shutdown,
             "error" => Self::Error,
+            "requestUpdate" => Self::RequestUpdate,
+            "commandSubmit" => Self::CommandSubmit,
+            "commandReceipt" => Self::CommandReceipt,
+            "commandLookup" => Self::CommandLookup,
+            "commandLookupResult" => Self::CommandLookupResult,
             _ => return None,
         };
         if message_type.surface() == surface {

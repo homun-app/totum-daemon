@@ -115,3 +115,7 @@ identifier_newtype!(
     "Identificatore dell'esecuzione viva collegata alla conversazione."
 );
 identifier_newtype!(CapabilityId, "Identificatore di una capability dichiarata.");
+identifier_newtype!(
+    CommandId,
+    "Identificatore di un comando del controller: unità deduplicabile e tracciabile."
+);

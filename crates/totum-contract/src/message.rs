@@ -1,4 +1,4 @@
-//! Messaggi tipizzati delle superfici A e C e dispatcher per tipo.
+//! Messaggi tipizzati delle superfici A, B e C e dispatcher per tipo.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -6,6 +6,9 @@ use serde_json::Value;
 use crate::envelope::{ApiSurface, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{GetHubIdentity, GetStatus, HubIdentityReport, StatusReport};
+use crate::surface_b::{
+    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, RequestUpdate,
+};
 use crate::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryResult, ErrorMessage, Health, HubHello,
     Operation, OperationAccepted, OperationRejected, OperationResult, Ping, Pong, SessionEvent,
@@ -203,10 +206,82 @@ impl AdapterMessage {
     }
 }
 
+/// Corpo tipizzato di un messaggio della superficie B.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControllerMessage {
+    RequestUpdate(RequestUpdate),
+    CommandSubmit(CommandSubmit),
+    CommandReceipt(CommandReceipt),
+    CommandLookup(CommandLookup),
+    CommandLookupResult(CommandLookupResult),
+}
+
+impl ControllerMessage {
+    /// Tipo di messaggio corrispondente al corpo.
+    pub fn message_type(&self) -> MessageType {
+        match self {
+            Self::RequestUpdate(_) => MessageType::RequestUpdate,
+            Self::CommandSubmit(_) => MessageType::CommandSubmit,
+            Self::CommandReceipt(_) => MessageType::CommandReceipt,
+            Self::CommandLookup(_) => MessageType::CommandLookup,
+            Self::CommandLookupResult(_) => MessageType::CommandLookupResult,
+        }
+    }
+
+    pub(crate) fn decode_payload(
+        message_type: MessageType,
+        reader: &mut PayloadReader,
+    ) -> Result<Self, DecodeError> {
+        match message_type {
+            MessageType::RequestUpdate => {
+                Ok(Self::RequestUpdate(RequestUpdate::from_payload(reader)?))
+            }
+            MessageType::CommandSubmit => {
+                Ok(Self::CommandSubmit(CommandSubmit::from_payload(reader)?))
+            }
+            MessageType::CommandReceipt => {
+                Ok(Self::CommandReceipt(CommandReceipt::from_payload(reader)?))
+            }
+            MessageType::CommandLookup => {
+                Ok(Self::CommandLookup(CommandLookup::from_payload(reader)?))
+            }
+            MessageType::CommandLookupResult => Ok(Self::CommandLookupResult(
+                CommandLookupResult::from_payload(reader)?,
+            )),
+            other => Err(DecodeError::UnknownMessageType {
+                surface: ApiSurface::Controller,
+                message_type: other.wire_name().to_string(),
+            }),
+        }
+    }
+
+    /// Applica le regole di contenuto del corpo.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::RequestUpdate(body) => body.validate(),
+            Self::CommandSubmit(body) => body.validate(),
+            Self::CommandReceipt(body) => body.validate(),
+            Self::CommandLookup(body) => body.validate(),
+            Self::CommandLookupResult(body) => body.validate(),
+        }
+    }
+
+    fn payload_value(&self) -> Result<Value, EncodeError> {
+        match self {
+            Self::RequestUpdate(body) => to_value(body),
+            Self::CommandSubmit(body) => to_value(body),
+            Self::CommandReceipt(body) => to_value(body),
+            Self::CommandLookup(body) => to_value(body),
+            Self::CommandLookupResult(body) => to_value(body),
+        }
+    }
+}
+
 /// Corpo di un messaggio, sulla superficie che lo contiene.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     Admin(AdminMessage),
+    Controller(ControllerMessage),
     Adapter(AdapterMessage),
 }
 
@@ -215,6 +290,7 @@ impl Body {
     pub fn surface(&self) -> ApiSurface {
         match self {
             Self::Admin(_) => ApiSurface::Admin,
+            Self::Controller(_) => ApiSurface::Controller,
             Self::Adapter(_) => ApiSurface::Adapter,
         }
     }
@@ -223,6 +299,7 @@ impl Body {
     pub fn message_type(&self) -> MessageType {
         match self {
             Self::Admin(message) => message.message_type(),
+            Self::Controller(message) => message.message_type(),
             Self::Adapter(message) => message.message_type(),
         }
     }
@@ -231,6 +308,7 @@ impl Body {
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::Admin(message) => message.validate(),
+            Self::Controller(message) => message.validate(),
             Self::Adapter(message) => message.validate(),
         }
     }
@@ -238,6 +316,7 @@ impl Body {
     pub(crate) fn payload_value(&self) -> Result<Value, EncodeError> {
         match self {
             Self::Admin(message) => message.payload_value(),
+            Self::Controller(message) => message.payload_value(),
             Self::Adapter(message) => message.payload_value(),
         }
     }

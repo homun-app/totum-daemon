@@ -785,6 +785,12 @@ impl AdapterHost {
                                     )));
                                     break;
                                 }
+                                Body::Controller(_) => {
+                                    let _ = inbound_tx.send(Inbound::Fault(Fault::Role(
+                                        "messaggio della superficie del controller".to_owned(),
+                                    )));
+                                    break;
+                                }
                             },
                             Err(error) => {
                                 let _ = inbound_tx.send(Inbound::Fault(Fault::Decode(error)));
