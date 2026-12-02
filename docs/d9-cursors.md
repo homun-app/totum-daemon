@@ -87,7 +87,7 @@ svuota le sottoscrizioni. Un insieme di destinazioni identico non cambia nulla.
 | 19 — grant ridotti (TB-24) | `d9_contract_19_reduced_grants_cut_content_reads_and_resume` |
 | 20 — retention o epoch | `d9_contract_20_a_reset_epoch_requires_a_new_snapshot` |
 | 21 — cursore rifiutato | `d9_contract_21_a_forged_foreign_or_stale_cursor_delivers_nothing` |
-| TB-25 — volume nascosto | `d9_tb_25_the_volume_of_other_projects_stays_hidden` |
+| 13 / TB-25 — cursore opaco, volume nascosto | `d9_tb_25_the_volume_of_other_projects_stays_hidden` |
 | schema e limiti | `d9_records_of_other_domains_and_future_schemas_are_distinguished` |
 
 Il contratto 14 richiede un runtime reale e resta fuori da D9.
