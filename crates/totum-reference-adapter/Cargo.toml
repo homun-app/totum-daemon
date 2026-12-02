@@ -1,0 +1,16 @@
+[package]
+name = "totum-reference-adapter"
+version.workspace = true
+edition.workspace = true
+description = "Synthetic out-of-process adapter for the D6 adapter-host contract tests; never talks to a real agent"
+publish = false
+
+[[bin]]
+name = "totum-reference-adapter"
+path = "src/main.rs"
+
+[dependencies]
+totum-contract = { path = "../totum-contract" }
+
+[dev-dependencies]
+totum-daemon = { path = "../totum-daemon" }

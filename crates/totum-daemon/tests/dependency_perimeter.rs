@@ -14,7 +14,12 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-const WORKSPACE_PACKAGES: [&str; 3] = ["totum-cli", "totum-contract", "totum-daemon"];
+const WORKSPACE_PACKAGES: [&str; 4] = [
+    "totum-cli",
+    "totum-contract",
+    "totum-daemon",
+    "totum-reference-adapter",
+];
 
 /// Dipendenze esterne ammesse: `serde` e `serde_json` per i contratti, la
 /// configurazione e l'identità, più `rustix` su Unix e `windows-sys` su Windows
@@ -44,11 +49,15 @@ const APPROVED_DEPENDENCIES: [&str; 19] = [
 
 /// Dipendenze dirette fra pacchetti del workspace ammesse finora: il daemon
 /// usa i contratti di lavoro per il canale amministrativo di D5.1 e la CLI usa
-/// la libreria del daemon soltanto su macOS. Il nome dell'edge è il nome del
-/// crate, con il trattino trasformato in underscore.
-const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 2] = [
+/// la libreria del daemon soltanto su macOS. L'adapter di riferimento di D6 usa
+/// i contratti in produzione e la libreria del daemon soltanto nelle prove
+/// d'integrazione dell'host. Il nome dell'edge è il nome del crate, con il
+/// trattino trasformato in underscore.
+const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
     ("totum-daemon", "totum_contract", &["normal"]),
     ("totum-cli", "totum_daemon", &["normal"]),
+    ("totum-reference-adapter", "totum_contract", &["normal"]),
+    ("totum-reference-adapter", "totum_daemon", &["dev"]),
 ];
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
@@ -353,7 +362,7 @@ fn resolved_graph_admits_only_workspace_members_and_approved_registry_crates() {
     assert_eq!(
         metadata.workspace_members.len(),
         WORKSPACE_PACKAGES.len(),
-        "the workspace admits only the D1/D2/D3 packages"
+        "the workspace admits only the approved packages"
     );
     let mut member_names = BTreeSet::new();
     for id in &metadata.workspace_members {

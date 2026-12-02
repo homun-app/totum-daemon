@@ -796,3 +796,28 @@ eseguire sui runner nativi.
 **Conseguenze.** D4 e D5.1 possono uscire dalla bozza e `main` può riceverli. La documentazione continua a dichiarare P10 e D3 aperti e non presenta l'isolamento fra account come verificato. Release, installer e attivazione dell'avvio automatico restano bloccati finché P10 non è chiuso; le procedure manuali vanno eseguite su macchine o VM dedicate prima del primo uso distribuibile.
 
 **Revisione.** Alla chiusura di P10, prima di qualunque release o installer, e quando l'avvio automatico verrà attivato. Una nuova decisione che richieda garanzie di isolamento fra account deve citare la verifica eseguita, non questa deroga.
+
+## AD-017 — Autorizzazione D6–D10 e deroga circoscritta a P10
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario il 2 dicembre 2026. **Ambito:** progetto e codice di D6–D10 nel repository pubblico; preparazione documentale delle decisioni di sicurezza per D11–D13. Nessun'altra parte del prodotto.
+
+**Contesto.** Il proprietario ha autorizzato il programma «daemon, sicurezza, adapter» il 2 dicembre 2026. P10 e D3 restano aperti: isolamento fra account su macOS e Windows, rifiuto del proprietario errato di `state.lock` e `identity.json`, login reale e durabilità alla perdita di alimentazione. D6–D10 appartengono alla fase A del piano della fondazione e non richiedono crittografia, ma senza una decisione registrata l'integrazione con P10 aperto sarebbe una deroga implicita. D11–D13 richiedono invece l'uscita dello spike e le decisioni Q06, Q18 e Q19; il pairing richiede Q21 e Q31.
+
+**Decisione.** Sono autorizzati progettazione e implementazione di D6, D7, D8, D9 e D10 secondo il piano della fondazione, con P10 ancora aperto, alle stesse condizioni di AD-016: la deroga non chiude P10/D3 e non autorizza release, installer, pacchetti o attivazione dell'avvio automatico. D11–D13 restano sospesi finché il proprietario non registra le decisioni Q06, Q18 e Q19 (e Q21/Q31 per il pairing); la preparazione documentale è ammessa, il codice no. D8, D9 e D10 restano soggetti alle rispettive decisioni richieste (Q33, Q32, Q23): dove una decisione manca, l'implementazione si ferma al punto precedente e propone l'opzione, senza anticiparla.
+
+**Decisioni D6-P0 approvate.**
+
+- **Trasporto.** Adapter figlio avviato direttamente dall'host del daemon; stdin/stdout riservati ai frame; stderr separato, limitato e redatto; nessun listener, socket o accesso di rete nel riferimento.
+- **Framing.** Lo stesso codec di D5: prefisso di lunghezza unsigned a 32 bit big-endian più documento JSON del contratto, corpo limitato a `MAX_MESSAGE_BYTES` e validato prima dell'allocazione. Il codec condiviso vive in `totum-contract` (`frame`); l'amministrazione locale lo riusa e non esiste un secondo parser.
+- **Eseguibile.** Binario Cargo dedicato `totum-reference-adapter`; l'host riceve il percorso assoluto dal chiamante e non cerca mai in `PATH` né accetta comandi dai client. L'abilitazione nel daemon residente non è inclusa in D6.
+- **Stato dell'host e generazioni.** Stati interni dell'host distinti dallo stato di sessione; ogni avvio crea una generazione e i messaggi di una generazione precedente vengono rifiutati; il numero di generazione non entra nell'envelope pubblico.
+- **Riavvio.** Backoff 100/200/400/800/1600 ms, massimo 5 tentativi nella campagna di prova, poi quarantena. Non sono default di prodotto.
+- **Limiti di prova.** Hello entro 2 s, risposta health entro 2 s, shutdown cooperativo entro 2 s e terminazione entro altri 2 s; coda di invio 16 frame e 1 MiB. Non sono default di prodotto.
+- **Ambiente.** `env_clear` più una allowlist minima verificata sui tre sistemi (su Windows `SystemRoot`); handle di lock, file di stato e segreti non vengono ereditati.
+- **Manifest.** Nuovo membro `crates/totum-reference-adapter` con dipendenza normale da `totum-contract` e dipendenza di sviluppo da `totum-daemon` per le prove d'integrazione; il test di perimetro va aggiornato, mai disattivato.
+
+**Conseguenze.** D6–D10 possono essere implementati e sottoposti a revisione; la documentazione continua a dichiarare P10 e D3 aperti. L'adapter di riferimento non dimostra supporto reale di alcun agente e non abilita comandi a sessioni reali. L'adapter di prodotto Claude Code resta privato e fuori da questo repository: la sua collocazione richiede una decisione separata. Merge e rilascio restano del proprietario.
+
+**Esito implementativo (2 dicembre 2026).** La cornice è in `totum_contract::frame` e il canale amministrativo la riusa senza un secondo parser. L'host è `totum_daemon::adapter_host`; il riferimento è il membro `crates/totum-reference-adapter`. Le 13 prove d'integrazione C01–C12 sono eseguite localmente su macOS e il job `rust` della CI le esegue sui tre sistemi, con un passo esplicito per il pacchetto su Windows. C07 è provato come assenza di falsa capacità, non come rifiuto lessicale: il codec D2 ignora i campi non consumati e l'host non registra decisioni remote. C12 verifica l'assenza di processi residui solo su Unix. Gli esiti dei run CI e i limiti aperti sono in [adapter-host.md](adapter-host.md) e [ci-verification.md](ci-verification.md).
+
+**Revisione.** Alla chiusura di P10, prima di qualunque release, e quando saranno registrate le decisioni Q06/Q18/Q19 per D11–D13.

@@ -42,6 +42,9 @@ jobs:
       - name: Test outside the state (Windows)
         if: runner.os == 'Windows'
         run: cargo test --workspace --locked --exclude totum-daemon
+      - name: Test the D6 adapter host (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test -p totum-reference-adapter --locked
       - name: Test daemon entry points without state (Windows)
         if: runner.os == 'Windows'
         run: >-

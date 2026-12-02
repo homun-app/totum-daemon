@@ -5,7 +5,9 @@
 //! contiene envelope, versioni e negoziazione, i messaggi delle superfici A e
 //! C, gli errori strutturati, la codifica JSON e le regole di validazione. Non
 //! contiene trasporti, socket, listener, hub, registry, journal, autorizzazione
-//! operativa, pairing, crittografia o adapter.
+//! operativa, pairing, crittografia o adapter. Il modulo `frame` fornisce
+//! soltanto la cornice di lunghezza condivisa dai canali locali, senza timeout,
+//! processi o scadenze proprie.
 //!
 //! La codifica scelta per i contratti di lavoro A/C è JSON UTF-8, un documento
 //! per messaggio. La scelta non fissa la codifica del futuro protocollo mobile
@@ -15,6 +17,7 @@
 
 pub mod envelope;
 pub mod error;
+pub mod frame;
 pub mod ids;
 pub mod limits;
 pub mod message;
