@@ -10,9 +10,10 @@ use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
 use super::{JOURNAL_FILE, Step, fault, reserved_temporaries};
 use crate::journal::{
     Event, Journal, JournalBudget, JournalError, Position, ReducerState, RetentionLimits,
-    RetentionOutcome, StartupKind,
+    RetentionOutcome, Startup, StartupKind,
 };
 use crate::platform::{self, LOCK_FILE, SharedRoot, VerifiedRoot};
+use crate::test_support::{fork_window, spawn};
 
 struct Scratch(PathBuf);
 
@@ -51,6 +52,20 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+/// Apre la radice sotto il mutex fork/exec: un figlio avviato da un'altra prova
+/// fra il rilascio e la riacquisizione del lock ne erediterebbe il descrittore
+/// fino a `exec`, facendo fallire l'apertura con `AlreadyRunning`.
+fn open(dir: &Scratch) -> (Journal, Startup) {
+    let _forks = fork_window();
+    Journal::open(dir.shared()).expect("apertura del journal")
+}
+
+/// Rilascia il lock sotto lo stesso mutex di [`open`].
+fn close(journal: Journal) {
+    let _forks = fork_window();
+    drop(journal);
 }
 
 fn names(directory: &Path) -> Vec<String> {
@@ -154,15 +169,15 @@ fn unlimited_bytes() -> u64 {
 }
 
 fn run_child(test: &str, dir: &Scratch, step: &str) -> ExitStatus {
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", test])
         .env("TOTUM_TEST_JOURNAL_CRASH_DIR", dir.root())
         .env("TOTUM_TEST_JOURNAL_CRASH_STEP", step)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+        .stderr(Stdio::null());
+    let status = spawn(&mut command).unwrap().wait().unwrap();
     assert!(
         !status.success(),
         "il figlio doveva interrompersi: {status}"
@@ -259,7 +274,7 @@ fn a_crash_before_the_temporary_leaves_nothing_and_the_next_open_is_a_first_run(
     assert!(temporaries(&dir.root()).is_empty());
     assert_eq!(names(&dir.root()), vec![LOCK_FILE.to_owned()]);
 
-    let (_, startup) = Journal::open(dir.shared()).unwrap();
+    let (_, startup) = open(&dir);
     assert!(matches!(startup.kind, StartupKind::FirstRun { .. }));
     assert!(startup.discarded_temporaries.is_empty());
 }
@@ -280,7 +295,7 @@ fn a_crash_before_the_schema_commit_leaves_an_empty_residue() {
         "il motore ha già scritto l'intestazione nel temporaneo"
     );
 
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     assert!(matches!(
         startup.kind,
         StartupKind::InterruptedBootstrap { .. }
@@ -307,7 +322,7 @@ fn a_crash_after_the_commit_before_the_publication_keeps_the_temporary_only() {
         "il temporaneo deve contenere il commit dello schema"
     );
 
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     assert!(matches!(
         startup.kind,
         StartupKind::InterruptedBootstrap { .. }
@@ -330,7 +345,7 @@ fn a_crash_after_the_publication_before_the_directory_sync_leaves_the_main_open(
     assert!(temporaries(&dir.root()).is_empty());
     assert!(dir.root().join(JOURNAL_FILE).is_file());
 
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     assert!(matches!(startup.kind, StartupKind::Existing { .. }));
     assert!(startup.discarded_temporaries.is_empty());
     assert!(journal.read_after(0, 1).unwrap().is_empty());
@@ -411,9 +426,9 @@ fn a_legacy_schema_is_migrated_preserving_every_event_and_sequence() {
         vec![event(1, b"one"), event(2, b"two"), event(3, b"three")]
     );
     assert_eq!(journal.append(&[b"four"]).unwrap(), 4..=4);
-    drop(journal);
+    close(journal);
 
-    let (journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (journal, startup) = open(&dir);
     assert_eq!(startup.migrated_from, None);
     assert_eq!(journal.epoch().unwrap(), epoch);
     assert_eq!(
@@ -458,14 +473,14 @@ fn an_impossible_legacy_migration_is_refused_without_writing() {
 #[test]
 fn a_journal_left_unclean_is_repaired_and_the_mutation_is_reported() {
     let dir = Scratch::new();
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", "journal::tests::unclean_child"])
         .env("TOTUM_TEST_JOURNAL_CRASH_DIR", dir.root())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+        .stderr(Stdio::null());
+    let status = spawn(&mut command).unwrap().wait().unwrap();
     assert!(
         !status.success(),
         "il figlio doveva interrompersi senza chiudere: {status}"
@@ -475,7 +490,7 @@ fn a_journal_left_unclean_is_repaired_and_the_mutation_is_reported() {
     // stato dell'allocatore: la classificazione in sola lettura non può
     // leggere il file e l'apertura in scrittura esegue il ripristino, che
     // viene segnalato separatamente. I dati Totum non vengono reinterpretati.
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     match startup.kind {
         StartupKind::Existing { repaired: true } => {}
         other => panic!("ripristino non segnalato: {other:?}"),
@@ -500,22 +515,22 @@ fn unclean_child() {
 #[test]
 fn recovery_preserves_the_epoch() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"before"]).unwrap();
-    drop(journal);
+    close(journal);
 
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--ignored", "--exact", "journal::tests::unclean_child"])
         .env("TOTUM_TEST_JOURNAL_CRASH_DIR", dir.root())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
+        .stderr(Stdio::null());
+    let status = spawn(&mut command).unwrap().wait().unwrap();
     assert!(!status.success());
 
-    let (journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (journal, startup) = open(&dir);
     assert!(matches!(
         startup.kind,
         StartupKind::Existing { repaired: true }
@@ -586,7 +601,7 @@ fn an_empty_main_does_not_authorize_a_new_initialization() {
 #[test]
 fn positions_outside_the_current_view_are_refused() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"one", b"two"]).unwrap();
 
@@ -634,7 +649,7 @@ fn positions_outside_the_current_view_are_refused() {
 #[test]
 fn sequence_overflow_is_refused_without_advancing() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"kept"]).unwrap();
     force_meta(&journal, super::META_LAST, u64::MAX);
@@ -655,7 +670,7 @@ fn sequence_overflow_is_refused_without_advancing() {
 #[test]
 fn epoch_overflow_refuses_reset_without_clearing_events() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"kept"]).unwrap();
     force_meta(&journal, super::META_EPOCH, u64::MAX);
 
@@ -673,7 +688,7 @@ fn epoch_overflow_refuses_reset_without_clearing_events() {
 #[test]
 fn the_epoch_is_stable_and_only_reset_changes_it() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b"]).unwrap();
     journal.snapshot().unwrap();
@@ -691,9 +706,9 @@ fn the_epoch_is_stable_and_only_reset_changes_it() {
         RetentionOutcome::Advanced { to_floor: 2, .. }
     ));
     assert_eq!(journal.epoch().unwrap(), epoch);
-    drop(journal);
+    close(journal);
 
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     assert!(matches!(startup.kind, StartupKind::Existing { .. }));
     assert_eq!(journal.epoch().unwrap(), epoch);
     let stats = journal.statistics().unwrap();
@@ -714,9 +729,9 @@ fn the_epoch_is_stable_and_only_reset_changes_it() {
     let page = journal.read_from(Position::new(next, 0), 16).unwrap();
     assert_eq!(page.epoch, next);
     assert_eq!(page.events, vec![event(1, b"fresh")]);
-    drop(journal);
+    close(journal);
 
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), next);
     assert_eq!(
         journal
@@ -747,7 +762,7 @@ fn the_reducer_is_deterministic_and_order_sensitive() {
 #[test]
 fn snapshot_plus_suffix_equals_full_replay() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"a", b"bb"]).unwrap();
     let early = journal.snapshot().unwrap();
     assert_eq!(early.applied_through, 2);
@@ -775,7 +790,7 @@ fn snapshot_plus_suffix_equals_full_replay() {
 #[test]
 fn at_most_two_snapshots_are_kept() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     for payload in [&b"one"[..], b"two", b"three"] {
         journal.append(&[payload]).unwrap();
         journal.snapshot().unwrap();
@@ -789,14 +804,14 @@ fn at_most_two_snapshots_are_kept() {
 #[test]
 fn a_snapshot_crash_before_the_commit_leaves_no_snapshot() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b", b"c"]).unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "snapshot-before-commit");
 
-    let (mut journal, startup) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, startup) = open(&dir);
     assert!(matches!(
         startup.kind,
         StartupKind::Existing { repaired: true }
@@ -814,14 +829,14 @@ fn a_snapshot_crash_before_the_commit_leaves_no_snapshot() {
 #[test]
 fn a_snapshot_crash_after_the_commit_reopens_with_the_snapshot() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b", b"c"]).unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "snapshot-after-commit");
 
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     let snapshot = journal.latest_snapshot().unwrap().unwrap();
     assert_eq!(snapshot.epoch, epoch);
@@ -836,15 +851,15 @@ fn a_snapshot_crash_after_the_commit_reopens_with_the_snapshot() {
 #[test]
 fn a_retention_crash_before_the_commit_keeps_the_prefix() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b", b"c"]).unwrap();
     journal.snapshot().unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "retain-before-commit");
 
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     let stats = journal.statistics().unwrap();
     assert_eq!((stats.floor, stats.high_water, stats.events), (0, 3, 3));
@@ -867,15 +882,15 @@ fn a_retention_crash_before_the_commit_keeps_the_prefix() {
 #[test]
 fn a_retention_crash_after_the_commit_reopens_at_the_new_floor() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b", b"c"]).unwrap();
     journal.snapshot().unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "retain-after-commit");
 
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     let stats = journal.statistics().unwrap();
     assert_eq!((stats.floor, stats.high_water, stats.events), (3, 3, 0));
@@ -898,9 +913,9 @@ fn a_retention_crash_after_the_commit_reopens_at_the_new_floor() {
         Some(3)
     );
     assert_eq!(journal.append(&[b"d"]).unwrap(), 4..=4);
-    drop(journal);
+    close(journal);
 
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     assert_eq!(journal.read_after(3, 16).unwrap(), vec![event(4, b"d")]);
 }
@@ -908,14 +923,14 @@ fn a_retention_crash_after_the_commit_reopens_at_the_new_floor() {
 #[test]
 fn a_reset_crash_before_the_commit_keeps_the_old_generation() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b"]).unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "reset-before-commit");
 
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     assert_eq!(
         journal.read_after(0, 16).unwrap(),
@@ -926,14 +941,14 @@ fn a_reset_crash_before_the_commit_keeps_the_old_generation() {
 #[test]
 fn a_reset_crash_after_the_commit_reopens_in_the_new_generation() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"a", b"b"]).unwrap();
-    drop(journal);
+    close(journal);
 
     lifecycle_crash(&dir, "reset-after-commit");
 
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let next = journal.epoch().unwrap();
     assert_ne!(next, epoch);
     let stats = journal.statistics().unwrap();
@@ -948,7 +963,7 @@ fn a_reset_crash_after_the_commit_reopens_in_the_new_generation() {
 /// Journal con un solo batch di payload da 4 byte l'uno, uno snapshot alla
 /// vista corrente. Serve alle soglie per byte.
 fn seeded(dir: &Scratch, payloads: &[&[u8]]) -> Journal {
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(dir);
     journal.append(payloads).unwrap();
     journal.snapshot().unwrap();
     journal
@@ -1009,7 +1024,7 @@ fn retention_byte_thresholds_are_exact() {
 /// Journal con un evento da 4 byte per ogni tempo indicato, times forzati e uno
 /// snapshot alla vista corrente. Il tempo di ingestione è quello esplicito.
 fn aged(dir: &Scratch, times: &[u64]) -> Journal {
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(dir);
     force_meta(&journal, super::META_INGESTED, 0);
     for time in times {
         journal.append_ingested(&[b"abcd"], *time).unwrap();
@@ -1051,7 +1066,7 @@ fn retention_age_thresholds_use_the_injected_clock() {
 #[test]
 fn retention_is_blocked_until_a_snapshot_covers_the_prefix() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"a", b"b", b"c"]).unwrap();
     let outcome = journal
         .retain(
@@ -1073,9 +1088,9 @@ fn retention_is_blocked_until_a_snapshot_covers_the_prefix() {
     let stats = journal.statistics().unwrap();
     assert_eq!((stats.floor, stats.events), (0, 3));
 
-    drop(journal);
+    close(journal);
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"a", b"b"]).unwrap();
     journal.snapshot().unwrap();
     journal.append(&[b"c"]).unwrap();
@@ -1117,7 +1132,7 @@ fn retention_is_blocked_until_a_snapshot_covers_the_prefix() {
 #[test]
 fn retention_removes_only_the_covered_prefix_and_continues_sequences() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"aaaa", b"bbbb", b"cccc"]).unwrap();
     journal.snapshot().unwrap();
@@ -1149,9 +1164,9 @@ fn retention_removes_only_the_covered_prefix_and_continues_sequences() {
     assert_eq!(page.events, vec![event(2, b"bbbb"), event(3, b"cccc")]);
     assert_eq!(journal.append(&[b"dddd"]).unwrap(), 4..=4);
     assert_eq!(journal.end_position().unwrap(), Position::new(epoch, 4));
-    drop(journal);
+    close(journal);
 
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     assert_eq!(
         journal.read_after(1, 16).unwrap(),
@@ -1162,7 +1177,7 @@ fn retention_removes_only_the_covered_prefix_and_continues_sequences() {
 #[test]
 fn logical_bytes_are_reported_separately_from_the_file_size() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"0123456789", b"abcdefghij"]).unwrap();
     journal.snapshot().unwrap();
     let before = journal.statistics().unwrap();
@@ -1211,7 +1226,7 @@ fn logical_bytes_are_reported_separately_from_the_file_size() {
 #[cfg(unix)]
 fn the_size_is_measured_on_the_opened_file_not_on_the_nominal_path() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"aaaa", b"bbbb"]).unwrap();
     journal.snapshot().unwrap();
     let opened = journal.statistics().unwrap().physical_bytes.unwrap();
@@ -1253,7 +1268,7 @@ fn the_size_is_measured_on_the_opened_file_not_on_the_nominal_path() {
 #[test]
 fn a_measurement_failure_does_not_hide_a_committed_retention() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     journal.append(&[b"aaaa", b"bbbb"]).unwrap();
     journal.snapshot().unwrap();
 
@@ -1315,9 +1330,9 @@ fn refused_growth(journal: Journal, limit: u64, batch: &[&[u8]]) -> (Journal, u6
 #[test]
 fn an_invalid_budget_is_refused_without_touching_the_file() {
     let dir = Scratch::new();
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     let bytes = journal.statistics().unwrap().physical_bytes.unwrap();
-    drop(journal);
+    close(journal);
 
     for budget in [
         JournalBudget {
@@ -1333,7 +1348,7 @@ fn an_invalid_budget_is_refused_without_touching_the_file() {
             maintenance_reserve: 11,
         },
     ] {
-        let (journal, _) = Journal::open(dir.shared()).unwrap();
+        let (journal, _) = open(&dir);
         let before = std::fs::metadata(dir.root().join(JOURNAL_FILE))
             .unwrap()
             .len();
@@ -1354,7 +1369,7 @@ fn an_invalid_budget_is_refused_without_touching_the_file() {
 #[test]
 fn an_append_that_would_extend_the_file_past_the_budget_is_refused_and_leaves_no_trace() {
     let dir = Scratch::new();
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     let baseline = journal.statistics().unwrap();
     let bytes = baseline.physical_bytes.unwrap();
     let mut journal = journal
@@ -1394,7 +1409,7 @@ fn an_append_that_would_extend_the_file_past_the_budget_is_refused_and_leaves_no
 #[test]
 fn a_failed_rollback_requires_reopen_instead_of_declaring_capacity_exhausted() {
     let dir = Scratch::new();
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     let bytes = journal.statistics().unwrap().physical_bytes.unwrap();
     let mut journal = journal
@@ -1433,7 +1448,7 @@ fn a_failed_rollback_requires_reopen_instead_of_declaring_capacity_exhausted() {
         journal.statistics().unwrap_err(),
         JournalError::RecoveryRequired
     ));
-    drop(journal);
+    close(journal);
 
     // La riapertura riparte dallo stato committato: nessun evento e nessuna
     // sequenza del batch rifiutato sono visibili.
@@ -1449,17 +1464,17 @@ fn the_append_limit_is_inclusive_and_one_byte_below_refuses_the_same_growth() {
     let batch = [payload.as_slice(); 16];
 
     let probe = Scratch::new();
-    let (journal, _) = Journal::open(probe.shared()).unwrap();
+    let (journal, _) = open(&probe);
     let bytes0 = journal.statistics().unwrap().physical_bytes.unwrap();
     let (journal, grown) = refused_growth(journal, bytes0, &batch);
     assert_eq!(journal.statistics().unwrap().physical_bytes, Some(bytes0));
-    drop(journal);
+    close(journal);
 
     // Al limite: la lunghezza che la transazione raggiunge coincide con la
     // soglia e la scrittura è ammessa. La lunghezza dopo il commit può essere
     // minore, perché redb può ridurre la coda libera.
     let at = Scratch::new();
-    let (journal, _) = Journal::open(at.shared()).unwrap();
+    let (journal, _) = open(&at);
     let mut journal = journal
         .with_budget(JournalBudget {
             max_file_bytes: grown,
@@ -1475,7 +1490,7 @@ fn the_append_limit_is_inclusive_and_one_byte_below_refuses_the_same_growth() {
     // iniziale. La soglia è preventiva rispetto alla lunghezza finale, che
     // redb avrebbe potuto ridurre al commit.
     let below = Scratch::new();
-    let (journal, _) = Journal::open(below.shared()).unwrap();
+    let (journal, _) = open(&below);
     let mut journal = journal
         .with_budget(JournalBudget {
             max_file_bytes: grown - 1,
@@ -1495,7 +1510,7 @@ fn the_append_limit_is_inclusive_and_one_byte_below_refuses_the_same_growth() {
 #[test]
 fn a_refused_append_leaves_room_for_snapshot_retention_and_resumed_appends() {
     let dir = Scratch::new();
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     let bytes0 = journal.statistics().unwrap().physical_bytes.unwrap();
     let payload = [0x33u8; 8 * 1024];
@@ -1513,7 +1528,7 @@ fn a_refused_append_leaves_room_for_snapshot_retention_and_resumed_appends() {
     assert_eq!(journal.append(&batch).unwrap(), 1..=16);
     let allocated_before = journal.allocated_bytes().unwrap();
     let (journal, second) = refused_growth(journal, grown, &batch);
-    drop(journal);
+    close(journal);
 
     // Senza snapshot la retention non può rimuovere il prefisso.
     let mut journal = journal_reopened(&dir, epoch);
@@ -1602,7 +1617,7 @@ fn a_refused_append_leaves_room_for_snapshot_retention_and_resumed_appends() {
 /// Riapre lo stesso journal con il budget predefinito, conservando epoch e
 /// stato: le prove non devono dipendere dall'ordine delle istanze.
 fn journal_reopened(dir: &Scratch, epoch: u64) -> Journal {
-    let (journal, _) = Journal::open(dir.shared()).unwrap();
+    let (journal, _) = open(dir);
     assert_eq!(journal.epoch().unwrap(), epoch);
     journal
 }
@@ -1610,7 +1625,7 @@ fn journal_reopened(dir: &Scratch, epoch: u64) -> Journal {
 #[test]
 fn page_reads_are_stable_across_later_appends() {
     let dir = Scratch::new();
-    let (mut journal, _) = Journal::open(dir.shared()).unwrap();
+    let (mut journal, _) = open(&dir);
     let epoch = journal.epoch().unwrap();
     journal.append(&[b"one"]).unwrap();
     let first = journal.read_from(Position::new(epoch, 0), 1).unwrap();

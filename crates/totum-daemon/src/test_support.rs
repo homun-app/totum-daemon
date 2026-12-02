@@ -2,8 +2,9 @@
 //!
 //! Il descrittore ereditato da un figlio puo' trattenere il lock fino a exec,
 //! anche dopo la chiusura nel padre. Tutti gli avvii di figli della libreria
-//! partecipano allo stesso mutex delle transizioni di config. La guardia
-//! termina appena spawn ritorna; non copre l'attesa del processo figlio.
+//! partecipano allo stesso mutex delle transizioni di config e journal. La
+//! guardia termina appena spawn ritorna; non copre l'attesa del processo
+//! figlio.
 
 use std::io;
 use std::process::{Child, Command};
