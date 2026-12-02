@@ -537,16 +537,19 @@ impl VerifiedRoot {
 
     /// Crea un socket di dominio Unix con il nome indicato.
     ///
-    /// Il nome deve essere un singolo componente. Un percorso oltre `sun_path`
-    /// produce [`PlatformError::SocketPathTooLong`] prima della chiamata: la
-    /// libreria standard rifiuta quel caso con un errore senza errno di
-    /// sistema, quindi il controllo esplicito è l'unico modo per riportare il
-    /// numero di byte e il limite. `bind` non sostituisce una voce esistente:
-    /// un nome già occupato produce [`PlatformError::AlreadyExists`] senza
-    /// modificarlo.
+    /// Il nome deve essere un singolo componente. Il percorso ancorato viene
+    /// riverificato prima della chiamata: `bind` è basato su percorso e, se un
+    /// antenato è stato rinominato, il socket non deve nascere fuori dalla
+    /// radice. Un percorso oltre `sun_path` produce
+    /// [`PlatformError::SocketPathTooLong`] prima della chiamata: la libreria
+    /// standard rifiuta quel caso con un errore senza errno di sistema, quindi
+    /// il controllo esplicito è l'unico modo per riportare il numero di byte e
+    /// il limite. `bind` non sostituisce una voce esistente: un nome già
+    /// occupato produce [`PlatformError::AlreadyExists`] senza modificarlo.
     #[cfg(target_os = "macos")]
     pub(crate) fn bind_socket(&self, name: &OsStr) -> Result<UnixListener, PlatformError> {
         let name = validate_single_component(name)?;
+        self.verify_path()?;
         let path = self.path.join(name);
         let bytes = path.as_os_str().as_bytes().len();
         if bytes > SUN_PATH_BYTES {

@@ -110,3 +110,27 @@ fn elevated_execution_is_refused_before_any_creation() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_socket_bind_rechecks_the_anchored_path() {
+    let base = scratch("socket-path-changed");
+    let nominal = base.join("totum");
+    let root = super::prepare_root(&nominal).expect("radice preparabile");
+
+    let moved = base.join("moved");
+    fs::rename(&nominal, &moved).expect("radice spostata");
+    fs::create_dir(&nominal).expect("nuovo oggetto al percorso nominale");
+
+    match root.bind_socket(std::ffi::OsStr::new("admin.sock")) {
+        Err(PlatformError::PathChanged { .. }) => {}
+        other => panic!("il bind ha accettato una radice non più ancorata: {other:?}"),
+    }
+    assert!(
+        !nominal.join("admin.sock").exists(),
+        "nessun socket doveva nascere fuori dalla radice ancorata"
+    );
+    assert!(!moved.join("admin.sock").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
