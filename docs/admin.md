@@ -36,7 +36,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 - La lunghezza è validata **prima** dell'allocazione: zero è `EmptyFrame`, un valore oltre `MAX_MESSAGE_BYTES` (64 KiB) è `OversizedFrame` e nessun buffer viene allocato per il corpo.
 - Un frame troncato, una connessione chiusa a metà o un JSON non valido chiudono la connessione senza risposta di successo.
-- Lettura e scrittura usano una **scadenza assoluta** di 5 secondi (`EXCHANGE_TIMEOUT`) dalla connessione: ogni attesa è limitata al tempo residuo, quindi un mittente lento byte per byte non allunga lo scambio. Il client imposta il timeout di lettura prima di inviare, perché macOS rifiuta `SO_RCVTIMEO`/`SO_SNDTIMEO` con `EINVAL` su un socket AF_UNIX già disconnesso; in quel caso la lettura ottiene subito EOF e la scrittura un errore di peer, entrambi trattati come chiusura, non come successo.
+- Lettura e scrittura usano una **scadenza assoluta** di 5 secondi (`EXCHANGE_TIMEOUT`) dalla connessione: ogni attesa è limitata al tempo residuo, quindi un mittente lento byte per byte non allunga lo scambio. Il client invia la richiesta e imposta i timeout alla prima lettura o scrittura: macOS rifiuta `SO_RCVTIMEO`/`SO_SNDTIMEO` con `EINVAL` su un socket AF_UNIX già disconnesso, e in quel caso il timeout non viene imposto; la lettura ottiene subito EOF e la scrittura un errore di peer, entrambi trattati come chiusura, non come successo.
 
 ## Messaggi serviti
 

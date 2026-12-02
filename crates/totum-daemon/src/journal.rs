@@ -137,9 +137,12 @@ pub const LEGACY_SCHEMA_VERSION: u64 = 1;
 /// ripristino eseguito da redb alla riapertura; il tetto rigido resta un
 /// requisito aperto.
 ///
-/// Il file non viene compattato né troncato: lo spazio riutilizzabile al suo
-/// interno non riduce la lunghezza. Il bootstrap non è limitato: crea il solo
-/// schema, senza eventi, nel temporaneo che diventa il principale.
+/// Totum non compatta né tronca il file: lo spazio riutilizzabile al suo
+/// interno non riduce necessariamente la lunghezza. redb 5.0.0 però riduce la
+/// coda libera al commit con la politica predefinita, quindi la misura dopo
+/// una scrittura può essere inferiore a quella iniziale. Il bootstrap non è
+/// limitato: crea il solo schema, senza eventi, nel temporaneo che diventa il
+/// principale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JournalBudget {
     /// Lunghezza massima che una scrittura può far raggiungere al file.
