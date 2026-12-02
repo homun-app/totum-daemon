@@ -179,6 +179,7 @@ fn discovery_and_attachment_fixtures_decode_with_expected_values() {
             assert_eq!(result.runtimes.len(), 1);
             assert_eq!(result.runtimes[0].runtime_id.as_str(), "runtime-1");
             assert_eq!(result.runtimes[0].runtime_version, "1.4.2");
+            assert_eq!(result.runtimes[0].declared_capabilities.len(), 2);
             assert_eq!(result.projects.len(), 1);
             assert_eq!(result.projects[0].label.as_deref(), Some("Alpha"));
             assert_eq!(result.sessions.len(), 1);
@@ -555,4 +556,19 @@ fn malformed_bytes_are_rejected_without_panicking() {
     for byte in 0..=u8::MAX {
         assert!(decode(&[byte]).is_err());
     }
+}
+
+#[test]
+fn a_runtime_without_declared_capabilities_stays_compatible() {
+    let message = decode_fixture("valid/discovery-result-legacy.json");
+    let AdapterMessage::DiscoveryResult(result) = adapter(&message) else {
+        panic!("expected a discovery result");
+    };
+    assert!(result.runtimes[0].declared_capabilities.is_empty());
+    let encoded = encode(&message).expect("re-encoding the legacy document");
+    let value: serde_json::Value = serde_json::from_str(&encoded).expect("encoded JSON");
+    assert!(
+        value["runtimes"][0].get("declaredCapabilities").is_none(),
+        "an empty runtime level stays absent from the wire"
+    );
 }

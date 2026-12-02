@@ -10,7 +10,8 @@
       "productId": "example-product",
       "technicalSurfaceId": "example-surface",
       "runtimeVersion": "1.4.2",
-      "state": "available"
+      "state": "available",
+      "declaredCapabilities": ["discoverSessions", "readStatus"]
     }
   ],
   "projects": [

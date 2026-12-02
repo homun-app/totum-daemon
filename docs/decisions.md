@@ -821,3 +821,17 @@ eseguire sui runner nativi.
 **Esito implementativo (2 dicembre 2026).** La cornice è in `totum_contract::frame` e il canale amministrativo la riusa senza un secondo parser. L'host è `totum_daemon::adapter_host`; il riferimento è il membro `crates/totum-reference-adapter`. Le 13 prove d'integrazione C01–C12 sono eseguite localmente su macOS e il job `rust` della CI le esegue sui tre sistemi, con un passo esplicito per il pacchetto su Windows. C07 è provato come assenza di falsa capacità, non come rifiuto lessicale: il codec D2 ignora i campi non consumati e l'host non registra decisioni remote. C12 verifica l'assenza di processi residui solo su Unix. Gli esiti dei run CI e i limiti aperti sono in [adapter-host.md](adapter-host.md) e [ci-verification.md](ci-verification.md).
 
 **Revisione.** Alla chiusura di P10, prima di qualunque release, e quando saranno registrate le decisioni Q06/Q18/Q19 per D11–D13.
+
+## AD-018 — Capacità di runtime nel contratto C (D7)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata per il repository pubblico, con P10 aperto.
+
+La fondazione chiede che le capacità efficaci siano l'intersezione dei tre livelli `adapterCaps`, `runtimeCaps` e `sessionCaps`, ma il contratto C rappresenta oggi solo il livello dell'adapter (hello) e quello della sessione (descrittore). D7 aggiunge quindi a `RuntimeInstance` il campo facoltativo `declaredCapabilities`, serializzato solo quando non vuoto. Un adapter che omette il campo dichiara per il runtime le stesse capacità dell'adapter, quindi un peer precedente resta compatibile; il decoder D2 ignora i campi non consumati e il campo è additivo, perciò la versione 1.0 del contratto di lavoro non cambia.
+
+Le fixture `discovery-result.json` e `discovery-result-legacy.json` coprono rispettivamente il campo presente e assente, e la validazione rifiuta capability non riconosciute anche a livello di runtime. L'intersezione dei tre livelli, trasportata con la revisione della sessione, è responsabilità del registry di D7, non del contratto.
+
+**Conseguenze.** Nessuna nuova dipendenza, nessun cambio di versione, nessun comando. Il contratto resta di lavoro e non stabile.
+
+**Esito implementativo (2 dicembre 2026).** D7-P2 calcola l'intersezione nel `registry`, dove un runtime senza `declaredCapabilities` eredita le capacità dell'adapter; la revisione della sessione avanza una sola volta per evento applicato. D7-P3 journala discovery e differenze in documenti con schema 1, e D7-P4 collega host, catalogo e journal nel modulo `lifecycle`, con una prova sul riferimento sintetico. Nessun modulo è collegato al binario residente.
+
+**Revisione.** Con D7 e quando un adapter di prodotto dichiarerà capacità di runtime reali.

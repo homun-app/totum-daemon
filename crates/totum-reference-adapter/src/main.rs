@@ -313,6 +313,13 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                 technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
                 runtime_version: ADAPTER_VERSION.to_owned(),
                 state: RuntimeState::Available,
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("discoverSessions"),
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("receiveApproval"),
+                    ident::<CapabilityId>("decideApproval"),
+                    ident::<CapabilityId>("stop"),
+                ],
             },
             RuntimeInstance {
                 runtime_id: ident::<RuntimeInstanceId>("rt.beta"),
@@ -320,6 +327,11 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                 technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
                 runtime_version: ADAPTER_VERSION.to_owned(),
                 state: RuntimeState::Available,
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("discoverSessions"),
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("reply"),
+                ],
             },
         ],
         projects: vec![

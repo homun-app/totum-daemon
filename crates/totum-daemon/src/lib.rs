@@ -20,14 +20,19 @@
 //! D4 e il canale amministrativo D5.1 sono descritti nelle rispettive sezioni
 //! di `docs/decisions.md` (AD-014, AD-015). Il modulo [`adapter_host`] avvia un
 //! adapter figlio su stream standard e parla la superficie C (D6); non è
-//! collegato al binario residente.
+//! collegato al binario residente. D7 aggiunge [`registry`] (catalogo con
+//! revisioni e capacità efficaci), [`event_normalizer`] (persistenza e replay
+//! nel journal) e [`lifecycle`] (il collegamento fra host, catalogo e journal).
 
 pub mod adapter_host;
 pub mod autostart;
 pub mod config;
+pub mod event_normalizer;
 pub mod identity;
 pub mod journal;
+pub mod lifecycle;
 pub mod platform;
+pub mod registry;
 pub mod startup;
 
 #[cfg(all(target_os = "macos", unix))]

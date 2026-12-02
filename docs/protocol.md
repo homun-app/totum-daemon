@@ -108,7 +108,7 @@ Capability riconosciute da questa revisione: `discoverSessions`, `readStatus`, `
 | `attach` | hub → adapter | `sessionId` |
 | `detach` | hub → adapter | `sessionId` |
 
-Una istanza runtime dichiara `runtimeId`, prodotto, superficie tecnica, versione del runtime e stato (`available`, `degraded`, `unavailable`). Una sessione dichiara:
+Una istanza runtime dichiara `runtimeId`, prodotto, superficie tecnica, versione del runtime, stato (`available`, `degraded`, `unavailable`) e, facoltativamente, `declaredCapabilities` dell'istanza installata. Un adapter che omette il campo dichiara per il runtime le stesse capability dell'adapter; il campo vuoto non viene scritto. Una sessione dichiara:
 
 - `sessionId`, `projectId`, `runtimeId`;
 - `mode`: `observed`, `prepared`, `managed`, `ended`;
