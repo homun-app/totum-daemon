@@ -27,11 +27,14 @@
 //! secondo AD-019 e sospensione delle decisioni remote; non è collegato al
 //! binario residente. D8-P3 aggiunge [`requests`]: ciclo di vita delle
 //! richieste e persistenza nel journal condiviso, anch'esso non collegato al
-//! binario.
+//! binario. D8-P4 aggiunge [`command_dispatch`]: consegna dei comandi
+//! autorizzati all'host dell'adapter, deduplicazione e riconciliazione, senza
+//! collegamento al binario residente.
 
 pub mod adapter_host;
 pub mod authz;
 pub mod autostart;
+pub mod command_dispatch;
 pub mod config;
 pub mod event_normalizer;
 pub mod identity;
