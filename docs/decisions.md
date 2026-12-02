@@ -853,3 +853,23 @@ La fondazione rinvia a Q33 la classe di rischio nell'hub, il trattamento di clas
 **Conseguenze.** D8 implementa la semantica e la soglia come sopra; il confine preciso delle azioni di policy e le voci di log redatte saranno completati con D10. Nessuna nuova dipendenza e nessun cambio di versione del contratto di lavoro. Nessuna crittografia, nessun canale remoto e nessun adapter di prodotto sono inclusi: D8 usa il riferimento sintetico e un controller simulato.
 
 **Revisione.** Con D10, quando esisterà l'amministrazione locale che riattiva le decisioni, e con il primo adapter di prodotto.
+
+## AD-020 — Cursori opachi globali con avanzamento esplicito (Q32, D9)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `streaming` di D9 e la semantica del protocollo dei flussi.
+
+La fondazione rinvia a Q32 la forma dei cursori prima dello schema stabile. Le alternative erano lo stream per controller e la posizione in chiaro nel journal; il proprietario adotta la proposta già scritta in `docs/architecture/protocol.md` del monorepo.
+
+**Decisione.**
+
+- Il cursore è un token opaco emesso dall'hub, specifico del controller, che lega una posizione del journal alla revisione dei grant in cui è nato. Il controller lo conserva e lo restituisce senza interpretarlo; posizione ed epoch restano interne.
+- La visibilità è decisa alla consegna, con i grant correnti, e non soltanto quando l'evento è prodotto. Un evento non visibile non viene consegnato e non fa avanzare il cursore: l'avanzamento è esplicito e avviene soltanto su un evento consegnato e visibile.
+- Il numero di consegna (`streamSeq`) cresce di uno in uno sulla connessione; la consegna è almeno una volta e un evento ripetuto si scarta per identificativo.
+- `heartbeat` ripete l'ultimo cursore consegnato e dichiara che non esistono eventi visibili successivi; non rivela quanti eventi non visibili siano avvenuti.
+- `resume` verifica token, epoch, revisione dei grant e retention: risponde `resumed` con gli eventi visibili successivi, oppure `resyncRequired` con motivo `retentionExpired`, `epochChanged`, `grantsChanged` o `invalidCursor`. Un cursore contraffatto, di un altro hub o di un'altra revisione è rifiutato senza consegnare nulla che i grant correnti non autorizzano.
+- Un cambio dei grant incrementa la revisione, chiude gli stream di quel controller con `grantsChanged` e svuota code e sottoscrizioni; le connessioni nuove partono da uno snapshot. Con i grant ridotti nessun contenuto della destinazione rimossa viene più consegnato e letture, comandi e ripresa verso di essa sono respinti.
+- Le perdite sono dichiarate (`timeline truncated`, `rateLimited`, `resyncRequired`); il silenzio è confermato dal heartbeat. Le posizioni in chiaro e gli stream per controller sono esclusi.
+
+**Conseguenze.** D9 implementa la semantica sopra come libreria testabile, con un controller simulato e senza canale reale. Il token non è firmato e la sua tabella vive nel processo: dopo un riavvio dell'hub i cursori precedenti sono `invalidCursor`, e la protezione d'integrità arriva con D11. La retention di Q23 resta aperta: D9 implementa `retentionExpired` senza fissare durate. Nessuna nuova dipendenza.
+
+**Revisione.** Con D11, quando esisteranno identità crittografica e token firmati, e con il trasporto reale che emette `rateLimited` e `timeline truncated`.

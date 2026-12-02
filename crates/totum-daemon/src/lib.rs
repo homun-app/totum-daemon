@@ -29,7 +29,10 @@
 //! richieste e persistenza nel journal condiviso, anch'esso non collegato al
 //! binario. D8-P4 aggiunge [`command_dispatch`]: consegna dei comandi
 //! autorizzati all'host dell'adapter, deduplicazione e riconciliazione, senza
-//! collegamento al binario residente.
+//! collegamento al binario residente. D9 aggiunge [`streaming`]: snapshot,
+//! cursore opaco legato alla revisione dei grant, ripresa con
+//! `resyncRequired`, heartbeat e chiusura degli stream al cambio dei grant,
+//! secondo AD-020; nessun canale reale e nessun collegamento al binario.
 
 pub mod adapter_host;
 pub mod authz;
@@ -44,6 +47,7 @@ pub mod platform;
 pub mod registry;
 pub mod requests;
 pub mod startup;
+pub mod streaming;
 
 #[cfg(all(target_os = "macos", unix))]
 pub mod admin;
