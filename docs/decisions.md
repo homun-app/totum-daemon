@@ -599,8 +599,12 @@ ultima sequenza effettivamente applicata, riprende lo snapshot più recente dell
 stessa epoch e applica soltanto il suffisso in un'unica transazione. Sono
 conservati al massimo due snapshot, i più recenti. Uno snapshot con un prefisso
 già rimosso e nessuno snapshot precedente è un rifiuto, non uno stato parziale.
-La verifica carica lo snapshot, applica gli eventi successivi e confronta il
-risultato con il replay completo del prefisso.
+A ogni apertura Totum convalida del blob la decodifica, lo schema, l'epoch, la
+posizione coerente con la chiave e il range rispetto a floor e high-water.
+L'uguaglianza fra snapshot più suffisso e replay completo del prefisso è
+provata dai test, non ricalcolata a ogni apertura: dopo una retention il
+prefisso completo non esiste più e un contenuto decodificabile ma incoerente
+non è distinguibile dal solo journal.
 
 **Retention.** `RetentionLimits` contiene le soglie di prova per byte logici ed
 età; l'orologio è un parametro esplicito del chiamante. La retention calcola il
