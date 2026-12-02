@@ -1,6 +1,6 @@
 # Evidenze CI e correzioni dell'harness
 
-Stato al 29 novembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4 e D5.1 hanno evidenze di CI nei run citati sotto.
+Stato al 2 dicembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4 e D5.1 hanno evidenze di CI nei run citati sotto.
 
 ## Esecuzioni osservate
 
@@ -83,3 +83,9 @@ Il run precedente [46186637385](https://github.com/homun-app/totum-daemon/action
 - `SIGTERM e stato del processo (macos-latest)` falliva perché la radice di prova produceva un `admin.sock` di 132 byte, oltre il limite `sun_path` di 103, e il daemon rifiutava l'avvio prima della prontezza. Il commit `cf976bb` accorcia la radice del ciclo di vita sotto `/tmp`.
 
 Le correzioni non aumentano timeout né aggiungono ritentativi. Esiti e limiti del canale sono in [admin.md](admin.md) e nella decisione AD-015; restano fuori copertura la verifica del canale fra due account reali, l'interruzione esattamente fra `bind` ed evidenza, la saturazione degli otto slot e la durabilità alla perdita di alimentazione. Il controllo dell'identità e la rimozione restano operazioni distinte.
+
+Il successivo run [46423746578](https://github.com/homun-app/totum-daemon/actions/runs/46423746578) sul commit `d60198b` è parimenti verde, 12 job, con lo stesso perimetro.
+
+## Prontezza letta a metà nei test
+
+Un'esecuzione locale completa del 2 dicembre 2026 ha fallito `the_daemon_reports_its_own_version_and_the_initial_identity` con la riga di prontezza troncata a «(al massimo 8»; la stessa prova, isolata, è passata cinque volte su cinque. La causa è la lettura del log appena compare « pronto:», prima che `eprintln!` termini la riga. Gli helper `wait_ready` di `tests/admin.rs`, `tests/startup.rs` e `tests/status.rs` attendono ora anche il terminatore di riga. Nessuna modifica al daemon, al formato della prontezza, ai tempi o ai limiti; la CI del ramo non aveva osservato il caso.
