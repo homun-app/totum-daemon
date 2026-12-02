@@ -23,8 +23,12 @@
 //! collegato al binario residente. D7 aggiunge [`registry`] (catalogo con
 //! revisioni e capacità efficaci), [`event_normalizer`] (persistenza e replay
 //! nel journal) e [`lifecycle`] (il collegamento fra host, catalogo e journal).
+//! D8-P2 aggiunge [`authz`]: policy e grant in memoria, classe effettiva
+//! secondo AD-019 e sospensione delle decisioni remote; non è collegato al
+//! binario residente.
 
 pub mod adapter_host;
+pub mod authz;
 pub mod autostart;
 pub mod config;
 pub mod event_normalizer;
