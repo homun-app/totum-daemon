@@ -873,3 +873,20 @@ La fondazione rinvia a Q32 la forma dei cursori prima dello schema stabile. Le a
 **Conseguenze.** D9 implementa la semantica sopra come libreria testabile, con un controller simulato e senza canale reale. Il token non è firmato e la sua tabella vive nel processo: dopo un riavvio dell'hub i cursori precedenti sono `invalidCursor`, e la protezione d'integrità arriva con D11. La retention di Q23 resta aperta: D9 implementa `retentionExpired` senza fissare durate. Nessuna nuova dipendenza.
 
 **Revisione.** Con D11, quando esisteranno identità crittografica e token firmati, e con il trasporto reale che emette `rateLimited` e `timeline truncated`.
+
+## AD-021 — Retention dei log tecnici (Q23, D10)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `diagnostics` e `totum-cli` di D10.
+
+Q23 rinvia la retention di log, journal e cache. D10 richiede soltanto la parte dei log; i valori di prodotto della retention del journal e la cache del telefono restano aperti.
+
+**Decisione.**
+
+- I log sono locali, per account, nella radice verificata e con protezione 0600; nessun invio in rete e nessuna telemetria. L'esportazione avviene soltanto su richiesta esplicita dell'utente e applica la stessa redazione.
+- Contengono identificativi opachi, codici, livelli e dimensioni. Mai payload, prompt, transcript, percorsi assoluti, token o impronte. In D10 non esiste una modalità che catturi contenuti.
+- Retention: tetto di 8 MiB complessivi per account e di 14 giorni, con rotazione a 1 MiB e al massimo otto file in totale; la cancellazione parte dal più vecchio ed è applicata all'apertura e a ogni rotazione.
+- L'azzeramento dell'identità (D11) rimuove i log; `totum doctor` non cancella nulla; la rimozione manuale è documentata.
+
+**Conseguenze.** D10 implementa i log strutturati redatti e il pacchetto diagnostico con questi limiti. I valori sono un tetto dichiarato, rivedibile con una nuova decisione dopo le misure; nessuna raccolta remota.
+
+**Revisione.** Con D11 per la cancellazione legata all'identità e con il client mobile per la cache del telefono.
