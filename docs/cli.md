@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2 e D10, 3 dicembre 2026.** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e, su macOS e Linux, un solo endpoint amministrativo locale, poi resta residente. Hub operativo, rete, adapter, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente. Su Windows non esiste ancora un canale amministrativo: `totum status` resta lo scaffold descritto più sotto.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026.** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows — poi resta residente. Hub operativo, rete, adapter, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
 
 ## Invocazioni
 
@@ -9,7 +9,7 @@
 | `totum-daemon --version` | stampa `totum-daemon` e la versione del pacchetto; nessun accesso allo stato | 0 |
 | `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS e Linux, l'endpoint amministrativo, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
-| `totum status` | su macOS e Linux interroga il daemon in esecuzione e riporta versione e stato dell'identità; su Windows dichiara che il collegamento non è implementato | 0 solo dopo una risposta valida su macOS e Linux; 1 se il daemon non risponde; 0 sullo scaffold su Windows |
+| `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione e stato dell'identità; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
 | `totum controllers [list|rename|grants|revoke]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
@@ -50,7 +50,7 @@ totum-daemon: prima esecuzione: config.json creato alla revisione 0
 totum-daemon 0.1.0 pronto: radice di stato /Users/esempio/Library/Application Support/Totum; endpoint amministrativo /Users/esempio/Library/Application Support/Totum/admin.sock (al massimo 8 connessioni contemporanee); nessun listener di rete
 ```
 
-Il percorso mostrato è quello della piattaforma; l'esempio è macOS. Su Windows la riga di prontezza nomina soltanto la radice e non contiene né l'endpoint né il limite di connessioni, perché il canale amministrativo non esiste su Windows. La riga di prontezza arriva anche dopo la creazione del journal e, su macOS e Linux, dell'endpoint; senza quelle operazioni riuscite non c'è prontezza.
+Il percorso mostrato è quello della piattaforma; l'esempio è macOS. Su Windows la riga di prontezza nomina la named pipe `\\.\pipe\totum-admin-<SID>` e lo stesso limite di connessioni. La riga di prontezza arriva anche dopo la creazione del journal e dell'endpoint; senza quelle operazioni riuscite non c'è prontezza.
 
 ### Endpoint amministrativo residuo
 
@@ -127,7 +127,7 @@ totum-daemon 0.1.0
 totum 0.1.0
 ```
 
-`totum status` con il daemon in esecuzione, su macOS e Linux:
+`totum status` con il daemon in esecuzione, su macOS, Linux e Windows:
 
 ```text
 Daemon: raggiungibile
@@ -141,12 +141,10 @@ La versione è quella del processo, non della CLI. Un'identità presente stamper
 totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (/Users/esempio/Library/Application Support/Totum/admin.sock): il daemon non è in esecuzione
 ```
 
-Su Windows `totum status` resta lo scaffold, finché il canale amministrativo progettato in [windows-pipe.md](windows-pipe.md) (AD-024) non sarà implementato:
+Su Windows con il daemon fermo la diagnosi nomina la pipe derivata dal SID:
 
 ```text
-totum 0.1.0
-Collegamento al daemon: non implementato.
-Nessun controllo di raggiungibilità è eseguito in questo scaffold.
+totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (\\.\pipe\totum-admin-S-1-5-21-…): il daemon non è in esecuzione
 ```
 
 `totum status --json` (argomento non supportato):
@@ -249,7 +247,7 @@ descrizione completa dei formati, delle conferme e degli eventi è in
 
 - `totum-daemon --version` scrive la versione su standard output e nulla su standard error.
 - `totum-daemon` senza argomenti scrive su standard error le segnalazioni e la prontezza; **standard output resta vuoto**.
-- `totum status` su macOS e Linux scrive lo stato su standard output soltanto dopo una risposta valida; gli errori vanno su standard error e lo standard output resta vuoto.
+- `totum status` su macOS, Linux e Windows scrive lo stato su standard output soltanto dopo una risposta valida; gli errori vanno su standard error e lo standard output resta vuoto.
 - Un uso non valido non scrive nulla su standard output: il messaggio e l'uso vanno su standard error.
 - Il processo residente non legge lo standard input.
 - I comandi di D10 scrivono l'esito o il referto su standard output; le diagnosi di rifiuto vanno su standard error. `doctor` scrive il referto su standard output anche quando contiene controlli in errore, e in quel caso esce con 1.
@@ -266,7 +264,7 @@ descrizione completa dei formati, delle conferme e degli eventi è in
 
 | Codice | Significato |
 | --- | --- |
-| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` macOS o Linux con risposta valida oppure un comando D10 applicato o invariato. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
+| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida oppure un comando D10 applicato o invariato. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
 | 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal o endpoint), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 
@@ -278,9 +276,9 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 
 ## Ciò che questi comandi non fanno
 
-- `totum-daemon` non apre porte TCP o pipe, non avvia processi e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice; su Windows non apre alcun canale.
+- `totum-daemon` non apre porte TCP, non avvia processi e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice; su Windows soltanto la named pipe locale derivata dal SID.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
-- `totum status` non legge il journal e non modifica lo stato persistito: su macOS e Linux interroga il daemon in esecuzione, su Windows dichiara che il collegamento non è implementato. Non crea directory o file e non avvia il daemon.
+- `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller, non abilitano adapter di prodotto e non aprono canali. Le modifiche richiedono che il daemon sia fermo.
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.

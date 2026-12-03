@@ -1,10 +1,12 @@
-//! Canale amministrativo locale per account (D5.1 su macOS, D5.2 su Linux).
+//! Canale amministrativo locale per account (D5.1 su macOS, D5.2 su Linux,
+//! D5.3 su Windows).
 //!
-//! Il modulo implementa **un solo endpoint** nella radice di stato verificata:
-//! `admin.sock`, un socket di dominio Unix creato dal daemon dopo il lock e
-//! l'apertura di configurazione, identità e journal. Ogni frame è un prefisso
-//! di lunghezza unsigned a 32 bit big-endian seguito da un documento JSON UTF-8
-//! del crate [`totum_contract`]: il prefisso è trasporto, non envelope.
+//! Il modulo implementa **un solo endpoint** per account: `admin.sock`, un
+//! socket di dominio Unix nella radice verificata su macOS e Linux, e una named
+//! pipe `\\.\pipe\totum-admin-<SID>` derivata dal token su Windows. Ogni frame
+//! è un prefisso di lunghezza unsigned a 32 bit big-endian seguito da un
+//! documento JSON UTF-8 del crate [`totum_contract`]: il prefisso è trasporto,
+//! non envelope.
 //!
 //! Regole:
 //!
@@ -12,48 +14,66 @@
 //!   del contratto e la correlazione con l'identificatore della richiesta;
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
-//! - entrambi gli estremi verificano l'UID del peer con le credenziali fornite
-//!   dal sistema (`getpeereid` su macOS, `SO_PEERCRED` su Linux); un UID diverso
-//!   o non leggibile chiude la connessione. Due processi dello stesso account
-//!   restano indistinguibili: l'identità è dell'account, non dell'eseguibile;
-//! - la scoperta del client è in sola lettura: nessuna directory, file o ACL
-//!   viene creata, `state.lock` non viene aperto e nessun servizio parte;
-//! - un endpoint residuo viene rimosso soltanto sotto il lock, se esiste
-//!   l'evidenza persistita della sua creazione da parte di Totum, se l'identità
-//!   della voce coincide con quella registrata, se tipo, proprietario e
-//!   protezioni sono quelli attesi e se la connessione di prova dimostra che
-//!   nessuno è in ascolto; un socket senza evidenza, con evidenza invalida o
-//!   discordante, file, collegamenti e stati ambigui producono un rifiuto senza
-//!   cancellazione;
+//! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
+//!   macOS e Linux, SID del token del client impersonato dal server e processo
+//!   più token del server ispezionati dal client su Windows. Un account diverso
+//!   o una verifica impossibile chiude la connessione. Due processi dello stesso
+//!   account restano indistinguibili: l'identità è dell'account, non
+//!   dell'eseguibile;
+//! - la scoperta del client è in sola lettura: nessuna directory, file, ACL o
+//!   pipe viene creata, `state.lock` non viene aperto e nessun servizio parte;
+//! - su Unix un endpoint residuo viene rimosso soltanto sotto il lock, se
+//!   esiste l'evidenza persistita della sua creazione da parte di Totum e se
+//!   tipo, proprietario, protezioni e sonda coincidono. Su Windows non esistono
+//!   residui, evidenze o recupero: la prima istanza usa
+//!   `FILE_FLAG_FIRST_PIPE_INSTANCE` e un nome già occupato è un rifiuto senza
+//!   rimozione;
 //! - lo scambio è limitato nel tempo complessivo e le connessioni servite sono
 //!   limitate; un client lento o malformato non arresta il daemon.
-//!
-//! Il modulo esiste su macOS e Linux: Windows mantiene il comportamento dei
-//! binari precedente a D5.1.
 
-mod client;
-mod endpoint;
 mod error;
-mod frame;
-mod server;
+mod protocol;
+mod status;
 
+#[cfg(unix)]
+mod client;
+#[cfg(unix)]
+mod endpoint;
+#[cfg(unix)]
+mod frame;
+#[cfg(unix)]
+mod server;
+#[cfg(unix)]
 #[cfg(test)]
 mod tests;
 
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
 pub use client::{query_status, status_endpoint};
 pub use error::AdminError;
-pub use server::{Listener, Status};
+#[cfg(unix)]
+pub use server::Listener;
+pub use status::Status;
 pub use totum_contract::{IdentityState, StatusReport};
+#[cfg(windows)]
+pub use windows::Listener;
+#[cfg(windows)]
+pub use windows::{query_status, status_endpoint};
 
 use std::time::Duration;
 
 /// Nome del socket amministrativo nella radice di stato per account.
+///
+/// Esiste soltanto su macOS e Linux: su Windows l'indirizzo è il nome della
+/// pipe, derivato dal SID e non da un percorso.
 pub const SOCKET_FILE: &str = "admin.sock";
 
 /// Nome dell'evidenza persistita della creazione del socket.
 ///
 /// Formato `totum-admin-sock v1 <dispositivo> <inode>\n`, al massimo 128 byte;
-/// esiste soltanto mentre esiste il socket che descrive.
+/// esiste soltanto mentre esiste il socket che descrive. Non esiste su Windows.
 pub const EVIDENCE_FILE: &str = "admin.sock.evidence";
 
 /// Limite totale di uno scambio richiesta/risposta, dalla connessione alla

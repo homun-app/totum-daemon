@@ -26,6 +26,18 @@ pub enum AdminError {
         bytes: usize,
         limit: usize,
     },
+    /// Il nome della pipe supera il limite del sistema.
+    NameTooLong {
+        name: String,
+        characters: usize,
+        limit: usize,
+    },
+    /// Il SID da cui deriva il nome della pipe non è una stringa SID valida.
+    InvalidSid { detail: String },
+    /// Il nome della pipe è già occupato: nessuna rimozione e nessun avvio.
+    PipeOccupied { endpoint: PathBuf },
+    /// La pipe non è stata creata.
+    PipeCreate { endpoint: PathBuf, detail: String },
     /// La voce presente non è un socket proprio con protezioni attese.
     UnexpectedEndpoint { endpoint: PathBuf, detail: String },
     /// Il socket è stato creato ma la protezione non è stata confermata.
@@ -48,8 +60,15 @@ pub enum AdminError {
     PeerUnavailable { detail: String },
     /// Il client appartiene a un account diverso da quello del daemon.
     ForeignClient { expected: u32, actual: u32 },
+    /// Il client appartiene a un account diverso da quello del daemon (Windows).
+    ForeignClientSid {
+        expected: String,
+        actual: Option<String>,
+    },
     /// Il server appartiene a un account diverso da quello del client.
     ForeignServer { expected: u32, actual: u32 },
+    /// Il processo server non è verificabile o non è il daemon atteso (Windows).
+    UnverifiedServer { detail: String },
     /// Lo scambio non si è concluso entro il limite complessivo.
     Timeout { limit: Duration },
     /// Frame con lunghezza zero.
@@ -96,6 +115,27 @@ impl fmt::Display for AdminError {
             } => write!(
                 f,
                 "percorso dell'endpoint troppo lungo per il sistema: {bytes} byte, limite {limit} ({})",
+                endpoint.display()
+            ),
+            Self::NameTooLong {
+                name,
+                characters,
+                limit,
+            } => write!(
+                f,
+                "nome della pipe troppo lungo: {characters} caratteri, limite {limit} ({name})"
+            ),
+            Self::InvalidSid { detail } => {
+                write!(f, "SID non valido per il nome della pipe: {detail}")
+            }
+            Self::PipeOccupied { endpoint } => write!(
+                f,
+                "il nome della pipe {} è già occupato: avvio rifiutato senza rimozione",
+                endpoint.display()
+            ),
+            Self::PipeCreate { endpoint, detail } => write!(
+                f,
+                "creazione della pipe {} fallita: {detail}",
                 endpoint.display()
             ),
             Self::UnexpectedEndpoint { endpoint, detail } => write!(
@@ -150,9 +190,18 @@ impl fmt::Display for AdminError {
                 f,
                 "client di un altro account rifiutato: atteso UID {expected}, osservato {actual}"
             ),
+            Self::ForeignClientSid { expected, actual } => write!(
+                f,
+                "client di un altro account rifiutato: atteso SID {expected}, osservato {}",
+                actual.as_deref().unwrap_or("non leggibile")
+            ),
             Self::ForeignServer { expected, actual } => write!(
                 f,
                 "il daemon appartiene a un altro account: atteso UID {expected}, osservato {actual}"
+            ),
+            Self::UnverifiedServer { detail } => write!(
+                f,
+                "processo server non verificato: {detail}; risposta rifiutata"
             ),
             Self::Timeout { limit } => write!(
                 f,

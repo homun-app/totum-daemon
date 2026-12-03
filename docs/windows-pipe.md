@@ -1,6 +1,6 @@
 # Canale amministrativo su Windows (D5.3) — progetto
 
-**Stato al 3 dicembre 2026: progetto registrato come [AD-024](decisions.md); nessun codice è stato scritto.** Il proprietario ha autorizzato il 3 dicembre 2026 l'estensione del canale a Windows e ha chiesto di progettarla e registrarla come decisione prima dell'implementazione. Questo documento descrive il backend Windows del modulo `admin`: named pipe con DACL esplicita, verifica del token del client da parte del server e verifica del processo server da parte del client. Non chiude P10/D3, non abilita release, installer o attivazione dell'avvio automatico e non aggiunge listener di rete.
+**Stato al 3 dicembre 2026: progetto registrato come [AD-024](decisions.md) e implementato.** Il proprietario ha autorizzato il 3 dicembre 2026 l'estensione del canale a Windows; la decisione è stata registrata prima del codice e l'implementazione è stata autorizzata nello stesso giorno. Questo documento descrive il backend Windows del modulo `admin`: named pipe con DACL esplicita, verifica del token del client da parte del server e verifica del processo server da parte del client. Non chiude P10/D3, non abilita release, installer o attivazione dell'avvio automatico e non aggiunge listener di rete.
 
 Il canale resta quello di [admin.md](admin.md): un solo endpoint locale per account, una richiesta e una risposta, soltanto `getStatus` della superficie A, framing di 4 byte big-endian più JSON del crate `totum-contract`, scambio complessivo di 5 secondi e al massimo 8 connessioni servite. Cambia soltanto il trasporto.
 
@@ -22,7 +22,7 @@ La pipe vive nel namespace globale del sistema, non dentro la radice di stato: i
 
 - **Derivazione.** Il daemon e la CLI leggono il SID dell'utente dal proprio token (`TokenUser`, già disponibile in `platform::windows` con `current_user_sid`). Il nome è `\\.\pipe\totum-admin-<SID>`, con il SID in forma `S-1-5-21-…`. La derivazione è una funzione pura e testabile; nessun ambiente o argomento può sovrascriverla.
 - **Limite.** Il nome completo non può superare 256 caratteri: il controllo esplicito prima della creazione riporta la lunghezza e il limite, come `PathTooLong` su Unix, e nessun nome viene troncato o abbreviato.
-- **Prima istanza.** La prima creazione usa `FILE_FLAG_FIRST_PIPE_INSTANCE`: se il nome esiste già, la chiamata fallisce con `ERROR_ACCESS_DENIED`. Il daemon si ferma con una diagnosi esplicita e non tenta di rimuovere, scollegare o terminare nulla: su Windows non esiste una voce da cancellare e l'oggetto non è mai di Totum se non l'ha creato Totum.
+- **Prima istanza.** La prima creazione usa `FILE_FLAG_FIRST_PIPE_INSTANCE`: se il nome esiste già, la chiamata fallisce con `ERROR_ACCESS_DENIED`; quando il processo esistente ha già creato tutte le istanze del nome, la creazione si ferma prima con `ERROR_PIPE_BUSY`. Entrambi gli esiti sono un nome non nostro. Il daemon si ferma con una diagnosi esplicita e non tenta di rimuovere, scollegare o terminare nulla: su Windows non esiste una voce da cancellare e l'oggetto non è mai di Totum se non l'ha creato Totum.
 - **Istanze successive.** Il listener crea fino a 8 istanze dello stesso nome con la stessa DACL, senza il flag, per servire più connessioni; le istanze di un processo estraneo che si aggiungesse al nome sono respinte dalla verifica del server lato client, non dalla rimozione.
 - **Recupero.** Un processo terminato lascia al massimo handle che il kernel chiude: non ci sono residui, evidenze o stati ambigui da riclassificare, e il riavvio non dipende da una sonda. La voce `admin.sock.evidence` e il suo formato non esistono su Windows.
 
@@ -78,21 +78,21 @@ Restano quelli di [admin.md](admin.md), byte per byte:
 
 ## Dipendenze
 
-Nessuna nuova crate. `windows-sys` 0.61.2 rimane la sola dipendenza Windows e si aggiungono le sole feature `Win32_System_Pipes` (`CreateNamedPipe`, `ConnectNamedPipe`, `DisconnectNamedPipe`, `GetNamedPipeClientProcessId`, `GetNamedPipeServerProcessId`, `ImpersonateNamedPipeClient`) e `Win32_System_IO` (`OVERLAPPED`, `CancelIoEx`, `GetOverlappedResult`); il resto usa le feature già ammesse — token, SID, descrittori in `Win32_Security`/`Win32_Security_Authorization`, processi e attese in `Win32_System_Threading`, file e handle in `Win32_Storage_FileSystem`. L'aggiunta delle feature va registrata nel perimetro delle dipendenze nella stessa modifica che introduce il codice, e il controllo di perimetro va aggiornato, non aggirato.
+Nessuna nuova crate. `windows-sys` 0.61.2 rimane la sola dipendenza Windows e si aggiungono le sole feature `Win32_System_Pipes` (`CreateNamedPipeW`, `ConnectNamedPipe`, `DisconnectNamedPipe`, `GetNamedPipeServerProcessId`, `ImpersonateNamedPipeClient`) e `Win32_System_IO` (`OVERLAPPED`, `CancelIoEx`, `GetOverlappedResult`); il resto usa le feature già ammesse — token, SID, descrittori in `Win32_Security`/`Win32_Security_Authorization`, processi e attese in `Win32_System_Threading`, file e handle in `Win32_Storage_FileSystem`. Le due feature sono state aggiunte in `crates/totum-daemon/Cargo.toml` nella stessa modifica che introduce il codice; il controllo di perimetro non è stato disattivato e continua a verificare le coppie e i tipi di dipendenza.
 
-## Prove previste
+## Prove eseguite
 
-Le presenti prove sono un piano, non un risultato. In CI richiedono un job Windows con token non elevato, perché il canale presuppone un avvio non elevato e una radice temporanea; estenderanno o affiancheranno `windows-non-elevated` con le suite `admin`, `startup` e `status` eseguite dai binari compilati.
+Le prove del backend Windows vivono accanto al codice e richiedono Windows con token non elevato, perché il canale presuppone un avvio non elevato e una radice temporanea. Il job `windows-non-elevated` compila ed esegue le suite con l'account effimero standard; poiché il nome della pipe è per account e non per radice, la suite `startup`, che avvia molti daemon, esegue una prova per volta (`--test-threads=1`).
 
 | Prova | Copertura |
 | --- | --- |
-| Unità | Derivazione del nome dal SID e limite di 256 caratteri; testo SDDL con proprietario, DACL protetta e solo il SID utente; confronto non sensibile alle maiuscole del percorso immagine; framing invariato |
-| Pipe reale | Prima istanza con `FILE_FLAG_FIRST_PIPE_INSTANCE`; seconda istanza dello stesso nome accettata con lo stesso descrittore; seconda creazione "prima istanza" rifiutata; DACL interrogata (`GetSecurityInfo`) con proprietario e DACL protetta corrispondenti e nessun altro controllo consentito |
-| Scambio | Richiesta/risposta completa, frame frammentato, prefisso zero, oltre limite, JSON non valido, due frame; client lento non blocca un client valido; scadenza rispettata |
-| Server fittizio | Un processo di prova che crea lo stesso nome con il proprio eseguibile viene respinto da `totum status` con `UnverifiedServer`; il daemon legittimo non viene toccato |
-| Client estraneo | Un client di un altro account non supera la DACL; l'impersonazione senza privilegio fallisce per un'identità diversa e la connessione è chiusa senza risposta (prova manuale o con secondo account in CI, come TB-08) |
-| Startup | Prontezza solo dopo la creazione della pipe; uscita senza residui; `totum status` reale su Windows; nessuno scaffold |
-| Perimetro | Nessuna crate nuova, feature ammesse aggiornate, nessun listener di rete, nessuna attivazione dell'avvio automatico |
+| `admin::windows::tests` (unità) | Derivazione del nome dal SID del processo e limite di 256 caratteri senza troncamento; SID malformati rifiutati; SDDL esatto; prima istanza reale con DACL protetta interrogata (`GetSecurityInfo`/`GetAclInformation`/`GetAce`), proprietario pari al SID, un solo controllo `FILE_ALL_ACCESS`; seconda creazione "prima istanza" respinta con `ERROR_ACCESS_DENIED`; seconda istanza ordinaria ammessa; server con eseguibile diverso respinto come `UnverifiedServer`; server corrispondente verificato e risposta accettata |
+| `tests/admin_windows.rs` (integrazione) | Binario reale copiato accanto al test; prontezza con nome della pipe e limite di 8; `status_endpoint` e `query_status` sul daemon reale; frame vuoto, oltre 64 KiB, JSON non valido e frame troncato chiusi senza arrestare il listener; client lento che non blocca un client valido; seconda istanza con una radice diversa supera il lock, incontra il nome della pipe già occupato, esce con codice 1, diagnosi del nome e nessuna prontezza, mentre la prima resta in servizio; endpoint assente dopo la terminazione |
+| `tests/startup.rs` (Windows) | Prontezza solo dopo la creazione della pipe, che nomina l'endpoint; nessun file della pipe nella radice; riavvio senza prima esecuzione |
+| `totum-cli/tests/status_windows.rs` | `totum status` contro il daemon reale con binari adiacenti: due interrogazioni con versione e identità reali, radice invariata, uscita 1 con diagnosi redatta dopo la terminazione |
+| Server fittizio | Coperto dall'unità `a_server_with_another_executable_is_refused`: il processo di prova non è `totum-daemon.exe` accanto al client e la risposta è rifiutata come `UnverifiedServer` |
+| Client estraneo | Non automatizzato: richiede un secondo contesto di autenticazione, come TB-08 su Linux; DACL e fallimento dell'impersonazione restano i confini dichiarati |
+| Perimetro | Nessuna crate nuova; feature ammesse aggiunte; nessun listener di rete; nessuna attivazione dell'avvio automatico |
 
 ## Limiti e decisioni non prese
 

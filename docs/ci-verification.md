@@ -1,6 +1,6 @@
 # Evidenze CI e correzioni dell'harness
 
-Stato al 2 dicembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4 e D5.1 hanno evidenze di CI nei run citati sotto.
+Stato al 3 dicembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4, D5.1, D5.2 e D5.3 hanno evidenze di CI nei run citati sotto.
 
 ## Esecuzioni osservate
 
@@ -107,3 +107,17 @@ Il primo tentativo, [run 47084913860](https://github.com/homun-app/totum-daemon/
 Restano fuori copertura, come per macOS: il rifiuto del canale fra due account reali (TB-08 copre l'isolamento del daemon, non il canale), l'interruzione esattamente fra `bind` ed evidenza, la saturazione degli otto slot e la durabilità alla perdita di alimentazione.
 
 La PR #4 è stata unita in `main` con squash come `6bffb3b` il 3 dicembre 2026, per decisione del proprietario, insieme al progetto D5.3 registrato come AD-024. Il [run 47094136101](https://github.com/homun-app/totum-daemon/actions/runs/47094136101), evento `push` su `main` per lo stesso commit `6bffb3b`, ha superato di nuovo tutti i **12 job**, ripetendo su Ubuntu le suite `status`, `admin` e `startup` con il canale Linux e su macOS le stesse suite con il canale invariato. Il canale Windows non esiste ancora: D5.3 è progettato e registrato come AD-024 in [windows-pipe.md](windows-pipe.md), senza codice.
+
+## Canale amministrativo D5.3 (Windows) verificato in CI
+
+Il [run 47108371358](https://github.com/homun-app/totum-daemon/actions/runs/47108371358) sul commit `060f687` del branch `fabio/d5.3-windows-pipe` (PR #7) ha superato tutti i **12 job**. Il job `Windows prove di stato (utente non elevato)` ha eseguito con l'account effimero standard le suite `config`, `identity`, `journal`, `lock`, `platform_windows`, `startup` (tredici prove, `--test-threads=1` perché il nome della pipe è per account), `admin_windows` (binario reale, prima istanza esclusiva, framing ostile, client lento, endpoint assente), la libreria completa e `status_windows` (due interrogazioni reali di `totum status` con stato invariato e diagnosi dopo la terminazione). La matrice `rust` su Windows compila ed esegue contratti, CLI senza canale e punti d'ingresso del daemon; Ubuntu e macOS ripetono l'intero workspace con il canale invariato.
+
+Il primo tentativo, [run 47104185131](https://github.com/homun-app/totum-daemon/actions/runs/47104185131) sul commit `f97c6a3`, falliva in tre punti, tutti corretti senza modificare il daemon:
+
+- l'unità della DACL passava un buffer di quattro byte ad `AclSizeInformation`, che richiede `ACL_SIZE_INFORMATION`: il commit `b23b40a` usa la struttura corretta;
+- le prove d'integrazione creavano la base sotto `std::env::temp_dir()`, che con l'account effimero punta a un profilo non scrivibile: ora usano `target/` dell'albero posseduto dall'account, come `startup`;
+- i daemon delle prove di `startup` collìdevano sul nome globale per account: la suite esegue una prova per volta nell'harness.
+
+Il secondo tentativo, [run 47105150887](https://github.com/homun-app/totum-daemon/actions/runs/47105150887) sul commit `b23b40a`, superava `startup`, la libreria e `status_windows`; `admin_windows` falliva perché la seconda istanza condivideva la radice della prima e veniva fermata dal lock, senza raggiungere la pipe. Il commit `5beca9f` le assegna una radice diversa. Il terzo, [run 47105692596](https://github.com/homun-app/totum-daemon/actions/runs/47105692596) sul commit `5beca9f`, osservava il nome della pipe già pieno: la prima istanza crea tutte e otto le istanze e la nona restituisce `ERROR_PIPE_BUSY`, non `ERROR_ACCESS_DENIED`. Il commit `060f687` tratta entrambi gli esiti come nome non nostro, senza rimozione.
+
+Nessuna correzione ha aumentato timeout, aggiunto ritentativi o allentato una DACL. Restano fuori copertura l'isolamento del canale fra due account reali (la DACL e il fallimento dell'impersonazione sono i confini dichiarati), la verifica della firma dell'eseguibile del server, la saturazione reale degli otto slot e la durabilità alla perdita di alimentazione. P10/D3 non è chiuso da questo run. Dettagli e limiti in [windows-pipe.md](windows-pipe.md) e nella decisione AD-024.

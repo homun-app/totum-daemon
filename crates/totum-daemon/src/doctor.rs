@@ -318,7 +318,25 @@ fn check_admin_socket(root: &VerifiedRoot, report: &mut Report) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+fn check_admin_socket(_root: &VerifiedRoot, report: &mut Report) {
+    // La scoperta non apre la pipe e non crea nulla: il nome è una derivazione
+    // del SID del token. L'assenza di una pipe con quel nome non è distinguibile
+    // qui da un daemon in esecuzione senza una sonda, che `doctor` non esegue.
+    match crate::admin::status_endpoint() {
+        Ok(endpoint) => report.push(
+            "canale amministrativo",
+            Level::Note,
+            format!(
+                "named pipe {} derivata dal SID; nessuna sonda e nessuna creazione",
+                endpoint.display()
+            ),
+        ),
+        Err(error) => report.push("canale amministrativo", Level::Warning, error.to_string()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn check_admin_socket(_root: &VerifiedRoot, report: &mut Report) {
     report.push(
         "canale amministrativo",

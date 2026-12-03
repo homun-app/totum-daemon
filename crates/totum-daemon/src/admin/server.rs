@@ -20,65 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use totum_contract::{
-    ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, IdentityState, Message,
-    MessageType, StatusReport, decode, encode,
-};
+use totum_contract::{AdminMessage, Body, Message, decode, encode};
 
-use crate::identity;
 use crate::platform;
 
 use super::endpoint::Bound;
 use super::error::AdminError;
+use super::status::Status;
 use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS};
-
-/// Versione del daemon e stato dell'identità riportati ai client.
-#[derive(Clone, Debug)]
-pub struct Status {
-    hub_version: &'static str,
-    identity: IdentityState,
-}
-
-impl Status {
-    /// Stato reale del processo, senza impronte inventate.
-    pub fn new(identity: &identity::Identity) -> Self {
-        let identity = match identity.state() {
-            identity::State::NotInitialized => IdentityState::NotInitialized,
-        };
-        Self {
-            hub_version: env!("CARGO_PKG_VERSION"),
-            identity,
-        }
-    }
-
-    /// Versione del daemon riportata.
-    pub fn hub_version(&self) -> &'static str {
-        self.hub_version
-    }
-
-    /// Risposta a `getStatus`, con la correlazione della richiesta.
-    pub(super) fn report(&self, request: &Envelope) -> Result<Message, AdminError> {
-        let correlation = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
-            AdminError::UnexpectedResponse {
-                detail: error.to_string(),
-            }
-        })?;
-        let mut envelope = Envelope::new(
-            request.surface,
-            ADMIN_SURFACE_VERSION,
-            request.message_id.clone(),
-            MessageType::StatusReport,
-        );
-        envelope.correlation_id = Some(correlation);
-        Ok(Message {
-            envelope,
-            body: Body::Admin(AdminMessage::StatusReport(StatusReport {
-                hub_version: self.hub_version.to_owned(),
-                identity: self.identity.clone(),
-            })),
-        })
-    }
-}
 
 /// Endpoint in ascolto con il conteggio delle connessioni servite.
 #[derive(Debug)]
@@ -92,7 +41,7 @@ impl Listener {
     /// Crea e protegge l'endpoint sotto la radice bloccata.
     pub(crate) fn bind(
         root: &platform::SharedRoot,
-        identity: &identity::Identity,
+        identity: &crate::identity::Identity,
     ) -> Result<Self, AdminError> {
         Ok(Self {
             bound: Bound::bind(root)?,

@@ -57,7 +57,7 @@ pub mod requests;
 pub mod startup;
 pub mod streaming;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod admin;
 
 #[cfg(test)]

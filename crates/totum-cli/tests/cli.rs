@@ -16,7 +16,7 @@ fn version_reports_cli_version() {
     assert!(output.stderr.is_empty());
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[test]
 fn status_reports_connection_not_implemented() {
     let output = totum().arg("status").output().unwrap();
@@ -27,6 +27,24 @@ fn status_reports_connection_not_implemented() {
     assert!(stdout.contains("Collegamento al daemon: non implementato"));
     assert!(stdout.contains("Nessun controllo di raggiungibilità"));
     assert!(output.stderr.is_empty());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn status_without_a_daemon_exits_one() {
+    let output = totum().arg("status").output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "nessun esito presunto");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("stato non disponibile"),
+        "diagnosi redatta:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("endpoint amministrativo assente o non in ascolto"),
+        "la causa è l'assenza del daemon:\n{stderr}"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

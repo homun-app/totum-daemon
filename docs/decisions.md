@@ -949,7 +949,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-024 — Canale amministrativo su Windows con named pipe e autenticazione dei due estremi (D5.3)
 
-**Data:** 3 dicembre 2026. **Stato:** progetto accettato come estensione autorizzata dal proprietario il 3 dicembre 2026, che ha chiesto di progettarla e registrarla prima del codice. Nessun codice è stato scritto. **Ambito:** backend Windows del modulo `admin`, primitive di `platform` per identità, descrittori e processi, `startup`, i binari `totum-daemon` e `totum`; soltanto Windows, in aggiunta a macOS e Linux. Il progetto completo è in [windows-pipe.md](windows-pipe.md).
+**Data:** 3 dicembre 2026. **Stato:** progetto accettato come estensione autorizzata dal proprietario il 3 dicembre 2026 e implementato nello stesso giorno dopo la registrazione della decisione. **Ambito:** backend Windows del modulo `admin`, primitive di `platform` per identità, descrittori e processi, `startup`, i binari `totum-daemon` e `totum`; soltanto Windows, in aggiunta a macOS e Linux. Il progetto completo è in [windows-pipe.md](windows-pipe.md).
 
 **Contesto.** AD-015 e AD-023 lasciano il canale su macOS e Linux. Su Windows non esiste un socket di dominio Unix assimilabile: servono una named pipe, una DACL esplicita e una verifica degli estremi che il sistema non fornisce con le primitive degli altri due sistemi. AD-023 ha rinviato a D5.3 la scelta del trasporto, dell'unicità e dell'autenticazione del server; le scelte non dovevano essere implicite nel porting.
 
@@ -978,6 +978,6 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 - Le suite del canale e della CLI si estendono a Windows, con un job CI a token non elevato; l'isolamento fra due account reali resta una prova manuale o da progettare come TB-08.
 - P10/D3 restano aperti; nessuna release, distribuzione o attivazione dell'avvio automatico è autorizzata da questa decisione.
 
-**Prove.** Piano completo in [windows-pipe.md](windows-pipe.md): unità su nome, SDDL e confronto del percorso; pipe reale con prima istanza, seconda istanza e DACL interrogata; scambio e ostilità del framing; server fittizio respinto da `totum status`; startup e CLI reale; perimetro delle dipendenze. Nessuna prova è ancora eseguita.
+**Prove.** Eseguite: unità su nome, SDDL, confronto del percorso e pipe reale con prima istanza e DACL interrogata; integrazione del binario reale con ostilità del framing, client lento, seconda istanza rifiutata e endpoint assente; prontezza e riavvio in `tests/startup.rs`; `totum status` reale in `crates/totum-cli/tests/status_windows.rs`. L'isolamento fra due account reali resta una prova manuale o da progettare come TB-08. Dettaglio in [windows-pipe.md](windows-pipe.md).
 
 **Revisione.** Dopo l'implementazione, con un secondo account reale nelle CI, con la verifica della firma dell'eseguibile e con la chiusura di P10.
