@@ -739,8 +739,12 @@ commit, quindi una transazione rifiutata avrebbe potuto produrre un file più
 corto della soglia. Il journal non chiama `compact()` e non tronca il file: lo
 spazio riutilizzabile interno non riduce la lunghezza, e un file già oltre la
 soglia resta scrivibile solo senza crescita. La durabilità alla perdita di
-alimentazione non è provata; le suite `journal` su Windows e Linux restano da
-eseguire sui runner nativi.
+alimentazione non è provata. Le suite `journal` sono invece eseguite sui runner
+nativi: la matrice `rust` le esegue su Linux e il job Windows con token non
+elevato le esegue su Windows, entrambi verdi sul commit `cfadb6c` di `main`
+(run [47075769282](https://github.com/homun-app/totum-daemon/actions/runs/47075769282));
+restano fuori dalla copertura l'isolamento fra account e il caso di
+`state.lock` o `identity.json` con proprietario estraneo.
 
 ## AD-015 — Canale amministrativo locale su socket Unix (D5.1, macOS)
 
