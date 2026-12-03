@@ -309,6 +309,16 @@ pub(super) fn last_error() -> io::Error {
 }
 
 /// Diagnostica dell'occupazione del nome alla creazione della prima istanza.
+///
+/// Con `FILE_FLAG_FIRST_PIPE_INSTANCE` il nome già esistente produce
+/// `ERROR_ACCESS_DENIED`, ma quando tutte le istanze del nome sono in uso la
+/// creazione si ferma prima con `ERROR_PIPE_BUSY`: entrambi gli esiti dicono
+/// che la pipe non è nostra e non autorizzano alcuna rimozione.
 pub(super) fn first_instance_error(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                || code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32
+    )
 }
