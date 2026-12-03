@@ -71,6 +71,8 @@ Il [run 46173713652](https://github.com/homun-app/totum-daemon/actions/runs/4617
 
 Questo run verifica la soglia operativa. Il tetto rigido di crescita e la durabilità dopo perdita di alimentazione restano fuori dalla copertura. Il caso di `state.lock` o `identity.json` con proprietario estraneo resta da verificare separatamente.
 
+Dopo il merge in `main`, la suite `journal` è eseguita stabilmente sui runner nativi: la matrice `rust` su Ubuntu esegue l'intero workspace e il job Windows con token non elevato esegue `--test journal` con l'account effimero. Il [run 47075769282](https://github.com/homun-app/totum-daemon/actions/runs/47075769282) sul commit `cfadb6c` ha tutti i 12 job verdi, inclusi entrambi; lo stesso vale per i run [47074846797](https://github.com/homun-app/totum-daemon/actions/runs/47074846797) (`05598f5`) e [47075470304](https://github.com/homun-app/totum-daemon/actions/runs/47075470304) (`a668189`). Restano fuori dalla copertura il tetto rigido, la durabilità dopo perdita di alimentazione, l'isolamento fra account e il proprietario estraneo di `state.lock` o `identity.json`.
+
 ## Canale amministrativo D5.1 verificato in CI
 
 Il [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304) sul commit `cf976bb` del branch `fabio/d4-redb` ha superato tutti i **12 job**: `whitespace`, matrice `rust` su Ubuntu, macOS e Windows, verificatore systemd reale, registro Windows su chiavi isolate, TB-08 con due account su Linux, self-test TB-08 su macOS e Linux, job Windows con token non elevato e i due job di ciclo di vita su macOS e Linux.
