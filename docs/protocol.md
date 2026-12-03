@@ -1,12 +1,12 @@
 # Contratti di lavoro delle superfici A e C
 
-**Ambito: incremento D2, 26 novembre 2026.** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi: non esistono ancora trasporti, hub operativo, pairing, crittografia o adapter. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
+**Ambito: incremento D2, 26 novembre 2026; uso locale della superficie A dal 28 novembre 2026 (D5.1).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
 
 ## Ambito
 
-- **Superficie A — amministrazione locale.** Solo richiesta e risposta di stato e identità dell'hub.
+- **Superficie A — amministrazione locale.** Solo richiesta e risposta di stato e identità dell'hub. Il canale locale serve soltanto `getStatus`; `getHubIdentity` resta definito nel crate ma non è servito.
 - **Superficie C — comunicazione adapter–hub.** Handshake, capability dichiarate, discovery, collegamento alla sessione, eventi, operazioni e loro esiti, liveness.
-- **Fuori ambito.** Trasporti, socket, listener, registry, journal, autorizzazione operativa, pairing, crittografia, identità dei controller, persistenza e qualunque implementazione dell'app mobile o del relay.
+- **Fuori ambito.** Trasporti remoti, hub operativo, registry, journal, autorizzazione operativa, pairing, crittografia, identità dei controller, persistenza e qualunque implementazione dell'app mobile o del relay. Il framing locale (prefisso di lunghezza e credenziali del peer) non fa parte del documento e non aggiunge campi all'envelope.
 
 ## Envelope
 

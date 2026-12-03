@@ -2,9 +2,15 @@
 name = "totum-cli"
 version.workspace = true
 edition.workspace = true
-description = "Totum command-line interface scaffold (D1): version and status reporting only"
+description = "Totum command-line interface scaffold (D1, D5.1): version and local status query"
 publish = false
 
 [[bin]]
 name = "totum"
 path = "src/main.rs"
+
+# On macOS `totum status` reuses the daemon's platform checks, framing and
+# contract decoding (D5.1, AD-015) instead of duplicating security rules in a
+# second binary.
+[target.'cfg(target_os = "macos")'.dependencies]
+totum-daemon = { path = "../totum-daemon" }

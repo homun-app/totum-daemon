@@ -6,7 +6,8 @@
 //! ancorata e bloccata prima di ogni lettura o scrittura; identità e registro
 //! vengono completati soltanto se mancano; la configurazione viene aperta e
 //! recuperata o migrata sotto lo stesso lock; il processo resta residente senza
-//! listener dopo la prontezza. `totum` mantiene il comportamento di D1. Dal
+//! listener di rete dopo la prontezza. `totum` usava il comportamento di D1 ed
+//! è collegato dal passo D5.1 al solo canale amministrativo locale su macOS. Dal
 //! passo P5 `config::Store` richiede `platform::LockedRoot`, che possiede
 //! insieme la radice ancorata e il lock esclusivo, e lo trattiene per tutta la
 //! sua vita; dal passo P6 applica anche le migrazioni soltanto in avanti di uno
@@ -15,13 +16,19 @@
 //! [`config::CoherenceInput`] e completa la sola prima inizializzazione
 //! mancante sotto lo stesso lock. Il passo P9 aggiunge [`autostart`]: primitive
 //! di libreria per stato, registrazione e rimozione dell'avvio automatico per
-//! account, non collegate all'avvio del binario e senza comandi CLI.
+//! account, non collegate all'avvio del binario e senza comandi CLI. Il journal
+//! D4 e il canale amministrativo D5.1 sono descritti nelle rispettive sezioni
+//! di `docs/decisions.md` (AD-014, AD-015).
 
 pub mod autostart;
 pub mod config;
 pub mod identity;
+pub mod journal;
 pub mod platform;
 pub mod startup;
+
+#[cfg(all(target_os = "macos", unix))]
+pub mod admin;
 
 #[cfg(test)]
 mod test_support;

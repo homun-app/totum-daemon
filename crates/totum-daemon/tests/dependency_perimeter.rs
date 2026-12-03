@@ -16,10 +16,11 @@ use serde::Deserialize;
 
 const WORKSPACE_PACKAGES: [&str; 3] = ["totum-cli", "totum-contract", "totum-daemon"];
 
-/// Dipendenze esterne ammesse: `serde` e `serde_json` per i contratti D2 e per
-/// la configurazione D3 P3, più `rustix` su Unix e `windows-sys` su Windows per
-/// il modulo `platform` di D3, con il loro intero albero dal registro pubblico.
-const APPROVED_DEPENDENCIES: [&str; 18] = [
+/// Dipendenze esterne ammesse: `serde` e `serde_json` per i contratti, la
+/// configurazione e l'identità, più `rustix` su Unix e `windows-sys` su Windows
+/// per il modulo `platform`, `redb` per il journal (AD-014), con il loro intero
+/// albero dal registro pubblico.
+const APPROVED_DEPENDENCIES: [&str; 19] = [
     "bitflags",
     "errno",
     "itoa",
@@ -28,6 +29,7 @@ const APPROVED_DEPENDENCIES: [&str; 18] = [
     "memchr",
     "proc-macro2",
     "quote",
+    "redb",
     "rustix",
     "serde",
     "serde_core",
@@ -40,11 +42,21 @@ const APPROVED_DEPENDENCIES: [&str; 18] = [
     "zmij",
 ];
 
+/// Dipendenze dirette fra pacchetti del workspace ammesse finora: il daemon
+/// usa i contratti di lavoro per il canale amministrativo di D5.1 e la CLI usa
+/// la libreria del daemon soltanto su macOS. Il nome dell'edge è il nome del
+/// crate, con il trattino trasformato in underscore.
+const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 2] = [
+    ("totum-daemon", "totum_contract", &["normal"]),
+    ("totum-cli", "totum_daemon", &["normal"]),
+];
+
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 6] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 7] = [
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
+    ("totum-daemon", "redb", &["normal"]),
     ("totum-daemon", "rustix", &["normal", "dev"]),
     ("totum-daemon", "serde", &["normal"]),
     ("totum-daemon", "serde_json", &["normal"]),
@@ -54,7 +66,8 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 6] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 10] = [
+const EXTERNAL_EDGES: [(&str, &[&str]); 11] = [
+    ("redb", &["libc"]),
     ("errno", &["libc", "windows_sys"]),
     (
         "rustix",
@@ -155,19 +168,29 @@ fn assert_workspace_edges<'a>(
         }
         let origin = packages[node.id.as_str()];
         for edge in &node.deps {
-            if members.contains(edge_target(packages, edge).id.as_str()) {
-                continue;
-            }
+            let target = edge_target(packages, edge);
+            let allowed = if members.contains(target.id.as_str()) {
+                WORKSPACE_INTERNAL_EDGES
+                    .iter()
+                    .find(|(package, name, _)| *package == origin.name && *name == edge.name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "workspace package `{}` depends directly on workspace package `{}` outside the approved perimeter",
+                            origin.name, edge.name
+                        )
+                    })
+            } else {
+                WORKSPACE_EDGES
+                    .iter()
+                    .find(|(package, name, _)| *package == origin.name && *name == edge.name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "workspace package `{}` depends directly on `{}` outside the approved perimeter",
+                            origin.name, edge.name
+                        )
+                    })
+            };
             let actual = declared_kinds(edge);
-            let allowed = WORKSPACE_EDGES
-                .iter()
-                .find(|(package, name, _)| *package == origin.name && *name == edge.name)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "workspace package `{}` depends directly on `{}` outside the D3 P1-P8 perimeter",
-                        origin.name, edge.name
-                    )
-                });
             let expected: BTreeSet<String> =
                 allowed.2.iter().map(|kind| (*kind).to_owned()).collect();
             assert_eq!(
@@ -178,9 +201,12 @@ fn assert_workspace_edges<'a>(
             seen.insert((origin.name.clone(), edge.name.clone()));
         }
     }
-    for (package, dependency, _) in WORKSPACE_EDGES {
+    for (package, dependency, _) in WORKSPACE_EDGES
+        .iter()
+        .chain(WORKSPACE_INTERNAL_EDGES.iter())
+    {
         assert!(
-            seen.contains(&(package.to_owned(), dependency.to_owned())),
+            seen.contains(&((*package).to_owned(), (*dependency).to_owned())),
             "expected direct dependency `{dependency}` of `{package}` is missing"
         );
     }
@@ -389,7 +415,7 @@ fn resolved_graph_admits_only_workspace_members_and_approved_registry_crates() {
             let target = edge_target(&packages, edge);
             assert!(
                 members.contains(target.id.as_str()) || is_approved(target),
-                "workspace package `{}` depends on `{}` outside the D3 P1-P8 perimeter",
+                "workspace package `{}` depends on `{}` outside the approved perimeter",
                 origin.name,
                 edge.name
             );

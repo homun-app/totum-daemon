@@ -1,0 +1,154 @@
+# Canale amministrativo locale (D5.1, macOS)
+
+**Stato al 29 novembre 2026: implementato, provato su macOS e verificato dalla CI macOS; attivo soltanto nel percorso operativo macOS.** Linux e Windows conservano il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
+
+## Endpoint
+
+`totum-daemon` crea **un solo endpoint**, `admin.sock`, nella radice di stato per account già verificata (`~/Library/Application Support/Totum` su macOS). L'ordine è quello di `startup::open`: inizializzazione dell'identità, apertura di configurazione e journal sotto lo stesso lock, poi creazione e protezione dell'endpoint. La riga di prontezza arriva solo se anche il socket è in ascolto e protetto; un errore dell'endpoint è un avvio non riuscito con codice 1 e nessuna prontezza.
+
+- La radice è 0700 e i suoi ACL non concedono diritti ad altri account; il file del socket riceve comunque modalità 0600 imposta e verificata.
+- Il nome è un singolo componente della radice ancorata: non esistono percorsi con `..`, directory condivise, socket in `/tmp` o fallback TCP. Prima di `bind` il percorso ancorato viene riverificato: un antenato rinominato è un rifiuto (`PathChanged`) e nessun socket nasce fuori dalla radice.
+- macOS limita `sun_path` a 103 byte, terminatore escluso. Un percorso più lungo produce una diagnosi esplicita (`PathTooLong`, con byte osservati e limite) e nessun nome accorciato. Radici molto profonde non sono quindi utilizzabili: è un limite del sistema, non un ripiego silenzioso.
+- La creazione non sostituisce una voce esistente: se il nome compare fra la verifica e `bind`, l'esito è ambiguo e non viene cancellato nulla.
+- Dopo `bind` la modalità viene impostata a 0600 con `fchmodat` senza seguire collegamenti e la voce deve risultare un socket, posseduto dall'utente, con modalità esattamente 0600. Il legame fra descrittore e nome è verificato con `getsockname`, perché su macOS `fstat` di un socket non riporta l'inode della voce nel filesystem. Subito dopo `bind`, **prima** della protezione, il daemon persiste l'evidenza della creazione descritta sotto. Se la protezione non è confermata, il socket appena creato viene rimosso soltanto se l'evidenza è stata persistita e la voce coincide ancora con quella registrata; altrimenti resta e l'avvio fallisce.
+- Alla chiusura dell'endpoint, compreso un errore, il `Drop` rimuove la voce soltanto se coincide ancora con quella creata e protetta (tipo, proprietario, modalità, dispositivo e inode); solo allora rimuove anche l'evidenza. Non esiste una cancellazione incondizionata.
+
+## Evidenza della creazione
+
+Tipo, proprietario, modalità e rifiuto della connessione descrivono lo **stato** di una voce, non chi l'ha creata. Per distinguere un residuo di Totum da un socket altrui con lo stesso aspetto, il daemon scrive accanto al socket un file `admin.sock.evidence` nella stessa radice:
+
+```text
+totum-admin-sock v1 <dispositivo> <inode>
+```
+
+- il file è creato nuovo, con modalità 0600 imposta e verificata, al massimo 128 byte, e non è mai un collegamento né un tipo diverso; una voce preesistente con quel nome produce un errore, mai una sovrascrittura;
+- contiene il dispositivo e l'inode della voce restituita da `bind`: è l'identità filesystem della creazione, non un identificativo di processo, di utente o di eseguibile;
+- viene scritto e sincronizzato (`F_FULLFSYNC` sul file, `fsync` sulla directory) prima della protezione del socket e quindi prima della prontezza; un errore di scrittura lascia il socket **senza evidenza**, non lo rimuove e fa fallire l'avvio;
+- esiste soltanto mentre esiste il socket che descrive: viene rimosso insieme alla voce quando Totum recupera un residuo, quando la pulizia dopo un errore rimuove il socket appena creato e alla chiusura del `Bound`;
+- ogni rimozione dell'evidenza ricontrolla che il nome indichi ancora il file le cui protezioni e il cui contenuto sono stati letti, o il file appena creato e scritto: il confronto usa tipo, proprietario, modalità, dispositivo e inode del descrittore, non del percorso. Un'evidenza sostituita nel frattempo resta al suo posto. Il confronto e l'`unlink` sono due operazioni distinte e il codice non presume atomicità fra loro;
+- un'evidenza rimasta **senza** socket è il residuo di un recupero o di una chiusura interrotti: prima del nuovo `bind` viene letta con la stessa apertura protetta e senza seguire collegamenti, con lo stesso limite di 128 byte e la stessa convalida del formato usati nel recupero; solo un'evidenza valida viene rimossa e consente il riavvio. Un contenuto illeggibile o non riconosciuto, una voce di tipo diverso o protezioni inattese sono un rifiuto (`UnexpectedEvidence`) senza rimozione: il file resta e l'avvio esce con 1 prima della prontezza.
+
+L'evidenza è persistente ma non segreta: un processo dello stesso account può leggerla e riscriverla. Serve a distinguere la provenienza nel modello di minaccia dichiarato di D5.1 (altri account, software che non coopera, residui di processi terminati), non a resistere a un attaccante dello stesso account, che resta fuori perimetro.
+
+## Framing
+
+Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito da un documento JSON UTF-8 del crate `totum-contract`. Il prefisso è trasporto, non envelope: non aggiunge campi al contratto.
+
+- La lunghezza è validata **prima** dell'allocazione: zero è `EmptyFrame`, un valore oltre `MAX_MESSAGE_BYTES` (64 KiB) è `OversizedFrame` e nessun buffer viene allocato per il corpo.
+- Un frame troncato, una connessione chiusa a metà o un JSON non valido chiudono la connessione senza risposta di successo.
+- Lettura e scrittura usano una **scadenza assoluta** di 5 secondi (`EXCHANGE_TIMEOUT`) dalla connessione: ogni attesa è limitata al tempo residuo, quindi un mittente lento byte per byte non allunga lo scambio. Il client invia la richiesta e imposta i timeout alla prima lettura o scrittura: macOS rifiuta `SO_RCVTIMEO`/`SO_SNDTIMEO` con `EINVAL` su un socket AF_UNIX già disconnesso, e in quel caso il timeout non viene imposto; la lettura ottiene subito EOF e la scrittura un errore di peer, entrambi trattati come chiusura, non come successo.
+
+## Messaggi serviti
+
+È servita **soltanto** `getStatus` della superficie A, con la versione di lavoro della superficie (`ADMIN_SURFACE_VERSION`, 1.0):
+
+- la risposta è un `statusReport` con lo stesso identificatore della richiesta e `correlationId` uguale al `id` della richiesta;
+- `hubVersion` è la versione del pacchetto del **daemon**, mai quella della CLI;
+- `identity` è lo stato persistito reale: alla prima esecuzione `notInitialized`, reso dal client come stato leggibile, senza impronta inventata; una identità `present` riporta l'impronta del contratto;
+- non esistono handshake, campi wire nuovi, `getHubIdentity` o altri messaggi. Una richiesta con superficie, tipo, corpo, versione o correlazione diversi non produce una risposta di successo.
+
+## Verifica dell'account
+
+La verifica usa le credenziali del peer fornite dal sistema (`getpeereid` su macOS), in entrambe le direzioni:
+
+- il daemon controlla l'UID della connessione **prima** di leggere il frame; un UID diverso o non leggibile chiude **solo quella connessione**, con una riga su standard error, e il daemon continua a servire. La radice 0700 rende comunque l'endpoint irraggiungibile dagli altri account;
+- il client controlla l'UID del server **prima** di inviare la richiesta; un UID diverso o non leggibile è `ForeignServer`/`PeerUnavailable` e l'uscita è 1.
+
+Due processi dello **stesso account** restano indistinguibili: l'identità verificata è quella dell'account, non dell'eseguibile. Un processo dello stesso account fuori perimetro può quindi presentarsi come daemon; è il limite dichiarato, non un'autenticazione.
+
+## Scoperta del client
+
+`totum status` non crea nulla: risolve la radice nominale per account, la apre in **sola lettura** con la stessa politica del daemon in variante non mutante e compone il percorso dell'endpoint. Una radice assente è `StateAbsent` («radice di stato assente …: il daemon non è in esecuzione») e resta assente. La scoperta non apre `state.lock`, non repara protezioni e non avvia servizi; non legge il journal e non tocca configurazione o identità.
+
+Un endpoint assente o non in ascolto (`NotFound`, `ConnectionRefused`) produce `EndpointAbsent`; ogni altro guasto di connessione resta `Connect`. Non esiste un percorso che trasformi un errore in uno stato raggiungibile presunto.
+
+## Recupero dell'endpoint residuo
+
+Un arresto non ordinato lascia `admin.sock` e la sua evidenza nel filesystem. Il recupero avviene **soltanto sotto il lock esclusivo della radice**, quindi quando nessun'altra istanza cooperante può esistere, e richiede quattro osservazioni concordi:
+
+1. la voce è un socket posseduto dall'utente con modalità esattamente 0600; un file regolare, un collegamento, un altro proprietario o un'altra modalità sono `UnexpectedEndpoint` e restano intatti;
+2. una connessione di sonda, eseguita in un thread separato con attesa massima di 250 ms, non trova un listener: `ConnectionRefused` o `NotFound` sono l'evidenza del residuo; una connessione riuscita è `ServerAlreadyListening` e nessun avvio; un errore diverso o una sonda non conclusa sono `AmbiguousEndpoint`;
+3. esiste un'evidenza valida (file regolare dell'utente a 0600, contenuto nel formato, al massimo 128 byte) e il suo dispositivo e inode coincidono con quelli della voce classificata; un'evidenza assente o non interpretabile è `UnprovenEndpoint`, un'identità diversa è `EvidenceMismatch`;
+4. la rimozione ricontrolla che il nome indichi ancora **quella** voce (tipo, proprietario, modalità, dispositivo e inode) e non una sostituzione avvenuta nel frattempo. Lo stesso ricontrollo vale per l'evidenza, con l'identità del descrittore da cui sono stati letti i byte: un'evidenza sostituita nel frattempo resta al suo posto e l'avvio fallisce.
+
+Una connessione fallita da sola **non** autorizza la cancellazione, e nemmeno uno stato indistinguibile da un residuo: senza evidenza la provenienza non è dimostrata. Il controllo dell'identità e l'`unlink` sono due operazioni distinte e il codice **non** presume atomicità fra loro, né per il socket né per l'evidenza; il lock consultivo coordina le istanze di Totum, non software dello stesso account che lo ignora. Quando il residuo viene rimosso, l'evidenza viene rimossa con esso e il daemon lo segnala prima della prontezza:
+
+```text
+totum-daemon: endpoint amministrativo residuo rimosso: /Users/esempio/Library/Application Support/Totum/admin.sock
+```
+
+Un socket senza evidenza, con evidenza invalida o con identità discordante **resta intatto**: l'avvio esce con 1, la diagnosi dichiara il motivo e non compare la prontezza. Per esempio:
+
+```text
+totum-daemon: avvio non riuscito: apertura dell'endpoint amministrativo fallita: endpoint amministrativo di provenienza ignota (/Users/esempio/Library/Application Support/Totum/admin.sock): nessuna evidenza persistita della creazione da parte di Totum; nessuna rimozione
+```
+
+```text
+totum-daemon: avvio non riuscito: apertura dell'endpoint amministrativo fallita: identità dell'endpoint amministrativo discordante dall'evidenza (/Users/esempio/Library/Application Support/Totum/admin.sock): evidenza dispositivo 16777234 inode 1234, voce dispositivo 16777234 inode 5678; nessuna rimozione
+```
+
+```text
+totum-daemon: avvio non riuscito: apertura dell'endpoint amministrativo fallita: evidenza dell'endpoint amministrativo inattesa (/Users/esempio/Library/Application Support/Totum/admin.sock.evidence): contenuto dell'evidenza non riconosciuto; nessuna rimozione
+```
+
+Se il processo si interrompe fra `bind` e la persistenza dell'evidenza, il socket resta senza prova di provenienza: il riavvio lo preserva e fallisce, come sopra. Un residuo lasciato da una versione precedente a questo criterio ha lo stesso esito; la rimozione richiede un intervento esplicito del proprietario. Un'evidenza senza socket viene invece rimossa prima del `bind` solo se supera la stessa apertura protetta, lo stesso limite di 128 byte e la stessa convalida del formato: un contenuto estraneo o illeggibile resta al suo posto e l'avvio fallisce, come nel terzo esempio.
+
+## Connessioni servite
+
+- Al massimo `MAX_CONNECTIONS` (8) connessioni sono servite contemporaneamente; le eccedenti vengono chiuse subito, senza coda applicativa illimitata. La prontezza riporta il limite effettivo.
+- Ogni connessione accettata e dello stesso account ha un thread proprio con una sola richiesta e una sola risposta. Lo slot è rilasciato alla fine del thread, anche per panico.
+- Un client lento o malformato occupa un solo slot: dopo la sua scadenza non impedisce a un client valido di ricevere risposta. Un client di un altro account non occupa slot.
+- `serve` non ha un'uscita riuscita in D5.1: un errore di accettazione termina il processo con codice 1 e la prontezza non è più valida.
+
+## Errori, output e codici
+
+`totum status` esce con **0 soltanto dopo una risposta valida**. Esce con 1 per daemon assente, endpoint non in ascolto, connessione rifiutata, credenziali non leggibili o di un altro account, versione incompatibile, correlazione assente o diversa, frame non valido e scadenza dei 5 secondi. Gli argomenti non supportati escono con 2.
+
+Esito positivo, standard output:
+
+```text
+Daemon: raggiungibile
+Versione del daemon: 0.1.0
+Identità: non inizializzata
+```
+
+Daemon non in esecuzione, standard error:
+
+```text
+totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (/Users/esempio/Library/Application Support/Totum/admin.sock): il daemon non è in esecuzione
+```
+
+Le diagnosi sono redatte: nominano percorso, UID o limite, mai byte di un frame o contenuto di un documento.
+
+## Prove eseguite
+
+Su macOS (Apple Silicon) con la toolchain fissata 1.95.0 e radici temporanee sotto `/tmp`, perché i percorsi di `target/` superano `sun_path`:
+
+- 10 test di libreria in `crates/totum-daemon/src/admin/tests.rs`: round-trip con prefisso, riassemblaggio byte per byte, frame vuoto, oltre il limite senza allocazione, troncato, mittente bloccato che termina alla scadenza, nessuna risposta di successo oltre la scadenza, accettazione dello stesso account e rifiuto di un peer estraneo o non leggibile, rapporto con versione del daemon, identità reale e correlazione, versione incompatibile classificata;
+- 13 prove d'integrazione in `crates/totum-daemon/tests/admin.rs` con il binario reale: versione del daemon e identità non inizializzata; richiesta frammentata; frame ostili (vuoto, oltre il limite, troncato, JSON non valido, superficie adapter, `getHubIdentity`, versione maggiore) che chiudono solo la propria connessione mentre una richiesta valida successiva riesce; client lento limitato che non blocca un client valido; `SIGKILL` seguito da riavvio che recupera il residuo, rimuove e riscrive l'evidenza e ricrea il socket, poi risponde; file regolare e collegamento simbolico preesistenti che fanno rifiutare l'avvio prima della prontezza lasciando la voce intatta; socket proprio a 0600 chiuso **senza evidenza**, con evidenza invalida e con identità discordante dall'evidenza, che restano intatti mentre l'avvio esce con 1 senza prontezza; evidenza orfana (senza socket) a 0600 con contenuto estraneo, che resta con la stessa identità e gli stessi byte mentre l'avvio esce con 1 senza prontezza; percorso oltre `sun_path` rifiutato con byte e limite e senza prontezza; seconda istanza rifiutata mentre la prima risponde; tre interrogazioni che non modificano lo stato persistito (confronto nome, inode, modalità e byte);
+- 5 prove in `crates/totum-cli/tests/status.rs`: output esatto con la versione del daemon e lo stato non inizializzato, poi uscita 1 a daemon fermo; `SIGKILL` seguito da un nuovo processo `totum status` che, dopo il riavvio del daemon, riceve versione e identità reali e il recupero dichiarato del residuo; riavvio con evidenza orfana valida (socket rimosso dalla prova) che consente al daemon di ripartire e a un nuovo processo `totum status` di ricevere versione e identità reali; correlazione o versione diverse rifiutate senza stampare uno stato raggiungibile; server che non risponde mai, con diagnosi del limite di 5 secondi e tempo trascorso misurato;
+- la suite `startup` (16 prove) attende ora anche `admin.sock` fra i nomi persistenti su macOS e ne verifica tipo socket e modalità 0600; le prove di percorso usano una base corta sotto `/tmp` per rispettare `sun_path`.
+
+Tutte le prove usano radici temporanee e `HOME` reindirizzata; nessun profilo o servizio reale è stato usato.
+
+## Prove non eseguite e limiti
+
+- **Stesso account.** Un altro processo dello stesso account può leggere la versione e lo stato, può sostituire il socket e può leggere o riscrivere l'evidenza; la verifica UID non lo distingue. La radice 0700 e il lock consultivo non coprono software dello stesso account che li ignora. L'identità dell'evidenza è dispositivo e inode: un riuso dell'inode da parte dello stesso account non è escluso, ed è parte dello stesso limite.
+- **Finestra fra `bind` ed evidenza.** Se il processo muore dopo `bind` e prima che l'evidenza sia persistita, resta un socket di provenienza incerta: il riavvio lo preserva e fallisce, e la rimozione richiede un intervento esplicito del proprietario. Lo stesso vale per un residuo creato da una versione precedente a questo criterio. È il prezzo dichiarato del rifiuto conservativo.
+- **Controllo e rimozione non atomici.** L'identità viene riletta immediatamente prima dell'`unlink`, per il socket e per l'evidenza, ma le due operazioni non sono atomiche: una sostituzione della voce fra il controllo e la rimozione resta teoricamente possibile per software dello stesso account, fuori perimetro.
+- **Evidenza orfana estranea.** Un'evidenza senza socket con contenuto illeggibile o non riconosciuto non viene rimossa e richiede un intervento del proprietario, come un socket di provenienza incerta; la prova copre il contenuto estraneo, non un file reso illeggibile dopo la classificazione.
+- **Due account reali.** I rifiuti per UID diverso o credenziali non leggibili sono provati con fixture che sostituiscono la sola lettura nativa; la verifica nativa è esercitata dallo stesso account, mentre il rifiuto fra account reali richiede un secondo utente e non è stato eseguito per questo canale.
+- **Saturazione degli 8 slot.** Il comportamento delle connessioni eccedenti è definito nel codice ma non è coperto da una prova dedicata.
+- **Backlog pieno.** Una sonda su un socket con coda di ascolto piena può non concludersi: diventa `AmbiguousEndpoint`, l'avvio è rifiutato senza rimozione e richiede un intervento manuale. La scelta è deliberata: meglio un rifiuto che una cancellazione incerta.
+- **Uscita del ciclo di servizio.** Un errore di `accept` termina il processo con codice 1, ma nessuna prova forza native quell'errore.
+- **Limite di percorso.** `sun_path` su macOS è 103 byte: radici più profonde non possono ospitare l'endpoint. Linux (`sun_path` più ampio, semantica diversa) e Windows (named pipe) non hanno un canale equivalente in D5.1.
+- **Durabilità e riavvio del sistema.** Il recupero del residuo è provato dopo `SIGKILL`, non dopo un riavvio o una perdita di alimentazione.
+- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); Linux e Windows compilano ed eseguono il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
+
+## Cosa questo canale non fa
+
+- Non espone sessioni, adapter, comandi remoti, pairing, biometria o autorizzazione operativa.
+- Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
+- Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account.
+- Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.
+- Non è attivo su Linux o Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md).

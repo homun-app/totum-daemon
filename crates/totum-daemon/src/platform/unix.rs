@@ -11,6 +11,13 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "macos")]
+use std::ffi::c_int;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixListener;
+
 use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
@@ -27,8 +34,12 @@ const TYPE_MASK: u32 = 0o170_000;
 const TYPE_DIRECTORY: u32 = 0o040_000;
 const TYPE_REGULAR: u32 = 0o100_000;
 const TYPE_SYMLINK: u32 = 0o120_000;
+const TYPE_SOCKET: u32 = 0o140_000;
 const STICKY: u32 = 0o1000;
 const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+/// Byte di `sun_path` disponibili su macOS, terminatore escluso.
+#[cfg(target_os = "macos")]
+const SUN_PATH_BYTES: usize = 103;
 
 /// Radice di stato nominale dell'account.
 pub(super) fn state_root() -> Result<PathBuf, PlatformError> {
@@ -197,6 +208,39 @@ pub(crate) fn open_containing_directory(
     }))
 }
 
+/// Apre in sola lettura una radice di stato esistente e già conforme.
+///
+/// È la variante non mutante di [`prepare_root`]: nessun componente viene
+/// creato, nessuna modalità o ACL viene riparata, `state.lock` non viene
+/// aperto. Una radice assente produce `Ok(None)`; un antenato mancante o non
+/// sicuro produce un errore, perché la scoperta non deve inventare la struttura
+/// dello stato. La radice finale deve essere posseduta dall'utente, avere
+/// modalità esattamente 0700 e non avere ACL che concedano diritti ad altri.
+pub(crate) fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, PlatformError> {
+    validate_nominal(nominal)?;
+
+    let (existing, missing) = walk_existing(nominal)?;
+    let base_path = existing
+        .canonicalize()
+        .map_err(|error| PlatformError::io(&existing, error))?;
+    verify_ancestors(&base_path, missing.first().map(OsString::as_os_str))?;
+    if !missing.is_empty() {
+        return Ok(None);
+    }
+
+    let directory = open_directory(&base_path)?;
+    let stat = fstat(&directory, &base_path)?;
+    verify_root(&stat, &base_path)?;
+    check_acl(directory.as_fd(), &base_path, super::AclPolicy::OwnerOnly)?;
+
+    Ok(Some(VerifiedRoot {
+        directory,
+        path: base_path,
+        device: stat.device,
+        inode: stat.inode,
+    }))
+}
+
 /// Radice di stato verificata e ancorata a un descrittore di directory.
 #[derive(Debug)]
 pub struct VerifiedRoot {
@@ -242,10 +286,23 @@ impl VerifiedRoot {
     /// un collegamento simbolico, produce [`PlatformError::AlreadyExists`] e
     /// non viene seguito né modificato.
     pub fn create_file(&self, name: &OsStr) -> Result<File, PlatformError> {
+        self.create_named_file(name, OFlags::WRONLY)
+    }
+
+    /// Crea un file nuovo in lettura e scrittura, con le stesse garanzie di
+    /// [`Self::create_file`].
+    ///
+    /// È la primitiva richiesta dal journal: il backend riceve un descrittore
+    /// già verificato e non riapre mai il file per percorso. Un oggetto
+    /// preesistente produce [`PlatformError::AlreadyExists`].
+    pub(crate) fn create_read_write_file(&self, name: &OsStr) -> Result<File, PlatformError> {
+        self.create_named_file(name, OFlags::RDWR)
+    }
+
+    fn create_named_file(&self, name: &OsStr, access: OFlags) -> Result<File, PlatformError> {
         let name = validate_single_component(name)?;
         let path = self.path.join(name);
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags = access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let descriptor = rfs::openat(&self.directory, name, flags, Mode::RUSR | Mode::WUSR)
             .map_err(|errno| {
                 if errno == Errno::EXIST {
@@ -323,11 +380,51 @@ impl VerifiedRoot {
             Err(errno) => return Err(map_open_error(&path, errno)),
         };
 
+        self.finish_state_file(descriptor, path, false)
+    }
+
+    /// Apre un file di stato esistente in lettura e scrittura, senza crearlo.
+    ///
+    /// Un file assente produce [`PlatformError::FileAbsent`]; non esiste un
+    /// percorso di creazione implicita. Tipo, proprietario, modalità, ACL e
+    /// assenza di collegamenti multipli sono verificati come per
+    /// [`Self::open_lock_file`]. È la primitiva con cui il journal apre un
+    /// file preesistente che non deve essere inizializzato per omissione.
+    pub(crate) fn open_existing_state_file(
+        &self,
+        name: &OsStr,
+        require_single_link: bool,
+    ) -> Result<File, PlatformError> {
+        let name = validate_single_component(name)?;
+        let path = self.path.join(name);
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let descriptor = rfs::openat(&self.directory, name, flags, Mode::empty())
+            .map_err(|errno| map_file_open_error(&path, errno))?;
+        self.finish_state_file(descriptor, path, require_single_link)
+    }
+
+    fn finish_state_file(
+        &self,
+        descriptor: OwnedFd,
+        path: PathBuf,
+        require_single_link: bool,
+    ) -> Result<File, PlatformError> {
         let stat = fstat(&descriptor, &path)?;
         verify_file(&stat, &path)?;
         check_acl(descriptor.as_fd(), &path, super::AclPolicy::OwnerOnly)?;
         rfs::fcntl_setfl(&descriptor, OFlags::empty())
             .map_err(|errno| PlatformError::io(&path, errno))?;
+        if require_single_link
+            && rfs::fstat(&descriptor)
+                .map_err(|errno| PlatformError::io(&path, errno))?
+                .st_nlink
+                != 1
+        {
+            return Err(PlatformError::AclViolation {
+                path,
+                detail: "file con più collegamenti".into(),
+            });
+        }
         Ok(File::from(descriptor))
     }
 
@@ -407,8 +504,8 @@ impl VerifiedRoot {
     /// Metadati di una voce, letti senza seguirla.
     ///
     /// `None` è l'assenza osservata sotto la directory ancorata; un oggetto
-    /// presente viene classificato per tipo, proprietario e modalità, senza
-    /// aprirlo e senza ripararlo.
+    /// presente viene classificato per tipo, proprietario, modalità e
+    /// identità (dispositivo e inode), senza aprirlo e senza ripararlo.
     pub(crate) fn entry_info(&self, name: &OsStr) -> Result<Option<EntryInfo>, PlatformError> {
         let name = validate_single_component(name)?;
         match rfs::statat(&self.directory, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -420,6 +517,8 @@ impl VerifiedRoot {
                     EntryKind::Regular
                 } else if stat.is_symlink() {
                     EntryKind::Symlink
+                } else if stat.is_socket() {
+                    EntryKind::Socket
                 } else {
                     EntryKind::Other
                 };
@@ -427,10 +526,117 @@ impl VerifiedRoot {
                     kind,
                     mode: stat.mode,
                     uid: stat.uid,
+                    device: stat.device,
+                    inode: stat.inode,
                 }))
             }
             Err(errno) if errno == Errno::NOENT => Ok(None),
             Err(errno) => Err(PlatformError::io(self.path.join(name), errno)),
+        }
+    }
+
+    /// Crea un socket di dominio Unix con il nome indicato.
+    ///
+    /// Il nome deve essere un singolo componente. Il percorso ancorato viene
+    /// riverificato prima della chiamata: `bind` è basato su percorso e, se un
+    /// antenato è stato rinominato, il socket non deve nascere fuori dalla
+    /// radice. Un percorso oltre `sun_path` produce
+    /// [`PlatformError::SocketPathTooLong`] prima della chiamata: la libreria
+    /// standard rifiuta quel caso con un errore senza errno di sistema, quindi
+    /// il controllo esplicito è l'unico modo per riportare il numero di byte e
+    /// il limite. `bind` non sostituisce una voce esistente: un nome già
+    /// occupato produce [`PlatformError::AlreadyExists`] senza modificarlo.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bind_socket(&self, name: &OsStr) -> Result<UnixListener, PlatformError> {
+        let name = validate_single_component(name)?;
+        self.verify_path()?;
+        let path = self.path.join(name);
+        let bytes = path.as_os_str().as_bytes().len();
+        if bytes > SUN_PATH_BYTES {
+            return Err(PlatformError::SocketPathTooLong {
+                path,
+                bytes,
+                limit: SUN_PATH_BYTES,
+            });
+        }
+        UnixListener::bind(&path).map_err(|error| map_socket_bind_error(&path, error))
+    }
+
+    /// Protegge il socket appena creato e ne verifica la voce.
+    ///
+    /// La modalità viene impostata a 0600 senza seguire collegamenti
+    /// (`fchmodat` con `AT_SYMLINK_NOFOLLOW`, supportato da macOS) e la voce
+    /// risultante deve essere un socket, posseduto dall'utente, con modalità
+    /// esattamente 0600. Su macOS `fstat` di un descrittore di socket non
+    /// riporta l'inode della voce nel filesystem: il legame con il nome è
+    /// verificato con `getsockname`, il nome non viene mai seguito e la
+    /// sostituzione da parte di un processo dello stesso account resta fuori
+    /// dal perimetro del lock consultivo. Una voce diversa o con protezioni
+    /// inattese produce un rifiuto e non viene cancellata.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn protect_socket(
+        &self,
+        name: &OsStr,
+        listener: &UnixListener,
+    ) -> Result<EntryInfo, PlatformError> {
+        let name = validate_single_component(name)?;
+        let path = self.path.join(name);
+        rfs::chmodat(
+            &self.directory,
+            name,
+            Mode::RUSR | Mode::WUSR,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|errno| PlatformError::io(&path, errno))?;
+
+        let bound = listener
+            .local_addr()
+            .map_err(|error| PlatformError::io(&path, error))?;
+        if bound.as_pathname() != Some(path.as_path()) {
+            return Err(PlatformError::EntryChanged { path });
+        }
+
+        let info = self
+            .entry_info(name)?
+            .ok_or_else(|| PlatformError::FileAbsent { path: path.clone() })?;
+        if info.kind != EntryKind::Socket {
+            return Err(PlatformError::NotASocket { path });
+        }
+        if info.uid != super::euid() {
+            return Err(PlatformError::WrongOwner {
+                path,
+                expected: super::euid().to_string(),
+                actual: info.uid.to_string(),
+            });
+        }
+        if info.mode != FILE_MODE {
+            return Err(PlatformError::WrongMode {
+                path,
+                expected: FILE_MODE,
+                actual: info.mode,
+            });
+        }
+        Ok(info)
+    }
+
+    /// Rimuove una voce solo se coincide ancora con quella classificata.
+    ///
+    /// Il confronto copre tipo, proprietario, modalità, dispositivo e inode
+    /// letti immediatamente prima dell'unlink; un nome assente o diverso
+    /// produce un rifiuto e nessuna cancellazione. La stessa verifica è usata
+    /// per recuperare un socket residuo e per la pulizia in uscita.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn remove_entry_if(
+        &self,
+        name: &OsStr,
+        expected: EntryInfo,
+    ) -> Result<(), PlatformError> {
+        let name = validate_single_component(name)?;
+        let path = self.path.join(name);
+        match self.entry_info(name)? {
+            Some(actual) if actual == expected => self.remove_file(name),
+            Some(_) => Err(PlatformError::EntryChanged { path }),
+            None => Err(PlatformError::FileAbsent { path }),
         }
     }
 
@@ -639,6 +845,10 @@ impl EntryStat {
 
     fn is_symlink(&self) -> bool {
         self.kind == TYPE_SYMLINK
+    }
+
+    fn is_socket(&self) -> bool {
+        self.kind == TYPE_SOCKET
     }
 }
 
@@ -976,6 +1186,54 @@ fn lock_open_error(path: &Path, errno: Errno) -> PlatformError {
     } else {
         map_file_open_error(path, errno)
     }
+}
+
+/// Errore di creazione di un socket locale.
+///
+/// Un nome occupato è un oggetto preesistente, non una sostituzione; un
+/// percorso oltre `sun_path` è un rifiuto esplicito; un collegamento sul nome
+/// resta un collegamento rifiutato.
+#[cfg(target_os = "macos")]
+fn map_socket_bind_error(path: &Path, error: io::Error) -> PlatformError {
+    match error.raw_os_error().map(Errno::from_raw_os_error) {
+        Some(Errno::ADDRINUSE) => PlatformError::AlreadyExists {
+            path: path.to_path_buf(),
+        },
+        Some(Errno::NAMETOOLONG) => PlatformError::SocketPathTooLong {
+            path: path.to_path_buf(),
+            bytes: path.as_os_str().as_bytes().len(),
+            limit: SUN_PATH_BYTES,
+        },
+        Some(Errno::LOOP) => PlatformError::SymlinkRefused {
+            path: path.to_path_buf(),
+        },
+        _ => PlatformError::io(path, error),
+    }
+}
+
+/// UID effettivo del peer di un socket di dominio Unix.
+///
+/// `getpeereid` è la primitiva documentata da macOS; il descrittore deve
+/// appartenere a un socket connesso. Un errore è restituito al chiamante e non
+/// diventa un UID predefinito.
+#[cfg(target_os = "macos")]
+pub(super) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let mut euid: u32 = 0;
+    let mut egid: u32 = 0;
+    // SAFETY: il descrittore è valido per la durata della chiamata e i due
+    // puntatori indicano variabili locali vive di tipo `uid_t`/`gid_t` (u32 su
+    // macOS); `getpeereid` non conserva i puntatori dopo il ritorno.
+    let status = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if status == 0 {
+        Ok(euid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn getpeereid(fd: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
 }
 
 fn check_acl(

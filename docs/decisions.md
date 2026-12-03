@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2 e per i passi da P1 a P9 di D3 e per P10-A; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -423,3 +423,376 @@ La coordinazione fra spawn e transizioni dei lock è condivisa fra i test di con
 **Limiti.** L’esito nativo Windows è confermato nel run 46033261562: sei suite passate, inclusa la regressione con lettore aperto; l’esito aggregato resta distinto dal successo di questo job. Non si dichiara un nuovo requisito minimo di Windows né supporto per filesystem non provati. Se il sistema non consente la sostituzione, l’errore resta esplicito e il principale non viene rimosso. Durabilità Windows, login reale e isolamento fra account su Windows/macOS restano non dimostrati.
 
 **Fonti primarie:** [sorgente Rust 1.95.0, funzione rename](https://github.com/rust-lang/rust/blob/1.95.0/library/std/src/sys/fs/windows.rs#L1239), [Microsoft: FILE_RENAME_INFORMATION e semantica POSIX](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+
+## AD-014 — Primo modulo journal con redb
+
+Il proprietario ha scelto redb per D4 il 28 novembre 2026. Il daemon ammette
+`redb =5.0.0` dal registro pubblico, con le feature predefinite e il grafo
+bloccato in Cargo.lock. redb gestisce le transazioni e il formato fisico.
+Totum gestisce lo schema, i limiti e l'accesso al file. Il backend riceve
+un file verificato da platform e possiede il LockedRoot fino alla chiusura.
+Il grafo risolto aggiunge redb e riusa libc già presente.
+
+Questo primo modulo offre append atomico a batch e lettura paginata per
+sequenza. Il risultato di append conferma il commit redb. La durabilità
+della pubblicazione iniziale del file richiede ancora un contratto e prove
+specifiche. Un errore ritornato dal commit è classificato come esito
+sconosciuto e richiede riapertura, senza ritentare automaticamente.
+
+Restano da integrare epoch, snapshot e retention, aggiunti nel passo successivo descritto sotto. L'API del modulo è una base interna per questi passi.
+
+### Integrazione con l'avvio e bootstrap recuperabile
+
+**Data:** 28 novembre 2026. **Stato:** accettata come passo D4 successivo,
+autorizzata dall'utente. **Ambito:** `platform::SharedRoot`, `journal`,
+`config::Store::open_shared`, `startup` e il binario `totum-daemon`.
+
+**Un solo lock, un solo consumatore per componente.** `LockedRoot::share`
+produce `SharedRoot`, un `Arc<LockedRoot>` che trattiene insieme la directory
+ancorata, il lock esclusivo e un registro interno degli occupanti.
+`startup::open` consuma l'unico `&mut LockedRoot` per l'inizializzazione
+dell'identità, poi lo converte in `SharedRoot` e lo cede per clonazione sia a
+`Store::open_shared` sia a `Journal::open`: configurazione e journal hanno
+accessi distinti alla stessa radice bloccata e il lock resta acquisito finché
+l'ultimo `SharedRoot` è vivo. Il registro ha due slot, `Config` e `Journal`:
+la seconda apertura dello stesso componente sulla stessa radice è
+`ConfigError::AlreadyOpen` o `JournalError::AlreadyOpen` e avviene prima di
+qualunque lettura o scrittura dei file, perché due istanze avrebbero mutex
+indipendenti e non serializzerebbero le rispettive scritture. Lo slot viene
+rilasciato dal `Drop` dell'occupazione (`RootClaim`), quindi una nuova apertura
+riesce soltanto dopo la chiusura della precedente. Configurazione e journal
+continuano a coesistere, ognuno nel proprio slot. Il backend del journal
+trattiene il proprio `SharedRoot` per l'intera vita del database.
+Il registro è per processo: fra processi resta decisivo il lock di
+`state.lock`, provato con un secondo processo reale.
+
+**Ordine del bootstrap** (`journal.redb` assente e nessun principale da
+recuperare): elenco e rimozione dei soli residui del namespace riservato
+`.journal.<pid>.<contatore>.tmp`; creazione del temporaneo con le primitive di
+`platform` (0600, nessun collegamento, ACL verificate); apertura redb senza
+controllo di integrità; transazione con `schema=1`, `last=0` e la tabella
+`events` (nel primo passo; dal passo successivo il bootstrap scrive
+`schema=2` con epoch, floor, tempi e snapshot, come descritto sotto); commit; chiusura del database; pubblicazione del temporaneo con
+`publish_file`, che non sostituisce mai un oggetto esistente; conservazione del
+nome; sincronizzazione della directory; riapertura del principale e validazione
+dei metadati Totum. Il commit dello schema avviene sul temporaneo, quindi un
+principale pubblicato è già valido e non esiste una finestra in cui
+`journal.redb` è vuoto o parziale.
+
+**Classificazione, schema futuro e corruzione.** Principale assente con
+residui: bootstrap interrotto, i residui vengono scartati e il journal viene
+ricreato (il commit del temporaneo non viene adottato). Principale assente senza
+residui: prima esecuzione. Principale presente: la classificazione apre il
+motore **in sola lettura**, che non ripara e non scrive; schema Totum successivo
+a 1 produce `FutureSchema`, metadati mancanti o incoerenti e corruzione esterna
+producono `Corrupt`. In entrambi i casi il file resta **identico byte per
+byte** e la prova lo verifica confrontando i byte prima e dopo due tentativi. Un
+principale vuoto è `Corrupt`: non autorizza alcun azzeramento. Un errore di
+commit redb resta un esito sconosciuto e non viene ritentato. La rimozione dei
+residui avviene soltanto con la radice bloccata e la pubblicazione non
+sovrascrive mai un nome esistente: se `journal.redb` compare durante il bootstrap
+l'esito è `AppearedDuringBootstrap`.
+
+**Journal che richiede recovery.** Se l'ultimo commit non è leggibile senza che
+redb ricostruisca il proprio stato, l'apertura in sola lettura restituisce
+`RepairAborted` e il caso è distinto da schema futuro e corruzione. L'apertura
+in scrittura esegue allora il ripristino di redb, poi la stessa convalida Totum
+decide; `StartupKind::Existing { repaired: true }` e il binario riportano che
+lo stato interno del motore è stato ricostruito. È l'unica mutazione prima della
+convalida Totum e tocca soltanto struttura e allocatore redb: schema, posizione
+ed eventi non vengono reinterpretati né riscritti. Se dopo il ripristino la
+convalida Totum rifiuta lo schema o i metadati, il rifiuto segue quella
+mutazione: è l'unico caso in cui un rifiuto non lascia il file byte-identico, e
+riguarda un file che non era leggibile senza ripristino. Un journal chiuso in modo
+ordinato non richiede ripristino; dopo una terminazione non ordinata il
+ripristino è atteso e provato con un figlio reale che scrive un batch e si
+interrompe senza chiudere.
+
+**Durabilità.** Un commit confermato da redb è irreversibile una volta iniziato
+il commit durevole. La pubblicazione è `Durable` solo se `platform` sincronizza
+la voce di directory (`DirectorySync::Synced`). Su Windows `sync_directory`
+restituisce `Unsupported`: la pubblicazione è `NotDurable`, il commit resta
+avvenuto e l'esito non viene ritentato. Il binario riporta la distinzione senza
+confonderla con un errore.
+
+**Crash verificati.** Prima della creazione del temporaneo: nessun file oltre
+`state.lock` e la riapertura è una prima esecuzione. Dopo la creazione e prima
+del commit: un temporaneo nel namespace riservato, scartato alla riapertura.
+Dopo il commit e prima della pubblicazione: temporaneo valido con schema, mai
+adottato, scartato alla riapertura. Dopo la pubblicazione e prima della
+sincronizzazione della directory: principale presente, riaperto come esistente;
+la durabilità della voce resta quella dichiarata dalla piattaforma.
+
+**Prove.** Modulo `journal::tests` con punti d'arresto deterministici attivi
+solo in `cfg(test)` e un figlio reale interrotto per ciascuno; schema futuro
+rifiutato due volte con byte identici; principale corrotto e vuoto rifiutati,
+con byte identici nel caso corrotto; journal non chiuso riaperto con ripristino
+segnalato e dati Totum intatti; residui fuori dal namespace non toccati;
+collegamento fisico rifiutato. Nel repository delle prove, `tests/journal.rs`
+verifica prima esecuzione e riavvio, residuo scartato, corruzione e schema
+futuro senza sostituzione, la seconda apertura rifiutata prima di toccare il
+file e una nuova apertura riuscita dopo la chiusura della prima con gli eventi
+intatti, e un secondo processo che resta respinto finché uno dei due
+utilizzatori (configurazione o journal) è vivo e riesce dopo l'ultima chiusura.
+`tests/lock.rs` verifica che un secondo `Store` sulla stessa radice sia
+rifiutato senza leggere i file, con byte e inode invariati, e che la riapertura
+dopo la chiusura riesca. `tests/startup.rs` verifica il nuovo file di stato, il
+riavvio senza inizializzazione, il report del bootstrap interrotto e l'inode del
+journal stabile fra le riaperture.
+
+**Mutazioni effettive.** Un `journal.redb` rifiutato per schema futuro o
+corruzione non viene scritto: la classificazione usa redb in sola lettura e la
+prova confronta i byte prima e dopo. Un journal accettato resta soggetto alla
+manutenzione interna di redb: la chiusura registra lo stato dell'allocatore e
+l'intestazione di arresto, quindi i byte possono cambiare fra un'apertura e
+l'altra senza che schema, posizione ed eventi cambino. Un journal che richiede
+ripristino viene ricostruito all'apertura con la mutazione segnalata. Nessuna
+di queste mutazioni riscrive i dati Totum.
+
+**Limiti.** Le prove sono eseguite su macOS; la compilazione Windows viene
+verificata dal job `windows-non-elevated`, che esegue anche la suite `journal`
+su un account non amministratore. Non viene eseguito un controllo d'integrità
+globale a ogni apertura, perché riscriverebbe il file: una corruzione di pagina
+non rilevata dalla lettura dell'intestazione e dell'allocatore emerge come
+errore del motore durante la lettura, non all'apertura. La durabilità alla
+perdita di alimentazione non è provata; su Windows la conferma della voce di
+directory non è disponibile. Isolamento fra account, login reale e crash del
+sistema restano aperti.
+
+### Epoch, posizioni, snapshot e retention
+
+**Data:** 28 novembre 2026. **Stato:** accettata come passo D4 successivo,
+autorizzata dall'utente. **Ambito:** `journal`, `journal::snapshot`,
+`journal::retention` e il report del binario.
+
+**Schema 2 e migrazione in avanti.** Il bootstrap scrive in un'unica transazione
+`schemaVersion = 2`, epoch iniziale, floor a zero, posizione vuota, tempo di
+ingestione e le tabelle `events`, `times` e `snapshots`. La classificazione in
+sola lettura distingue schema corrente, schema 1 migrabile, schema futuro e
+corruzione; uno schema 2 privo di epoch o floor è corrotto. Lo schema 1 scritto
+dalla baseline viene migrato in un'unica transazione: gli eventi e le loro
+sequenze non vengono riscritti, viene introdotta l'epoch, il floor a zero, un
+tempo di ingestione per ogni evento già conservato e la tabella degli snapshot.
+Se il numero di eventi non coincide con la posizione dichiarata o le sequenze
+non sono contigue da 1, la migrazione è impossibile e il file viene rifiutato
+senza scritture, con byte identici. Non esistono downgrade né migrazioni
+applicate da `append`, snapshot o retention.
+
+**Posizioni ed epoch.** La posizione interna è la coppia `(epoch, seq)`.
+`seq = 0` è la posizione vuota iniziale; il primo batch assegna da 1 e una
+sequenza rimossa non viene mai riutilizzata. `read_from` legge epoch, floor,
+high-water ed eventi nella stessa transazione e restituisce una pagina coerente
+con quei valori. Una posizione di un'altra epoch produce `EpochChanged`, una
+sotto il floor `RetentionExpired`, una oltre l'ultimo evento
+`PositionBeyondEnd`: non esistono salti o letture parziali silenziose. L'epoch
+non cambia a riapertura, recupero, snapshot o retention; soltanto `reset`, che
+non è esposto dal binario e non ha una pianificazione, ne crea una nuova,
+azzerando eventi, tempi e snapshot nella stessa transazione. `reset` verifica
+l'overflow prima di mutare e un errore di commit resta un esito sconosciuto che
+richiede la riapertura. L'epoch è un identificatore opaco generato da orologio,
+processo e contatore: non è un'identità crittografica.
+
+**Snapshot.** Il reducer è sintetico e deterministico (conteggio e checksum dei
+payload) e tiene uno stato cumulativo dall'inizio dell'epoch; non è il registro
+delle sessioni di prodotto. Uno snapshot dichiara epoch, schema del blob e
+ultima sequenza effettivamente applicata, riprende lo snapshot più recente della
+stessa epoch e applica soltanto il suffisso in un'unica transazione. Sono
+conservati al massimo due snapshot, i più recenti. Uno snapshot con un prefisso
+già rimosso e nessuno snapshot precedente è un rifiuto, non uno stato parziale.
+A ogni apertura Totum convalida del blob la decodifica, lo schema, l'epoch, la
+posizione coerente con la chiave e il range rispetto a floor e high-water.
+L'uguaglianza fra snapshot più suffisso e replay completo del prefisso è
+provata dai test, non ricalcolata a ogni apertura: dopo una retention il
+prefisso completo non esiste più e un contenuto decodificabile ma incoerente
+non è distinguibile dal solo journal.
+
+**Retention.** `RetentionLimits` contiene le soglie di prova per byte logici ed
+età; l'orologio è un parametro esplicito del chiamante. La retention calcola il
+minimo prefisso che soddisfa entrambe le soglie e lo elimina soltanto se uno
+snapshot valido lo copre; eventi, tempi, snapshot superati e floor vengono
+aggiornati nella stessa transazione. Senza copertura l'esito è
+`RetentionOutcome::Blocked` con `required_floor` e `snapshot_through`, senza alcuna
+cancellazione; il floor non avanza mai oltre la copertura. Un cursore sotto il
+floor riceve `RetentionExpired`, non una pagina vuota. L'età usa il tempo di
+ingestione Totum; un orologio indietro o un tempo futuro non anticipa
+cancellazioni. I byte logici sono la somma dei payload conservati e non la
+dimensione fisica di `journal.redb`: non è promessa una riduzione immediata del
+file e non esiste una pianificazione automatica della retention. La dimensione
+fisica è letta dall'handle verificato e aperto dal backend, mai dal percorso
+nominale, quindi una rinomina o una sostituzione del nome non cambia il file
+misurato. La misura è diagnostica: se è indisponibile dopo il commit l'esito
+riporta comunque l'avanzamento già applicato, con `physical_bytes` a `None`, e
+non restituisce un errore che nasconderebbe un floor già avanzato. Il budget
+fisico e il blocco delle nuove scritture sono descritti nella sottosezione
+seguente.
+
+**Crash e commit.** Esistono punti d'arresto deterministici, attivi solo nelle
+prove, prima e dopo il commit di snapshot, retention e reset. Un arresto prima
+del commit non lascia la mutazione; uno dopo il commit riapre uno stato coerente
+e, se redb richiede il proprio ripristino, l'apertura lo segnala come già per
+il batch. Un errore di commit continua a essere `CommitOutcomeUnknown`, con
+riapertura necessaria e nessun ritentativo automatico.
+
+**Prove.** Il modulo `journal::tests` copre epoch stabile a riapertura,
+recupero, snapshot e retention; reset come unica origine di una nuova epoch;
+rifiuto delle posizioni di un'altra epoch, sotto il floor e oltre l'ultimo
+evento; overflow di sequenza ed epoch senza mutazioni; migrazione di un journal
+schema 1 con eventi conservati e rifiuto con byte identici di una sorgente non
+migrabile; reducer deterministico e sensibile all'ordine; snapshot più suffisso
+uguale al replay completo; due generazioni al massimo; soglie per byte e per età
+esatte, con orologio avanti e indietro; retention bloccata senza copertura;
+floor e prefisso rimossi insieme; distinzione fra byte logici e dimensione
+fisica, misurata sull'handle aperto anche quando il percorso nominale non
+identifica più il file, e un errore di misura che non nasconde un commit
+riuscito; pagine stabili rispetto agli append successivi; arresti reali di
+processi figli prima e dopo il commit di snapshot, retention e reset. Nel
+repository delle prove, `tests/journal.rs` verifica inoltre la sopravvivenza di
+epoch, posizioni e floor alla riapertura e l'avanzamento del floor dopo una
+terminazione non ordinata del processo. Le prove sintetiche non dimostrano una
+riduzione fisica del file, la durabilità alla perdita di alimentazione né
+l'isolamento fra account; il target Windows e le suite di stato restano da
+rieseguire sui runner nativi.
+
+### Budget fisico e rifiuto delle nuove scritture
+
+**Data:** 28 novembre 2026. **Stato:** accettata come chiusura del perimetro D4,
+autorizzata dall'utente. **Ambito:** `journal::JournalBudget`,
+`Journal::with_budget`, `append`, `snapshot`, `retain`, `reset`, migrazione dello
+schema 1.
+
+**Tre misure distinte.** I byte logici sono la somma dei payload conservati e
+restano la soglia della retention. La lunghezza effettiva del file `journal.redb`
+è la misura limitata dal budget. Lo spazio allocato dal filesystem è una
+proprietà del supporto, non misurata qui. La lunghezza è letta dall'handle
+verificato e aperto dal backend, mai dal percorso nominale, e con la stessa
+lettura si aggiorna la diagnostica `physical_bytes`.
+
+**Contratto.** `JournalBudget { max_file_bytes, maintenance_reserve }` con
+`0 < maintenance_reserve < max_file_bytes`. `max_file_bytes` è la lunghezza
+massima che una scrittura può far raggiungere al file; `maintenance_reserve` è la
+parte che gli append non possono consumare e resta disponibile a snapshot,
+retention, reset, migrazione e recupero, quindi gli append si fermano a
+`max_file_bytes - maintenance_reserve`. Il valore applicato da `Journal::open` è
+`JournalBudget::FIXTURE`, 8 MiB con 4 MiB di riserva, la stessa soglia di prova
+del piano: non è un default di prodotto né una scelta su Q23. `with_budget`
+sostituisce il budget di un'istanza senza toccare il file e rifiuta un budget
+incoerente con `InvalidBudget` prima di qualunque scrittura.
+
+**Punto di applicazione.** Nel sorgente di `redb =5.0.0` l'estensione del file
+avviene in `PageManager::allocate_helper` → `grow()` → `set_len`, durante le
+operazioni sulle tabelle; il commit durabile può a sua volta allocare pagine di
+sistema (`store_data_freed_pages`, `reserve_allocator_state`,
+`flush_data_allocated_pages`), quindi non esiste un punto in cui la dimensione
+sia garantita in anticipo. Il journal misura la lunghezza già raggiunta dalla transazione, prima del
+checkpoint e del commit. Se la transazione ha esteso il file oltre il limite,
+esegue l'annullamento esplicito con `WriteTransaction::abort`; `rollback_growth`
+riporta il file al layout iniziale, quindi la crescita non pubblicata sparisce.
+L'esito è `CapacityExhausted { limit, file_bytes }` soltanto se l'annullamento
+riesce; se fallisce l'esito è `RollbackFailed { limit, file_bytes, detail }`,
+l'istanza richiede la riapertura e non accetta altri batch. Lo stesso
+annullamento vale per ogni operazione che controlla prima del commit: append,
+snapshot, retention, reset e migrazione. Una scrittura che riusa spazio già
+allocato non estende il file e resta ammessa anche quando la manutenzione lo ha
+portato oltre la soglia degli append: il budget governa l'estensione, non la
+dimensione iniziale di un file esistente. Il bootstrap non è limitato perché
+crea il solo schema, senza eventi, nel temporaneo che diventa il principale; la
+migrazione dello schema 1 usa il limite pieno perché aggiunge i tempi degli
+eventi.
+
+**Rifiuto ed errori.** Quando la soglia scatta la transazione è già partita: non
+è mai stata confermata, e dopo un annullamento riuscito redb ha ripristinato le
+allocazioni, quindi nessun nuovo evento, sequenza, metadato o epoch è visibile e
+l'istanza resta utilizzabile. Un annullamento fallito non viene presentato come
+capacità esaurita: è `RollbackFailed`, impone la riapertura e nessuna nuova
+scrittura è accettata prima del recupero. Non esistono ritentativi automatici.
+Un errore di commit resta `CommitOutcomeUnknown` con obbligo di riapertura. La
+misura del controllo è richiesta e fallisce chiusa; la misura diagnostica
+esposta dagli esiti resta `None` senza nascondere un commit riuscito.
+
+**Recupero verificato.** Le prove coprono la soglia esatta (ammessa), un byte
+sotto (rifiutata con la stessa crescita) e oltre (rifiutata), il rifiuto
+ripetuto deterministico con stato identico, la retention bloccata per snapshot
+assente, lo snapshot e la retention ammessi dentro la riserva, e la ripresa
+degli append dopo la retention: le pagine allocate calano mentre il file non è
+necessariamente più corto, quindi lo spazio riutilizzato dentro redb è distinto
+dal troncamento; epoch, floor, high-water e sequenze restano coerenti. La
+riapertura dopo un rifiuto è provata in un secondo processo reale, che trova lo
+stato committato intatto, aggiunge un evento e lo lascia visibile al padre. Il
+ramo di annullamento fallito, non producibile con redb reale, è esercitato con
+un guasto simulato: l'esito è `RollbackFailed`, `append` e `statistics`
+rispondono `RecoveryRequired` e la riapertura riparte dallo stato committato,
+senza eventi del batch rifiutato.
+
+**Limiti dichiarati.** La soglia è preventiva, non un tetto rigido. Le
+estensioni di redb sono geometriche: una transazione può superare il limite nel
+proprio passo, quindi il rifiuto arriva prima del byte esatto e la capacità
+utile degli append è quella dello scalino precedente. Il commit durabile può
+allocare pagine di sistema dopo la misura, quindi la lunghezza finale può
+superare il picco misurato; la riserva di manutenzione è per scelta disponibile
+oltre la soglia degli append e il ripristino eseguito da redb alla riapertura
+non è governato dal budget. Non è dimostrabile un tetto fisico: `redb =5.0.0`
+non espone un limite di dimensione, e rifiutare la crescita nel backend non è
+un'alternativa, perché una `set_len` fallita blocca il backend (`io_failed`),
+impedisce anche `rollback_growth` e rende il recupero inaffidabile. Il requisito
+del tetto rigido resta aperto. redb può inoltre ridurre la coda libera al
+commit, quindi una transazione rifiutata avrebbe potuto produrre un file più
+corto della soglia. Il journal non chiama `compact()` e non tronca il file: lo
+spazio riutilizzabile interno non riduce la lunghezza, e un file già oltre la
+soglia resta scrivibile solo senza crescita. La durabilità alla perdita di
+alimentazione non è provata; le suite `journal` su Windows e Linux restano da
+eseguire sui runner nativi.
+
+## AD-015 — Canale amministrativo locale su socket Unix (D5.1, macOS)
+
+**Data:** 28 novembre 2026. **Stato:** accettata per D5.1, autorizzata dall'utente. **Ambito:** modulo `admin`, primitive del socket in `platform`, `startup`, i binari `totum-daemon` e `totum`; soltanto macOS.
+
+**Contesto.** `totum status` doveva riportare la versione e lo stato reale di un daemon già in esecuzione, senza un protocollo di rete e senza dare al comando la possibilità di leggere o modificare lo stato persistito. Serviva un trasporto locale, per account, coerente con la radice 0700 verificata e con il lock già esistenti, capace di distinguere un daemon assente da un endpoint occupato o residuo, e di non trasformare una connessione fallita in un successo presunto.
+
+**Alternative valutate.**
+
+- **TCP su loopback con token.** Richiede un segreto, una porta e una superficie di rete non necessaria; un altro processo dello stesso account può comunque leggere la porta e il token non aggiunge isolamento rispetto all'UID.
+- **Named pipe o protocollo HTTP.** Windows non ha un equivalente del socket Unix nello stesso passo; HTTP aggiungerebbe superfici (headi, chunking, errori) senza vantaggio per un solo messaggio.
+- **Stato ricavato dalla CLI leggendo i file.** Duplicherebbe la logica del daemon, leggerebbe il journal e confonderebbe «file presente» con «daemon in esecuzione».
+- **Socket di dominio Unix nella radice, protetto 0600, con credenziali del peer.** Scelto: il filesystem dell'account è l'unico canale, la verifica UID è fornita dal sistema, il framing è minimo e non introduce campi nel contratto.
+
+**Decisione.**
+
+- **Un solo endpoint.** `admin.sock` nella radice di stato già verificata, creato dopo lock, identità, configurazione e journal; la prontezza arriva soltanto se il socket è in ascolto e protetto. Nessun TCP, nessuna directory condivisa, nessun fallback. Linux e Windows non hanno il canale e mantengono il comportamento precedente.
+- **Framing di trasporto.** Quattro byte unsigned big-endian di lunghezza, poi un documento JSON del contratto (`totum-contract`). Zero e valori oltre `MAX_MESSAGE_BYTES` sono rifiutati **prima** dell'allocazione; lettura e scrittura condividono una scadenza assoluta di 5 secondi. Il prefisso non è envelope e non aggiunge campi.
+- **Un solo scambio.** Superficie A, soltanto `getStatus`, versione di lavoro della superficie; risposta `statusReport` con `hubVersion` del daemon e `correlationId` uguale all'`id` della richiesta. Nessun handshake, nessun `getHubIdentity`, nessun nuovo messaggio.
+- **Verifica dell'account in entrambe le direzioni.** `getpeereid` sull'endpoint accettato e sulla connessione del client; un UID diverso o non leggibile chiude soltanto quella connessione, con una riga su standard error, e non arresta il daemon. Due processi dello stesso account restano indistinguibili: l'identità è dell'account.
+- **Scoperta in sola lettura.** `totum status` apre la radice con la variante non mutante di `platform`, non crea nulla, non apre `state.lock`, non repara protezioni e non legge il journal. Radice assente ed endpoint assente sono diagnosi distinte; l'uscita è 0 soltanto dopo una risposta valida, 1 per ogni altro esito, 2 per argomenti non validi.
+- **Evidenza di provenienza persistita.** Il solo stato del socket (tipo, proprietario, modalità, rifiuto della connessione) non dimostra che Totum lo abbia creato. Subito dopo il `bind`, e prima della protezione, il daemon scrive e sincronizza `admin.sock.evidence` (formato `totum-admin-sock v1 <dispositivo> <inode>`, al massimo 128 byte, 0600, creato nuovo) e la rimuove insieme al socket. Senza evidenza, con evidenza invalida o con identità discordante il socket resta intatto e l'avvio fallisce; la stessa regola vale per la pulizia dopo un errore di `bind` o di protezione. Se il processo muore prima della persistenza, il socket di provenienza incerta viene preservato e richiede un intervento esplicito. Un'evidenza rimasta senza socket viene rimossa prima del nuovo `bind` soltanto dopo la stessa apertura protetta, lo stesso limite e la stessa convalida del formato usati nel recupero: un contenuto illeggibile o estraneo resta al suo posto e l'avvio fallisce. Ogni rimozione dell'evidenza ricontrolla l'identità del descrittore da cui i byte sono stati letti o che è stato scritto, e un'evidenza sostituita nel frattempo resta.
+- **Recupero del residuo limitato.** Solo sotto il lock esclusivo, con voce socket dell'utente a 0600, sonda di connessione da 250 ms senza listener (`ConnectionRefused` o `NotFound`), evidenza valida con dispositivo e inode coincidenti e rimozione che ricontrolla tipo, proprietario, modalità, dispositivo e inode, sia del socket sia dell'evidenza letta. Un file, un collegamento, un proprietario o una modalità diversi, un'evidenza assente o invalida, un'identità discordante, una sonda riuscita (`ServerAlreadyListening`) o una sonda ambigua sono rifiuti senza cancellazione; una connessione fallita da sola non basta. Il controllo dell'identità e l'`unlink` sono due operazioni distinte: il codice non presume atomicità fra loro.
+- **Risorse limitate.** Al massimo 8 connessioni servite contemporaneamente, ognuna con un thread e una richiesta; un frame non valido chiude la connessione senza risposta di successo e il listener resta attivo. Un client lento occupa un solo slot.
+- **Percorso troppo lungo.** Su macOS `sun_path` è 103 byte e la libreria standard rifiuta il caso con un errore senza errno di sistema: il controllo esplicito prima di `bind` riporta byte e limite (`PlatformError::SocketPathTooLong` → `AdminError::PathTooLong`) e nessun nome viene accorciato.
+- **Dipendenze.** Nessuna nuova crate. Il daemon dipende da `totum-contract` per il documento e la CLI, su macOS soltanto, dalla libreria del daemon per la scoperta e lo scambio: il perimetro delle dipendenze dirette ammette questi due archi interni e li verifica nei metadati di Cargo.
+
+**Conseguenze.**
+
+- La versione riportata è quella del processo, non della CLI, e la prima esecuzione è resa come «non inizializzata» senza impronte inventate.
+- Un arresto non ordinato lascia un socket e la sua evidenza, che il riavvio recupera solo se l'identità coincide; un file, un collegamento o un socket senza evidenza al suo posto bloccano l'avvio prima della prontezza e restano intatti. Un residuo di una versione precedente al criterio, privo di evidenza, richiede un intervento esplicito.
+- L'endpoint è un oggetto dello stesso account: chi può sostituire la voce o leggere il socket è coperto soltanto dal lock consultivo e dai permessi, non da una crittografia o da un'autenticazione dell'eseguibile.
+- La prontezza su macOS nomina ora l'endpoint e il limite di connessioni; le prove e gli harness che la confrontano includono `admin.sock` fra i nomi persistenti.
+
+**Prove.** Dieci test di unità sul framing e sulla classificazione; tredici prove d'integrazione che avviano il binario reale con radici sotto `/tmp` (versione e identità, richiesta frammentata, frame ostili con richiesta valida successiva, client lento, `SIGKILL` e recupero con evidenza riscritta, file e collegamento preesistenti intatti, socket senza evidenza, evidenza invalida, identità discordante ed evidenza orfana estranea preservati con avvio rifiutato, percorso oltre `sun_path`, seconda istanza, stato invariato dopo tre interrogazioni); cinque prove sulla CLI per output esatto, `SIGKILL` seguito da un nuovo processo `totum status` dopo il riavvio, evidenza orfana valida che consente il riavvio con `totum status` funzionante, correlazione o versione errate e scadenza. La suite `startup` verifica il socket fra i nomi persistenti su macOS.
+
+**Limiti.** Processi dello stesso account sono indistinguibili e possono leggere o riscrivere l'evidenza; il rifiuto fra account reali è provato con fixture e non con un secondo utente; gli 8 slot non sono saturati da una prova; un errore di `accept` non è forzato; la sonda può risultare ambigua con il backlog pieno e richiede un intervento manuale; `sun_path` limita la profondità della radice; un processo interrotto fra `bind` ed evidenza lascia un socket di provenienza incerta che richiede un intervento esplicito; un'evidenza orfana illeggibile o estranea resta e richiede un intervento del proprietario; l'identità dell'evidenza è dispositivo e inode, quindi un riuso dell'inode da parte dello stesso account non è escluso; Linux e Windows non hanno il canale; il canale su macOS è stato eseguito e validato dalla CI nei run 46297097304 e 46423746578, mentre la durabilità dopo un riavvio o una perdita di alimentazione non è provata.
+
+**Revisione.** Da rivedere quando esisterà un secondo account di prova nelle CI, quando il canale sarà esteso a Linux e Windows, o quando un'autenticazione dell'eseguibile e non solo dell'account diventerà un requisito.
+
+**Fonti primarie:** [macOS `getpeereid(3)`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/getpeereid.3.html), [POSIX `sun_path` e `sockaddr_un`](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/sys_un.h.html), [Rust 1.95.0, controllo di lunghezza di `SUN_LEN`](https://github.com/rust-lang/rust/blob/1.95.0/library/std/src/sys/net/connection/socket/unix.rs), [docs/protocol.md](protocol.md).
+
+## AD-016 — Deroga circoscritta a P10 per l'integrazione di D4 e D5.1
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario il 2 dicembre 2026. **Ambito:** revisione e integrazione di D4 e D5.1; nessun'altra parte di P10, D3 o del prodotto.
+
+**Contesto.** D4 e D5.1 sono implementati nel ramo `fabio/d4-redb` con P10 aperto. Restano non eseguite: l'isolamento fra account su macOS e Windows, il rifiuto del proprietario errato di `state.lock` e `identity.json` con un secondo account reale, il login reale sui tre sistemi e la durabilità alla perdita di alimentazione. D4 e D5.1 non possono restare in attesa di prove che richiedono macchine o sessioni dedicate, ma l'integrazione senza una decisione registrata sarebbe una deroga implicita.
+
+**Decisione.** È ammessa la revisione e, se positiva, l'integrazione di D4 e D5.1 con le prove P10 suddette ancora non eseguite. La deroga non chiude P10 né D3, non modifica codice, test o job CI, non estende D5 a Linux e Windows e non autorizza release, installer, pacchetti o attivazione dell'avvio automatico.
+
+**Dipendenze di sicurezza già verificate.** Permessi e proprietà della radice, ACL protette del registro Windows, lock esclusivo, canale amministrativo locale su macOS e le prove automatiche documentate in [ci-verification.md](ci-verification.md) e [admin.md](admin.md): registro reale Windows su chiavi isolate, formato systemd verificato, TB-08 Linux con due account, account Windows non elevato con SID e `TOKEN_ELEVATION` controllati, ciclo di vita `SIGTERM`. L'isolamento fra account su macOS e Windows resta supposto e non verificato; processi dello stesso account restano indistinguibili.
+
+**Conseguenze.** D4 e D5.1 possono uscire dalla bozza e `main` può riceverli. La documentazione continua a dichiarare P10 e D3 aperti e non presenta l'isolamento fra account come verificato. Release, installer e attivazione dell'avvio automatico restano bloccati finché P10 non è chiuso; le procedure manuali vanno eseguite su macchine o VM dedicate prima del primo uso distribuibile.
+
+**Revisione.** Alla chiusura di P10, prima di qualunque release o installer, e quando l'avvio automatico verrà attivato. Una nuova decisione che richieda garanzie di isolamento fra account deve citare la verifica eseguita, non questa deroga.

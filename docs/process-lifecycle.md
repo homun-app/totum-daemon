@@ -48,9 +48,14 @@ un antenato root non condiviso. Questo evita di rendere non valida la prova
 a causa della politica delle directory con sticky bit.
 
 Il modo non privilegiato usa soltanto una directory temporanea dell'utente
-corrente. Sono stati verificati i tre casi e una mutazione che rimuove il
-ripristino di `SIGCHLD`: la mutazione fallisce su `restored`. Il modo root non
-viene eseguito sul Mac personale e si rifiuta fuori dal contesto CI dichiarato.
+corrente, unica per esecuzione: su macOS il contenitore è `/tmp`, perché
+`$TMPDIR` è troppo profondo per `sun_path`. Prima di lanciare il daemon
+l'harness verifica che il percorso effettivo di `admin.sock`, dopo la
+risoluzione della radice, entri in 103 byte; il limite dell'endpoint e la
+regressione per i percorsi troppo lunghi restano invariati. Sono stati
+verificati i tre casi e una mutazione che rimuove il ripristino di `SIGCHLD`:
+la mutazione fallisce su `restored`. Il modo root non viene eseguito sul Mac
+personale e si rifiuta fuori dal contesto CI dichiarato.
 
 Il confronto fra UID numerici non sostituisce due account con sessioni reali,
 un logout/login grafico o la verifica del LaunchAgent al login. D3/P10 restano

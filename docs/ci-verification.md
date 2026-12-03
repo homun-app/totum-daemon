@@ -1,6 +1,6 @@
 # Evidenze CI e correzioni dell'harness
 
-Stato al 27 novembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata.
+Stato al 2 dicembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4 e D5.1 hanno evidenze di CI nei run citati sotto.
 
 ## Esecuzioni osservate
 
@@ -63,3 +63,29 @@ La prova col vecchio lettore aperto e quella dei venti salvataggi concorrenti so
 ## Verifica aggiuntiva dell’osservatore POSIX
 
 Il [nuovo harness di ciclo di vita](process-lifecycle.md) rende riproducibile la perdita dello stato con `SIGCHLD` ignorato e verifica il ripristino nel padre. I tre casi e la mutazione negativa sono verificati localmente senza elevazione. Due job aggiuntivi eseguono anche il confronto tra UID su macOS e Linux nei soli runner; il loro esito richiede la nuova CI. Nessuna modifica ai segnali del daemon e nessun account locale creato. Il tentativo locale precedente resta non conclusivo: non aveva raccolto i dati necessari per attribuirne retroattivamente la causa.
+
+
+## Journal D4 e soglia operativa
+
+Il [run 46173713652](https://github.com/homun-app/totum-daemon/actions/runs/46173713652), commit `843d47c` del branch `fabio/d4-redb`, ha superato tutti i 12 job su macOS, Linux e Windows. Il [job Windows con token non elevato](https://github.com/homun-app/totum-daemon/actions/runs/46173713652/job/141067607538) ha eseguito 11 test di integrazione journal con esito positivo e 4 helper ignorati dalla suite principale. I test di libreria hanno registrato 120 passati, 5 ignorati e 2 filtrati. Fra i test superati c'è la simulazione di un annullamento fallito, che impone la riapertura del journal.
+
+Questo run verifica la soglia operativa. Il tetto rigido di crescita e la durabilità dopo perdita di alimentazione restano fuori dalla copertura. Il caso di `state.lock` o `identity.json` con proprietario estraneo resta da verificare separatamente.
+
+## Canale amministrativo D5.1 verificato in CI
+
+Il [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304) sul commit `cf976bb` del branch `fabio/d4-redb` ha superato tutti i **12 job**: `whitespace`, matrice `rust` su Ubuntu, macOS e Windows, verificatore systemd reale, registro Windows su chiavi isolate, TB-08 con due account su Linux, self-test TB-08 su macOS e Linux, job Windows con token non elevato e i due job di ciclo di vita su macOS e Linux.
+
+Il canale amministrativo e `totum status` sono stati eseguiti e **validati su macOS**, dove il canale è attivo, con radici temporanee sotto `/tmp`: 10 prove di libreria e 13 d'integrazione del canale, più le 5 prove della CLI, oltre alla suite `startup` aggiornata per attendere `admin.sock`. I casi coperti includono il recupero del residuo con evidenza persistita, la conservazione di un socket senza evidenza o con evidenza invalida o discordante e il riavvio con un'evidenza orfana valida seguito da `totum status`. Su Linux e Windows i job compilano ed eseguono il workspace con il comportamento precedente a D5.1: i file del canale sono vuoti per `cfg`, il crate `totum-cli` non dipende dal daemon e la riga di prontezza non nomina l'endpoint. La **CI Linux e Windows verifica quindi la compatibilità del workspace**, non il canale.
+
+Il run precedente [46186637385](https://github.com/homun-app/totum-daemon/actions/runs/46186637385), sullo stesso branch al commit `fcb0de8`, falliva in due job, entrambi ora verdi:
+
+- `rust (ubuntu-latest)` rifiutava `remove_entry_if` come metodo mai usato: la rimozione ricontrollata era compilata soltanto sul percorso macOS. Il commit `cf976bb` la compila soltanto dove è usata.
+- `SIGTERM e stato del processo (macos-latest)` falliva perché la radice di prova produceva un `admin.sock` di 132 byte, oltre il limite `sun_path` di 103, e il daemon rifiutava l'avvio prima della prontezza. Il commit `cf976bb` accorcia la radice del ciclo di vita sotto `/tmp`.
+
+Le correzioni non aumentano timeout né aggiungono ritentativi. Esiti e limiti del canale sono in [admin.md](admin.md) e nella decisione AD-015; restano fuori copertura la verifica del canale fra due account reali, l'interruzione esattamente fra `bind` ed evidenza, la saturazione degli otto slot e la durabilità alla perdita di alimentazione. Il controllo dell'identità e la rimozione restano operazioni distinte.
+
+Il successivo run [46423746578](https://github.com/homun-app/totum-daemon/actions/runs/46423746578) sul commit `d60198b` è parimenti verde, 12 job, con lo stesso perimetro.
+
+## Prontezza letta a metà nei test
+
+Un'esecuzione locale completa del 2 dicembre 2026 ha fallito `the_daemon_reports_its_own_version_and_the_initial_identity` con la riga di prontezza troncata a «(al massimo 8»; la stessa prova, isolata, è passata cinque volte su cinque. La causa è la lettura del log appena compare « pronto:», prima che `eprintln!` termini la riga. Gli helper `wait_ready` di `tests/admin.rs`, `tests/startup.rs` e `tests/status.rs` attendono ora anche il terminatore di riga. Nessuna modifica al daemon, al formato della prontezza, ai tempi o ai limiti; la CI del ramo non aveva osservato il caso.
