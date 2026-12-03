@@ -32,7 +32,7 @@ use crate::journal::{Journal, JournalError};
 use crate::platform::LockedRoot;
 use crate::{config, identity, journal};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::admin::{AdminError, Listener};
 
 /// Esito dell'inizializzazione operativa.
@@ -44,7 +44,7 @@ pub struct Startup {
     config: config::Startup,
     journal_startup: journal::Startup,
     root: PathBuf,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     admin: Listener,
 }
 
@@ -80,7 +80,7 @@ impl Startup {
     }
 
     /// Endpoint amministrativo in ascolto, pronto prima della prontezza.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn admin(&self) -> &Listener {
         &self.admin
     }
@@ -105,7 +105,7 @@ pub enum StartupError {
     /// prontezza.
     Journal(JournalError),
     /// L'endpoint amministrativo non è stato creato o protetto.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Admin(AdminError),
 }
 
@@ -123,7 +123,7 @@ impl fmt::Display for StartupError {
             StartupError::Journal(error) => {
                 write!(f, "apertura del journal fallita: {error}")
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Admin(error) => {
                 write!(f, "apertura dell'endpoint amministrativo fallita: {error}")
             }
@@ -138,7 +138,7 @@ impl Error for StartupError {
             StartupError::IdentityVerification(error) => Some(error),
             StartupError::Configuration(error) => Some(error),
             StartupError::Journal(error) => Some(error),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Admin(error) => Some(error),
         }
     }
@@ -191,7 +191,7 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         Store::open_shared(shared.clone(), coherence).map_err(StartupError::Configuration)?;
     let (journal, journal_startup) =
         Journal::open(shared.clone()).map_err(StartupError::Journal)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let admin = Listener::bind(&shared, &identity_startup.identity).map_err(StartupError::Admin)?;
 
     Ok(Startup {
@@ -201,7 +201,7 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         config: config_startup,
         journal_startup,
         root,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         admin,
     })
 }

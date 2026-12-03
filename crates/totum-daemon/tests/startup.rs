@@ -395,6 +395,11 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         stderr.contains("durabilità della voce di directory non confermata"),
         "su Windows la pubblicazione non è dichiarata durevole:\n{stderr}"
     );
+    #[cfg(windows)]
+    assert!(
+        stderr.contains(r"endpoint amministrativo \\.\pipe\totum-admin-S-1-5-"),
+        "la prontezza dichiara la named pipe derivata dal SID:\n{stderr}"
+    );
     first.stop();
 
     assert_eq!(read(&state, IDENTITY_FILE), IDENTITY_INITIAL);

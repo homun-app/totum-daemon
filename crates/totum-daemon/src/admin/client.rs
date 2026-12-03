@@ -10,17 +10,14 @@ use std::io;
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use totum_contract::{
-    ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, CorrelationId, DecodeError, Envelope,
-    GetStatus, Message, MessageId, MessageType, StatusReport, decode, encode,
-};
+use totum_contract::StatusReport;
 
 use crate::platform;
 
 use super::error::AdminError;
+use super::protocol::{interpret, request};
 use super::{EXCHANGE_TIMEOUT, SOCKET_FILE};
 
 /// Percorso dell'endpoint amministrativo, ricavato senza scrivere nulla.
@@ -48,64 +45,11 @@ pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
     require_server_account(platform::peer_uid(&stream), platform::euid())?;
 
     let request = request()?;
-    let text = encode(&request).map_err(AdminError::Encode)?;
+    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     super::frame::write_document(&mut stream, text.as_bytes(), deadline)?;
     let document = super::frame::read_document(&mut stream, deadline)?;
     interpret(&document, &request.envelope)
-}
-
-fn request() -> Result<Message, AdminError> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let message_id =
-        MessageId::new(format!("status.{}.{stamp}", process::id())).map_err(|error| {
-            AdminError::UnexpectedResponse {
-                detail: error.to_string(),
-            }
-        })?;
-    Ok(Message {
-        envelope: Envelope::new(
-            ApiSurface::Admin,
-            ADMIN_SURFACE_VERSION,
-            message_id,
-            MessageType::GetStatus,
-        ),
-        body: Body::Admin(AdminMessage::GetStatus(GetStatus {})),
-    })
-}
-
-fn interpret(document: &[u8], request: &Envelope) -> Result<StatusReport, AdminError> {
-    let response = decode(document).map_err(|error| match error {
-        DecodeError::IncompatibleVersion { found, supported } => AdminError::IncompatibleVersion {
-            detail: format!("versione {found}, intervallo supportato {supported}"),
-        },
-        other => AdminError::Protocol(other),
-    })?;
-    if response.message_type() != MessageType::StatusReport {
-        return Err(AdminError::UnexpectedResponse {
-            detail: format!(
-                "tipo {}, atteso statusReport",
-                response.message_type().wire_name()
-            ),
-        });
-    }
-    let expected = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
-        AdminError::UnexpectedResponse {
-            detail: error.to_string(),
-        }
-    })?;
-    if response.envelope.correlation_id.as_ref() != Some(&expected) {
-        return Err(AdminError::CorrelationMismatch);
-    }
-    match response.body {
-        Body::Admin(AdminMessage::StatusReport(report)) => Ok(report),
-        _ => Err(AdminError::UnexpectedResponse {
-            detail: "corpo diverso da statusReport".to_owned(),
-        }),
-    }
 }
 
 fn connect_error(endpoint: &Path, error: &io::Error) -> AdminError {

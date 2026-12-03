@@ -40,7 +40,7 @@ fn run_daemon() -> ExitCode {
 /// Dichiara la prontezza soltanto dopo che configurazione, journal e, su macOS,
 /// endpoint amministrativo sono aperti. La riga contiene `" pronto:"`, marker
 /// usato dalle prove e dall'harness del ciclo di vita.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn announce(startup: &Startup) {
     let admin = startup.admin();
     eprintln!(
@@ -52,7 +52,7 @@ fn announce(startup: &Startup) {
     );
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn announce(startup: &Startup) {
     eprintln!(
         "totum-daemon {} pronto: radice di stato {}; nessun listener di rete",
@@ -61,7 +61,7 @@ fn announce(startup: &Startup) {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn serve(startup: Startup) -> ExitCode {
     // Lo Startup trattiene store, journal, radice, lock ed endpoint per tutta
     // la vita del processo. Il ciclo di accettazione non termina con successo.
@@ -74,7 +74,7 @@ fn serve(startup: Startup) -> ExitCode {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn serve(startup: Startup) -> ExitCode {
     // Lo Startup trattiene store, journal, radice e lock per tutta la vita del
     // processo.
@@ -238,7 +238,7 @@ fn failure_label(failure: &GenerationFailure) -> &'static str {
 /// e il sistema operativo rilascia il lock alla morte del processo. Un risveglio
 /// non richiesto riprende l'attesa. È il comportamento dei sistemi senza
 /// endpoint amministrativo.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn wait_resident() -> ExitCode {
     loop {
         std::thread::park();

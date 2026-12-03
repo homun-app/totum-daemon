@@ -1,10 +1,10 @@
-# Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux)
+# Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux, D5.3 su Windows)
 
-**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux.** Windows conserva il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`; l'equivalente con named pipe è progettato e registrato come AD-024 in [windows-pipe.md](windows-pipe.md), senza codice. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
+**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux; esteso a Windows con D5.3 (AD-024) e verificato dal job Windows a token non elevato.** Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti. Il dettaglio del backend Windows è in [windows-pipe.md](windows-pipe.md).
 
 ## Endpoint
 
-`totum-daemon` crea **un solo endpoint**, `admin.sock`, nella radice di stato per account già verificata (`~/Library/Application Support/Totum` su macOS, `$XDG_STATE_HOME/totum` su Linux, con `~/.local/state/totum` predefinito). L'ordine è quello di `startup::open`: inizializzazione dell'identità, apertura di configurazione e journal sotto lo stesso lock, poi creazione e protezione dell'endpoint. La riga di prontezza arriva solo se anche il socket è in ascolto e protetto; un errore dell'endpoint è un avvio non riuscito con codice 1 e nessuna prontezza.
+`totum-daemon` crea **un solo endpoint**: `admin.sock` nella radice di stato per account già verificata (`~/Library/Application Support/Totum` su macOS, `$XDG_STATE_HOME/totum` su Linux, con `~/.local/state/totum` predefinito) e, su Windows, la named pipe `\\.\pipe\totum-admin-<SID>` nel namespace globale del sistema, derivata dal SID del token e non dalla radice. L'ordine è quello di `startup::open`: inizializzazione dell'identità, apertura di configurazione e journal sotto lo stesso lock, poi creazione e protezione dell'endpoint. La riga di prontezza arriva solo se anche il socket è in ascolto e protetto; un errore dell'endpoint è un avvio non riuscito con codice 1 e nessuna prontezza.
 
 - La radice è 0700 e i suoi ACL non concedono diritti ad altri account; il file del socket riceve comunque modalità 0600 imposta e verificata.
 - Il nome è un singolo componente della radice ancorata: non esistono percorsi con `..`, directory condivise, socket in `/tmp` o fallback TCP. Prima di `bind` il percorso ancorato viene riverificato: un antenato rinominato è un rifiuto (`PathChanged`) e nessun socket nasce fuori dalla radice.
@@ -12,6 +12,16 @@
 - La creazione non sostituisce una voce esistente: se il nome compare fra la verifica e `bind`, l'esito è ambiguo e non viene cancellato nulla.
 - Dopo `bind` la modalità viene impostata a 0600 e la voce deve risultare un socket, posseduto dall'utente, con modalità esattamente 0600. Su macOS `fchmodat` accetta `AT_SYMLINK_NOFOLLOW`; su Linux quel flag non è implementato, quindi la voce viene classificata **prima** della modifica, il solo socket dell'utente appena creato è ammesso, e dispositivo e inode vengono riletti **dopo** per escludere una sostituzione intervenuta nel frattempo. Il legame fra descrittore e nome è verificato con `getsockname`, perché su macOS `fstat` di un socket non riporta l'inode della voce nel filesystem. Subito dopo `bind`, **prima** della protezione, il daemon persiste l'evidenza della creazione descritta sotto. Se la protezione non è confermata, il socket appena creato viene rimosso soltanto se l'evidenza è stata persistita e la voce coincide ancora con quella registrata; altrimenti resta e l'avvio fallisce.
 - Alla chiusura dell'endpoint, compreso un errore, il `Drop` rimuove la voce soltanto se coincide ancora con quella creata e protetta (tipo, proprietario, modalità, dispositivo e inode); solo allora rimuove anche l'evidenza. Non esiste una cancellazione incondizionata.
+
+## Windows: named pipe
+
+Su Windows non esiste un socket di dominio Unix assimilabile e l'endpoint è una named pipe per account, descritta per intero in [windows-pipe.md](windows-pipe.md):
+
+- il nome `\\.\pipe\totum-admin-<SID>` deriva dal SID del token del processo, con limite esplicito di 256 caratteri e senza alcuna variabile d'ambiente che possa cambiarlo;
+- ogni istanza è creata con una DACL esplicita e protetta, `O:<SID>D:P(A;;FA;;;<SID>)`, che ammette il solo utente; il default senza descrittore sarebbe condiviso fra account;
+- la prima istanza usa `FILE_FLAG_FIRST_PIPE_INSTANCE` e un nome già occupato è un rifiuto senza rimozione; fino a 8 istanze con la stessa DACL servono le connessioni;
+- non esistono residui, evidenze o recupero: l'oggetto sparisce con l'ultimo handle e il riavvio non riclassifica nulla;
+- il server verifica il client leggendo il solo prefisso di lunghezza, impersonando la pipe e confrontando il SID, con `RevertToSelf` sempre eseguito e il corpo letto solo dopo; il client verifica PID, token e percorso immagine del processo server e qualunque discrepanza è `UnverifiedServer`.
 
 ## Evidenza della creazione
 
@@ -49,7 +59,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 ## Verifica dell'account
 
-La verifica usa le credenziali del peer fornite dal sistema (`getpeereid` su macOS, `SO_PEERCRED` su Linux, fissate dal kernel al momento della connessione), in entrambe le direzioni:
+La verifica usa le credenziali del peer fornite dal sistema (`getpeereid` su macOS, `SO_PEERCRED` su Linux, fissate dal kernel al momento della connessione), in entrambe le direzioni. Su Windows il server impersona la pipe dopo il solo prefisso e confronta il SID del token con il proprio, mentre il client confronta il SID del token del processo server e il suo percorso immagine con `totum-daemon.exe` accanto al binario `totum`:
 
 - il daemon controlla l'UID della connessione **prima** di leggere il frame; un UID diverso o non leggibile chiude **solo quella connessione**, con una riga su standard error, e il daemon continua a servire. La radice 0700 rende comunque l'endpoint irraggiungibile dagli altri account;
 - il client controlla l'UID del server **prima** di inviare la richiesta; un UID diverso o non leggibile è `ForeignServer`/`PeerUnavailable` e l'uscita è 1.
@@ -58,11 +68,13 @@ Due processi dello **stesso account** restano indistinguibili: l'identità verif
 
 ## Scoperta del client
 
-`totum status` non crea nulla: risolve la radice nominale per account, la apre in **sola lettura** con la stessa politica del daemon in variante non mutante e compone il percorso dell'endpoint. Una radice assente è `StateAbsent` («radice di stato assente …: il daemon non è in esecuzione») e resta assente. La scoperta non apre `state.lock`, non repara protezioni e non avvia servizi; non legge il journal e non tocca configurazione o identità.
+`totum status` non crea nulla: risolve la radice nominale per account, la apre in **sola lettura** con la stessa politica del daemon in variante non mutante e compone il percorso dell'endpoint. Su Windows la scoperta non legge nemmeno la radice: deriva il nome della pipe dal SID del token, senza aprire la pipe e senza creare file. Una radice assente è `StateAbsent` («radice di stato assente …: il daemon non è in esecuzione») e resta assente. La scoperta non apre `state.lock`, non repara protezioni e non avvia servizi; non legge il journal e non tocca configurazione o identità.
 
-Un endpoint assente o non in ascolto (`NotFound`, `ConnectionRefused`) produce `EndpointAbsent`; ogni altro guasto di connessione resta `Connect`. Non esiste un percorso che trasformi un errore in uno stato raggiungibile presunto.
+Un endpoint assente o non in ascolto (`NotFound`, `ConnectionRefused`) produce `EndpointAbsent`; su Windows l'assenza del nome della pipe produce lo stesso esito e tutte le istanze occupate restano `Connect`. Ogni altro guasto di connessione resta `Connect`. Non esiste un percorso che trasformi un errore in uno stato raggiungibile presunto.
 
 ## Recupero dell'endpoint residuo
+
+Su Windows non esiste alcun recupero: il nome sparisce con l'ultimo handle e il riavvio non dipende da una sonda. La sezione seguente vale per macOS e Linux.
 
 Un arresto non ordinato lascia `admin.sock` e la sua evidenza nel filesystem. Il recupero avviene **soltanto sotto il lock esclusivo della radice**, quindi quando nessun'altra istanza cooperante può esistere, e richiede quattro osservazioni concordi:
 
@@ -128,6 +140,7 @@ Su macOS (Apple Silicon) con la toolchain fissata 1.95.0 e radici temporanee sot
 - 13 prove d'integrazione in `crates/totum-daemon/tests/admin.rs` con il binario reale: versione del daemon e identità non inizializzata; richiesta frammentata; frame ostili (vuoto, oltre il limite, troncato, JSON non valido, superficie adapter, `getHubIdentity`, versione maggiore) che chiudono solo la propria connessione mentre una richiesta valida successiva riesce; client lento limitato che non blocca un client valido; `SIGKILL` seguito da riavvio che recupera il residuo, rimuove e riscrive l'evidenza e ricrea il socket, poi risponde; file regolare e collegamento simbolico preesistenti che fanno rifiutare l'avvio prima della prontezza lasciando la voce intatta; socket proprio a 0600 chiuso **senza evidenza**, con evidenza invalida e con identità discordante dall'evidenza, che restano intatti mentre l'avvio esce con 1 senza prontezza; evidenza orfana (senza socket) a 0600 con contenuto estraneo, che resta con la stessa identità e gli stessi byte mentre l'avvio esce con 1 senza prontezza; percorso oltre `sun_path` rifiutato con byte e limite e senza prontezza; seconda istanza rifiutata mentre la prima risponde; tre interrogazioni che non modificano lo stato persistito (confronto nome, inode, modalità e byte);
 - 5 prove in `crates/totum-cli/tests/status.rs`: output esatto con la versione del daemon e lo stato non inizializzato, poi uscita 1 a daemon fermo; `SIGKILL` seguito da un nuovo processo `totum status` che, dopo il riavvio del daemon, riceve versione e identità reali e il recupero dichiarato del residuo; riavvio con evidenza orfana valida (socket rimosso dalla prova) che consente al daemon di ripartire e a un nuovo processo `totum status` di ricevere versione e identità reali; correlazione o versione diverse rifiutate senza stampare uno stato raggiungibile; server che non risponde mai, con diagnosi del limite di 5 secondi e tempo trascorso misurato;
 - la suite `startup` (16 prove) attende ora anche `admin.sock` fra i nomi persistenti su macOS e Linux e ne verifica tipo socket e modalità 0600; le prove di percorso usano una base corta sotto `/tmp` per rispettare `sun_path`.
+- su Windows, con token non elevato: le prove di unità `admin::windows::tests` (nome, SID malformati, SDDL, prima istanza reale con DACL e proprietario interrogati, seconda prima istanza rifiutata, seconda istanza ammessa, server con eseguibile diverso respinto come `UnverifiedServer`, server corrispondente accettato) e l'integrazione `crates/totum-daemon/tests/admin_windows.rs` (binario reale accanto al test, prontezza con nome e limite, `totum-daemon` reale interrogato, frame ostili, client lento, seconda istanza rifiutata senza rimuovere la prima, endpoint assente dopo la terminazione); `tests/startup.rs` verifica la pipe nella prontezza e il riavvio; `crates/totum-cli/tests/status_windows.rs` esegue `totum status` reale due volte, con radice invariata e uscita 1 dopo la terminazione.
 
 Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linux) reindirizzata; nessun profilo o servizio reale è stato usato.
 
@@ -141,15 +154,16 @@ Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linu
 - **Saturazione degli 8 slot.** Il comportamento delle connessioni eccedenti è definito nel codice ma non è coperto da una prova dedicata.
 - **Backlog pieno.** Una sonda su un socket con coda di ascolto piena può non concludersi: diventa `AmbiguousEndpoint`, l'avvio è rifiutato senza rimozione e richiede un intervento manuale. La scelta è deliberata: meglio un rifiuto che una cancellazione incerta.
 - **Uscita del ciclo di servizio.** Un errore di `accept` termina il processo con codice 1, ma nessuna prova forza native quell'errore.
-- **Limite di percorso.** `sun_path` è 103 byte su macOS e 107 su Linux: radici più profonde non possono ospitare l'endpoint. Windows non ha un canale equivalente in D5.1 né D5.2: il progetto con named pipe, DACL esplicita e verifica dei due estremi è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.
+- **Limite di percorso.** `sun_path` è 103 byte su macOS e 107 su Linux: radici più profonde non possono ospitare l'endpoint. Su Windows il nome della pipe ha un limite di 256 caratteri e non dipende dalla radice.
+- **Windows: due account reali.** La DACL e il fallimento dell'impersonazione del client di un altro account non sono automatizzati: richiedono un secondo contesto di autenticazione, come TB-08 su Linux. La verifica della firma dell'eseguibile del server non è inclusa; il confronto di SID e percorso immagine è il confine dichiarato, con la finestra di riassegnazione del PID fra `GetNamedPipeServerProcessId` e `OpenProcess`.
 - **Protezione su Linux senza `AT_SYMLINK_NOFOLLOW`.** `fchmodat` su Linux non implementa il flag: la modifica avviene dopo una classificazione della voce, che deve essere il socket dell'utente, e una rilettura di dispositivo e inode. Fra classificazione e modifica resta una finestra teorica per un processo dello stesso account, già fuori perimetro.
 - **Durabilità e riavvio del sistema.** Il recupero del residuo è provato dopo `SIGKILL`, non dopo un riavvio o una perdita di alimentazione.
-- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); con D5.2 le stesse suite girano anche sul job Ubuntu della matrice, con `sun_path` di 107 byte, nel [run 47086270128](https://github.com/homun-app/totum-daemon/actions/runs/47086270128). Windows compila ed esegue il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
+- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); con D5.2 le stesse suite girano anche sul job Ubuntu della matrice, con `sun_path` di 107 byte, nel [run 47086270128](https://github.com/homun-app/totum-daemon/actions/runs/47086270128). Windows esegue le suite del canale e della CLI nel job `windows-non-elevated`, con un account effimero standard. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
 
 ## Cosa questo canale non fa
 
 - Non espone sessioni, adapter, comandi remoti, pairing, biometria o autorizzazione operativa.
 - Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
-- Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account.
+- Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account e la named pipe solo dal namespace locale del sistema.
 - Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.
-- Non è attivo su Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md); il progetto del canale Windows è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.
+- Su Windows non crea, sposta o rimuove oggetti del namespace delle pipe: un nome già occupato è un rifiuto e il canale non ha residui da recuperare.

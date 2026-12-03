@@ -41,7 +41,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test outside the state (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --workspace --locked --exclude totum-daemon
+        run: >-
+          cargo test -p totum-contract --locked
+      - name: Test the CLI without state (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          cargo test -p totum-cli --test cli --locked
       - name: Test the D6 adapter host (Windows)
         if: runner.os == 'Windows'
         run: cargo test -p totum-reference-adapter --locked

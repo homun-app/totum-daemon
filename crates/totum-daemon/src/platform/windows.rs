@@ -642,50 +642,48 @@ impl UserSid {
         // SAFETY: il token è stato aperto sopra e viene chiuso dal guard.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
 
-        let mut size = 0u32;
-        // SAFETY: la prima chiamata dimensiona soltanto il buffer.
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                ptr::null_mut(),
-                0,
-                &mut size,
-            );
-        }
-        if size == 0 {
-            return Err(identity_error(format!(
-                "dimensione del SID utente non disponibile: {}",
-                last_error()
-            )));
-        }
-        let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        // SAFETY: il buffer allineato ha almeno `size` byte e il tipo dichiarato.
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                buffer.as_mut_ptr().cast::<c_void>(),
-                size,
-                &mut size,
-            )
-        } == 0
-        {
-            return Err(identity_error(format!(
-                "lettura del SID utente fallita: {}",
-                last_error()
-            )));
-        }
-        // SAFETY: il buffer contiene una struttura TOKEN_USER valida.
-        let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-        let sid = token_user.User.Sid;
-        if sid.is_null() {
-            return Err(identity_error("SID utente assente".to_owned()));
-        }
-        let string = sid_to_string(sid)
-            .ok_or_else(|| identity_error("conversione del SID utente fallita".to_owned()))?;
+        let string = token_user_sid(token.as_raw_handle()).map_err(identity_error)?;
         Ok(UserSid { string })
     }
+}
+
+/// SID dell'utente titolare di un token già aperto, in forma di stringa.
+///
+/// Il token deve avere [`TOKEN_QUERY`]: nessuna impersonazione è eseguita qui.
+/// Un token non leggibile produce una diagnosi, mai un SID predefinito.
+pub(crate) fn token_user_sid(token: HANDLE) -> Result<String, String> {
+    let mut size = 0u32;
+    // SAFETY: la prima chiamata dimensiona soltanto il buffer.
+    unsafe {
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+    }
+    if size == 0 {
+        return Err(format!(
+            "dimensione del SID utente non disponibile: {}",
+            last_error()
+        ));
+    }
+    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: il buffer allineato ha almeno `size` byte e il tipo dichiarato.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            size,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(format!("lettura del SID utente fallita: {}", last_error()));
+    }
+    // SAFETY: il buffer contiene una struttura TOKEN_USER valida.
+    let token_user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let sid = token_user.User.Sid;
+    if sid.is_null() {
+        return Err("SID utente assente".to_owned());
+    }
+    sid_to_string(sid).ok_or_else(|| "conversione del SID utente fallita".to_owned())
 }
 
 fn identity_error(detail: String) -> PlatformError {
@@ -1051,10 +1049,10 @@ fn ace(dacl: *const ACL, index: u32) -> Result<*mut c_void, PlatformError> {
 }
 
 /// Descrittore di sicurezza autorelativo applicato alla creazione.
-struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 
 impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> Result<Self, PlatformError> {
+    pub(crate) fn from_sddl(sddl: &str) -> Result<Self, PlatformError> {
         let text: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: il testo è terminato da NUL; il descrittore va liberato.
@@ -1078,7 +1076,7 @@ impl SecurityDescriptor {
         Ok(SecurityDescriptor(descriptor))
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.0,
@@ -1097,19 +1095,19 @@ impl Drop for SecurityDescriptor {
 }
 
 /// Lettura del proprietario e della DACL effettivi, con la protezione dichiarata.
-struct SecurityInfo {
-    owner: PSID,
-    dacl: *mut ACL,
-    protected: bool,
+pub(crate) struct SecurityInfo {
+    pub(crate) owner: PSID,
+    pub(crate) dacl: *mut ACL,
+    pub(crate) protected: bool,
     _descriptor: PSECURITY_DESCRIPTOR,
 }
 
 impl SecurityInfo {
-    fn read(handle: HANDLE, path: &Path) -> Result<Self, PlatformError> {
+    pub(crate) fn read(handle: HANDLE, path: &Path) -> Result<Self, PlatformError> {
         Self::read_object(handle, path, SE_FILE_OBJECT)
     }
 
-    fn read_object(
+    pub(crate) fn read_object(
         handle: HANDLE,
         path: &Path,
         object_type: SE_OBJECT_TYPE,
@@ -1168,7 +1166,7 @@ impl Drop for SecurityInfo {
     }
 }
 
-fn sid_to_string(sid: PSID) -> Option<String> {
+pub(crate) fn sid_to_string(sid: PSID) -> Option<String> {
     if sid.is_null() {
         return None;
     }

@@ -330,6 +330,7 @@ try {
         '--test', 'lock',
         '--test', 'platform_windows',
         '--test', 'startup',
+        '--test', 'admin_windows',
         '--no-run', '--locked', '--message-format=json'
     ) -WorkingDirectory $source -TimeoutSeconds 900
     if ($compile.ExitCode -ne 0) {
@@ -337,7 +338,7 @@ try {
         throw 'compilazione delle prove fallita'
     }
 
-    $wanted = @('totum_daemon', 'config', 'identity', 'journal', 'lock', 'platform_windows', 'startup')
+    $wanted = @('totum_daemon', 'config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows')
     $testArtifacts = @{}
     foreach ($line in Get-Content -LiteralPath $compile.StdOut) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -364,6 +365,31 @@ try {
         if (-not $testArtifacts.ContainsKey($name)) {
             throw "la prova $name non e' stata compilata"
         }
+    }
+
+    $compileCli = Invoke-Captured -Label 'compile-cli' -FilePath $cargo -Arguments @(
+        'test', '-p', 'totum-cli', '--test', 'status_windows',
+        '--no-run', '--locked', '--message-format=json'
+    ) -WorkingDirectory $source -TimeoutSeconds 900
+    if ($compileCli.ExitCode -ne 0) {
+        Show-Output -Result $compileCli
+        throw 'compilazione della prova della CLI fallita'
+    }
+    foreach ($line in Get-Content -LiteralPath $compileCli.StdOut) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try { $item = $line | ConvertFrom-Json -ErrorAction Stop }
+        catch { continue }
+        if ((Get-JsonProperty $item 'reason') -ne 'compiler-artifact') { continue }
+        $profile = Get-JsonProperty $item 'profile'
+        if ((Get-JsonProperty $profile 'test') -ne $true) { continue }
+        $executable = Get-JsonProperty $item 'executable'
+        if (-not $executable) { continue }
+        $target = Get-JsonProperty $item 'target'
+        if ((Get-JsonProperty $target 'name') -ne 'status_windows') { continue }
+        $testArtifacts['status_windows'] = $executable
+    }
+    if (-not $testArtifacts.ContainsKey('status_windows')) {
+        throw 'la prova status_windows non e'' stata compilata'
     }
 
     $build = Invoke-Captured -Label 'build-daemon' -FilePath $cargo -Arguments @(
@@ -458,7 +484,7 @@ try {
 
     Write-Phase 'Prove di stato con token non elevato'
     $failures = [System.Collections.Generic.List[string]]::new()
-    foreach ($suite in @('config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'totum_daemon')) {
+    foreach ($suite in @('config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows', 'totum_daemon', 'status_windows')) {
         Write-Phase "Esecuzione $suite"
         $result = Invoke-AsUser -Label "test-$suite" -FilePath $testArtifacts[$suite] -Arguments @('--skip', 'real_backend', '--nocapture', '--format', 'pretty', '--color', 'never') -TimeoutSeconds $StepTimeoutSeconds
         Show-Output -Result $result

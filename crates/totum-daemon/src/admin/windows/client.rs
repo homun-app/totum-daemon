@@ -1,0 +1,207 @@
+//! Client della pipe amministrativa: scoperta in sola lettura e verifica del
+//! processo server prima di inviare la richiesta.
+//!
+//! La DACL impedisce agli altri account di connettersi, ma non autentica il
+//! server: la CLI legge PID, token e percorso immagine del processo dall'altra
+//! parte e pretende il proprio SID e `totum-daemon.exe` accanto al binario in
+//! esecuzione. Qualunque discrepanza produce [`AdminError::UnverifiedServer`],
+//! mai una risposta valida.
+
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::time::Instant;
+
+use totum_contract::StatusReport;
+use windows_sys::Win32::Security::TOKEN_QUERY;
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+
+use crate::admin::EXCHANGE_TIMEOUT;
+use crate::admin::protocol::{interpret, request};
+use crate::platform;
+
+use super::AdminError;
+use super::name;
+use super::pipe::{self, Pipe};
+
+/// Nome della pipe, derivato dal SID del token senza creare nulla.
+pub fn status_endpoint() -> Result<PathBuf, AdminError> {
+    let sid = platform::current_user_sid().map_err(AdminError::Platform)?;
+    Ok(PathBuf::from(name::pipe_name(&sid)?))
+}
+
+/// Interroga il daemon dopo aver verificato il processo server.
+pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
+    let expected = expected_daemon_path()?;
+    query_status_at(endpoint, &expected)
+}
+
+/// Percorso atteso del daemon: `totum-daemon.exe` accanto al binario `totum`.
+fn expected_daemon_path() -> Result<PathBuf, AdminError> {
+    let current = std::env::current_exe().map_err(|error| AdminError::UnverifiedServer {
+        detail: format!("percorso del binario corrente non leggibile: {error}"),
+    })?;
+    let parent = current
+        .parent()
+        .ok_or_else(|| AdminError::UnverifiedServer {
+            detail: format!(
+                "il binario corrente non ha una directory: {}",
+                current.display()
+            ),
+        })?;
+    Ok(parent.join("totum-daemon.exe"))
+}
+
+/// Interroga la pipe con un percorso atteso iniettabile dalle prove.
+pub(super) fn query_status_at(
+    endpoint: &Path,
+    expected_daemon: &Path,
+) -> Result<StatusReport, AdminError> {
+    let pipe = Pipe::open(endpoint.as_os_str()).map_err(|error| connect_error(endpoint, &error))?;
+    verify_server(&pipe, expected_daemon)?;
+    let request = request()?;
+    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    super::frame::write_document(&pipe, text.as_bytes(), deadline)?;
+    let document = super::frame::read_document(&pipe, deadline)?;
+    interpret(&document, &request.envelope)
+}
+
+fn connect_error(endpoint: &Path, error: &std::io::Error) -> AdminError {
+    match error.raw_os_error() {
+        Some(code)
+            if code == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32
+                || code == windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32 =>
+        {
+            AdminError::EndpointAbsent {
+                endpoint: endpoint.to_path_buf(),
+            }
+        }
+        Some(code) if code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32 => {
+            AdminError::Connect {
+                endpoint: endpoint.to_path_buf(),
+                detail: "tutte le istanze sono occupate".to_owned(),
+            }
+        }
+        _ => AdminError::Connect {
+            endpoint: endpoint.to_path_buf(),
+            detail: error.to_string(),
+        },
+    }
+}
+
+/// Verifica SID e percorso immagine del processo server.
+fn verify_server(pipe: &Pipe, expected_daemon: &Path) -> Result<(), AdminError> {
+    let mut pid = 0u32;
+    // SAFETY: l'handle è un'istanza connessa.
+    if unsafe { GetNamedPipeServerProcessId(pipe.raw(), &mut pid) } == 0 || pid == 0 {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!(
+                "PID del processo server non disponibile: {}",
+                pipe::last_error()
+            ),
+        });
+    }
+
+    // SAFETY: il PID è stato letto dalla pipe; l'handle va chiuso dal guard.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!(
+                "apertura del processo server {pid} fallita: {}",
+                pipe::last_error()
+            ),
+        });
+    }
+    // SAFETY: l'handle è valido e non è usato altrove.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+
+    let actual = server_sid(&process)?;
+    let own = platform::current_user_sid().map_err(AdminError::Platform)?;
+    if actual != own {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!("processo server del SID {actual}, atteso {own}"),
+        });
+    }
+
+    let image = image_name(&process)?;
+    if !same_image(&image, expected_daemon) {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!(
+                "percorso immagine del server {}, atteso {}",
+                image.display(),
+                expected_daemon.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn server_sid(process: &OwnedHandle) -> Result<String, AdminError> {
+    let mut token = ptr::null_mut();
+    // SAFETY: il processo è aperto con PROCESS_QUERY_LIMITED_INFORMATION.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!(
+                "token del processo server non disponibile: {}",
+                pipe::last_error()
+            ),
+        });
+    }
+    // SAFETY: il token è stato aperto sopra e non è usato altrove.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    platform::token_user_sid(token.as_raw_handle()).map_err(|detail| AdminError::UnverifiedServer {
+        detail: format!("SID del processo server illeggibile: {detail}"),
+    })
+}
+
+fn image_name(process: &OwnedHandle) -> Result<PathBuf, AdminError> {
+    let mut buffer = vec![0u16; 32_768];
+    let mut size = buffer.len() as u32;
+    // SAFETY: il buffer ha la dimensione dichiarata e il processo è aperto.
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
+    } == 0
+    {
+        return Err(AdminError::UnverifiedServer {
+            detail: format!(
+                "percorso immagine del server non leggibile: {}",
+                pipe::last_error()
+            ),
+        });
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..size as usize],
+    )))
+}
+
+/// Confronto dei percorsi senza distinzione fra maiuscole e minuscole.
+fn same_image(actual: &Path, expected: &Path) -> bool {
+    actual.to_string_lossy().to_lowercase() == expected.to_string_lossy().to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_comparison_ignores_case() {
+        let expected = Path::new(r"C:\Totum\totum-daemon.exe");
+        assert!(same_image(
+            Path::new(r"c:\totum\TOTUM-DAEMON.EXE"),
+            expected
+        ));
+        assert!(!same_image(Path::new(r"C:\Totum\other.exe"), expected));
+    }
+
+    #[test]
+    fn the_endpoint_is_the_pipe_name_for_the_current_sid() {
+        let endpoint = status_endpoint().expect("SID del processo leggibile");
+        let text = endpoint.display().to_string();
+        assert!(text.starts_with(name::PIPE_PREFIX), "{text}");
+        assert!(text.len() > name::PIPE_PREFIX.len());
+    }
+}

@@ -85,7 +85,12 @@ pub(crate) use unix::{open_containing_directory, prepare_containing_directory};
 #[cfg(windows)]
 pub use windows::VerifiedRoot;
 #[cfg(windows)]
-pub(crate) use windows::{RegistryCreationSecurity, current_user_sid, registry_security};
+pub(crate) use windows::{
+    RegistryCreationSecurity, SecurityDescriptor, current_user_sid, registry_security,
+    token_user_sid,
+};
+#[cfg(all(windows, test))]
+pub(crate) use windows::{SecurityInfo, sid_to_string};
 
 /// Tipo di voce osservato senza seguire collegamenti.
 #[cfg(unix)]
