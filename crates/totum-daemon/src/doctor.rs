@@ -21,8 +21,10 @@ use crate::journal::JOURNAL_FILE;
 use crate::platform::VerifiedRoot;
 
 /// Modo atteso della radice di stato.
+#[cfg(unix)]
 const ROOT_MODE: u32 = 0o700;
 /// Modo atteso dei file di stato.
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 
 /// Esito di un singolo controllo.
@@ -346,6 +348,7 @@ fn check_autostart(report: &mut Report) {
     }
 }
 
+#[cfg(unix)]
 fn state_file_names() -> [&'static str; 4] {
     [
         "state.lock",

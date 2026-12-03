@@ -60,28 +60,41 @@ fn the_policy_converts_to_authz_with_the_same_minimum() {
     assert_eq!(authz.minimum(RequestKind::Approval), RiskClass::High);
 }
 
+/// Percorso assoluto portabile: la radice temporanea lo è su ogni piattaforma,
+/// mentre `/opt/...` non è assoluto su Windows.
+fn absolute(name: &str) -> String {
+    std::env::temp_dir()
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[test]
 fn only_the_reference_adapter_can_be_enabled_with_an_absolute_program() {
     let mut adapters = Adapters::empty();
-    assert!(adapters.enable("claude-code", "/opt/adapter").is_err());
+    assert!(
+        adapters
+            .enable("claude-code", &absolute("adapter"))
+            .is_err()
+    );
     assert!(adapters.enable(REFERENCE_ADAPTER, "relative/path").is_err());
     assert!(
         adapters
-            .enable(REFERENCE_ADAPTER, "/opt/../adapter")
+            .enable(REFERENCE_ADAPTER, &absolute("../adapter"))
             .is_err()
     );
 
     let first = adapters
-        .enable(REFERENCE_ADAPTER, "/opt/reference")
+        .enable(REFERENCE_ADAPTER, &absolute("reference"))
         .expect("abilitazione");
     assert!(first.changed);
     assert_eq!(first.revision, 1);
     let same = adapters
-        .enable(REFERENCE_ADAPTER, "/opt/reference")
+        .enable(REFERENCE_ADAPTER, &absolute("reference"))
         .expect("identica");
     assert!(!same.changed);
     let updated = adapters
-        .enable(REFERENCE_ADAPTER, "/opt/reference2")
+        .enable(REFERENCE_ADAPTER, &absolute("reference2"))
         .expect("sostituzione");
     assert!(updated.changed);
     assert_eq!(updated.revision, 2);
@@ -95,7 +108,10 @@ fn only_the_reference_adapter_can_be_enabled_with_an_absolute_program() {
 fn agent_status_never_claims_linked_or_controllable() {
     let mut adapters = Adapters::empty();
     adapters
-        .enable(REFERENCE_ADAPTER, "/nonexistent/totum-reference-adapter")
+        .enable(
+            REFERENCE_ADAPTER,
+            &absolute("nonexistent/totum-reference-adapter"),
+        )
         .expect("abilitazione");
     let agents = agents(&adapters);
     assert_eq!(agents.len(), 1);
