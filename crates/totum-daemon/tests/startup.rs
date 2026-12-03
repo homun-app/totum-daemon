@@ -2,7 +2,8 @@
 //!
 //! Ogni prova avvia il binario `totum-daemon` reale con una radice di stato
 //! reindirizzata da `HOME` (macOS), `XDG_STATE_HOME` (Linux) o `LOCALAPPDATA`
-//! (Windows) verso una directory temporanea sotto `target/startup-tests`.
+//! (Windows) verso una directory temporanea sotto `target/startup-tests`, e su
+//! macOS e Linux sotto `/tmp`.
 //! Nessun profilo reale viene letto o modificato. I processi residenti hanno
 //! standard input nullo, termini massimi e una pulizia garantita: un test che
 //! fallisce non lascia processi vivi.
@@ -38,17 +39,19 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// Base delle radici temporanee.
 ///
-/// Su macOS `sun_path` è limitato a 103 byte: una base profonda sotto `target/`
-/// renderebbe troppo lungo il percorso di `admin.sock` e il daemon
-/// rifiuterebbe l'avvio. `/tmp` (canonico `/private/tmp`) lascia margine.
+/// Su macOS `sun_path` è limitato a 103 byte e su Linux a 107: una base
+/// profonda sotto `target/` renderebbe troppo lungo il percorso di
+/// `admin.sock` e il daemon rifiuterebbe l'avvio. `/tmp` (canonico
+/// `/private/tmp` su macOS) lascia margine anche quando il checkout ha un
+/// percorso lungo, come nei runner.
 fn scratch_base() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let base = Path::new("/tmp/totum-st");
         fs::create_dir_all(base).expect("directory base creabile");
         base.canonicalize().expect("base canonica")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
