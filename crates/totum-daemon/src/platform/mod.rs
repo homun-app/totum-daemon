@@ -319,15 +319,16 @@ pub struct LockedRoot {
 
 /// Componente che trattiene un accesso esclusivo alla radice.
 ///
-/// Configurazione e journal possono coesistere perché occupano due slot
-/// distinti; due istanze dello stesso componente no, perché ognuna avrebbe la
-/// propria serializzazione interna e non vedrebbe le scritture dell'altra.
+/// Configurazione, journal e diagnostica possono coesistere perché occupano
+/// slot distinti; due istanze dello stesso componente no, perché ognuna avrebbe
+/// la propria serializzazione interna e non vedrebbe le scritture dell'altra.
 /// Su macOS esiste inoltre lo slot dell'endpoint amministrativo, che impedisce
 /// due listener amministrativi sulla stessa radice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consumer {
     Config,
     Journal,
+    Diagnostics,
     #[cfg(target_os = "macos")]
     Admin,
 }
@@ -336,6 +337,7 @@ pub(crate) enum Consumer {
 struct Consumers {
     config: bool,
     journal: bool,
+    diagnostics: bool,
     #[cfg(target_os = "macos")]
     admin: bool,
 }
@@ -345,6 +347,7 @@ impl Consumers {
         match consumer {
             Consumer::Config => &mut self.config,
             Consumer::Journal => &mut self.journal,
+            Consumer::Diagnostics => &mut self.diagnostics,
             #[cfg(target_os = "macos")]
             Consumer::Admin => &mut self.admin,
         }

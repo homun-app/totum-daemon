@@ -33,12 +33,17 @@
 //! cursore opaco legato alla revisione dei grant, ripresa con
 //! `resyncRequired`, heartbeat e chiusura degli stream al cambio dei grant,
 //! secondo AD-020; nessun canale reale e nessun collegamento al binario.
+//! D10 aggiunge [`diagnostics`]: log strutturati redatti con i limiti di
+//! AD-021 (solo codici e identificativi opachi, 1 MiB per file, otto file e
+//! 14 giorni per account), lettura, esportazione esplicita e statistiche;
+//! nessun collegamento al binario residente.
 
 pub mod adapter_host;
 pub mod authz;
 pub mod autostart;
 pub mod command_dispatch;
 pub mod config;
+pub mod diagnostics;
 pub mod event_normalizer;
 pub mod identity;
 pub mod journal;
