@@ -20,7 +20,14 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        let base = std::env::temp_dir().join("totum-cli-stw");
+        // La base vive nell'albero di lavoro posseduto dall'account di prova:
+        // il profilo dell'utente che ha avviato il processo può non essere
+        // scrivibile da quell'account.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("radice del workspace")
+            .join("target/status-windows-tests");
         fs::create_dir_all(&base).expect("directory base creabile");
         let path = base.join(format!("run-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);

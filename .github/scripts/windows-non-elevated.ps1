@@ -486,7 +486,14 @@ try {
     $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($suite in @('config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows', 'totum_daemon', 'status_windows')) {
         Write-Phase "Esecuzione $suite"
-        $result = Invoke-AsUser -Label "test-$suite" -FilePath $testArtifacts[$suite] -Arguments @('--skip', 'real_backend', '--nocapture', '--format', 'pretty', '--color', 'never') -TimeoutSeconds $StepTimeoutSeconds
+        $arguments = @('--skip', 'real_backend', '--nocapture', '--format', 'pretty', '--color', 'never')
+        if ($suite -eq 'startup') {
+            # Su Windows l'endpoint amministrativo e' per account: due daemon
+            # dello stesso account non possono essere vivi insieme, quindi la
+            # suite che ne avvia molti esegue una prova per volta.
+            $arguments += '--test-threads=1'
+        }
+        $result = Invoke-AsUser -Label "test-$suite" -FilePath $testArtifacts[$suite] -Arguments $arguments -TimeoutSeconds $StepTimeoutSeconds
         Show-Output -Result $result
         if ($result.ExitCode -ne 0) {
             $failures.Add($suite)

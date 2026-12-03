@@ -82,7 +82,7 @@ Nessuna nuova crate. `windows-sys` 0.61.2 rimane la sola dipendenza Windows e si
 
 ## Prove eseguite
 
-Le prove del backend Windows vivono accanto al codice e richiedono Windows con token non elevato, perché il canale presuppone un avvio non elevato e una radice temporanea. Il job `windows-non-elevated` compila ed esegue le suite con l'account effimero standard.
+Le prove del backend Windows vivono accanto al codice e richiedono Windows con token non elevato, perché il canale presuppone un avvio non elevato e una radice temporanea. Il job `windows-non-elevated` compila ed esegue le suite con l'account effimero standard; poiché il nome della pipe è per account e non per radice, la suite `startup`, che avvia molti daemon, esegue una prova per volta (`--test-threads=1`).
 
 | Prova | Copertura |
 | --- | --- |

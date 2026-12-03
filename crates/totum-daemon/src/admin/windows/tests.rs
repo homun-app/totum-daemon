@@ -46,20 +46,23 @@ fn the_first_instance_is_exclusive_and_the_dacl_admits_only_the_user() {
             .expect("DACL della pipe leggibile");
     assert!(info.protected, "la DACL deve essere protetta");
     assert!(!info.dacl.is_null(), "la DACL deve esistere");
-    let mut count = 0u32;
-    // SAFETY: la DACL proviene da una lettura valida.
+    let mut info_size: windows_sys::Win32::Security::ACL_SIZE_INFORMATION =
+        // SAFETY: la struttura è composta da soli interi.
+        unsafe { std::mem::zeroed() };
+    // SAFETY: la DACL proviene da una lettura valida e il buffer ha la
+    // dimensione che `AclSizeInformation` richiede.
     assert_ne!(
         unsafe {
             windows_sys::Win32::Security::GetAclInformation(
                 info.dacl,
-                (&raw mut count).cast(),
-                std::mem::size_of::<u32>() as u32,
+                (&raw mut info_size).cast(),
+                std::mem::size_of::<windows_sys::Win32::Security::ACL_SIZE_INFORMATION>() as u32,
                 windows_sys::Win32::Security::AclSizeInformation,
             )
         },
         0
     );
-    assert_eq!(count, 1, "un solo controllo di accesso");
+    assert_eq!(info_size.AceCount, 1, "un solo controllo di accesso");
     let mut entry = std::ptr::null_mut();
     // SAFETY: la DACL ha una voce e l'indice è valido.
     assert_ne!(

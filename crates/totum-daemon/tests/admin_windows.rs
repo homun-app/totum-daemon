@@ -31,7 +31,14 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        let base = std::env::temp_dir().join("totum-admw");
+        // `std::env::temp_dir()` può puntare al profilo dell'utente che ha
+        // avviato il processo: l'albero di lavoro sotto `target/` è invece
+        // posseduto dall'account che esegue la prova, come in `startup.rs`.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("radice del workspace")
+            .join("target/admin-windows-tests");
         fs::create_dir_all(&base).expect("directory base creabile");
         let path = base.join(format!("run-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);

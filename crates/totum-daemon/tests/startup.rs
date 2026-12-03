@@ -7,6 +7,10 @@
 //! Nessun profilo reale viene letto o modificato. I processi residenti hanno
 //! standard input nullo, termini massimi e una pulizia garantita: un test che
 //! fallisce non lascia processi vivi.
+//!
+//! Su Windows l'endpoint amministrativo è per account, non per radice: due
+//! daemon dello stesso account non possono essere vivi insieme e la suite va
+//! eseguita con `--test-threads=1`, come fa l'harness della CI.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
