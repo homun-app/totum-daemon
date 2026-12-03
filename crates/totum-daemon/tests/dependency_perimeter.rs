@@ -48,8 +48,8 @@ const APPROVED_DEPENDENCIES: [&str; 19] = [
 ];
 
 /// Dipendenze dirette fra pacchetti del workspace ammesse finora: il daemon
-/// usa i contratti di lavoro per il canale amministrativo di D5.1 e la CLI usa
-/// la libreria del daemon soltanto su macOS. L'adapter di riferimento di D6 usa
+/// usa i contratti di lavoro per il canale amministrativo di D5.1 e D5.2 e la
+/// CLI usa la libreria del daemon su macOS e Linux. L'adapter di riferimento di D6 usa
 /// i contratti in produzione e la libreria del daemon soltanto nelle prove
 /// d'integrazione dell'host. Il nome dell'edge è il nome del crate, con il
 /// trattino trasformato in underscore.

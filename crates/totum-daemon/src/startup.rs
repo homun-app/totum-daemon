@@ -13,7 +13,7 @@
 //! [`LockedRoot`] unico, prima che l'accesso venga condiviso, con lo stesso
 //! riferimento esclusivo degli incrementi precedenti.
 //!
-//! Su macOS, dopo il journal, viene creato e protetto l'endpoint amministrativo
+//! Su macOS e Linux, dopo il journal, viene creato e protetto l'endpoint amministrativo
 //! nella stessa radice. La prontezza dichiarata dal binario segue questa
 //! apertura: prima del socket non esiste un canale amministrativo.
 //!
@@ -32,7 +32,7 @@ use crate::journal::{Journal, JournalError};
 use crate::platform::LockedRoot;
 use crate::{config, identity, journal};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::admin::{AdminError, Listener};
 
 /// Esito dell'inizializzazione operativa.
@@ -44,7 +44,7 @@ pub struct Startup {
     config: config::Startup,
     journal_startup: journal::Startup,
     root: PathBuf,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     admin: Listener,
 }
 
@@ -80,7 +80,7 @@ impl Startup {
     }
 
     /// Endpoint amministrativo in ascolto, pronto prima della prontezza.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn admin(&self) -> &Listener {
         &self.admin
     }
@@ -105,7 +105,7 @@ pub enum StartupError {
     /// prontezza.
     Journal(JournalError),
     /// L'endpoint amministrativo non è stato creato o protetto.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Admin(AdminError),
 }
 
@@ -123,7 +123,7 @@ impl fmt::Display for StartupError {
             StartupError::Journal(error) => {
                 write!(f, "apertura del journal fallita: {error}")
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             StartupError::Admin(error) => {
                 write!(f, "apertura dell'endpoint amministrativo fallita: {error}")
             }
@@ -138,7 +138,7 @@ impl Error for StartupError {
             StartupError::IdentityVerification(error) => Some(error),
             StartupError::Configuration(error) => Some(error),
             StartupError::Journal(error) => Some(error),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             StartupError::Admin(error) => Some(error),
         }
     }
@@ -165,7 +165,7 @@ impl Error for StartupError {
 /// 4. [`Journal::open`] classifica o inizializza il journal sullo stesso
 ///    accesso, prima che il daemon dichiari la prontezza. Un errore bloccante
 ///    produce una diagnosi e nessuna prontezza;
-/// 5. su macOS [`Listener::bind`] crea e protegge `admin.sock` nella stessa
+/// 5. su macOS e Linux [`Listener::bind`] crea e protegge `admin.sock` nella stessa
 ///    radice, recuperando soltanto un residuo verificato. Anche questo errore
 ///    precede la prontezza.
 ///
@@ -191,7 +191,7 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         Store::open_shared(shared.clone(), coherence).map_err(StartupError::Configuration)?;
     let (journal, journal_startup) =
         Journal::open(shared.clone()).map_err(StartupError::Journal)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let admin = Listener::bind(&shared, &identity_startup.identity).map_err(StartupError::Admin)?;
 
     Ok(Startup {
@@ -201,7 +201,7 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         config: config_startup,
         journal_startup,
         root,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         admin,
     })
 }

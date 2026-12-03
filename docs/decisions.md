@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1, e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4, per D5.1 e D5.2, e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -914,3 +914,35 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Conseguenze.** La CLI è locale e per account; nessun comando apre canali, esegue agenti, aggiunge controller o abilita adapter di prodotto. Pairing, chiavi, identità crittografica dei controller e cancellazione legata all'identità (D11) restano fuori perimetro.
 
 **Revisione.** Con il pairing (Q06/Q18/Q19) per l'inserimento delle voci e con D11 per la cancellazione legata all'identità.
+
+## AD-023 — Estensione del canale amministrativo a Linux (D5.2)
+
+**Data:** 3 dicembre 2026. **Stato:** accettata dal proprietario il 3 dicembre 2026 tramite l'autorizzazione all'estensione del canale a Linux e Windows. **Ambito:** modulo `admin`, primitive del socket in `platform`, `startup`, i binari `totum-daemon` e `totum`; soltanto Linux, in aggiunta a macOS.
+
+**Contesto.** AD-015 ha lasciato il canale su macOS soltanto. Il proprietario ha autorizzato l'estensione a Linux e Windows; D5.3 (Windows) resta una proposta senza codice. Serviva una decisione registrata prima del codice, perché la semantica del socket a pathname, delle credenziali del peer e della protezione della voce cambia fra i due sistemi e le scelte non dovevano essere implicite nel porting.
+
+**Alternative valutate.**
+
+- **Socket nel namespace astratto Linux.** Non ha una voce nel filesystem: niente protezione 0600, niente evidenza dispositivo/inode, nessun recupero del residuo, e il nome è globale invece che per account. Rifiutato.
+- **Directory condivisa dedicata o `/run/user/<uid>`.** Aggiunge un percorso fuori dalla radice già verificata e una seconda superficie da verificare; `/run/user` non esiste in ogni ambiente. Rifiutato.
+- **Porting diretto con `chmodat` e `AT_SYMLINK_NOFOLLOW`.** Su Linux il flag non è implementato e la chiamata restituisce `OPNOTSUPP`: il porting diretto fallirebbe alla protezione del primo socket. Rifiutato.
+- **Socket a pathname nella radice verificata, `SO_PEERCRED`, protezione con classificazione e rilettura.** Scelto: riusa l'evidenza, il recupero, il framing e i limiti di AD-015 e non aggiunge percorsi o canali.
+
+**Decisione.**
+
+- **Socket a pathname nella radice.** Lo stesso `admin.sock`, nella stessa radice già verificata (`$XDG_STATE_HOME/totum`, predefinito `~/.local/state/totum`), creato dopo lock, identità, configurazione e journal e prima della prontezza. Nessun namespace astratto, nessun percorso condiviso, nessun fallback.
+- **Limite di `sun_path`.** 103 byte su macOS, 107 su Linux: il controllo esplicito prima di `bind` riporta byte e limite (`PathTooLong`) e nessun nome viene accorciato.
+- **Credenziali del peer.** `SO_PEERCRED` su Linux, `getpeereid` su macOS, nei due sensi: il kernel fissa le credenziali al momento della connessione. Un UID diverso o non leggibile chiude soltanto quella connessione. Una dimensione inattesa della struttura è un errore esplicito, non un UID predefinito. Due processi dello stesso account restano indistinguibili, come su macOS.
+- **Protezione 0600 senza `AT_SYMLINK_NOFOLLOW`.** Su Linux la voce viene classificata prima della modifica (solo socket dell'utente), la modalità viene impostata senza flag e dispositivo e inode vengono riletti dopo per escludere una sostituzione; il legame con il nome resta verificato con `getsockname` e la voce non viene mai seguita. Su macOS resta `fchmodat` con il flag. La finestra fra classificazione e modifica resta quella di un processo dello stesso account, fuori perimetro.
+- **Tutto il resto invariato.** Stessa evidenza persistita `admin.sock.evidence`, stesso recupero del residuo solo sotto il lock, stesso framing di 4 byte più JSON, stesse scadenze, stessi messaggi serviti, stesso limite di 8 connessioni, stessa scoperta in sola lettura. `totum status` interroga il daemon su Linux come su macOS. Windows resta senza canale.
+- **Dipendenze.** Nessuna nuova crate: `getsockopt` con `SO_PEERCRED` è una dichiarazione `extern "C"` verso il sistema, il resto usa le primitive esistenti. Il perimetro delle dipendenze dirette non cambia.
+
+**Conseguenze.**
+
+- `totum-daemon` e `totum` usano lo stesso codice di canale su macOS e Linux; Windows mantiene il comportamento precedente e deve continuare a compilare.
+- La suite D5.1 diventa la suite del canale e gira anche sul job Linux della matrice `rust`, con radici temporanee sotto `/tmp`.
+- I limiti dichiarati restano quelli di AD-015, più la finestra di protezione senza `AT_SYMLINK_NOFOLLOW`; l'isolamento fra account su Linux non è verificato e P10/D3 restano aperti. Nessuna release, distribuzione o attivazione dell'avvio automatico è autorizzata da questa decisione.
+
+**Prove.** Le stesse suite di AD-015 — unità sul framing, integrazione del binario reale, prove della CLI e della suite `startup` — eseguite su macOS e sul job Linux della matrice.
+
+**Revisione.** Con D5.3 per Windows, con un secondo account reale nelle CI e con la chiusura di P10.

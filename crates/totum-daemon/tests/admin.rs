@@ -1,17 +1,19 @@
-//! Prove d'integrazione del canale amministrativo locale (D5.1, macOS).
+//! Prove d'integrazione del canale amministrativo locale (D5.1 su macOS,
+//! D5.2 su Linux).
 //!
-//! Ogni prova avvia il binario reale `totum-daemon` con `HOME` reindirizzato
-//! sotto una base breve in `/private/tmp`: il percorso di `admin.sock` deve
-//! stare entro `sun_path`, quindi una base profonda sotto `target/` non è
-//! utilizzabile. Il client è quello di libreria (`admin::query_status`); la CLI
-//! di processo è provata in `crates/totum-cli/tests/status.rs`.
+//! Ogni prova avvia il binario reale `totum-daemon` con `HOME` (macOS) o
+//! `XDG_STATE_HOME` (Linux) reindirizzato sotto una base breve in `/tmp`: il
+//! percorso di `admin.sock` deve stare entro `sun_path` (103 byte su macOS,
+//! 107 su Linux), quindi una base profonda sotto `target/` non è utilizzabile.
+//! Il client è quello di libreria (`admin::query_status`); la CLI di processo
+//! è provata in `crates/totum-cli/tests/status.rs`.
 //!
 //! I rifiuti per account diverso non sono riproducibili con un solo UID: le due
 //! classificazioni restano provate dalle prove di unità su ingressi costruiti,
 //! mentre la verifica nativa dello stesso account è esercitata qui da ogni
 //! scambio riuscito. Nessuna prova tocca il profilo reale.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -65,7 +67,7 @@ impl Scratch {
     }
 
     fn state(&self) -> PathBuf {
-        self.path.join("Library/Application Support/Totum")
+        state_under(&self.path)
     }
 
     /// Radice e documenti iniziali già conformi, senza avviare il daemon.
@@ -94,9 +96,29 @@ impl Drop for Scratch {
     }
 }
 
+/// Radice di stato per account sotto una base di prova.
+fn state_under(base: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        base.join("Library/Application Support/Totum")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        base.join("state/totum")
+    }
+}
+
+/// Limite effettivo di `sun_path`, terminatore escluso.
+#[cfg(target_os = "macos")]
+const SUN_PATH_LIMIT: usize = 103;
+#[cfg(target_os = "linux")]
+const SUN_PATH_LIMIT: usize = 107;
+
 fn daemon_command(base: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
     command.env("HOME", base);
+    #[cfg(target_os = "linux")]
+    command.env("XDG_STATE_HOME", base.join("state"));
     command
 }
 
@@ -857,16 +879,16 @@ fn a_socket_with_mismatched_evidence_is_preserved_and_startup_fails() {
 
 #[test]
 fn a_too_long_endpoint_path_is_reported_before_readiness() {
-    // `sun_path` su macOS è 103 byte: una base `HOME` profonda rende
+    // `sun_path` è 103 byte su macOS e 107 su Linux: una base profonda rende
     // impossibile l'endpoint. L'avvio è rifiutato con la diagnosi del limite e
     // senza prontezza, e nessun nome viene accorciato.
     let scratch = Scratch::new("long-path");
-    let deep = scratch.base().join("h".repeat(40));
+    let deep = scratch.base().join("h".repeat(SUN_PATH_LIMIT));
     fs::create_dir(&deep).expect("directory profonda creabile");
-    let state = deep.join("Library/Application Support/Totum");
+    let state = state_under(&deep);
     let entry = endpoint(&state);
     assert!(
-        entry.as_os_str().len() > 103,
+        entry.as_os_str().len() > SUN_PATH_LIMIT,
         "il percorso deve superare sun_path: {}",
         entry.display()
     );
@@ -886,7 +908,9 @@ fn a_too_long_endpoint_path_is_reported_before_readiness() {
         finished.stderr
     );
     assert!(
-        finished.stderr.contains("limite 103"),
+        finished
+            .stderr
+            .contains(&format!("limite {SUN_PATH_LIMIT}")),
         "la diagnosi riporta il limite effettivo:\n{}",
         finished.stderr
     );

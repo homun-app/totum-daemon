@@ -111,7 +111,7 @@ fn elevated_execution_is_refused_before_any_creation() {
     let _ = fs::remove_dir_all(&base);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_socket_bind_rechecks_the_anchored_path() {
     let base = scratch("socket-path-changed");

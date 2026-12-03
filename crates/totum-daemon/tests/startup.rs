@@ -62,11 +62,11 @@ fn scratch_base() -> PathBuf {
 /// evidenza, dove esistono, vengono ricreati a ogni avvio e non sono documenti
 /// persistiti.
 fn persistent_name(name: &str) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         name != totum_daemon::admin::SOCKET_FILE && name != totum_daemon::admin::EVIDENCE_FILE
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = name;
         true
@@ -405,7 +405,7 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         JOURNAL_FILE.to_owned(),
         LOCK_FILE.to_owned(),
     ];
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::FileTypeExt;
 

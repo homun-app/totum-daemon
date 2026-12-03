@@ -11,11 +11,11 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::c_int;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::net::UnixListener;
 
 use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, RenameFlags};
@@ -37,9 +37,12 @@ const TYPE_SYMLINK: u32 = 0o120_000;
 const TYPE_SOCKET: u32 = 0o140_000;
 const STICKY: u32 = 0o1000;
 const GROUP_OR_OTHER_WRITE: u32 = 0o022;
-/// Byte di `sun_path` disponibili su macOS, terminatore escluso.
+/// Byte di `sun_path` disponibili, terminatore escluso.
 #[cfg(target_os = "macos")]
 const SUN_PATH_BYTES: usize = 103;
+/// Byte di `sun_path` disponibili su Linux, terminatore escluso.
+#[cfg(target_os = "linux")]
+const SUN_PATH_BYTES: usize = 107;
 
 /// Radice di stato nominale dell'account.
 pub(super) fn state_root() -> Result<PathBuf, PlatformError> {
@@ -546,7 +549,7 @@ impl VerifiedRoot {
     /// il controllo esplicito è l'unico modo per riportare il numero di byte e
     /// il limite. `bind` non sostituisce una voce esistente: un nome già
     /// occupato produce [`PlatformError::AlreadyExists`] senza modificarlo.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn bind_socket(&self, name: &OsStr) -> Result<UnixListener, PlatformError> {
         let name = validate_single_component(name)?;
         self.verify_path()?;
@@ -564,16 +567,19 @@ impl VerifiedRoot {
 
     /// Protegge il socket appena creato e ne verifica la voce.
     ///
-    /// La modalità viene impostata a 0600 senza seguire collegamenti
-    /// (`fchmodat` con `AT_SYMLINK_NOFOLLOW`, supportato da macOS) e la voce
-    /// risultante deve essere un socket, posseduto dall'utente, con modalità
-    /// esattamente 0600. Su macOS `fstat` di un descrittore di socket non
-    /// riporta l'inode della voce nel filesystem: il legame con il nome è
-    /// verificato con `getsockname`, il nome non viene mai seguito e la
-    /// sostituzione da parte di un processo dello stesso account resta fuori
-    /// dal perimetro del lock consultivo. Una voce diversa o con protezioni
-    /// inattese produce un rifiuto e non viene cancellata.
-    #[cfg(target_os = "macos")]
+    /// La modalità viene impostata a 0600 tentando di non seguire
+    /// collegamenti (`fchmodat` con `AT_SYMLINK_NOFOLLOW`, supportato da
+    /// macOS). Su Linux `fchmodat` senza `fchmodat2` non implementa quel flag:
+    /// la voce viene classificata prima della modifica, il socket appena
+    /// creato è l'unico tipo ammesso, e dispositivo e inode vengono riletti
+    /// dopo per accertare che il nome non sia stato sostituito. La finestra
+    /// fra classificazione e modifica resta quella di un processo dello stesso
+    /// account, fuori dal perimetro del lock consultivo. La voce risultante
+    /// deve essere un socket, posseduto dall'utente, con modalità esattamente
+    /// 0600. Il legame con il nome è verificato con `getsockname`, la voce non
+    /// viene mai seguita e una voce diversa o con protezioni inattese produce
+    /// un rifiuto senza cancellazione.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn protect_socket(
         &self,
         name: &OsStr,
@@ -581,6 +587,7 @@ impl VerifiedRoot {
     ) -> Result<EntryInfo, PlatformError> {
         let name = validate_single_component(name)?;
         let path = self.path.join(name);
+        #[cfg(target_os = "macos")]
         rfs::chmodat(
             &self.directory,
             name,
@@ -588,6 +595,8 @@ impl VerifiedRoot {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .map_err(|errno| PlatformError::io(&path, errno))?;
+        #[cfg(target_os = "linux")]
+        self.chmod_socket_without_nofollow(name, &path)?;
 
         let bound = listener
             .local_addr()
@@ -619,13 +628,65 @@ impl VerifiedRoot {
         Ok(info)
     }
 
+    /// Imposta 0600 su un socket Linux senza `AT_SYMLINK_NOFOLLOW`.
+    ///
+    /// `fchmodat` non implementa il flag su Linux: il nome viene classificato
+    /// prima, deve essere il socket dell'utente appena creato, e la voce viene
+    /// riletta dopo la modifica per escludere una sostituzione intervenuta nel
+    /// frattempo. Il percorso non viene mai seguito.
+    #[cfg(target_os = "linux")]
+    fn chmod_socket_without_nofollow(
+        &self,
+        name: &OsStr,
+        path: &Path,
+    ) -> Result<(), PlatformError> {
+        let before = self
+            .entry_info(name)?
+            .ok_or_else(|| PlatformError::FileAbsent {
+                path: path.to_path_buf(),
+            })?;
+        if before.kind != EntryKind::Socket {
+            return Err(PlatformError::NotASocket {
+                path: path.to_path_buf(),
+            });
+        }
+        if before.uid != super::euid() {
+            return Err(PlatformError::WrongOwner {
+                path: path.to_path_buf(),
+                expected: super::euid().to_string(),
+                actual: before.uid.to_string(),
+            });
+        }
+        rfs::chmodat(
+            &self.directory,
+            name,
+            Mode::RUSR | Mode::WUSR,
+            AtFlags::empty(),
+        )
+        .map_err(|errno| PlatformError::io(path, errno))?;
+        let after = self
+            .entry_info(name)?
+            .ok_or_else(|| PlatformError::FileAbsent {
+                path: path.to_path_buf(),
+            })?;
+        if after.kind != EntryKind::Socket
+            || after.device != before.device
+            || after.inode != before.inode
+        {
+            return Err(PlatformError::EntryChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
     /// Rimuove una voce solo se coincide ancora con quella classificata.
     ///
     /// Il confronto copre tipo, proprietario, modalità, dispositivo e inode
     /// letti immediatamente prima dell'unlink; un nome assente o diverso
     /// produce un rifiuto e nessuna cancellazione. La stessa verifica è usata
     /// per recuperare un socket residuo e per la pulizia in uscita.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn remove_entry_if(
         &self,
         name: &OsStr,
@@ -1193,7 +1254,7 @@ fn lock_open_error(path: &Path, errno: Errno) -> PlatformError {
 /// Un nome occupato è un oggetto preesistente, non una sostituzione; un
 /// percorso oltre `sun_path` è un rifiuto esplicito; un collegamento sul nome
 /// resta un collegamento rifiutato.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn map_socket_bind_error(path: &Path, error: io::Error) -> PlatformError {
     match error.raw_os_error().map(Errno::from_raw_os_error) {
         Some(Errno::ADDRINUSE) => PlatformError::AlreadyExists {
@@ -1213,9 +1274,8 @@ fn map_socket_bind_error(path: &Path, error: io::Error) -> PlatformError {
 
 /// UID effettivo del peer di un socket di dominio Unix.
 ///
-/// `getpeereid` è la primitiva documentata da macOS; il descrittore deve
-/// appartenere a un socket connesso. Un errore è restituito al chiamante e non
-/// diventa un UID predefinito.
+/// Il descrittore deve appartenere a un socket connesso. Un errore è
+/// restituito al chiamante e non diventa un UID predefinito.
 #[cfg(target_os = "macos")]
 pub(super) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
     let mut euid: u32 = 0;
@@ -1231,9 +1291,68 @@ pub(super) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u3
     }
 }
 
+/// UID effettivo del peer di un socket di dominio Unix.
+///
+/// Su Linux le credenziali dell'altro estremo si leggono con `SO_PEERCRED`,
+/// che il kernel fissa al momento della connessione. Come su macOS non
+/// restituisce un identificativo di processo utilizzabile per l'autenticazione
+/// né prova la firma dell'eseguibile: due processi dello stesso account
+/// restano indistinguibili. Una dimensione inattesa della struttura è un
+/// errore esplicito, non un UID predefinito.
+#[cfg(target_os = "linux")]
+pub(super) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    #[repr(C)]
+    struct Credentials {
+        pid: c_int,
+        uid: u32,
+        gid: u32,
+    }
+    const SOL_SOCKET: c_int = 1;
+    const SO_PEERCRED: c_int = 17;
+    let mut credentials = Credentials {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<Credentials>() as u32;
+    // SAFETY: il descrittore è valido per la durata della chiamata, il
+    // puntatore indica una variabile locale viva e `length` dichiara la sua
+    // dimensione; `getsockopt` non conserva i puntatori dopo il ritorno.
+    let status = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&mut credentials as *mut Credentials).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != std::mem::size_of::<Credentials>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "credenziali del peer di dimensione inattesa",
+        ));
+    }
+    Ok(credentials.uid)
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn getpeereid(fd: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn getsockopt(
+        fd: c_int,
+        level: c_int,
+        name: c_int,
+        value: *mut std::ffi::c_void,
+        length: *mut u32,
+    ) -> c_int;
 }
 
 fn check_acl(
