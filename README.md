@@ -57,6 +57,7 @@ crates/totum-contract       contratti di lavoro A, B e C, cornice condivisa, fix
 crates/totum-reference-adapter  adapter di riferimento sintetico per le prove D6
 docs/cli.md                 comportamento, output e codici di uscita dei binari
 docs/admin.md               endpoint, framing, verifica del peer e recupero del canale amministrativo (D5.1, D5.2)
+docs/windows-pipe.md        progetto del canale amministrativo su Windows con named pipe (D5.3, AD-024; nessun codice)
 docs/protocol.md            specifica di lavoro delle superfici A, B e C
 docs/adapter-host.md        host degli adapter, scenari C01–C12 e limiti di D6
 docs/registry.md            catalogo, eventi journalati e ciclo di vita degli adapter (D7)
@@ -89,7 +90,7 @@ docs/decisions.md           decisioni tecniche registrate
 | `totum doctor` | controlli locali in sola lettura su radice, protezioni, identità, configurazione, log, journal e canale; non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con argomento rifiutato e uso, senza accesso allo stato | 2 |
 
-Output esatti e significato dei codici sono in [docs/cli.md](docs/cli.md). La prontezza è stampata su standard error soltanto dopo inizializzazione, recupero o migrazione riusciti, apertura del journal e, su macOS, protezione dell'endpoint; un errore non è mai seguito dalla prontezza. `totum status` non crea stato e non avvia il daemon.
+Output esatti e significato dei codici sono in [docs/cli.md](docs/cli.md). La prontezza è stampata su standard error soltanto dopo inizializzazione, recupero o migrazione riusciti, apertura del journal e, su macOS e Linux, protezione dell'endpoint; un errore non è mai seguito dalla prontezza. `totum status` non crea stato e non avvia il daemon. Su Windows il canale amministrativo non è implementato: il comportamento resta quello descritto, mentre il progetto registrato come AD-024 è in [docs/windows-pipe.md](docs/windows-pipe.md).
 
 ## Contratti A, B e C
 

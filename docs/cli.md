@@ -141,7 +141,7 @@ La versione è quella del processo, non della CLI. Un'identità presente stamper
 totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (/Users/esempio/Library/Application Support/Totum/admin.sock): il daemon non è in esecuzione
 ```
 
-Su Windows `totum status` resta lo scaffold:
+Su Windows `totum status` resta lo scaffold, finché il canale amministrativo progettato in [windows-pipe.md](windows-pipe.md) (AD-024) non sarà implementato:
 
 ```text
 totum 0.1.0
