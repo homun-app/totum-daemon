@@ -890,3 +890,23 @@ Q23 rinvia la retention di log, journal e cache. D10 richiede soltanto la parte 
 **Conseguenze.** D10 implementa i log strutturati redatti e il pacchetto diagnostico con questi limiti. I valori sono un tetto dichiarato, rivedibile con una nuova decisione dopo le misure; nessuna raccolta remota.
 
 **Revisione.** Con D11 per la cancellazione legata all'identità e con il client mobile per la cache del telefono.
+
+## AD-022 — Amministrazione locale e formati di D10 (D10)
+
+**Data:** 3 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `controller_registry`, `administration`, `doctor` e `totum-cli` di D10.
+
+D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, senza pairing, identità crittografica o canali. La decisione fissa i formati persistiti e le regole di conferma perché non vengano scelti implicitamente dal codice.
+
+**Decisione.**
+
+- `controllers.json` passa allo schema 2: `schemaVersion`, `grantRevision`, `controllers` con `id`, `name`, `state` (`active`/`revoked`), `revision` e `grants` (`maxClass`, `destinations`, `kinds`). Il contenitore v1 iniziale resta valido e vale un registro vuoto; un v1 con contenuto è rifiutato e non viene migrato. Identificativi opachi `[A-Za-z0-9._:-]` entro 128 caratteri, nomi stampabili entro 64, revisioni della voce non superiori a quella del documento. D10 non aggiunge voci: l'inserimento appartiene al pairing, fuori perimetro.
+- `policy.json` schema 1 contiene soltanto azioni (impronta esadecimale → classe) e minimi per `approval` e `input`. Un'azione assente e una classe assente valgono `high`; la conferma esplicita resta fissata a `high` da AD-019.
+- `adapters.json` schema 1 elenca soltanto l'adapter di riferimento sintetico `reference`, con percorso assoluto senza `..` e revisione.
+- Conferma esplicita obbligatoria per ampliare i grant, allentare la policy e abilitare o cambiare il percorso dell'adapter; revoca, riduzione dei grant, rinomina, inasprimento della policy e percorso identico non la richiedono. La conferma è la bandiera `--confirm`; la CLI non legge input interattivo.
+- Ogni modifica applicata è un punto di commit sul proprio file, con temporaneo protetto, sincronizzazione e sostituzione atomica, e pubblica nel journal condiviso, dominio `stream`, schema 1, destinazione hub, un evento redatto: `controllerChanged` (`controller`, `change`, `grantRevision`; senza `controller` per la policy) oppure `adapterChanged` (`adapter`, `revision`). Nessun percorso, prompt o impronta. Se la pubblicazione fallisce dopo il commit, la modifica resta applicata e l'errore lo dichiara.
+- I comandi di lettura (`controllers [list]`, `policy`, `agents`, `doctor`) non acquisiscono il lock; le modifiche e `autostart install|remove` richiedono la radice libera sotto il lock esclusivo e sono rifiutate mentre il daemon è in esecuzione. `autostart` non attiva la sessione e non esegue strumenti di sistema.
+- `doctor` è in sola lettura: non acquisisce il lock, non crea file, non applica retention e non cancella nulla; un controllo in errore produce uscita 1.
+
+**Conseguenze.** La CLI è locale e per account; nessun comando apre canali, esegue agenti, aggiunge controller o abilita adapter di prodotto. Pairing, chiavi, identità crittografica dei controller e cancellazione legata all'identità (D11) restano fuori perimetro.
+
+**Revisione.** Con il pairing (Q06/Q18/Q19) per l'inserimento delle voci e con D11 per la cancellazione legata all'identità.

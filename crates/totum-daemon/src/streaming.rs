@@ -355,6 +355,8 @@ pub enum StreamError {
     Journal(JournalError),
 }
 
+impl std::error::Error for StreamError {}
+
 impl fmt::Display for StreamError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

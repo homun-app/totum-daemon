@@ -39,11 +39,14 @@
 //! nessun collegamento al binario residente.
 
 pub mod adapter_host;
+pub mod administration;
 pub mod authz;
 pub mod autostart;
 pub mod command_dispatch;
 pub mod config;
+pub mod controller_registry;
 pub mod diagnostics;
+pub mod doctor;
 pub mod event_normalizer;
 pub mod identity;
 pub mod journal;

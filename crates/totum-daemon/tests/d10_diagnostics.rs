@@ -105,7 +105,7 @@ fn d10_tb_15_logs_carry_only_codes_and_opaque_ids() {
         .expect("contenuto forgiato");
     drop(forged);
 
-    let mut logs = Diagnostics::open(root, at(2_000)).expect("riapertura");
+    let logs = Diagnostics::open(root, at(2_000)).expect("riapertura");
     let read = logs.read(10).expect("lettura");
     assert_eq!(read.len(), 1, "solo il record redatto è valido");
     assert_eq!(read[0].record().code().as_str(), "daemon.ready");
@@ -227,13 +227,13 @@ fn d10_age_retention_deletes_files_older_than_fourteen_days() {
 
     // Esattamente quattordici giorni: ancora conservato.
     let boundary = 10_000 + 14 * 24 * 60 * 60 * 1000;
-    let mut logs = Diagnostics::open(root.clone(), at(boundary)).expect("riapertura");
+    let logs = Diagnostics::open(root.clone(), at(boundary)).expect("riapertura");
     assert_eq!(logs.read(10).expect("lettura").len(), 1);
     drop(logs);
 
     // Un millisecondo oltre: il file viene rimosso e resta un corrente vuoto.
     let expired = boundary + 1;
-    let mut logs = Diagnostics::open(root, at(expired)).expect("seconda riapertura");
+    let logs = Diagnostics::open(root, at(expired)).expect("seconda riapertura");
     assert!(logs.read(10).expect("lettura").is_empty());
     let stats = logs.stats().expect("statistiche");
     assert_eq!(stats.files, 1, "resta il solo corrente vuoto");
@@ -261,7 +261,7 @@ fn d10_partial_foreign_and_future_documents_are_ignored() {
     .expect("righe di prova");
     drop(file);
 
-    let mut logs = Diagnostics::open(root, at(2_000)).expect("riapertura");
+    let logs = Diagnostics::open(root, at(2_000)).expect("riapertura");
     let records = logs.read(10).expect("lettura");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].record().level(), Level::Warn);

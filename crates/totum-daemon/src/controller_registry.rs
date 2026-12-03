@@ -1,0 +1,772 @@
+//! Registro persistito dei controller, schema 2 (D10).
+//!
+//! D3 P7 conservava soltanto il contenitore iniziale
+//! `{"schemaVersion":1,"grantRevision":0,"controllers":[]}` e rinviava lo
+//! schema delle voci. D10 aggiunge lo schema 2, scritto dall'amministrazione
+//! locale: ogni voce porta identificativo, nome, stato, revisione dei grant e
+//! l'insieme dei grant (destinazioni, classe massima, tipi di richiesta).
+//!
+//! Regole:
+//!
+//! - il documento è un oggetto JSON con campi esatti, senza duplicati né campi
+//!   sconosciuti; una versione diversa da 1 o 2 è uno schema futuro;
+//! - il v1 resta quello di D3: vuoto e a revisione zero è iniziale, ogni altro
+//!   contenuto è non iniziale e non viene migrato qui;
+//! - il v2 è valido soltanto se identificativi, nomi, destinazioni, classi e
+//!   revisioni sono tutti conformi e gli identificativi sono unici;
+//! - gli identificativi dei controller sono opachi, senza spazi, al massimo di
+//!   128 caratteri; i nomi sono testo stampabile di al massimo 64 caratteri;
+//! - il modulo è puro: non legge file, non usa orologi e non genera
+//!   identificativi. La persistenza e l'evento `controller changed`
+//!   appartengono a [`administration`](crate::administration).
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use totum_contract::{ProjectId, RequestKind, RiskClass, SessionId};
+
+use crate::streaming::Destination;
+
+/// Nome del file del registro nella radice di stato.
+pub const CONTROLLERS_FILE: &str = "controllers.json";
+/// Versione dello schema scritta da D10.
+pub const SCHEMA_VERSION: u64 = 2;
+/// Versione dello schema iniziale di D3.
+pub const INITIAL_SCHEMA_VERSION: u64 = 1;
+/// Massimo numero di caratteri di un identificativo di controller.
+pub const MAX_ID_CHARS: usize = 128;
+/// Massimo numero di caratteri di un nome di controller.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// Stato di un controller nel registro.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerState {
+    /// Controller associato e attivo.
+    Active,
+    /// Controller revocato: resta nel registro per diagnostica, non riceve
+    /// più grant nuovi e gli stream vanno chiusi.
+    Revoked,
+}
+
+impl ControllerState {
+    /// Nome persistito e stampato.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ControllerState::Active => "active",
+            ControllerState::Revoked => "revoked",
+        }
+    }
+}
+
+/// Grant di un controller: visibilità, classe massima e tipi ammessi.
+///
+/// L'insieme vuoto di destinazioni non dà visibilità su nulla; la classe
+/// massima è quella che `authz` usa per decidere e i tipi ammessi limitano le
+/// richieste decidibili.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerGrants {
+    /// Classe massima autorizzabile.
+    pub max_class: RiskClass,
+    /// Destinazioni visibili, senza duplicati.
+    #[serde(default)]
+    pub destinations: BTreeSet<Destination>,
+    /// Tipi di richiesta ammessi, senza duplicati.
+    #[serde(default)]
+    pub kinds: BTreeSet<RequestKind>,
+}
+
+impl ControllerGrants {
+    /// Grant minimi: nessuna visibilità, nessun tipo ammesso, classe `high`
+    /// per prudenza.
+    pub fn none() -> Self {
+        Self {
+            max_class: RiskClass::High,
+            destinations: BTreeSet::new(),
+            kinds: BTreeSet::new(),
+        }
+    }
+
+    /// Grant con le destinazioni indicate e tutti i tipi di richiesta.
+    pub fn with_destinations(
+        max_class: RiskClass,
+        destinations: impl IntoIterator<Item = Destination>,
+    ) -> Self {
+        Self {
+            max_class,
+            destinations: destinations.into_iter().collect(),
+            kinds: [RequestKind::Approval, RequestKind::Input]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Indica se i grant coprono tutte le destinazioni e i tipi dati: usato per
+    /// distinguere un ampliamento, che richiede conferma.
+    pub fn contains(&self, other: &ControllerGrants) -> bool {
+        self.max_class >= other.max_class
+            && self.destinations.is_superset(&other.destinations)
+            && self.kinds.is_superset(&other.kinds)
+    }
+}
+
+/// Voce del registro.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Controller {
+    /// Identificativo opaco e stabile.
+    pub id: String,
+    /// Nome scelto dall'utente locale.
+    pub name: String,
+    /// Stato attivo o revocato.
+    pub state: ControllerState,
+    /// Revisione dei grant di questa voce, non superiore a quella del
+    /// documento.
+    pub revision: u64,
+    /// Grant correnti.
+    pub grants: ControllerGrants,
+}
+
+impl Controller {
+    /// Crea una voce attiva con grant minimi.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Result<Self, RegistryError> {
+        let controller = Self {
+            id: id.into(),
+            name: name.into(),
+            state: ControllerState::Active,
+            revision: 0,
+            grants: ControllerGrants::none(),
+        };
+        controller.validate()?;
+        Ok(controller)
+    }
+
+    /// Verifica identificativo, nome, revisione e grant.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        validate_id(&self.id)?;
+        validate_name(&self.name)?;
+        for destination in &self.grants.destinations {
+            validate_destination(destination)?;
+        }
+        Ok(())
+    }
+}
+
+/// Registro dei controller con la revisione complessiva.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Registry {
+    grant_revision: u64,
+    controllers: Vec<Controller>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Registry {
+    /// Registro vuoto a revisione zero.
+    pub fn empty() -> Self {
+        Self {
+            grant_revision: 0,
+            controllers: Vec::new(),
+        }
+    }
+
+    /// Revisione complessiva dei grant.
+    pub fn grant_revision(&self) -> u64 {
+        self.grant_revision
+    }
+
+    /// Voci in ordine di identificativo.
+    pub fn controllers(&self) -> &[Controller] {
+        &self.controllers
+    }
+
+    /// Voce con quell'identificativo.
+    pub fn get(&self, id: &str) -> Option<&Controller> {
+        self.controllers
+            .iter()
+            .find(|controller| controller.id == id)
+    }
+
+    /// Aggiunge una voce; errore se l'identificativo esiste già.
+    pub fn insert(&mut self, controller: Controller) -> Result<(), RegistryError> {
+        controller.validate()?;
+        if self.get(&controller.id).is_some() {
+            return Err(RegistryError::Duplicate {
+                id: controller.id.clone(),
+            });
+        }
+        self.controllers.push(controller);
+        self.sort();
+        Ok(())
+    }
+
+    /// Rinomina un controller e avanza la revisione dei grant.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
+        validate_name(name)?;
+        let next_revision = self.next_revision()?;
+        let controller = self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if controller.name == name {
+            return Ok(Change {
+                controller: id.to_owned(),
+                kind: ChangeKind::Renamed,
+                grant_revision: self.grant_revision,
+                changed: false,
+            });
+        }
+        controller.name = name.to_owned();
+        controller.revision = next_revision;
+        self.grant_revision = next_revision;
+        Ok(Change {
+            controller: id.to_owned(),
+            kind: ChangeKind::Renamed,
+            grant_revision: next_revision,
+            changed: true,
+        })
+    }
+
+    /// Sostituisce i grant di un controller attivo.
+    ///
+    /// Un insieme identico non cambia nulla; ogni differenza avanza la
+    /// revisione. Un controller revocato non può ricevere grant nuovi.
+    pub fn set_grants(
+        &mut self,
+        id: &str,
+        grants: ControllerGrants,
+    ) -> Result<Change, RegistryError> {
+        for destination in &grants.destinations {
+            validate_destination(destination)?;
+        }
+        let current = self
+            .controllers
+            .iter()
+            .find(|controller| controller.id == id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if current.state == ControllerState::Revoked {
+            return Err(RegistryError::Revoked { id: id.to_owned() });
+        }
+        if current.grants == grants {
+            return Ok(Change {
+                controller: id.to_owned(),
+                kind: ChangeKind::GrantsChanged,
+                grant_revision: self.grant_revision,
+                changed: false,
+            });
+        }
+        let next_revision = self.next_revision()?;
+        let controller = self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == id)
+            .expect("la voce è stata trovata sopra");
+        controller.grants = grants;
+        controller.revision = next_revision;
+        self.grant_revision = next_revision;
+        Ok(Change {
+            controller: id.to_owned(),
+            kind: ChangeKind::GrantsChanged,
+            grant_revision: next_revision,
+            changed: true,
+        })
+    }
+
+    /// Revoca un controller: lo stato passa a `revoked` e la revisione avanza.
+    ///
+    /// La voce resta nel registro per diagnostica. Una seconda revoca non
+    /// cambia nulla.
+    pub fn revoke(&mut self, id: &str) -> Result<Change, RegistryError> {
+        let current = self
+            .controllers
+            .iter()
+            .find(|controller| controller.id == id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if current.state == ControllerState::Revoked {
+            return Ok(Change {
+                controller: id.to_owned(),
+                kind: ChangeKind::Revoked,
+                grant_revision: self.grant_revision,
+                changed: false,
+            });
+        }
+        let next_revision = self.next_revision()?;
+        let controller = self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == id)
+            .expect("la voce è stata trovata sopra");
+        controller.state = ControllerState::Revoked;
+        controller.revision = next_revision;
+        self.grant_revision = next_revision;
+        Ok(Change {
+            controller: id.to_owned(),
+            kind: ChangeKind::Revoked,
+            grant_revision: next_revision,
+            changed: true,
+        })
+    }
+
+    /// Revisione successiva, rifiutando l'overflow.
+    fn next_revision(&self) -> Result<u64, RegistryError> {
+        self.grant_revision
+            .checked_add(1)
+            .ok_or(RegistryError::Overflow)
+    }
+
+    fn sort(&mut self) {
+        self.controllers
+            .sort_by(|left, right| left.id.cmp(&right.id));
+    }
+}
+
+/// Tipo di cambiamento registrato.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChangeKind {
+    /// Nome cambiato.
+    Renamed,
+    /// Grant cambiati.
+    GrantsChanged,
+    /// Controller revocato.
+    Revoked,
+    /// Policy dell'hub cambiata.
+    PolicyChanged,
+}
+
+impl ChangeKind {
+    /// Nome stabile usato nell'evento `controller changed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Renamed => "renamed",
+            ChangeKind::GrantsChanged => "grantsChanged",
+            ChangeKind::Revoked => "revoked",
+            ChangeKind::PolicyChanged => "policyChanged",
+        }
+    }
+}
+
+/// Esito di una modifica al registro.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    /// Controller interessato; vuoto per un cambio di policy.
+    pub controller: String,
+    /// Tipo di cambiamento.
+    pub kind: ChangeKind,
+    /// Revisione dopo la modifica.
+    pub grant_revision: u64,
+    /// Falso quando la richiesta non ha cambiato nulla.
+    pub changed: bool,
+}
+
+/// Errore del registro dei controller.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RegistryError {
+    /// Documento non interpretabile.
+    Invalid {
+        /// Dettaglio del controllo fallito.
+        detail: String,
+    },
+    /// Identificativo già presente.
+    Duplicate {
+        /// Identificativo duplicato.
+        id: String,
+    },
+    /// Identificativo non presente.
+    Unknown {
+        /// Identificativo richiesto.
+        id: String,
+    },
+    /// Controller revocato.
+    Revoked {
+        /// Identificativo richiesto.
+        id: String,
+    },
+    /// Revisione al massimo.
+    Overflow,
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::Invalid { detail } => {
+                write!(formatter, "registro dei controller non valido: {detail}")
+            }
+            RegistryError::Duplicate { id } => {
+                write!(formatter, "controller duplicato: {id}")
+            }
+            RegistryError::Unknown { id } => write!(formatter, "controller sconosciuto: {id}"),
+            RegistryError::Revoked { id } => write!(formatter, "controller revocato: {id}"),
+            RegistryError::Overflow => formatter.write_str("revisione dei grant al massimo"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// Esito del parsing di un documento del registro.
+pub(crate) enum Parsed {
+    /// Contenitore iniziale v1.
+    Initial,
+    /// Contenuto v1 non iniziale, che D10 non migra.
+    NonInitialV1 { detail: String },
+    /// Registro v2 convalidato.
+    Registered(Registry),
+    /// Versione non compresa.
+    UnsupportedSchema { schema_version: u64 },
+    /// Documento inutilizzabile.
+    Invalid { detail: String },
+}
+
+#[derive(Deserialize)]
+struct Header {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u64,
+    #[serde(rename = "grantRevision")]
+    grant_revision: u64,
+    controllers: Vec<Controller>,
+}
+
+/// Interpreta un documento del registro senza toccare il file system.
+pub(crate) fn parse(bytes: &[u8]) -> Parsed {
+    if !is_object(bytes) {
+        return Parsed::Invalid {
+            detail: "atteso un oggetto JSON in posizione di documento".to_owned(),
+        };
+    }
+    let Some(header) = header(bytes) else {
+        return Parsed::Invalid {
+            detail: "intestazione schemaVersion non valida".to_owned(),
+        };
+    };
+    match header.schema_version {
+        INITIAL_SCHEMA_VERSION => parse_v1(bytes),
+        SCHEMA_VERSION => parse_v2(bytes),
+        version => Parsed::UnsupportedSchema {
+            schema_version: version,
+        },
+    }
+}
+
+fn parse_v1(bytes: &[u8]) -> Parsed {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ControllersV1 {
+        #[serde(rename = "schemaVersion")]
+        _schema_version: u64,
+        #[serde(rename = "grantRevision")]
+        grant_revision: u64,
+        controllers: Vec<serde_json::Value>,
+    }
+    let document: ControllersV1 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.grant_revision == 0 && document.controllers.is_empty() {
+        Parsed::Initial
+    } else {
+        Parsed::NonInitialV1 {
+            detail: format!(
+                "grantRevision {} e {} voci",
+                document.grant_revision,
+                document.controllers.len()
+            ),
+        }
+    }
+}
+
+fn parse_v2(bytes: &[u8]) -> Parsed {
+    let document: Document = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.schema_version != SCHEMA_VERSION {
+        return Parsed::Invalid {
+            detail: "schemaVersion non coerente".to_owned(),
+        };
+    }
+    let mut registry = Registry {
+        grant_revision: document.grant_revision,
+        controllers: document.controllers,
+    };
+    if let Err(error) = validate_registry(&registry) {
+        return Parsed::Invalid {
+            detail: error.to_string(),
+        };
+    }
+    registry.sort();
+    Parsed::Registered(registry)
+}
+
+fn validate_registry(registry: &Registry) -> Result<(), RegistryError> {
+    let mut seen = BTreeSet::new();
+    for controller in &registry.controllers {
+        controller.validate()?;
+        if controller.revision > registry.grant_revision {
+            return Err(RegistryError::Invalid {
+                detail: format!(
+                    "revisione {} superiore a grantRevision {} per {}",
+                    controller.revision, registry.grant_revision, controller.id
+                ),
+            });
+        }
+        if !seen.insert(controller.id.as_str()) {
+            return Err(RegistryError::Duplicate {
+                id: controller.id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Serializza il registro in forma canonica, con un solo a capo finale.
+pub(crate) fn serialize(registry: &Registry) -> Result<Vec<u8>, RegistryError> {
+    let mut sorted = registry.clone();
+    sorted.sort();
+    validate_registry(&sorted)?;
+    let document = Document {
+        schema_version: SCHEMA_VERSION,
+        grant_revision: sorted.grant_revision,
+        controllers: sorted.controllers,
+    };
+    let mut bytes = serde_json::to_vec(&document).map_err(|error| RegistryError::Invalid {
+        detail: error.to_string(),
+    })?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn is_object(bytes: &[u8]) -> bool {
+    matches!(
+        bytes
+            .iter()
+            .copied()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')),
+        Some(b'{')
+    )
+}
+
+fn header(bytes: &[u8]) -> Option<Header> {
+    serde_json::from_slice::<Header>(bytes).ok()
+}
+
+/// Caratteri ammessi in un identificativo opaco.
+pub fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ID_CHARS
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b':'))
+}
+
+fn validate_id(id: &str) -> Result<(), RegistryError> {
+    if !is_token(id) {
+        return Err(RegistryError::Invalid {
+            detail: format!(
+                "identificativo {id:?} fuori dal formato [A-Za-z0-9._:-] entro {MAX_ID_CHARS} caratteri"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<(), RegistryError> {
+    let count = name.chars().count();
+    if count == 0 || count > MAX_NAME_CHARS {
+        return Err(RegistryError::Invalid {
+            detail: format!("nome vuoto o oltre {MAX_NAME_CHARS} caratteri"),
+        });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(RegistryError::Invalid {
+            detail: "il nome contiene caratteri di controllo".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_destination(destination: &Destination) -> Result<(), RegistryError> {
+    match destination {
+        Destination::Hub => Ok(()),
+        Destination::Project(id) => validate_id(id.as_str()),
+        Destination::Session(id) => validate_id(id.as_str()),
+    }
+}
+
+/// Costruisce una destinazione dal formato della CLI: `hub`, `project:<id>` o
+/// `session:<id>`.
+pub fn destination_from_str(value: &str) -> Result<Destination, RegistryError> {
+    if value == "hub" {
+        return Ok(Destination::Hub);
+    }
+    let Some((kind, id)) = value.split_once(':') else {
+        return Err(RegistryError::Invalid {
+            detail: format!("destinazione {value:?}: atteso hub, project:<id> o session:<id>"),
+        });
+    };
+    if !is_token(id) {
+        return Err(RegistryError::Invalid {
+            detail: format!("identificativo {id:?} non valido nella destinazione"),
+        });
+    }
+    match kind {
+        "project" => {
+            ProjectId::new(id)
+                .map(Destination::project)
+                .map_err(|_| RegistryError::Invalid {
+                    detail: format!("identificativo di progetto {id:?} non valido"),
+                })
+        }
+        "session" => {
+            SessionId::new(id)
+                .map(Destination::session)
+                .map_err(|_| RegistryError::Invalid {
+                    detail: format!("identificativo di sessione {id:?} non valido"),
+                })
+        }
+        _ => Err(RegistryError::Invalid {
+            detail: format!("tipo di destinazione sconosciuto: {kind}"),
+        }),
+    }
+}
+
+/// Formato testuale di una destinazione, inverso di [`destination_from_str`]:
+/// `hub`, `project:<id>` o `session:<id>`.
+pub fn destination_to_str(destination: &Destination) -> String {
+    match destination {
+        Destination::Hub => "hub".to_owned(),
+        Destination::Project(id) => format!("project:{id}"),
+        Destination::Session(id) => format!("session:{id}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grants() -> ControllerGrants {
+        ControllerGrants::with_destinations(RiskClass::Medium, [Destination::hub()])
+    }
+
+    fn registered() -> Registry {
+        let mut registry = Registry::empty();
+        registry
+            .insert(Controller::new("ctrl-1", "Telefono").expect("voce valida"))
+            .expect("inserimento");
+        registry
+            .set_grants("ctrl-1", grants())
+            .expect("grant validi");
+        registry
+    }
+
+    #[test]
+    fn the_v1_container_is_initial_and_the_v2_document_round_trips() {
+        assert!(matches!(
+            parse(br#"{"schemaVersion":1,"grantRevision":0,"controllers":[]}"#),
+            Parsed::Initial
+        ));
+        let registry = registered();
+        let bytes = serialize(&registry).expect("serializzazione");
+        let Parsed::Registered(parsed) = parse(&bytes) else {
+            panic!("registro non riconosciuto");
+        };
+        assert_eq!(parsed, registry);
+        assert_eq!(parsed.grant_revision(), 1);
+        assert!(bytes.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn unknown_fields_and_incoherent_revisions_are_refused() {
+        assert!(matches!(
+            parse(br#"{"schemaVersion":2,"grantRevision":0,"controllers":[],"extra":1}"#),
+            Parsed::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse(
+                br#"{"schemaVersion":2,"grantRevision":0,"controllers":[{"id":"a","name":"A","state":"active","revision":1,"grants":{"maxClass":"low","destinations":["hub"],"kinds":[]}}]}"#
+            ),
+            Parsed::Invalid { .. }
+        ));
+        assert!(matches!(
+            parse(br#"{"schemaVersion":7,"grantRevision":0,"controllers":[]}"#),
+            Parsed::UnsupportedSchema { schema_version: 7 }
+        ));
+    }
+
+    #[test]
+    fn changes_advance_the_revision_only_when_something_changes() {
+        let mut registry = Registry::empty();
+        registry
+            .insert(Controller::new("a", "A").expect("voce"))
+            .expect("inserimento");
+
+        let renamed = registry.rename("a", "B").expect("rinomina");
+        assert!(renamed.changed);
+        assert_eq!(renamed.grant_revision, 1);
+        let same = registry.rename("a", "B").expect("rinomina identica");
+        assert!(!same.changed);
+        assert_eq!(same.grant_revision, 1);
+
+        let changed = registry.set_grants("a", grants()).expect("grant");
+        assert!(changed.changed);
+        assert_eq!(changed.grant_revision, 2);
+        let unchanged = registry.set_grants("a", grants()).expect("grant identici");
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.grant_revision, 2);
+
+        let revoked = registry.revoke("a").expect("revoca");
+        assert!(revoked.changed);
+        assert_eq!(revoked.grant_revision, 3);
+        assert!(!registry.revoke("a").expect("seconda revoca").changed);
+        assert!(matches!(
+            registry.set_grants("a", ControllerGrants::none()),
+            Err(RegistryError::Revoked { .. })
+        ));
+    }
+
+    #[test]
+    fn references_are_validated_and_destinations_round_trip() {
+        assert!(Controller::new("bad id", "A").is_err());
+        assert!(Controller::new("a", "").is_err());
+        assert!(Controller::new("a", "x".repeat(MAX_NAME_CHARS + 1)).is_err());
+        assert!(registry_get_unknown());
+        for text in ["hub", "project:p1", "session:s1"] {
+            let destination = destination_from_str(text).expect("destinazione");
+            assert_eq!(destination_to_str(&destination), text);
+        }
+        assert!(destination_from_str("project:").is_err());
+        assert!(destination_from_str("topic:x").is_err());
+    }
+
+    fn registry_get_unknown() -> bool {
+        let mut registry = Registry::empty();
+        registry
+            .insert(Controller::new("a", "A").expect("voce"))
+            .expect("inserimento");
+        matches!(
+            registry.rename("b", "B"),
+            Err(RegistryError::Unknown { .. })
+        )
+    }
+}

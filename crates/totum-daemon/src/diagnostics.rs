@@ -468,8 +468,8 @@ impl Diagnostics {
     /// Una riga parziale, un documento estraneo o un documento di schema
     /// futuro vengono scartati; un file illeggibile o con protezioni errate
     /// produce un errore.
-    pub fn read(&mut self, limit: usize) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-        let mut records = self.collect()?;
+    pub fn read(&self, limit: usize) -> Result<Vec<StoredRecord>, DiagnosticsError> {
+        let mut records = collect(self.root())?;
         if records.len() > limit {
             let excess = records.len() - limit;
             records.drain(..excess);
@@ -481,35 +481,13 @@ impl Diagnostics {
     ///
     /// È la sorgente di un'esportazione esplicita: il chiamante decide se e
     /// dove scriverli, con la stessa redazione della scrittura.
-    pub fn export(&mut self) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-        self.collect()
+    pub fn export(&self) -> Result<Vec<StoredRecord>, DiagnosticsError> {
+        collect(self.root())
     }
 
     /// Stato dei soli log conservati: file, byte e intervallo temporale.
-    pub fn stats(&mut self) -> Result<LogStats, DiagnosticsError> {
-        let names = self.log_file_names()?;
-        let mut total_bytes = 0;
-        let mut oldest_timestamp_ms: Option<u64> = None;
-        let mut newest_timestamp_ms: Option<u64> = None;
-        for name in &names {
-            total_bytes += self.file_len(name)?;
-            for record in self.read_file(name)? {
-                oldest_timestamp_ms = Some(
-                    oldest_timestamp_ms
-                        .map_or(record.timestamp_ms, |value| value.min(record.timestamp_ms)),
-                );
-                newest_timestamp_ms = Some(
-                    newest_timestamp_ms
-                        .map_or(record.timestamp_ms, |value| value.max(record.timestamp_ms)),
-                );
-            }
-        }
-        Ok(LogStats {
-            files: names.len(),
-            total_bytes,
-            oldest_timestamp_ms,
-            newest_timestamp_ms,
-        })
+    pub fn stats(&self) -> Result<LogStats, DiagnosticsError> {
+        stats_of(self.root())
     }
 
     fn root(&self) -> &VerifiedRoot {
@@ -565,15 +543,15 @@ impl Diagnostics {
     /// Applica età e tetti; cancella sempre dal più vecchio.
     fn enforce_retention(&self, now: SystemTime) -> Result<(), DiagnosticsError> {
         let now_ms = timestamp_ms(now);
-        for name in self.log_file_names()? {
-            let size = self.file_len(&name)?;
+        for name in log_file_names(self.root())? {
+            let size = file_len(self.root(), &name)?;
             if size == 0 {
                 if name != CURRENT_FILE {
                     self.remove_if_present(&name)?;
                 }
                 continue;
             }
-            let Some(last) = self.last_timestamp(&name)? else {
+            let Some(last) = last_timestamp(self.root(), &name)? else {
                 continue;
             };
             if last.saturating_add(MAX_AGE_MS) < now_ms {
@@ -582,10 +560,10 @@ impl Diagnostics {
         }
 
         loop {
-            let names = self.log_file_names()?;
+            let names = log_file_names(self.root())?;
             let mut total_bytes = 0;
             for name in &names {
-                total_bytes += self.file_len(name)?;
+                total_bytes += file_len(self.root(), name)?;
             }
             if names.len() <= MAX_FILES && total_bytes <= MAX_TOTAL_BYTES {
                 break;
@@ -611,66 +589,100 @@ impl Diagnostics {
             Err(error) => Err(error.into()),
         }
     }
+}
 
-    fn file_len(&self, name: &str) -> Result<u64, DiagnosticsError> {
-        let file = self.root().open_file(OsStr::new(name))?;
-        Ok(file.metadata()?.len())
-    }
+/// Ispezione in sola lettura dei log conservati.
+///
+/// Non occupa lo slot del componente, non ruota, non applica retention e non
+/// crea file: è la sorgente di `totum doctor` quando il daemon può essere in
+/// esecuzione. Un file illeggibile o con protezioni errate produce un errore.
+pub fn inspect(root: &VerifiedRoot) -> Result<LogStats, DiagnosticsError> {
+    stats_of(root)
+}
 
-    fn last_timestamp(&self, name: &str) -> Result<Option<u64>, DiagnosticsError> {
-        Ok(self
-            .read_file(name)?
-            .last()
-            .map(|record| record.timestamp_ms))
-    }
-
-    fn collect(&mut self) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-        let mut records = Vec::new();
-        for name in self.log_file_names()? {
-            records.extend(self.read_file(&name)?);
+fn stats_of(root: &VerifiedRoot) -> Result<LogStats, DiagnosticsError> {
+    let names = log_file_names(root)?;
+    let mut total_bytes = 0;
+    let mut oldest_timestamp_ms: Option<u64> = None;
+    let mut newest_timestamp_ms: Option<u64> = None;
+    for name in &names {
+        total_bytes += file_len(root, name)?;
+        for record in read_file(root, name)? {
+            oldest_timestamp_ms = Some(
+                oldest_timestamp_ms
+                    .map_or(record.timestamp_ms, |value| value.min(record.timestamp_ms)),
+            );
+            newest_timestamp_ms = Some(
+                newest_timestamp_ms
+                    .map_or(record.timestamp_ms, |value| value.max(record.timestamp_ms)),
+            );
         }
-        Ok(records)
     }
+    Ok(LogStats {
+        files: names.len(),
+        total_bytes,
+        oldest_timestamp_ms,
+        newest_timestamp_ms,
+    })
+}
 
-    fn read_file(&self, name: &str) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-        let file = self.root().open_file(OsStr::new(name))?;
-        let mut data = Vec::new();
-        file.take(MAX_READ_BYTES).read_to_end(&mut data)?;
-        let mut records = Vec::new();
-        for line in data.split(|byte| *byte == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(wire) = serde_json::from_slice::<WireRecord>(line) else {
-                continue;
-            };
-            if wire.schema_version != SCHEMA_VERSION {
-                continue;
-            }
-            records.push(wire.into_stored());
-        }
-        Ok(records)
-    }
+fn file_len(root: &VerifiedRoot, name: &str) -> Result<u64, DiagnosticsError> {
+    let file = root.open_file(OsStr::new(name))?;
+    Ok(file.metadata()?.len())
+}
 
-    /// Nomi dei soli file di log, dal più vecchio al più recente.
-    fn log_file_names(&self) -> Result<Vec<String>, DiagnosticsError> {
-        let mut names: Vec<(u8, String)> = Vec::new();
-        for name in self.root().list_file_names()? {
-            let Some(text) = name.to_str() else {
-                continue;
-            };
-            if text == CURRENT_FILE {
-                names.push((0, CURRENT_FILE.to_owned()));
-            } else if let Some(suffix) = text.strip_prefix(ROTATED_PREFIX)
-                && let Ok(index) = suffix.parse::<u8>()
-                && (1..=MAX_ROTATED).contains(&index)
-            {
-                names.push((index, text.to_owned()));
-            }
-        }
-        names.sort_by_key(|(index, _)| Reverse(*index));
-        Ok(names.into_iter().map(|(_, name)| name).collect())
+fn last_timestamp(root: &VerifiedRoot, name: &str) -> Result<Option<u64>, DiagnosticsError> {
+    Ok(read_file(root, name)?
+        .last()
+        .map(|record| record.timestamp_ms))
+}
+
+fn collect(root: &VerifiedRoot) -> Result<Vec<StoredRecord>, DiagnosticsError> {
+    let mut records = Vec::new();
+    for name in log_file_names(root)? {
+        records.extend(read_file(root, &name)?);
     }
+    Ok(records)
+}
+
+fn read_file(root: &VerifiedRoot, name: &str) -> Result<Vec<StoredRecord>, DiagnosticsError> {
+    let file = root.open_file(OsStr::new(name))?;
+    let mut data = Vec::new();
+    file.take(MAX_READ_BYTES).read_to_end(&mut data)?;
+    let mut records = Vec::new();
+    for line in data.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(wire) = serde_json::from_slice::<WireRecord>(line) else {
+            continue;
+        };
+        if wire.schema_version != SCHEMA_VERSION {
+            continue;
+        }
+        records.push(wire.into_stored());
+    }
+    Ok(records)
+}
+
+/// Nomi dei soli file di log, dal più vecchio al più recente.
+fn log_file_names(root: &VerifiedRoot) -> Result<Vec<String>, DiagnosticsError> {
+    let mut names: Vec<(u8, String)> = Vec::new();
+    for name in root.list_file_names()? {
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if text == CURRENT_FILE {
+            names.push((0, CURRENT_FILE.to_owned()));
+        } else if let Some(suffix) = text.strip_prefix(ROTATED_PREFIX)
+            && let Ok(index) = suffix.parse::<u8>()
+            && (1..=MAX_ROTATED).contains(&index)
+        {
+            names.push((index, text.to_owned()));
+        }
+    }
+    names.sort_by_key(|(index, _)| Reverse(*index));
+    Ok(names.into_iter().map(|(_, name)| name).collect())
 }
 
 fn rotated_name(index: u8) -> String {

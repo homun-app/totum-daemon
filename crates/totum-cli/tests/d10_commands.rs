@@ -1,0 +1,348 @@
+//! Prove di processo delle voci D10 di `totum`: `controllers`, `policy`,
+//! `agents`, `autostart` e `doctor`.
+//!
+//! Ogni prova usa una HOME temporanea sotto `/tmp`: nessun comando tocca il
+//! profilo reale. Le letture non richiedono il lock; le modifiche lo acquisiscono
+//! e pubblicano `controllerChanged` nel journal della stessa radice.
+
+#![cfg(unix)]
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use totum_daemon::identity;
+use totum_daemon::journal::Journal;
+use totum_daemon::platform;
+use totum_daemon::streaming::{self, Decoded};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let base = Path::new("/tmp/totum-cli-d10");
+        fs::create_dir_all(base).expect("directory base creabile");
+        let path = base.join(format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("directory di prova creabile");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .expect("permessi della directory di prova");
+        Scratch { path }
+    }
+
+    fn state(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            self.path.join("Library/Application Support/Totum")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.path.join("state/totum")
+        }
+    }
+
+    fn create_state(&self) -> PathBuf {
+        let state = self.state();
+        fs::create_dir_all(&state).expect("radice di prova creabile");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
+            .expect("permessi della radice di prova");
+        state
+    }
+
+    fn initialize(&self) -> PathBuf {
+        let state = self.create_state();
+        let verified = platform::prepare_root(&state).expect("radice verificata");
+        let mut locked = platform::lock(verified).expect("lock della radice");
+        identity::initialize(&mut locked).expect("identità inizializzata");
+        state
+    }
+
+    fn seed_registry(&self, state: &Path) {
+        let json = concat!(
+            r#"{"schemaVersion":2,"grantRevision":1,"controllers":[{"id":"ctrl-1","#,
+            r#""name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"medium","#,
+            r#""destinations":[{"kind":"hub"}],"kinds":["approval","input"]}}]}"#
+        );
+        let verified = platform::prepare_root(state).expect("radice verificata");
+        let _ = fs::remove_file(state.join("controllers.json"));
+        let mut file = verified
+            .create_file(OsStr::new("controllers.json"))
+            .expect("registro di prova");
+        file.write_all(json.as_bytes()).expect("scrittura registro");
+    }
+
+    fn totum(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_totum"));
+        command.env("HOME", &self.path);
+        if cfg!(not(target_os = "macos")) {
+            command.env("XDG_STATE_HOME", self.path.join("state"));
+            command.env("XDG_CONFIG_HOME", self.path.join("config"));
+        }
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.totum().args(args).output().expect("totum eseguito")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("uscita con codice")
+}
+
+fn entries(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .expect("radice leggibile")
+        .map(|entry| {
+            entry
+                .expect("voce")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Payload degli eventi del flusso presenti nel journal della radice.
+fn journal_events(state: &Path) -> Vec<String> {
+    let verified = platform::prepare_root(state).expect("radice verificata");
+    let locked = platform::lock(verified).expect("lock della radice");
+    let shared = locked.share();
+    let (journal, _) = Journal::open(shared).expect("journal");
+    journal
+        .read_after(0, 16)
+        .expect("lettura del journal")
+        .iter()
+        .filter_map(|event| match streaming::decode(&event.payload) {
+            Ok(Decoded::Event(event)) => Some(event.payload),
+            Ok(Decoded::Foreign) => None,
+            Err(error) => panic!("evento del flusso non valido: {error}"),
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_reports_the_root_and_creates_nothing() {
+    let scratch = Scratch::new("doctor");
+    let state = scratch.initialize();
+    let before = entries(&state);
+
+    let output = scratch.run(&["doctor"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let report = stdout(&output);
+    assert!(report.contains("[ok] radice: modo"), "{report}");
+    assert!(report.contains("controllers.json"), "{report}");
+    assert!(report.contains("journal.redb"), "{report}");
+    assert_eq!(entries(&state), before, "doctor non deve creare file");
+}
+
+#[test]
+fn controllers_list_shows_the_registered_controller() {
+    let scratch = Scratch::new("list");
+    let state = scratch.initialize();
+    scratch.seed_registry(&state);
+
+    let output = scratch.run(&["controllers"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let listing = stdout(&output);
+    assert!(listing.contains("ctrl-1"), "{listing}");
+    assert!(listing.contains("Telefono"), "{listing}");
+    assert!(listing.contains("maxClass=medium"), "{listing}");
+    assert!(listing.contains("destinations=hub"), "{listing}");
+
+    let output = scratch.run(&["controllers", "list"]);
+    assert_eq!(code(&output), 0);
+    assert!(stdout(&output).contains("ctrl-1"));
+}
+
+#[test]
+fn widening_grants_require_confirmation_and_publish_controller_changed() {
+    let scratch = Scratch::new("grants");
+    let state = scratch.initialize();
+    scratch.seed_registry(&state);
+    let registry = state.join("controllers.json");
+    let before = fs::read(&registry).expect("registro seminato");
+
+    let widened = [
+        "controllers",
+        "grants",
+        "ctrl-1",
+        "--max-class",
+        "high",
+        "--destinations",
+        "hub",
+        "--kinds",
+        "approval,input",
+    ];
+    let output = scratch.run(&widened);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("conferma esplicita richiesta"));
+    assert_eq!(fs::read(&registry).expect("registro intatto"), before);
+    assert!(journal_events(&state).is_empty());
+
+    let mut confirmed = widened.to_vec();
+    confirmed.push("--confirm");
+    let output = scratch.run(&confirmed);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let updated = fs::read_to_string(&registry).expect("registro aggiornato");
+    assert!(updated.contains("\"maxClass\":\"high\""), "{updated}");
+
+    let published = journal_events(&state);
+    assert!(
+        published.iter().any(|payload| {
+            payload.contains("\"controllerChanged\"")
+                && payload.contains("\"ctrl-1\"")
+                && payload.contains("\"grantsChanged\"")
+        }),
+        "atteso controllerChanged: {published:?}"
+    );
+}
+
+#[test]
+fn policy_shows_and_requires_confirmation_to_relax() {
+    let scratch = Scratch::new("policy");
+    let state = scratch.initialize();
+
+    let output = scratch.run(&["policy"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("minimo approvazioni: high"));
+
+    let output = scratch.run(&["policy", "--minimum", "approval", "--class", "low"]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("conferma esplicita richiesta"));
+    assert!(!state.join("policy.json").exists());
+
+    let output = scratch.run(&[
+        "policy",
+        "--minimum",
+        "approval",
+        "--class",
+        "low",
+        "--confirm",
+    ]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Policy aggiornata."));
+
+    let output = scratch.run(&["policy"]);
+    assert!(stdout(&output).contains("minimo approvazioni: low"));
+
+    let output = scratch.run(&["policy", "--minimum", "approval", "--class", "high"]);
+    assert_eq!(code(&output), 0, "un inasprimento non richiede conferma");
+    let output = scratch.run(&["policy", "--minimum", "approval", "--class", "high"]);
+    assert!(stdout(&output).contains("Policy invariata."));
+
+    let output = scratch.run(&["policy", "--bogus"]);
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn agents_list_and_enable_requires_confirmation() {
+    let scratch = Scratch::new("agents");
+    let state = scratch.initialize();
+    let program = scratch.path.join("reference-adapter");
+    let program = program.to_str().expect("percorso UTF-8");
+
+    let output = scratch.run(&["agents"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Nessun adapter configurato."));
+
+    let output = scratch.run(&["agents", "--enable-adapter", program]);
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("conferma esplicita richiesta"));
+    assert!(!state.join("adapters.json").exists());
+
+    let output = scratch.run(&["agents", "--enable-adapter", program, "--confirm"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter reference abilitato"));
+    assert!(state.join("adapters.json").exists());
+
+    let output = scratch.run(&["agents"]);
+    let listing = stdout(&output);
+    assert!(listing.contains("reference configured"), "{listing}");
+    assert!(listing.contains(program), "{listing}");
+    assert!(listing.contains("linked e controllable non sono disponibili"));
+
+    let output = scratch.run(&["agents", "--confirm"]);
+    assert_eq!(code(&output), 2);
+}
+
+#[test]
+fn autostart_status_install_and_remove() {
+    let scratch = Scratch::new("autostart");
+    scratch.create_state();
+
+    let output = scratch.run(&["autostart", "status"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let status = stdout(&output);
+    if status.contains("Unavailable") {
+        return;
+    }
+    assert!(status.contains("Absent"), "{status}");
+
+    let output = scratch.run(&["autostart", "install"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Avvio automatico registrato"));
+
+    let output = scratch.run(&["autostart", "status"]);
+    assert!(
+        stdout(&output).contains("Registered"),
+        "{}",
+        stdout(&output)
+    );
+
+    let output = scratch.run(&["autostart", "remove"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Avvio automatico rimosso"));
+
+    let output = scratch.run(&["autostart", "status"]);
+    assert!(stdout(&output).contains("Absent"));
+}
+
+#[test]
+fn unknown_arguments_exit_two_without_touching_state() {
+    let scratch = Scratch::new("usage");
+    let state = scratch.initialize();
+    let before = entries(&state);
+
+    for args in [
+        vec!["controllers", "frobnicate"],
+        vec!["policy", "--action", "0123456789abcdef", "--class", "bogus"],
+        vec!["agents", "--enable-adapter"],
+        vec!["autostart"],
+        vec!["doctor", "extra"],
+        vec!["unknown"],
+    ] {
+        let output = scratch.run(&args);
+        assert_eq!(code(&output), 2, "argomenti {args:?}: {}", stderr(&output));
+    }
+
+    assert_eq!(entries(&state), before, "nessun accesso allo stato");
+}

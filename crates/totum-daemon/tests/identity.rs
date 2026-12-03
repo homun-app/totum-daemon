@@ -496,7 +496,7 @@ fn malformed_documents_are_unusable_and_not_absent() {
         ),
         (
             "future",
-            br#"{"schemaVersion":2,"grantRevision":0,"controllers":[]}"#,
+            br#"{"schemaVersion":3,"grantRevision":0,"controllers":[]}"#,
         ),
     ];
     for (label, contents) in controllers_cases {
@@ -520,7 +520,7 @@ fn malformed_documents_are_unusable_and_not_absent() {
             assert!(matches!(
                 error.error,
                 IdentityError::UnsupportedSchema {
-                    schema_version: 2,
+                    schema_version: 3,
                     ..
                 }
             ));

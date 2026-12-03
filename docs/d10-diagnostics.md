@@ -92,11 +92,20 @@ scrittura: nessun handle resta aperto fra un record e l'altro.
 - rifiuto della seconda istanza sulla stessa radice;
 - statistiche sull'intervallo conservato e lettura limitata agli ultimi record.
 
+## Diagnostica
+
+`totum doctor` legge i log con `diagnostics::inspect`, senza aprire il modulo in
+scrittura, senza acquisire il lock e senza applicare retention: riporta numero
+di file e byte e segnala come `attenzione` un superamento dei tetti, senza
+cancellare nulla. Il registro dei controller, la policy, gli adapter e gli altri
+comandi della stessa fase sono descritti in
+[administration.md](administration.md).
+
 ## Limiti
 
-- Il modulo non è collegato all'avvio del daemon e nessun comando CLI lo espone:
-  `totum doctor` e la diagnostica dell'interfaccia arrivano con gli incrementi
-  successivi di D10 e non cancellano log.
+- Il modulo non è collegato all'avvio del daemon: nessun record viene scritto
+  dal processo residente e l'integrazione con i percorsi operativi arriva con
+  gli incrementi successivi. `totum doctor` non cancella log.
 - Non esiste durabilità per record: non c'è una sincronizzazione dopo ogni
   scrittura e una caduta può lasciare l'ultima riga incompleta, che la lettura
   scarta.

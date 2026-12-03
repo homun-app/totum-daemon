@@ -140,6 +140,9 @@ pub enum Observation {
     Absent,
     /// Il file esiste ed è valido con il contenuto iniziale.
     Initial,
+    /// Il registro schema 2 è valido e presentato: contiene controller
+    /// amministrati da D10. È uno stato normale, non una prima esecuzione.
+    Registered,
     /// Il documento è valido ma non iniziale; non ammesso in D3.
     NonInitial { detail: String },
     /// Il file è inutilizzabile: corrotto, schema non compreso, tipo,
@@ -152,7 +155,9 @@ impl Observation {
     pub fn component_state(&self) -> ComponentState {
         match self {
             Observation::Absent => ComponentState::Absent,
-            Observation::Initial => ComponentState::Initial,
+            // Un registro presentato è utilizzabile come quello iniziale: la
+            // configurazione non distingue i due stati.
+            Observation::Initial | Observation::Registered => ComponentState::Initial,
             Observation::NonInitial { .. } => ComponentState::NonInitial,
             Observation::Unusable(_) => ComponentState::Unusable,
         }
@@ -166,6 +171,11 @@ impl Observation {
     /// Indica se il file è presente e iniziale.
     pub fn is_initial(&self) -> bool {
         matches!(self, Observation::Initial)
+    }
+
+    /// Indica se il registro presenta controller amministrati.
+    pub fn is_registered(&self) -> bool {
+        matches!(self, Observation::Registered)
     }
 }
 
@@ -213,7 +223,7 @@ impl Classification {
 
 fn require_presence(observation: Observation, component: Component) -> Result<(), IdentityError> {
     match observation {
-        Observation::Initial => Ok(()),
+        Observation::Initial | Observation::Registered => Ok(()),
         Observation::Absent => Err(IdentityError::IncoherentState { component }),
         Observation::NonInitial { detail } => Err(IdentityError::NonInitial { component, detail }),
         Observation::Unusable(error) => Err(error),
@@ -320,7 +330,7 @@ pub fn initialize(locked: &mut LockedRoot) -> Result<Startup, InitError> {
             });
         }
 
-        if identity_presence == Presence::Initial && controllers_presence == Presence::Initial {
+        if identity_presence != Presence::Absent && controllers_presence != Presence::Absent {
             match write::discard_temporaries(root) {
                 Ok(discarded) => discarded_temporaries.extend(discarded),
                 Err(error) => return Err(InitError::new(error, created)),
@@ -396,20 +406,21 @@ pub fn initialize(locked: &mut LockedRoot) -> Result<Startup, InitError> {
 enum Presence {
     Absent,
     Initial,
+    Registered,
 }
 
 impl Presence {
     fn component_state(self) -> ComponentState {
         match self {
             Presence::Absent => ComponentState::Absent,
-            Presence::Initial => ComponentState::Initial,
+            Presence::Initial | Presence::Registered => ComponentState::Initial,
         }
     }
 
     fn missing_component(self) -> Option<Component> {
         match self {
             Presence::Absent => Some(Component::Identity),
-            Presence::Initial => None,
+            Presence::Initial | Presence::Registered => None,
         }
     }
 }
@@ -418,6 +429,7 @@ fn prepare(observation: Observation, component: Component) -> Result<Presence, I
     match observation {
         Observation::Absent => Ok(Presence::Absent),
         Observation::Initial => Ok(Presence::Initial),
+        Observation::Registered => Ok(Presence::Registered),
         Observation::NonInitial { detail } => Err(IdentityError::NonInitial { component, detail }),
         Observation::Unusable(error) => Err(error),
     }
@@ -454,6 +466,7 @@ fn observe_controllers(root: &VerifiedRoot) -> Observation {
     };
     match document::parse_controllers(&bytes) {
         document::ParsedControllers::Initial => Observation::Initial,
+        document::ParsedControllers::Registered => Observation::Registered,
         document::ParsedControllers::NonInitial { detail } => Observation::NonInitial { detail },
         document::ParsedControllers::UnsupportedSchema { schema_version } => {
             Observation::Unusable(IdentityError::UnsupportedSchema {
