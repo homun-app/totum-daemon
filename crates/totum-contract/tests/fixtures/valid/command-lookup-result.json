@@ -1,0 +1,14 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-lookup-result",
+  "type": "commandLookupResult",
+  "commandId": "command-1",
+  "result": {
+    "result": "found",
+    "receipt": {
+      "commandId": "command-1",
+      "state": "dispatched"
+    }
+  }
+}

@@ -16,7 +16,7 @@ use crate::envelope::{ApiSurface, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError};
 use crate::ids::{CorrelationId, MessageId};
 use crate::limits::MAX_MESSAGE_BYTES;
-use crate::message::{AdapterMessage, AdminMessage, Body, Message};
+use crate::message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 use crate::version::Version;
 
 /// Legge i campi del payload consumandoli. I campi non consumati sono ignorati.
@@ -70,6 +70,10 @@ pub fn decode(input: &[u8]) -> Result<Message, DecodeError> {
     let mut reader = PayloadReader::new(fields);
     let body = match envelope.surface {
         ApiSurface::Admin => Body::Admin(AdminMessage::decode_payload(
+            envelope.message_type,
+            &mut reader,
+        )?),
+        ApiSurface::Controller => Body::Controller(ControllerMessage::decode_payload(
             envelope.message_type,
             &mut reader,
         )?),

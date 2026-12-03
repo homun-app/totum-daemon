@@ -204,13 +204,14 @@ impl From<NegotiationError> for ProtocolError {
     }
 }
 
-/// Versione della superficie A supportata da questo crate.
+/// Versione della superficie A, condivisa con la superficie B, supportata da
+/// questo crate.
 pub const ADMIN_SURFACE_VERSION: Version = Version::new(1, 0);
 
 /// Versione della superficie C supportata da questo crate.
 pub const ADAPTER_SURFACE_VERSION: Version = Version::new(1, 0);
 
-/// Intervallo supportato dalla superficie A.
+/// Intervallo supportato dalle superfici A e B.
 pub const ADMIN_SUPPORTED_RANGE: ProtocolRange =
     ProtocolRange::new(ADMIN_SURFACE_VERSION, ADMIN_SURFACE_VERSION);
 

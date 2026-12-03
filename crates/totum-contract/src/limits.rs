@@ -19,6 +19,12 @@ pub const MAX_VERSION_LABEL_BYTES: usize = 64;
 /// Lunghezza massima in byte di un'impronta dell'hub.
 pub const MAX_FINGERPRINT_BYTES: usize = 128;
 
+/// Lunghezza massima in byte dell'impronta di un'azione strutturata.
+pub const MAX_DIGEST_BYTES: usize = 128;
+
+/// Lunghezza minima in caratteri esadecimali di un'impronta di azione.
+pub const MIN_DIGEST_CHARS: usize = 16;
+
 /// Numero massimo di caratteri di un dettaglio di errore redatto.
 pub const MAX_DETAIL_CHARS: usize = 512;
 

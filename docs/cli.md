@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4 e D5.1, 28 novembre 2026.** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e, su macOS, un solo endpoint amministrativo locale, poi resta residente. Hub operativo, rete, adapter, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. L'avvio automatico esiste soltanto come API di libreria (`totum_daemon::autostart`) e non è collegato al binario né a un comando. Su Linux e Windows non esiste ancora un canale amministrativo: `totum status` resta lo scaffold descritto più sotto.
+**Ambito: D1, D3 P8, D4, D5.1 e D10, 3 dicembre 2026.** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e, su macOS, un solo endpoint amministrativo locale, poi resta residente. Hub operativo, rete, adapter, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente. Su Linux e Windows non esiste ancora un canale amministrativo: `totum status` resta lo scaffold descritto più sotto.
 
 ## Invocazioni
 
@@ -10,9 +10,14 @@
 | `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS, l'endpoint amministrativo, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
 | `totum status` | su macOS interroga il daemon in esecuzione e riporta versione e stato dell'identità; su Linux e Windows dichiara che il collegamento non è implementato | 0 solo dopo una risposta valida su macOS; 1 se il daemon non risponde; 0 sullo scaffold negli altri sistemi |
+| `totum controllers [list|rename|grants|revoke]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
+| `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
 
-Qualunque altra combinazione di argomenti è rifiutata prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version` o dopo `status`, comando mancante per `totum`.
+Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione.
 
 ## Ordine di avvio
 
@@ -151,6 +156,95 @@ totum: argomenti non supportati per "status": --json
 Uso: totum <status | --version>
 ```
 
+### Amministrazione e diagnostica (D10)
+
+Gli esempi seguono l'ordine dei comandi e usano una radice con un controller
+già presente, una policy conservativa e nessun adapter abilitato.
+
+```text
+$ totum controllers
+ctrl-1 "Telefono" active rev=1 maxClass=medium kinds=approval,input destinations=hub
+```
+
+```text
+$ totum controllers grants ctrl-1 --max-class high --destinations hub --kinds approval,input
+totum: conferma esplicita richiesta per l'ampliamento dei grant
+$ echo $?
+1
+$ totum controllers grants ctrl-1 --max-class high --destinations hub --kinds approval,input --confirm
+grant: controller ctrl-1 con revisione 2.
+```
+
+Un rifiuto non modifica il registro e non pubblica eventi; ogni modifica
+applicata pubblica `controllerChanged` nel journal della radice. La revoca non
+richiede conferma:
+
+```text
+$ totum controllers revoke ctrl-1
+revoca: controller ctrl-1 con revisione 3.
+```
+
+```text
+$ totum policy
+policy.json:
+minimo approvazioni: high
+minimo input: high
+$ totum policy --minimum approval --class low
+totum: conferma esplicita richiesta per l'allentamento della policy
+$ totum policy --minimum approval --class low --confirm
+Policy aggiornata.
+$ totum policy --minimum approval --class high
+Policy aggiornata.
+$ totum policy --minimum approval --class high
+Policy invariata.
+```
+
+```text
+$ totum agents
+Nessun adapter configurato.
+linked e controllable non sono disponibili in D10.
+$ totum agents --enable-adapter /percorso/totum-reference-adapter
+totum: conferma esplicita richiesta per l'abilitazione di un adapter
+$ totum agents --enable-adapter /percorso/totum-reference-adapter --confirm
+Adapter reference abilitato, revisione 1.
+$ totum agents
+reference configured program=/percorso/totum-reference-adapter
+linked e controllable non sono disponibili in D10.
+```
+
+```text
+$ totum autostart status
+Absent
+$ totum autostart install
+Avvio automatico registrato verso /percorso/del/binario/totum.
+Durabilità: Synced
+$ totum autostart remove
+Avvio automatico rimosso.
+Durabilità: Synced
+```
+
+`install` non attiva la sessione: la presenza della registrazione non dimostra
+che il daemon sia attivo o che partirà. Su un sistema senza systemd lo stato è
+`Unavailable` e la registrazione è rifiutata.
+
+```text
+$ totum doctor
+[ok] radice: modo: 700
+[ok] state.lock: modo: 600
+[ok] identity.json: modo: 600
+[ok] controllers.json: modo: 600
+[ok] journal.redb: modo: 600
+[nota] admin.sock: assente
+[nota] log: 0 file, 0 byte
+[nota] avvio automatico: non registrato
+[nota] archivio: nessun archivio delle chiavi in D10: la verifica appartiene a D11
+```
+
+Il referto non acquisisce il lock e non scrive nulla: può essere eseguito
+mentre il daemon è in esecuzione. Un controllo in `errore` produce uscita 1. La
+descrizione completa dei formati, delle conferme e degli eventi è in
+[administration.md](administration.md).
+
 ## Standard output e standard error
 
 - `totum-daemon --version` scrive la versione su standard output e nulla su standard error.
@@ -158,6 +252,7 @@ Uso: totum <status | --version>
 - `totum status` su macOS scrive lo stato su standard output soltanto dopo una risposta valida; gli errori vanno su standard error e lo standard output resta vuoto.
 - Un uso non valido non scrive nulla su standard output: il messaggio e l'uso vanno su standard error.
 - Il processo residente non legge lo standard input.
+- I comandi di D10 scrivono l'esito o il referto su standard output; le diagnosi di rifiuto vanno su standard error. `doctor` scrive il referto su standard output anche quando contiene controlli in errore, e in quel caso esce con 1.
 
 ## Terminazione
 
@@ -171,9 +266,9 @@ Uso: totum <status | --version>
 
 | Codice | Significato |
 | --- | --- |
-| 0 | Versione stampata, avvio riuscito (prontezza raggiunta) oppure `totum status` macOS con risposta valida. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal o endpoint), oppure `totum status` senza risposta valida: daemon assente, endpoint non in ascolto, account diverso, versione incompatibile, correlazione errata o scadenza |
-| 2 | Uso non valido: comando o argomento non supportato; nessun accesso allo stato |
+| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` macOS con risposta valida oppure un comando D10 applicato o invariato. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal o endpoint), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore |
+| 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 
 Una terminazione per segnale non produce un codice di uscita del processo: è il segnale a essere riportato dal sistema.
 
@@ -186,5 +281,8 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum-daemon` non apre porte TCP o pipe, non avvia processi e non contatta la rete. Su macOS apre soltanto il socket locale `admin.sock` nella propria radice; su Linux e Windows non apre alcun canale.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
 - `totum status` non legge il journal e non modifica lo stato persistito: su macOS interroga il daemon in esecuzione, sugli altri sistemi dichiara che il collegamento non è implementato. Non crea directory o file e non avvia il daemon.
-- Nessun comando di pairing, diagnostica, policy, controller o adapter è disponibile; non vengono aggiunti comandi per funzionalità future.
+- `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller, non abilitano adapter di prodotto e non aprono canali. Le modifiche richiedono che il daemon sia fermo.
+- `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
+- `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
+- Pairing, identità crittografica, chiavi e cancellazione legata all'identità non hanno comandi; non vengono aggiunti comandi per funzionalità future.
 - I percorsi reali dell'account non vanno usati nelle prove: il percorso operativo si verifica soltanto con radici temporanee.

@@ -1,0 +1,20 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-request-basis-mismatch",
+  "type": "requestUpdate",
+  "request": {
+    "requestId": "request-1",
+    "sessionId": "session-1",
+    "sessionRevision": 3,
+    "kind": "approval",
+    "action": {
+      "description": "Run the project test suite",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "risk": "high",
+    "riskBasis": "reported",
+    "reportedRisk": "medium"
+  },
+  "state": "pending"
+}

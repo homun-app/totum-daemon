@@ -1,0 +1,12 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-receipt",
+  "type": "commandReceipt",
+  "commandId": "command-1",
+  "state": "succeeded",
+  "outcome": {
+    "outcome": "succeeded",
+    "summary": "approval applied"
+  }
+}

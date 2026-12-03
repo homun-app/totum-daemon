@@ -1,0 +1,625 @@
+//! Amministrazione locale dell'hub (D10).
+//!
+//! Il modulo collega soltanto file, journal e conferme: non apre canali, non
+//! parla il protocollo e non esegue comandi remoti. L'amministrazione opera
+//! sulla radice già verificata e ancorata, con il lock esclusivo acquisito
+//! prima dell'apertura; per questo i comandi che modificano lo stato richiedono
+//! che il daemon residente non sia in esecuzione.
+//!
+//! Ogni modifica applicata è un punto di commit sul proprio file, scritto con
+//! un temporaneo protetto e una sostituzione atomica secondo [[`Durability`]].
+//! Dopo il commit viene pubblicato nel journal, nel dominio `stream`, un evento
+//! già redatto destinato all'hub: `controllerChanged` per nome, grant, revoca e
+//! policy, `adapterChanged` per l'abilitazione dell'adapter di riferimento. Se
+//! la pubblicazione fallisce la modifica resta applicata: l'errore lo dichiara.
+//!
+//! Conferme: revoca e riduzione dei grant non ne richiedono, un ampliamento dei
+//! grant, un allentamento della policy o l'abilitazione di un adapter sono
+//! rifiutati senza [`Confirmation::Confirmed`]. Gli eventi non contengono
+//! percorsi, prompt, impronte o altri contenuti.
+
+use std::collections::hash_map::RandomState;
+use std::ffi::OsStr;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+
+use crate::controller_registry::{self, Change, Registry, RegistryError};
+use crate::journal::{Journal, JournalError};
+use crate::platform::{
+    self, Consumer, DirectorySync, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
+};
+use crate::streaming::{self, Destination, StreamError, StreamEvent, StreamEventId};
+
+mod adapters;
+mod policy;
+
+pub use crate::controller_registry::ControllerGrants;
+
+pub use adapters::{
+    ADAPTERS_FILE, ADAPTERS_SCHEMA_VERSION, AdapterChange, AdapterEntry, Adapters, AgentStatus,
+    MAX_PROGRAM_CHARS, REFERENCE_ADAPTER, agents,
+};
+pub use policy::{
+    AdminPolicy, POLICY_FILE, POLICY_SCHEMA_VERSION, parse_request_kind, parse_risk_class,
+    request_kind_name, risk_class_name,
+};
+
+/// Limite di lettura di un documento amministrato: 64 KiB.
+pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
+
+/// Namespace riservato ai temporanei dell'amministrazione.
+const TEMP_PREFIX: &str = ".admin.";
+const TEMP_SUFFIX: &str = ".tmp";
+const MAX_TEMP_ATTEMPTS: u32 = 16;
+
+/// Conferma esplicita per le operazioni che ampliano capacità.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Confirmation {
+    /// L'utente ha confermato l'operazione ad alto impatto.
+    Confirmed,
+    /// Nessuna conferma esplicita.
+    Missing,
+}
+
+impl Confirmation {
+    /// Traduce la presenza della conferma sulla riga di comando.
+    pub fn from_flag(confirmed: bool) -> Self {
+        if confirmed {
+            Confirmation::Confirmed
+        } else {
+            Confirmation::Missing
+        }
+    }
+
+    /// Indica se manca la conferma.
+    pub fn is_missing(self) -> bool {
+        matches!(self, Confirmation::Missing)
+    }
+}
+
+/// Garanzia di durabilità offerta dalla scrittura del documento.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Durability {
+    /// La voce di directory è stata sincronizzata.
+    Synced,
+    /// La piattaforma non offre la sincronizzazione della voce.
+    Unknown,
+}
+
+/// Esito di una modifica al registro dei controller.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryApplied {
+    /// Modifica in memoria, anche quando non ha cambiato nulla.
+    pub change: Change,
+    /// Durabilità del commit; assente per una richiesta identica.
+    pub durability: Option<Durability>,
+    /// Sequenza dell'evento pubblicato nel journal.
+    pub event_seq: Option<u64>,
+}
+
+/// Esito di una modifica della policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyApplied {
+    /// Falso quando la policy era già identica.
+    pub changed: bool,
+    /// Durabilità del commit; assente per una policy identica.
+    pub durability: Option<Durability>,
+    /// Sequenza dell'evento pubblicato nel journal.
+    pub event_seq: Option<u64>,
+}
+
+/// Esito di una modifica degli adapter abilitati.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdapterApplied {
+    /// Modifica in memoria.
+    pub change: AdapterChange,
+    /// Durabilità del commit; assente per una voce identica.
+    pub durability: Option<Durability>,
+    /// Sequenza dell'evento pubblicato nel journal.
+    pub event_seq: Option<u64>,
+}
+
+/// Errore dell'amministrazione locale.
+#[derive(Debug)]
+pub enum AdminError {
+    /// Errore delle primitive di piattaforma.
+    Platform(PlatformError),
+    /// Registro non interpretabile.
+    Registry(RegistryError),
+    /// Policy non valida.
+    Policy {
+        /// Dettaglio del controllo fallito.
+        detail: String,
+    },
+    /// Adapter non validi.
+    Adapters {
+        /// Dettaglio del controllo fallito.
+        detail: String,
+    },
+    /// Journal non scrivibile.
+    Journal(JournalError),
+    /// Pubblicazione dell'evento fallita dopo il commit.
+    Stream(StreamError),
+    /// Lettura o scrittura fallita.
+    Io {
+        /// Percorso interessato.
+        path: PathBuf,
+        /// Errore del sistema operativo.
+        source: std::io::Error,
+    },
+    /// L'amministrazione è già aperta sulla stessa radice.
+    AlreadyOpen {
+        /// Percorso della radice.
+        path: PathBuf,
+    },
+    /// Documento oltre il limite di lettura.
+    TooLarge {
+        /// Percorso interessato.
+        path: PathBuf,
+        /// Limite applicato.
+        limit: u64,
+    },
+    /// Contenuto valido ma non gestibile da questo incremento.
+    Unusable {
+        /// Nome del file.
+        file: String,
+        /// Dettaglio dello stato.
+        detail: String,
+    },
+    /// Schema futuro non compreso.
+    UnsupportedSchema {
+        /// Nome del file.
+        file: String,
+        /// Versione trovata.
+        schema_version: u64,
+    },
+    /// L'operazione richiede una conferma esplicita.
+    ConfirmationRequired {
+        /// Nome dell'operazione.
+        operation: &'static str,
+    },
+    /// Nessun temporaneo libero nel namespace riservato.
+    TemporaryCollision {
+        /// Nome del documento di destinazione.
+        name: String,
+    },
+}
+
+impl fmt::Display for AdminError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AdminError::Platform(error) => write!(formatter, "{error}"),
+            AdminError::Registry(error) => write!(formatter, "{error}"),
+            AdminError::Policy { detail } => write!(formatter, "policy non valida: {detail}"),
+            AdminError::Adapters { detail } => write!(formatter, "adapter non validi: {detail}"),
+            AdminError::Journal(error) => write!(formatter, "journal non scrivibile: {error}"),
+            AdminError::Stream(error) => {
+                write!(
+                    formatter,
+                    "modifica applicata, evento non pubblicato: {error}"
+                )
+            }
+            AdminError::Io { path, source } => {
+                write!(formatter, "{}: {source}", path.display())
+            }
+            AdminError::AlreadyOpen { path } => {
+                write!(
+                    formatter,
+                    "amministrazione già aperta su {}",
+                    path.display()
+                )
+            }
+            AdminError::TooLarge { path, limit } => {
+                write!(
+                    formatter,
+                    "{} oltre il limite di {limit} byte",
+                    path.display()
+                )
+            }
+            AdminError::Unusable { file, detail } => write!(formatter, "{file}: {detail}"),
+            AdminError::UnsupportedSchema {
+                file,
+                schema_version,
+            } => write!(formatter, "{file}: schema {schema_version} non compreso"),
+            AdminError::ConfirmationRequired { operation } => {
+                write!(formatter, "conferma esplicita richiesta per {operation}")
+            }
+            AdminError::TemporaryCollision { name } => {
+                write!(formatter, "nessun temporaneo libero per {name}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdminError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AdminError::Platform(error) => Some(error),
+            AdminError::Registry(error) => Some(error),
+            AdminError::Journal(error) => Some(error),
+            AdminError::Stream(error) => Some(error),
+            AdminError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<PlatformError> for AdminError {
+    fn from(error: PlatformError) -> Self {
+        AdminError::Platform(error)
+    }
+}
+
+impl From<RegistryError> for AdminError {
+    fn from(error: RegistryError) -> Self {
+        AdminError::Registry(error)
+    }
+}
+
+/// Amministrazione locale su una radice bloccata e condivisa.
+#[derive(Debug)]
+pub struct Administration {
+    claim: RootClaim,
+}
+
+impl Administration {
+    /// Occupa lo slot dell'amministrazione sulla radice.
+    pub fn open(root: &SharedRoot) -> Result<Self, AdminError> {
+        let path = root.path().to_path_buf();
+        let claim = root
+            .claim(Consumer::Administration)
+            .ok_or(AdminError::AlreadyOpen { path })?;
+        Ok(Self { claim })
+    }
+
+    /// Radice ancorata su cui opera l'amministrazione.
+    pub fn path(&self) -> &Path {
+        self.root().path()
+    }
+
+    /// Registro corrente; un contenitore iniziale o assente è vuoto.
+    pub fn registry(&self) -> Result<Registry, AdminError> {
+        load_registry(self.root())
+    }
+
+    /// Policy corrente; un file assente vale la policy conservativa.
+    pub fn policy(&self) -> Result<AdminPolicy, AdminError> {
+        load_policy(self.root())
+    }
+
+    /// Adapter abilitati; un file assente è un insieme vuoto.
+    pub fn adapters(&self) -> Result<Adapters, AdminError> {
+        load_adapters(self.root())
+    }
+
+    /// Rinomina un controller.
+    pub fn rename(
+        &self,
+        id: &str,
+        name: &str,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let change = registry.rename(id, name)?;
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Sostituisce i grant di un controller attivo.
+    ///
+    /// Un ampliamento richiede [`Confirmation::Confirmed`]; una riduzione no.
+    pub fn set_grants(
+        &self,
+        id: &str,
+        grants: ControllerGrants,
+        confirmation: Confirmation,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let current = registry
+            .get(id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if current.grants == grants {
+            return Ok(RegistryApplied {
+                change: Change {
+                    controller: id.to_owned(),
+                    kind: controller_registry::ChangeKind::GrantsChanged,
+                    grant_revision: registry.grant_revision(),
+                    changed: false,
+                },
+                durability: None,
+                event_seq: None,
+            });
+        }
+        let widens = !current.grants.contains(&grants);
+        if widens && confirmation.is_missing() {
+            return Err(AdminError::ConfirmationRequired {
+                operation: "l'ampliamento dei grant",
+            });
+        }
+        let change = registry.set_grants(id, grants)?;
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Revoca un controller; non richiede conferma.
+    pub fn revoke(&self, id: &str, journal: &mut Journal) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let change = registry.revoke(id)?;
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Sostituisce la policy.
+    ///
+    /// Un allentamento richiede [`Confirmation::Confirmed`]; una policy più
+    /// severa o identica no.
+    pub fn set_policy(
+        &self,
+        next: AdminPolicy,
+        confirmation: Confirmation,
+        journal: &mut Journal,
+    ) -> Result<PolicyApplied, AdminError> {
+        let current = load_policy(self.root())?;
+        if current == next {
+            return Ok(PolicyApplied {
+                changed: false,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        if current.widens(&next) && confirmation.is_missing() {
+            return Err(AdminError::ConfirmationRequired {
+                operation: "l'allentamento della policy",
+            });
+        }
+        let bytes = policy::serialize(&next)?;
+        let durability = write_document(self.root(), POLICY_FILE, &bytes)?;
+        let event_seq = publish_controller_change(journal, None, "policyChanged", 0)?;
+        Ok(PolicyApplied {
+            changed: true,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
+    /// Abilita l'adapter di riferimento con il percorso indicato.
+    ///
+    /// L'abilitazione richiede [`Confirmation::Confirmed`]: aggiunge capacità
+    /// osservabile agli altri controller attraverso l'evento pubblicato.
+    pub fn enable_adapter(
+        &self,
+        program: &str,
+        confirmation: Confirmation,
+        journal: &mut Journal,
+    ) -> Result<AdapterApplied, AdminError> {
+        let mut adapters = load_adapters(self.root())?;
+        let change = adapters.enable(REFERENCE_ADAPTER, program)?;
+        if !change.changed {
+            return Ok(AdapterApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        if confirmation.is_missing() {
+            return Err(AdminError::ConfirmationRequired {
+                operation: "l'abilitazione di un adapter",
+            });
+        }
+        let bytes = adapters::serialize(&adapters)?;
+        let durability = write_document(self.root(), ADAPTERS_FILE, &bytes)?;
+        let payload = serde_json::to_string(&AdapterChangedEvent {
+            schema_version: 1,
+            kind: "adapterChanged",
+            adapter: &change.name,
+            revision: change.revision,
+        })
+        .map_err(|_| AdminError::Adapters {
+            detail: "evento non codificabile".to_owned(),
+        })?;
+        let event_seq = publish_event(journal, payload)?;
+        Ok(AdapterApplied {
+            change,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
+    fn commit_registry(
+        &self,
+        registry: Registry,
+        change: Change,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        if !change.changed {
+            return Ok(RegistryApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        let bytes = controller_registry::serialize(&registry)?;
+        let durability =
+            write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
+        let event_seq = publish_controller_change(
+            journal,
+            Some(&change.controller),
+            change.kind.as_str(),
+            change.grant_revision,
+        )?;
+        Ok(RegistryApplied {
+            change,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
+    fn root(&self) -> &VerifiedRoot {
+        self.claim.verified_root()
+    }
+}
+
+/// Registro corrente da una radice verificata, senza occupare slot.
+pub fn load_registry(root: &VerifiedRoot) -> Result<Registry, AdminError> {
+    let Some(bytes) = read_document(root, controller_registry::CONTROLLERS_FILE)? else {
+        return Ok(Registry::empty());
+    };
+    match controller_registry::parse(&bytes) {
+        controller_registry::Parsed::Initial => Ok(Registry::empty()),
+        controller_registry::Parsed::Registered(registry) => Ok(registry),
+        controller_registry::Parsed::NonInitialV1 { detail } => Err(AdminError::Unusable {
+            file: controller_registry::CONTROLLERS_FILE.to_owned(),
+            detail,
+        }),
+        controller_registry::Parsed::UnsupportedSchema { schema_version } => {
+            Err(AdminError::UnsupportedSchema {
+                file: controller_registry::CONTROLLERS_FILE.to_owned(),
+                schema_version,
+            })
+        }
+        controller_registry::Parsed::Invalid { detail } => {
+            Err(AdminError::Registry(RegistryError::Invalid { detail }))
+        }
+    }
+}
+
+/// Policy corrente da una radice verificata; assente è conservativa.
+pub fn load_policy(root: &VerifiedRoot) -> Result<AdminPolicy, AdminError> {
+    match read_document(root, POLICY_FILE)? {
+        Some(bytes) => policy::parse(&bytes),
+        None => Ok(AdminPolicy::conservative()),
+    }
+}
+
+/// Adapter abilitati da una radice verificata; assente è insieme vuoto.
+pub fn load_adapters(root: &VerifiedRoot) -> Result<Adapters, AdminError> {
+    match read_document(root, ADAPTERS_FILE)? {
+        Some(bytes) => adapters::parse(&bytes),
+        None => Ok(Adapters::empty()),
+    }
+}
+
+fn read_document(root: &VerifiedRoot, name: &str) -> Result<Option<Vec<u8>>, AdminError> {
+    let path = root.path().join(name);
+    let file = match root.open_file(OsStr::new(name)) {
+        Ok(file) => file,
+        Err(PlatformError::FileAbsent { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut buffer = Vec::new();
+    file.take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut buffer)
+        .map_err(|source| AdminError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > MAX_DOCUMENT_BYTES {
+        return Err(AdminError::TooLarge {
+            path,
+            limit: MAX_DOCUMENT_BYTES,
+        });
+    }
+    Ok(Some(buffer))
+}
+
+/// Scrive un documento con temporaneo protetto e sostituzione atomica.
+fn write_document(root: &VerifiedRoot, name: &str, bytes: &[u8]) -> Result<Durability, AdminError> {
+    let pid = std::process::id();
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let temp = format!("{TEMP_PREFIX}{pid}.{attempt}{TEMP_SUFFIX}");
+        let mut file = match root.create_file(OsStr::new(&temp)) {
+            Ok(file) => file,
+            Err(PlatformError::AlreadyExists { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let written = file.write_all(bytes).and_then(|()| {
+            platform::sync_file(&file, &root.path().join(&temp))
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        });
+        drop(file);
+        if let Err(source) = written {
+            let _ = root.remove_file(OsStr::new(&temp));
+            return Err(AdminError::Io {
+                path: root.path().join(&temp),
+                source,
+            });
+        }
+        if let Err(error) = root.replace_file(OsStr::new(&temp), OsStr::new(name)) {
+            let _ = root.remove_file(OsStr::new(&temp));
+            return Err(error.into());
+        }
+        let durability = match root.sync_directory()? {
+            DirectorySync::Synced => Durability::Synced,
+            DirectorySync::Unsupported => Durability::Unknown,
+        };
+        return Ok(durability);
+    }
+    Err(AdminError::TemporaryCollision {
+        name: name.to_owned(),
+    })
+}
+
+fn publish_controller_change(
+    journal: &mut Journal,
+    controller: Option<&str>,
+    change: &str,
+    grant_revision: u64,
+) -> Result<u64, AdminError> {
+    let payload = serde_json::to_string(&ControllerChangedEvent {
+        schema_version: 1,
+        kind: "controllerChanged",
+        controller,
+        change,
+        grant_revision,
+    })
+    .map_err(|_| AdminError::Policy {
+        detail: "evento non codificabile".to_owned(),
+    })?;
+    publish_event(journal, payload)
+}
+
+fn publish_event(journal: &mut Journal, payload: String) -> Result<u64, AdminError> {
+    let event_id = StreamEventId::new(next_event_id()).map_err(AdminError::Stream)?;
+    let event = StreamEvent {
+        event_id,
+        destination: Destination::hub(),
+        payload,
+    };
+    streaming::publish(journal, &event).map_err(AdminError::Stream)
+}
+
+static NEXT_EVENT: AtomicU64 = AtomicU64::new(1);
+
+fn next_event_id() -> String {
+    let counter = NEXT_EVENT.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(counter);
+    format!("admin-{counter}-{:016x}", hasher.finish())
+}
+
+#[derive(Serialize)]
+struct ControllerChangedEvent<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    controller: Option<&'a str>,
+    change: &'a str,
+    #[serde(rename = "grantRevision")]
+    grant_revision: u64,
+}
+
+#[derive(Serialize)]
+struct AdapterChangedEvent<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    kind: &'static str,
+    adapter: &'a str,
+    revision: u64,
+}
+
+#[cfg(test)]
+mod tests;

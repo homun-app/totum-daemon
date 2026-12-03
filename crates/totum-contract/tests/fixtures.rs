@@ -1,20 +1,23 @@
-//! Fixture sintetiche delle superfici A e C: i test verificano i valori
+//! Fixture sintetiche delle superfici A, B e C: i test verificano i valori
 //! decodificati, gli errori strutturati e l'assenza di panici sugli input
 //! esterni malformati.
 
 use std::path::{Path, PathBuf};
 
 use totum_contract::{
-    ADAPTER_SUPPORTED_RANGE, AdapterMessage, AdminMessage, ApiSurface, Body, CorrelationId,
-    DecodeError, EncodeError, ErrorCode, Fingerprint, IdentityState, MAX_MESSAGE_BYTES, Message,
-    MessageId, MessageType, OperationBody, OperationOutcome, ProtocolRange, RequestId,
-    SessionEventKind, SessionMode, SessionState, UnknownOutcomeReason, ValidationError, Version,
-    decode, encode,
+    ADAPTER_SUPPORTED_RANGE, ActionDigest, AdapterMessage, AdminMessage, ApiSurface, Body,
+    CommandBody, CommandLookupOutcome, CommandState, ControllerMessage, CorrelationId, DecodeError,
+    EncodeError, ErrorCode, Fingerprint, IdentityState, MAX_MESSAGE_BYTES, Message, MessageId,
+    MessageType, OperationBody, OperationOutcome, ProtocolRange, RequestId, RequestKind,
+    RequestState, RiskBasis, RiskClass, SessionEventKind, SessionMode, SessionState,
+    UnknownOutcomeReason, ValidationError, Version, decode, encode,
 };
 
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-const VALID_FIXTURES: [&str; 21] = [
+const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const VALID_FIXTURES: [&str; 26] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
@@ -36,6 +39,11 @@ const VALID_FIXTURES: [&str; 21] = [
     "valid/pong.json",
     "valid/shutdown.json",
     "valid/error.json",
+    "valid/request-update.json",
+    "valid/command-submit.json",
+    "valid/command-receipt.json",
+    "valid/command-lookup.json",
+    "valid/command-lookup-result.json",
 ];
 
 fn fixture_path(relative: &str) -> PathBuf {
@@ -64,14 +72,28 @@ fn decode_error(relative: &str) -> DecodeError {
 fn admin(message: &Message) -> &AdminMessage {
     match &message.body {
         Body::Admin(admin) => admin,
-        Body::Adapter(body) => panic!("expected an admin body, found {body:?}"),
+        Body::Controller(body) => {
+            panic!("expected an admin body, found a controller one: {body:?}")
+        }
+        Body::Adapter(body) => panic!("expected an admin body, found an adapter one: {body:?}"),
     }
 }
 
 fn adapter(message: &Message) -> &AdapterMessage {
     match &message.body {
         Body::Adapter(adapter) => adapter,
-        Body::Admin(body) => panic!("expected an adapter body, found {body:?}"),
+        Body::Admin(body) => panic!("expected an adapter body, found an admin one: {body:?}"),
+        Body::Controller(body) => {
+            panic!("expected an adapter body, found a controller one: {body:?}")
+        }
+    }
+}
+
+fn controller(message: &Message) -> &ControllerMessage {
+    match &message.body {
+        Body::Controller(controller) => controller,
+        Body::Admin(body) => panic!("expected a controller body, found an admin one: {body:?}"),
+        Body::Adapter(body) => panic!("expected a controller body, found an adapter one: {body:?}"),
     }
 }
 
@@ -179,6 +201,7 @@ fn discovery_and_attachment_fixtures_decode_with_expected_values() {
             assert_eq!(result.runtimes.len(), 1);
             assert_eq!(result.runtimes[0].runtime_id.as_str(), "runtime-1");
             assert_eq!(result.runtimes[0].runtime_version, "1.4.2");
+            assert_eq!(result.runtimes[0].declared_capabilities.len(), 2);
             assert_eq!(result.projects.len(), 1);
             assert_eq!(result.projects[0].label.as_deref(), Some("Alpha"));
             assert_eq!(result.sessions.len(), 1);
@@ -341,6 +364,146 @@ fn liveness_and_error_fixtures_decode_with_expected_values() {
 }
 
 #[test]
+fn controller_fixtures_decode_with_expected_values() {
+    let message = decode_fixture("valid/request-update.json");
+    assert_eq!(message.envelope.surface, ApiSurface::Controller);
+    assert_eq!(message.envelope.message_type, MessageType::RequestUpdate);
+    match controller(&message) {
+        ControllerMessage::RequestUpdate(update) => {
+            let request = &update.request;
+            assert_eq!(request.request_id.as_str(), "request-1");
+            assert_eq!(request.session_id.as_str(), "session-1");
+            assert_eq!(request.session_revision, 3);
+            assert_eq!(request.kind, RequestKind::Approval);
+            assert_eq!(request.action.description, "Run the project test suite");
+            assert_eq!(request.action.digest.as_str(), DIGEST);
+            assert_eq!(
+                request.explanation.as_deref(),
+                Some("The runtime needs permission to execute the test command")
+            );
+            assert_eq!(request.expires_at_unix_ms, Some(1_893_456_000_000));
+            assert_eq!(request.risk, RiskClass::High);
+            assert_eq!(request.risk_basis, RiskBasis::Policy);
+            assert_eq!(request.reported_risk, Some(RiskClass::Medium));
+            assert_eq!(update.state, RequestState::Pending);
+        }
+        other => panic!("expected a request update, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/command-submit.json");
+    match controller(&message) {
+        ControllerMessage::CommandSubmit(submit) => {
+            assert_eq!(submit.command_id.as_str(), "command-1");
+            assert_eq!(submit.session_id.as_str(), "session-1");
+            assert_eq!(submit.expires_at_unix_ms, Some(1_893_456_000_000));
+            match &submit.command {
+                CommandBody::Approve {
+                    request_id,
+                    request_revision,
+                    action_digest,
+                    confirmed,
+                } => {
+                    assert_eq!(request_id.as_str(), "request-1");
+                    assert_eq!(*request_revision, 2);
+                    assert_eq!(action_digest.as_str(), DIGEST);
+                    assert!(confirmed);
+                }
+                other => panic!("expected an approval command, found {other:?}"),
+            }
+        }
+        other => panic!("expected a command submit, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/command-receipt.json");
+    match controller(&message) {
+        ControllerMessage::CommandReceipt(receipt) => {
+            assert_eq!(receipt.command_id.as_str(), "command-1");
+            assert_eq!(receipt.state, CommandState::Succeeded);
+            assert_eq!(
+                receipt.outcome,
+                Some(OperationOutcome::Succeeded {
+                    summary: Some("approval applied".to_string())
+                })
+            );
+            assert!(receipt.error.is_none());
+        }
+        other => panic!("expected a command receipt, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/command-lookup.json");
+    match controller(&message) {
+        ControllerMessage::CommandLookup(lookup) => {
+            assert_eq!(lookup.command_id.as_str(), "command-2");
+        }
+        other => panic!("expected a command lookup, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/command-lookup-result.json");
+    match controller(&message) {
+        ControllerMessage::CommandLookupResult(result) => {
+            assert_eq!(result.command_id.as_str(), "command-1");
+            match &result.result {
+                CommandLookupOutcome::Found { receipt } => {
+                    assert_eq!(receipt.command_id.as_str(), "command-1");
+                    assert_eq!(receipt.state, CommandState::Dispatched);
+                }
+                other => panic!("expected a found lookup, found {other:?}"),
+            }
+        }
+        other => panic!("expected a command lookup result, found {other:?}"),
+    }
+}
+
+#[test]
+fn an_absent_risk_class_is_always_high() {
+    let absent = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-absent-risk","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"input","action":{"description":"Answer the runtime question","digest":"0123456789abcdef"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    let decoded = decode(absent.as_bytes()).expect("an absent class is accepted as high");
+    match controller(&decoded) {
+        ControllerMessage::RequestUpdate(update) => {
+            assert_eq!(update.request.risk, RiskClass::High);
+            assert_eq!(update.request.risk_basis, RiskBasis::Absent);
+            assert!(update.request.reported_risk.is_none());
+        }
+        other => panic!("expected a request update, found {other:?}"),
+    }
+
+    let lowered = absent.replace(r#""risk":"high""#, r#""risk":"medium""#);
+    assert!(matches!(
+        decode(lowered.as_bytes()),
+        Err(DecodeError::InvalidField { field, .. }) if field == "risk"
+    ));
+
+    let with_reported = absent.replace(
+        r#""riskBasis":"absent""#,
+        r#""riskBasis":"absent","reportedRisk":"low""#,
+    );
+    assert!(matches!(
+        decode(with_reported.as_bytes()),
+        Err(DecodeError::InvalidField { field, .. }) if field == "reportedRisk"
+    ));
+}
+
+#[test]
+fn action_digests_follow_the_working_format() {
+    assert_eq!(
+        ActionDigest::new("0123456789abcdef")
+            .expect("sixteen hexadecimal characters")
+            .as_str(),
+        "0123456789abcdef"
+    );
+    assert!(ActionDigest::new("0123456789ABCDEF").is_ok());
+    assert!(ActionDigest::new("0123456789abcde").is_err());
+    assert!(ActionDigest::new("0123456789abcdeg").is_err());
+    assert!(ActionDigest::new("0".repeat(130)).is_err());
+
+    let bad = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-bad-digest","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"approval","action":{"description":"Run the tests","digest":"not-a-digest"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    assert!(matches!(
+        decode(bad.as_bytes()),
+        Err(DecodeError::InvalidField { field, .. }) if field == "request"
+    ));
+}
+
+#[test]
 fn invalid_fixtures_are_refused_with_structured_errors() {
     assert!(matches!(
         decode_error("invalid/unknown-surface.json"),
@@ -400,6 +563,18 @@ fn invalid_fixtures_are_refused_with_structured_errors() {
         decode_error("invalid/unknown-recognized-capability.json"),
         DecodeError::InvalidField { field, .. } if field == "recognizedCapabilities"
     ));
+    assert!(matches!(
+        decode_error("invalid/request-basis-mismatch.json"),
+        DecodeError::InvalidField { field, .. } if field == "risk"
+    ));
+    assert!(matches!(
+        decode_error("invalid/command-receipt-inconsistent.json"),
+        DecodeError::InvalidField { field, .. } if field == "outcome"
+    ));
+    assert!(matches!(
+        decode_error("invalid/lookup-mismatch.json"),
+        DecodeError::InvalidField { field, .. } if field == "result.commandId"
+    ));
 }
 
 #[test]
@@ -439,8 +614,19 @@ fn envelope_and_body_must_agree_before_encoding() {
         other => panic!("a type from another surface must be refused, found {other:?}"),
     }
 
+    let update = decode_fixture("valid/request-update.json");
+    let mut moved = update.clone();
+    moved.envelope.surface = ApiSurface::Admin;
+    match encode(&moved) {
+        Err(EncodeError::InvalidMessage(ValidationError::InvalidField { field, .. })) => {
+            assert_eq!(field, "surface");
+        }
+        other => panic!("a controller body under another surface must be refused, found {other:?}"),
+    }
+
     encode(&ping).expect("a consistent message is still encodable");
     encode(&status).expect("a consistent message is still encodable");
+    encode(&update).expect("a consistent controller message is still encodable");
 }
 
 #[test]
@@ -555,4 +741,19 @@ fn malformed_bytes_are_rejected_without_panicking() {
     for byte in 0..=u8::MAX {
         assert!(decode(&[byte]).is_err());
     }
+}
+
+#[test]
+fn a_runtime_without_declared_capabilities_stays_compatible() {
+    let message = decode_fixture("valid/discovery-result-legacy.json");
+    let AdapterMessage::DiscoveryResult(result) = adapter(&message) else {
+        panic!("expected a discovery result");
+    };
+    assert!(result.runtimes[0].declared_capabilities.is_empty());
+    let encoded = encode(&message).expect("re-encoding the legacy document");
+    let value: serde_json::Value = serde_json::from_str(&encoded).expect("encoded JSON");
+    assert!(
+        value["runtimes"][0].get("declaredCapabilities").is_none(),
+        "an empty runtime level stays absent from the wire"
+    );
 }

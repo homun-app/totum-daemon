@@ -1,0 +1,482 @@
+//! Adapter di riferimento sintetico (D6).
+//!
+//! Il processo parla la superficie C su standard input e standard output, con
+//! la stessa cornice bounded del canale amministrativo: quattro byte
+//! big-endian di lunghezza, poi un documento JSON del contratto.
+//!
+//! Non contatta alcun agente, non legge credenziali, non apre socket o file e
+//! non usa l'ambiente ereditato. Gli identificatori, i runtime, i progetti e le
+//! sessioni sono fixture deterministiche: due esecuzioni della stessa
+//! conversazione restano due sessioni distinte.
+//!
+//! Le modalità di guasto servono soltanto alle prove di D6 e non sono opzioni
+//! del daemon di produzione. La modalità predefinita è `normal`.
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::io::{self, StdinLock, StdoutLock, Write};
+use std::process;
+
+use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
+use totum_contract::error::{ErrorCode, ProtocolError};
+use totum_contract::frame::{read_frame, write_frame};
+use totum_contract::ids::{
+    AdapterInstanceId, CapabilityId, ConversationId, ExecutionId, MessageId, OperationId,
+    ProductId, ProjectId, RuntimeInstanceId, SessionId, TechnicalSurfaceId,
+};
+use totum_contract::message::{AdapterMessage, AdminMessage, Body, Message};
+use totum_contract::surface_a::GetStatus;
+use totum_contract::surface_c::{
+    AdapterHello, Attach, CompletionReason, ConversationRef, Discover, DiscoveryResult,
+    ExecutionRef, Operation, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
+    OperationResult, Pong, ProjectDescriptor, RuntimeInstance, RuntimeState, SessionDescriptor,
+    SessionEvent, SessionEventKind, SessionMode, SessionState,
+};
+use totum_contract::version::{
+    ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SURFACE_VERSION, ProtocolRange, Version,
+};
+
+const PRODUCT: &str = "reference";
+const SURFACE: &str = "synthetic";
+const ADAPTER_VERSION: &str = "0.1.0";
+const DECLARED_CAPABILITIES: &[&str] = &[
+    "discoverSessions",
+    "readStatus",
+    "receiveApproval",
+    "decideApproval",
+    "reply",
+    "stop",
+];
+
+type Failure = Box<dyn Error>;
+
+fn main() {
+    let mode = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "normal".to_owned());
+    match run(&mode) {
+        Ok(()) => {}
+        Err(error) => {
+            eprintln!("reference adapter: {error}");
+            process::exit(3);
+        }
+    }
+}
+
+fn run(mode: &str) -> Result<(), Failure> {
+    match mode {
+        "normal"
+        | "crash-after-ack"
+        | "ignore-shutdown"
+        | "unknown-event"
+        | "event-before-attach"
+        | "stale-revision"
+        | "unrepresented-event"
+        | "unknown-operation-result"
+        | "crash-after-hello"
+        | "silent"
+        | "stderr-flood" => serve(mode),
+        "incompatible-major" | "foreign-product" => hello_then_wait(mode),
+        "crash-before-hello" => process::exit(9),
+        "admin-message" => admin_message(),
+        "garbage" | "oversized" | "truncated" => emit_hostile_frame(mode),
+        other => {
+            eprintln!("reference adapter: unknown mode `{other}`");
+            process::exit(2);
+        }
+    }
+}
+
+struct Peer {
+    reader: StdinLock<'static>,
+    writer: StdoutLock<'static>,
+    next_id: u64,
+}
+
+impl Peer {
+    fn connect() -> Self {
+        Self {
+            reader: io::stdin().lock(),
+            writer: io::stdout().lock(),
+            next_id: 0,
+        }
+    }
+
+    fn send(&mut self, body: AdapterMessage) -> Result<(), Failure> {
+        self.next_id += 1;
+        let id = MessageId::new(format!("ref-{}", self.next_id))?;
+        let message = Message {
+            envelope: Envelope::new(
+                ApiSurface::Adapter,
+                ADAPTER_SURFACE_VERSION,
+                id,
+                body.message_type(),
+            ),
+            body: Body::Adapter(body),
+        };
+        let document = totum_contract::encode(&message)?;
+        write_frame(&mut self.writer, document.as_bytes())?;
+        Ok(())
+    }
+
+    fn send_event_with_unrepresented_content(
+        &mut self,
+        event: SessionEvent,
+    ) -> Result<(), Failure> {
+        self.next_id += 1;
+        let id = MessageId::new(format!("ref-{}", self.next_id))?;
+        let body = AdapterMessage::SessionEvent(event);
+        let message = Message {
+            envelope: Envelope::new(
+                ApiSurface::Adapter,
+                ADAPTER_SURFACE_VERSION,
+                id,
+                body.message_type(),
+            ),
+            body: Body::Adapter(body),
+        };
+        let mut document = totum_contract::encode(&message)?;
+        let trimmed = document
+            .strip_suffix('}')
+            .ok_or("encoded document is not an object")?;
+        document = format!(
+            "{trimmed},\"approvalRequest\":{{\"requestId\":\"req.synthetic\",\"decision\":\"approve\"}},\"provenance\":{{\"source\":\"reference\"}}}}"
+        );
+        write_frame(&mut self.writer, document.as_bytes())?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<AdapterMessage, Failure> {
+        let document = read_frame(&mut self.reader)?;
+        let message = totum_contract::decode(&document)?;
+        match message.body {
+            Body::Adapter(body) => Ok(body),
+            Body::Admin(_) => Err("admin-surface message on the adapter channel".into()),
+            Body::Controller(_) => Err("controller-surface message on the adapter channel".into()),
+        }
+    }
+}
+
+fn hello(mode: &str) -> AdapterHello {
+    let foreign = mode == "foreign-product";
+    let incompatible = mode == "incompatible-major";
+    AdapterHello {
+        adapter_instance_id: ident::<AdapterInstanceId>("ref.adapter"),
+        product_id: ident::<ProductId>(if foreign { "other-product" } else { PRODUCT }),
+        technical_surface_id: ident::<TechnicalSurfaceId>(if foreign {
+            "other-surface"
+        } else {
+            SURFACE
+        }),
+        adapter_version: ADAPTER_VERSION.to_owned(),
+        supported_protocol: if incompatible {
+            ProtocolRange::new(Version::new(2, 0), Version::new(2, 9))
+        } else {
+            ADAPTER_SUPPORTED_RANGE
+        },
+        declared_capabilities: declared_capabilities(),
+    }
+}
+
+fn declared_capabilities() -> Vec<CapabilityId> {
+    DECLARED_CAPABILITIES
+        .iter()
+        .map(|capability| ident::<CapabilityId>(capability))
+        .collect()
+}
+
+fn hello_then_wait(mode: &str) -> Result<(), Failure> {
+    let mut peer = Peer::connect();
+    peer.send(AdapterMessage::AdapterHello(hello(mode)))?;
+    let _ = peer.receive();
+    Ok(())
+}
+
+fn admin_message() -> Result<(), Failure> {
+    let mut peer = Peer::connect();
+    let message = Message {
+        envelope: Envelope::new(
+            ApiSurface::Admin,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new("ref-admin")?,
+            MessageType::GetStatus,
+        ),
+        body: Body::Admin(AdminMessage::GetStatus(GetStatus::default())),
+    };
+    let document = totum_contract::encode(&message)?;
+    write_frame(&mut peer.writer, document.as_bytes())?;
+    let _ = peer.receive();
+    Ok(())
+}
+
+fn emit_hostile_frame(mode: &str) -> Result<(), Failure> {
+    let mut writer = io::stdout().lock();
+    match mode {
+        "garbage" => writer.write_all(b"reference adapter diagnostic, not a frame\n")?,
+        "oversized" => {
+            writer.write_all(&(u32::try_from(64 * 1024 + 1)?).to_be_bytes())?;
+        }
+        "truncated" => {
+            writer.write_all(&100u32.to_be_bytes())?;
+            writer.write_all(b"short body")?;
+        }
+        _ => unreachable!("chiamata solo per le modalità ostili"),
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn serve(mode: &str) -> Result<(), Failure> {
+    if mode == "silent" {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+    if mode == "stderr-flood" {
+        let mut stderr = io::stderr().lock();
+        loop {
+            let _ = writeln!(stderr, "reference adapter noise that must stay bounded");
+        }
+    }
+
+    let mut peer = Peer::connect();
+    let hello = hello(mode);
+    peer.send(AdapterMessage::AdapterHello(hello.clone()))?;
+    if mode == "crash-after-hello" {
+        process::exit(9);
+    }
+
+    let hub = match peer.receive()? {
+        AdapterMessage::HubHello(hub) => hub,
+        _ => return Err("the first hub message must be hubHello".into()),
+    };
+    hello.verify_hub_hello(&hub)?;
+
+    let mut attached: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let message = peer.receive()?;
+        match message {
+            AdapterMessage::Discover(discover) => {
+                peer.send(AdapterMessage::DiscoveryResult(discovery(&discover)))?;
+                if mode == "event-before-attach" {
+                    peer.send(AdapterMessage::SessionEvent(SessionEvent {
+                        session_id: ident::<SessionId>("sess.one"),
+                        revision: 1,
+                        event: SessionEventKind::Updated {
+                            state: SessionState::Working,
+                            mode: None,
+                        },
+                    }))?;
+                }
+            }
+            AdapterMessage::Attach(attach) => {
+                attached.insert(attach.session_id.as_str().to_owned());
+                if mode == "unrepresented-event" {
+                    peer.send_event_with_unrepresented_content(SessionEvent {
+                        session_id: attach.session_id.clone(),
+                        revision: 1,
+                        event: SessionEventKind::Updated {
+                            state: SessionState::Approval,
+                            mode: None,
+                        },
+                    })?;
+                } else {
+                    for event in events_after_attach(mode, &attach) {
+                        peer.send(AdapterMessage::SessionEvent(event))?;
+                    }
+                }
+            }
+            AdapterMessage::Detach(detach) => {
+                attached.remove(detach.session_id.as_str());
+            }
+            AdapterMessage::Operation(operation) => {
+                handle_operation(&mut peer, mode, &attached, operation)?;
+            }
+            AdapterMessage::Ping(ping) => {
+                peer.send(AdapterMessage::Pong(Pong { nonce: ping.nonce }))?;
+            }
+            AdapterMessage::Shutdown(_) if mode != "ignore-shutdown" => return Ok(()),
+            AdapterMessage::Shutdown(_) => {}
+            other => {
+                return Err(format!("unexpected hub message: {other:?}").into());
+            }
+        }
+    }
+}
+
+fn discovery(request: &Discover) -> DiscoveryResult {
+    DiscoveryResult {
+        discovery_id: request.discovery_id.clone(),
+        runtimes: vec![
+            RuntimeInstance {
+                runtime_id: ident::<RuntimeInstanceId>("rt.alpha"),
+                product_id: ident::<ProductId>(PRODUCT),
+                technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
+                runtime_version: ADAPTER_VERSION.to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("discoverSessions"),
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("receiveApproval"),
+                    ident::<CapabilityId>("decideApproval"),
+                    ident::<CapabilityId>("stop"),
+                ],
+            },
+            RuntimeInstance {
+                runtime_id: ident::<RuntimeInstanceId>("rt.beta"),
+                product_id: ident::<ProductId>(PRODUCT),
+                technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
+                runtime_version: ADAPTER_VERSION.to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("discoverSessions"),
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("reply"),
+                ],
+            },
+        ],
+        projects: vec![
+            ProjectDescriptor {
+                project_id: ident::<ProjectId>("proj.one"),
+                label: Some("Synthetic One".to_owned()),
+            },
+            ProjectDescriptor {
+                project_id: ident::<ProjectId>("proj.two"),
+                label: Some("Synthetic Two".to_owned()),
+            },
+        ],
+        sessions: vec![
+            SessionDescriptor {
+                session_id: ident::<SessionId>("sess.one"),
+                project_id: ident::<ProjectId>("proj.one"),
+                runtime_id: ident::<RuntimeInstanceId>("rt.alpha"),
+                mode: SessionMode::Observed,
+                state: SessionState::Working,
+                conversation: ConversationRef {
+                    conversation_id: ident::<ConversationId>("conv.shared"),
+                },
+                execution: ExecutionRef {
+                    execution_id: ident::<ExecutionId>("exec.one"),
+                },
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("receiveApproval"),
+                    ident::<CapabilityId>("stop"),
+                ],
+            },
+            SessionDescriptor {
+                session_id: ident::<SessionId>("sess.two"),
+                project_id: ident::<ProjectId>("proj.two"),
+                runtime_id: ident::<RuntimeInstanceId>("rt.beta"),
+                mode: SessionMode::Observed,
+                state: SessionState::Input,
+                conversation: ConversationRef {
+                    conversation_id: ident::<ConversationId>("conv.shared"),
+                },
+                execution: ExecutionRef {
+                    execution_id: ident::<ExecutionId>("exec.two"),
+                },
+                declared_capabilities: vec![
+                    ident::<CapabilityId>("readStatus"),
+                    ident::<CapabilityId>("reply"),
+                ],
+            },
+            SessionDescriptor {
+                session_id: ident::<SessionId>("sess.three"),
+                project_id: ident::<ProjectId>("proj.two"),
+                runtime_id: ident::<RuntimeInstanceId>("rt.beta"),
+                mode: SessionMode::Observed,
+                state: SessionState::Paused,
+                conversation: ConversationRef {
+                    conversation_id: ident::<ConversationId>("conv.other"),
+                },
+                execution: ExecutionRef {
+                    execution_id: ident::<ExecutionId>("exec.three"),
+                },
+                declared_capabilities: vec![ident::<CapabilityId>("readStatus")],
+            },
+        ],
+    }
+}
+
+fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
+    let updated = |revision: u64| SessionEvent {
+        session_id: attach.session_id.clone(),
+        revision,
+        event: SessionEventKind::Updated {
+            state: SessionState::Input,
+            mode: None,
+        },
+    };
+    match mode {
+        "unknown-event" => vec![SessionEvent {
+            session_id: ident::<SessionId>("sess.unknown"),
+            revision: 1,
+            event: SessionEventKind::Ended {
+                completion: CompletionReason::Unknown,
+            },
+        }],
+        "stale-revision" => vec![updated(2), updated(1)],
+        _ => vec![updated(1)],
+    }
+}
+
+fn handle_operation(
+    peer: &mut Peer,
+    mode: &str,
+    attached: &BTreeSet<String>,
+    operation: Operation,
+) -> Result<(), Failure> {
+    if !attached.contains(operation.session_id.as_str()) {
+        return peer.send(AdapterMessage::OperationRejected(OperationRejected {
+            operation_id: operation.operation_id.clone(),
+            error: ProtocolError::new(ErrorCode::TargetUnavailable, false),
+        }));
+    }
+    if let Some(capability) = capability_for(&operation.operation)
+        && !DECLARED_CAPABILITIES.contains(&capability)
+    {
+        return peer.send(AdapterMessage::OperationRejected(OperationRejected {
+            operation_id: operation.operation_id.clone(),
+            error: ProtocolError::new(ErrorCode::UnsupportedCapability, false),
+        }));
+    }
+
+    peer.send(AdapterMessage::OperationAccepted(OperationAccepted {
+        operation_id: operation.operation_id.clone(),
+    }))?;
+    if mode == "crash-after-ack" {
+        process::exit(9);
+    }
+
+    if mode == "unknown-operation-result" {
+        let unknown = OperationId::new("op.unknown")?;
+        return peer.send(AdapterMessage::OperationResult(OperationResult {
+            operation_id: unknown,
+            outcome: OperationOutcome::Succeeded { summary: None },
+        }));
+    }
+
+    peer.send(AdapterMessage::OperationResult(OperationResult {
+        operation_id: operation.operation_id,
+        outcome: OperationOutcome::Succeeded {
+            summary: Some("synthetic operation".to_owned()),
+        },
+    }))
+}
+
+fn capability_for(operation: &OperationBody) -> Option<&'static str> {
+    match operation {
+        OperationBody::Approve { .. } | OperationBody::Reject { .. } => Some("decideApproval"),
+        OperationBody::Reply { .. } => Some("reply"),
+        OperationBody::Stop => Some("stop"),
+    }
+}
+
+fn ident<T>(value: &str) -> T
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Debug,
+{
+    value.parse().expect("synthetic identifier is valid")
+}

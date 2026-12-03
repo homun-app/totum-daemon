@@ -1,0 +1,7 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-lookup",
+  "type": "commandLookup",
+  "commandId": "command-2"
+}

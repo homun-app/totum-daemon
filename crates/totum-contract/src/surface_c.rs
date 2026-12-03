@@ -285,6 +285,10 @@ pub struct RuntimeInstance {
     pub technical_surface_id: TechnicalSurfaceId,
     pub runtime_version: String,
     pub state: RuntimeState,
+    /// Capacità dell'istanza installata. Un adapter che omette il campo
+    /// dichiara le stesse capacità dell'adapter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_capabilities: Vec<CapabilityId>,
 }
 
 /// Progetto nel perimetro dichiarato.
@@ -371,6 +375,7 @@ impl DiscoveryResult {
                 ));
             }
             limits::validate_version_label("runtimeVersion", &runtime.runtime_version)?;
+            validate_capabilities("declaredCapabilities", &runtime.declared_capabilities)?;
         }
 
         let mut project_ids: HashSet<&str> = HashSet::new();

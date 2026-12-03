@@ -1,10 +1,11 @@
-# Contratti di lavoro delle superfici A e C
+# Contratti di lavoro delle superfici A, B e C
 
-**Ambito: incremento D2, 26 novembre 2026; uso locale della superficie A dal 28 novembre 2026 (D5.1).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
+**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La superficie B esiste soltanto come tipi del crate secondo AD-019: nessun canale, nessun controller reale e nessuna autorizzazione implementata. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
 
 ## Ambito
 
 - **Superficie A — amministrazione locale.** Solo richiesta e risposta di stato e identità dell'hub. Il canale locale serve soltanto `getStatus`; `getHubIdentity` resta definito nel crate ma non è servito.
+- **Superficie B — controllo operativo da controller associati.** Tipi di lavoro per richieste da approvare o rispondere, invio, ricevuta e consultazione di comandi. Non esiste un trasporto e l'hub non ne è ancora un server.
 - **Superficie C — comunicazione adapter–hub.** Handshake, capability dichiarate, discovery, collegamento alla sessione, eventi, operazioni e loro esiti, liveness.
 - **Fuori ambito.** Trasporti remoti, hub operativo, registry, journal, autorizzazione operativa, pairing, crittografia, identità dei controller, persistenza e qualunque implementazione dell'app mobile o del relay. Il framing locale (prefisso di lunghezza e credenziali del peer) non fa parte del documento e non aggiunge campi all'envelope.
 
@@ -14,7 +15,7 @@ Ogni messaggio è un singolo oggetto JSON con i campi dell'envelope e i campi de
 
 | Campo | Tipo | Presenza |
 | --- | --- | --- |
-| `surface` | `"admin"` oppure `"adapter"` | sempre |
+| `surface` | `"admin"`, `"controller"` oppure `"adapter"` | sempre |
 | `version` | `{ "major": n, "minor": n }` | sempre |
 | `id` | identificatore del messaggio | sempre |
 | `type` | nome del tipo sulla superficie | sempre |
@@ -53,7 +54,7 @@ La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianz
 - Una versione è `{ major, minor }` con componenti da 1 a 999. La compatibilità richiede la **stessa maggiore**: una maggiore sconosciuta non è mai compatibile.
 - Un intervallo `supportedProtocol` / `hubSupported` copre una sola maggiore, con minimo non superiore al massimo.
 - La negoziazione sceglie la **versione più alta in comune** fra i due intervalli. Se non esiste, o se le maggiori differiscono, il risultato è l'errore applicativo `protocolIncompatible`.
-- Questa revisione supporta `1.0` per la superficie A e `1.0` per la superficie C, con intervallo `1.0..=1.0`. Una differenza minore è additiva soltanto entro la stessa maggiore; un lettore precedente ignora i campi nuovi ma rifiuta i tipi di messaggio nuovi.
+- Questa revisione supporta `1.0` per le superfici A e B, che condividono la stessa versione, e `1.0` per la superficie C, con intervallo `1.0..=1.0`. Una differenza minore è additiva soltanto entro la stessa maggiore; un lettore precedente ignora i campi nuovi ma rifiuta i tipi di messaggio nuovi.
 - La negoziazione non finge compatibilità: una versione sconosciuta produce un rifiuto, non una selezione arbitraria.
 
 ## Superficie A: amministrazione locale
@@ -84,6 +85,65 @@ Esempio di risposta ([fixture](../crates/totum-contract/tests/fixtures/valid/adm
 }
 ```
 
+## Superficie B: controllo operativo
+
+**Stato: tipi di lavoro, nessun canale.** La superficie B condivide `protocolVersion` con la superficie A. I tipi seguenti esistono nel crate per rendere verificabile il modello di AD-019; nessun processo li serve e nessuna conversazione è definita.
+
+| Tipo | Direzione | Payload |
+| --- | --- | --- |
+| `requestUpdate` | hub → controller | `request`, `state` |
+| `commandSubmit` | controller → hub | `commandId`, `sessionId`, `expiresAtUnixMs?`, `command` |
+| `commandReceipt` | hub → controller | `commandId`, `state`, `outcome?`, `error?` |
+| `commandLookup` | controller → hub | `commandId` |
+| `commandLookupResult` | hub → controller | `commandId`, `result` |
+
+### Richieste e classe di rischio
+
+`request` porta `requestId`, `sessionId`, `sessionRevision` positiva, `kind` (`approval` o `input`), `action` con `description` e `digest`, `explanation` facoltativa, `expiresAtUnixMs` facoltativo e la classificazione. Lo stato della richiesta è `pending`, `decided`, `applied`, `deliveryFailed`, `outcomeUnknown` o `expired`.
+
+La classe effettiva è `risk` (`low`, `medium`, `high`) e `riskBasis` dichiara la provenienza: `reported`, `policy` o `absent`. La validazione del crate applica AD-019:
+
+- con base `absent` non c'è `reportedRisk` e la classe deve essere `high`;
+- con base `reported` `reportedRisk` è obbligatoria e coincide con `risk`;
+- con base `policy` `reportedRisk` è obbligatoria e `risk` deve essere strettamente maggiore, così una policy può alzare il rischio ma l'hub non può presentarlo come dichiarato dal runtime.
+
+Una classe assente o sconosciuta vale quindi sempre `high`, con conferma esplicita del controller; `low` e `medium` non richiedono conferma. L'evento senza provenienza verificata non apre una richiesta decidibile: è una regola dell'hub di D8, non un campo del documento.
+
+### Comandi e ricevute
+
+`command` è un'azione strutturata, mai un comando shell: `approve` e `reject` portano `requestId`, `requestRevision` e `actionDigest`; `approve` porta anche `confirmed`; `reject` ammette un `reason` breve; `reply` porta `text`; `stop` non ha campi. L'impronta collega la decisione a ciò che il controller ha visto: se il contenuto della richiesta cambia, la stessa impostazione non è più valida. Un comando non trasporta classi di rischio, identità, grant o autorizzazioni: la classe effettiva è quella dell'hub.
+
+`commandReceipt` riporta stato `submitted`, `accepted`, `rejected`, `dispatched`, `succeeded`, `failed`, `outcomeUnknown`, `cancelled` o `expired`. `error` compare soltanto con `rejected` o `expired`; `outcome` soltanto con `succeeded`, `failed` o `outcomeUnknown`, e il suo tipo deve coincidere con lo stato: un esito incerto non si presenta come successo né come errore certo. La deduplica `(commandId, digest)` e la consultazione dopo una disconnessione sono comportamenti dell'hub, non campi aggiunti qui.
+
+`commandLookupResult` contiene `found` con la ricevuta oppure `notFound`; il `commandId` della ricevuta deve coincidere con quello della consultazione.
+
+Esempio di aggiornamento ([fixture](../crates/totum-contract/tests/fixtures/valid/request-update.json)):
+
+```json
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-request-update",
+  "type": "requestUpdate",
+  "request": {
+    "requestId": "request-1",
+    "sessionId": "session-1",
+    "sessionRevision": 3,
+    "kind": "approval",
+    "action": {
+      "description": "Run the project test suite",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "explanation": "The runtime needs permission to execute the test command",
+    "expiresAtUnixMs": 1893456000000,
+    "risk": "high",
+    "riskBasis": "policy",
+    "reportedRisk": "medium"
+  },
+  "state": "pending"
+}
+```
+
 ## Superficie C: adapter–hub
 
 ### Handshake e capability
@@ -108,7 +168,7 @@ Capability riconosciute da questa revisione: `discoverSessions`, `readStatus`, `
 | `attach` | hub → adapter | `sessionId` |
 | `detach` | hub → adapter | `sessionId` |
 
-Una istanza runtime dichiara `runtimeId`, prodotto, superficie tecnica, versione del runtime e stato (`available`, `degraded`, `unavailable`). Una sessione dichiara:
+Una istanza runtime dichiara `runtimeId`, prodotto, superficie tecnica, versione del runtime, stato (`available`, `degraded`, `unavailable`) e, facoltativamente, `declaredCapabilities` dell'istanza installata. Un adapter che omette il campo dichiara per il runtime le stesse capability dell'adapter; il campo vuoto non viene scritto. Una sessione dichiara:
 
 - `sessionId`, `projectId`, `runtimeId`;
 - `mode`: `observed`, `prepared`, `managed`, `ended`;
@@ -204,6 +264,7 @@ Sono parametri di lavoro, non valori misurati del prodotto; potranno cambiare do
 | Identificatore o capability | 128 byte, caratteri `[A-Za-z0-9._:-]` |
 | Etichetta di versione (prodotto, runtime) | 64 byte, caratteri `[A-Za-z0-9.+-_]` |
 | Impronta dell'hub | da 16 a 128 caratteri esadecimali, lunghezza pari |
+| Impronta di un'azione | da 16 a 128 caratteri esadecimali, lunghezza pari |
 | Dettaglio di errore | 512 caratteri |
 | Etichetta breve (progetto, riassunto) | 256 caratteri |
 | Testo di risposta a una richiesta di input | 4096 caratteri |
@@ -219,8 +280,8 @@ Gli identificatori sono opachi: il contratto non impone un formato Totum o del f
 
 Le fixture sono in [`crates/totum-contract/tests/fixtures/`](../crates/totum-contract/tests/fixtures/README.md), con dati interamente sintetici:
 
-- `valid/` — un esempio per ogni messaggio supportato;
-- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta;
+- `valid/` — un esempio per ogni messaggio supportato, inclusi i cinque della superficie B;
+- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando;
 - `incompatible/` — handshake con maggiore 2.0, rifiutato come incompatibile.
 
 I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
@@ -228,6 +289,7 @@ I test verificano i valori decodificati, non soltanto il round-trip del serializ
 ## Non obiettivi
 
 - Nessun trasporto, socket, listener o servizio residente.
+- Nessun canale della superficie B, nessun controller reale e nessuna autorizzazione operativa; i tipi B sono un documento di lavoro.
 - Nessuna implementazione delle superfici mobile o relay e nessuna loro codifica fissata.
 - Nessun hub operativo, registry, journal, pairing, crittografia o autorizzazione operativa.
 - Nessun adapter reale e nessun comando che simuli funzionalità future.

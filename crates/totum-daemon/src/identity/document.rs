@@ -24,9 +24,17 @@ pub(super) enum ParsedIdentity {
 /// Esito del parsing di `controllers.json`.
 pub(super) enum ParsedControllers {
     Initial,
-    NonInitial { detail: String },
-    UnsupportedSchema { schema_version: u64 },
-    Invalid { detail: String },
+    /// Registro schema 2 valido scritto dall'amministrazione locale (D10).
+    Registered,
+    NonInitial {
+        detail: String,
+    },
+    UnsupportedSchema {
+        schema_version: u64,
+    },
+    Invalid {
+        detail: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -122,6 +130,19 @@ pub(super) fn parse_controllers(bytes: &[u8]) -> ParsedControllers {
             detail: "intestazione schemaVersion non valida".to_owned(),
         };
     };
+    if version == crate::controller_registry::SCHEMA_VERSION {
+        return match crate::controller_registry::parse(bytes) {
+            crate::controller_registry::Parsed::Registered(_) => ParsedControllers::Registered,
+            crate::controller_registry::Parsed::Invalid { detail } => {
+                ParsedControllers::Invalid { detail }
+            }
+            // `parse` ha già riconosciuto lo schema 2: gli altri esiti non
+            // possono comparire e vengono trattati come documento incoerente.
+            _ => ParsedControllers::Invalid {
+                detail: "schema 2 non interpretabile".to_owned(),
+            },
+        };
+    }
     if version != CONTROLLERS_SCHEMA_VERSION {
         return ParsedControllers::UnsupportedSchema {
             schema_version: version,

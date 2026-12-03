@@ -1,0 +1,22 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-request-update",
+  "type": "requestUpdate",
+  "request": {
+    "requestId": "request-1",
+    "sessionId": "session-1",
+    "sessionRevision": 3,
+    "kind": "approval",
+    "action": {
+      "description": "Run the project test suite",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "explanation": "The runtime needs permission to execute the test command",
+    "expiresAtUnixMs": 1893456000000,
+    "risk": "high",
+    "riskBasis": "policy",
+    "reportedRisk": "medium"
+  },
+  "state": "pending"
+}

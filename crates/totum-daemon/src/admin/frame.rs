@@ -2,7 +2,7 @@
 //! lunghezza, poi il documento JSON UTF-8 del contratto.
 //!
 //! La lunghezza è validata **prima** dell'allocazione: zero e valori oltre
-//! [`MAX_MESSAGE_BYTES`] sono rifiutati senza leggere il corpo. Lettura e
+//! [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati senza leggere il corpo. Lettura e
 //! scrittura usano una scadenza assoluta: ogni attesa è limitata al tempo
 //! residuo, quindi un mittente lento byte per byte non allunga lo scambio.
 
@@ -10,11 +10,10 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use totum_contract::MAX_MESSAGE_BYTES;
+use totum_contract::frame::{FrameError, HEADER_BYTES, declared_length, length_header};
 
 use super::{AdminError, EXCHANGE_TIMEOUT};
 
-const HEADER_BYTES: usize = 4;
 const EINVAL: i32 = 22;
 
 /// Legge un frame completo entro la scadenza.
@@ -24,16 +23,7 @@ pub(super) fn read_document(
 ) -> Result<Vec<u8>, AdminError> {
     let mut header = [0u8; HEADER_BYTES];
     read_exact(stream, &mut header, deadline)?;
-    let length = u32::from_be_bytes(header) as usize;
-    if length == 0 {
-        return Err(AdminError::EmptyFrame);
-    }
-    if length > MAX_MESSAGE_BYTES {
-        return Err(AdminError::OversizedFrame {
-            found: length,
-            limit: MAX_MESSAGE_BYTES,
-        });
-    }
+    let length = declared_length(header).map_err(map_frame_error)?;
     let mut document = vec![0u8; length];
     read_exact(stream, &mut document, deadline)?;
     Ok(document)
@@ -45,18 +35,9 @@ pub(super) fn write_document(
     document: &[u8],
     deadline: Instant,
 ) -> Result<(), AdminError> {
-    if document.len() > MAX_MESSAGE_BYTES {
-        return Err(AdminError::OversizedFrame {
-            found: document.len(),
-            limit: MAX_MESSAGE_BYTES,
-        });
-    }
-    let length = u32::try_from(document.len()).map_err(|_| AdminError::OversizedFrame {
-        found: document.len(),
-        limit: MAX_MESSAGE_BYTES,
-    })?;
+    let header = length_header(document.len()).map_err(map_frame_error)?;
     let mut frame = Vec::with_capacity(HEADER_BYTES + document.len());
-    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&header);
     frame.extend_from_slice(document);
     write_all(stream, &frame, deadline)
 }
@@ -129,6 +110,17 @@ fn disconnected_timeout(error: io::Error) -> io::Result<()> {
         return Ok(());
     }
     Err(error)
+}
+
+fn map_frame_error(error: FrameError) -> AdminError {
+    match error {
+        FrameError::Empty => AdminError::EmptyFrame,
+        FrameError::Oversized { found, limit } => AdminError::OversizedFrame { found, limit },
+        FrameError::Truncated => AdminError::TruncatedFrame,
+        FrameError::Io(error) => AdminError::Transport {
+            detail: error.to_string(),
+        },
+    }
 }
 
 fn transport(error: io::Error) -> AdminError {

@@ -9,8 +9,8 @@ publish = false
 name = "totum"
 path = "src/main.rs"
 
-# On macOS `totum status` reuses the daemon's platform checks, framing and
-# contract decoding (D5.1, AD-015) instead of duplicating security rules in a
-# second binary.
-[target.'cfg(target_os = "macos")'.dependencies]
+# The CLI reuses the daemon library instead of duplicating security rules:
+# platform checks, framing and contract decoding for `totum status` on macOS
+# (D5.1, AD-015) and the administration, diagnostics and doctor modules of D10.
+[dependencies]
 totum-daemon = { path = "../totum-daemon" }

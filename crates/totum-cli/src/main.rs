@@ -1,7 +1,45 @@
+//! CLI locale di Totum (D1, D5.1, D10).
+//!
+//! `status` interroga il canale amministrativo di macOS. `controllers`,
+//! `policy`, `agents`, `autostart` e `doctor` usano la libreria del daemon:
+//! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
+//! in esecuzione; le modifiche richiedono la radice libera e falliscono con
+//! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
+//! ampliano capacità richiedono `--confirm`.
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
-const USAGE: &str = "Uso: totum <status | --version>";
+use totum_daemon::administration::{
+    self, Administration, Confirmation, ControllerGrants, POLICY_FILE, agents, parse_request_kind,
+    parse_risk_class, request_kind_name, risk_class_name,
+};
+use totum_daemon::autostart::Autostart;
+use totum_daemon::controller_registry::{self, Registry};
+use totum_daemon::doctor;
+use totum_daemon::identity;
+use totum_daemon::journal::Journal;
+use totum_daemon::platform;
+
+const USAGE: &str = "Uso: totum <comando> [opzioni]
+
+Comandi:
+  status                        stato del daemon in esecuzione (macOS)
+  controllers [list]            elenca i controller registrati
+  controllers rename <id> <nome>
+  controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
+  controllers revoke <id>
+  policy                        mostra la policy
+  policy --action <impronta> --class <low|medium|high> [--confirm]
+  policy --minimum <approval|input> --class <low|medium|high> [--confirm]
+  agents                        elenca gli adapter configurati
+  agents --enable-adapter <percorso> [--confirm]
+  autostart [status|install|remove]
+  doctor                        controlli locali in sola lettura
+  --version
+
+Le modifiche richiedono che il daemon non sia in esecuzione.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -12,17 +50,63 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if args.len() == 1 {
-        if args[0].as_os_str() == OsStr::new("--version") {
+    let command = args[0].as_os_str();
+    let rest = &args[1..];
+    if command == OsStr::new("--version") {
+        return if rest.is_empty() {
             println!("totum {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        if args[0].as_os_str() == OsStr::new("status") {
-            return report_status();
-        }
+            ExitCode::SUCCESS
+        } else {
+            usage(&args)
+        };
+    }
+    if command == OsStr::new("status") {
+        return if rest.is_empty() {
+            report_status()
+        } else {
+            usage(&args)
+        };
+    }
+    if command == OsStr::new("controllers") {
+        return controllers(rest);
+    }
+    if command == OsStr::new("policy") {
+        return policy(rest);
+    }
+    if command == OsStr::new("agents") {
+        return agents_command(rest);
+    }
+    if command == OsStr::new("autostart") {
+        return autostart(rest);
+    }
+    if command == OsStr::new("doctor") {
+        return if rest.is_empty() {
+            doctor_command()
+        } else {
+            usage(&args)
+        };
     }
 
-    reject(&args)
+    usage(&args)
+}
+
+fn usage(args: &[OsString]) -> ExitCode {
+    let command = args[0].to_string_lossy();
+    eprintln!("totum: comando o argomenti non supportati: {command}");
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+fn fail(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("totum: {message}");
+    ExitCode::from(1)
+}
+
+/// Errore d'uso: nessun accesso allo stato è avvenuto.
+fn usage_error(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("totum: {message}");
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
 }
 
 /// Chiede lo stato al daemon in esecuzione.
@@ -36,10 +120,7 @@ fn report_status() -> ExitCode {
 
     let endpoint = match status_endpoint() {
         Ok(endpoint) => endpoint,
-        Err(error) => {
-            eprintln!("totum: stato non disponibile: {error}");
-            return ExitCode::from(1);
-        }
+        Err(error) => return fail(format!("stato non disponibile: {error}")),
     };
     match query_status(&endpoint) {
         Ok(report) => {
@@ -53,10 +134,7 @@ fn report_status() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            eprintln!("totum: stato non disponibile: {error}");
-            ExitCode::from(1)
-        }
+        Err(error) => fail(format!("stato non disponibile: {error}")),
     }
 }
 
@@ -68,23 +146,533 @@ fn report_status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn reject(args: &[OsString]) -> ExitCode {
-    let command = args[0].to_string_lossy();
-    let known = args[0].as_os_str() == OsStr::new("status")
-        || args[0].as_os_str() == OsStr::new("--version");
+fn controllers(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match words.as_slice() {
+        [] => list_controllers(),
+        [word] if word == "list" => list_controllers(),
+        [word, id] if word == "revoke" => mutate(|shared| {
+            let (mut journal, _) =
+                Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+            let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+            let applied = admin
+                .revoke(id, &mut journal)
+                .map_err(|error| error.to_string())?;
+            report_registry_applied("revoca", &applied);
+            Ok(())
+        }),
+        [word, id, name] if word == "rename" => mutate(|shared| {
+            let (mut journal, _) =
+                Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+            let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+            let applied = admin
+                .rename(id, name, &mut journal)
+                .map_err(|error| error.to_string())?;
+            report_registry_applied("rinomina", &applied);
+            Ok(())
+        }),
+        [word, id, rest @ ..] if word == "grants" => {
+            let options = match Options::parse(rest) {
+                Ok(options) => options,
+                Err(message) => return usage_error(message),
+            };
+            if !options.allows_only(&["max-class", "destinations", "kinds", "confirm"]) {
+                return usage_error("opzioni non riconosciute per grants");
+            }
+            let confirmation = Confirmation::from_flag(options.flag("confirm"));
+            let max_class = match options
+                .value("max-class")
+                .map(String::as_str)
+                .and_then(parse_risk_class)
+            {
+                Some(class) => class,
+                None => {
+                    return usage_error("serve --max-class low|medium|high");
+                }
+            };
+            let mut destinations = BTreeSet::new();
+            for item in options.list("destinations") {
+                match controller_registry::destination_from_str(&item) {
+                    Ok(destination) => {
+                        destinations.insert(destination);
+                    }
+                    Err(error) => return usage_error(error),
+                }
+            }
+            let mut kinds = BTreeSet::new();
+            for item in options.list("kinds") {
+                match parse_request_kind(&item) {
+                    Some(kind) => {
+                        kinds.insert(kind);
+                    }
+                    None => return usage_error(format!("tipo di richiesta sconosciuto: {item}")),
+                }
+            }
+            let grants = ControllerGrants {
+                max_class,
+                destinations,
+                kinds,
+            };
+            let id = id.clone();
+            mutate(move |shared| {
+                let (mut journal, _) =
+                    Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+                let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+                let applied = admin
+                    .set_grants(&id, grants, confirmation, &mut journal)
+                    .map_err(|error| error.to_string())?;
+                report_registry_applied("grant", &applied);
+                Ok(())
+            })
+        }
+        _ => {
+            eprintln!("totum: argomenti non supportati per controllers");
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
 
-    if known {
-        let extras: Vec<String> = args[1..]
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        eprintln!(
-            "totum: argomenti non supportati per \"{command}\": {}",
-            extras.join(" ")
+fn list_controllers() -> ExitCode {
+    match read_registry() {
+        Ok(Some(registry)) => {
+            if registry.controllers().is_empty() {
+                println!("Nessun controller registrato.");
+            } else {
+                for controller in registry.controllers() {
+                    let destinations: Vec<String> = controller
+                        .grants
+                        .destinations
+                        .iter()
+                        .map(controller_registry::destination_to_str)
+                        .collect();
+                    let kinds: Vec<&str> = controller
+                        .grants
+                        .kinds
+                        .iter()
+                        .map(|kind| request_kind_name(*kind))
+                        .collect();
+                    println!(
+                        "{} {:?} {} rev={} maxClass={} kinds={} destinations={}",
+                        controller.id,
+                        controller.name,
+                        controller.state.as_str(),
+                        controller.revision,
+                        risk_class_name(controller.grants.max_class),
+                        if kinds.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            kinds.join(",")
+                        },
+                        if destinations.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            destinations.join(",")
+                        },
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            println!("Nessuno stato: prima esecuzione.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn read_registry() -> Result<Option<Registry>, String> {
+    let nominal = platform::state_root().map_err(|error| error.to_string())?;
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    administration::load_registry(&root)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn policy(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let options = match Options::parse(&words) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    if !options.allows_only(&["action", "class", "minimum", "confirm"]) {
+        return usage_error("opzioni non riconosciute per policy");
+    }
+    let action = options.value("action").cloned();
+    let minimum = options.value("minimum").cloned();
+    let confirmation = Confirmation::from_flag(options.flag("confirm"));
+    if action.is_none() && minimum.is_none() {
+        if confirmation.is_missing() {
+            return show_policy();
+        }
+        return usage_error("--confirm non ha senso senza una modifica");
+    }
+    if action.is_some() && minimum.is_some() {
+        return usage_error("indicare --action oppure --minimum, non entrambi");
+    }
+    let Some(class) = options
+        .value("class")
+        .map(String::as_str)
+        .and_then(parse_risk_class)
+    else {
+        return usage_error("serve --class low|medium|high");
+    };
+    let kind = match &minimum {
+        Some(kind) => match parse_request_kind(kind) {
+            Some(kind) => Some(kind),
+            None => return usage_error(format!("tipo di richiesta sconosciuto: {kind}")),
+        },
+        None => None,
+    };
+    mutate(move |shared| {
+        let (mut journal, _) = Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+        let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+        let current = admin.policy().map_err(|error| error.to_string())?;
+        let next = match (&action, kind) {
+            (Some(digest), None) => current
+                .with_action_digest(digest, class)
+                .map_err(|error| error.to_string())?,
+            (None, Some(kind)) => current.with_minimum(kind, class),
+            _ => unreachable!("azione e minimo sono mutuamente esclusivi"),
+        };
+        let applied = admin
+            .set_policy(next, confirmation, &mut journal)
+            .map_err(|error| error.to_string())?;
+        if applied.changed {
+            println!("Policy aggiornata.");
+        } else {
+            println!("Policy invariata.");
+        }
+        Ok(())
+    })
+}
+
+fn show_policy() -> ExitCode {
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("Nessuno stato: prima esecuzione.");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    match administration::load_policy(&root) {
+        Ok(policy) => {
+            println!("{POLICY_FILE}:");
+            println!("{}", policy.describe());
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn agents_command(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let options = match Options::parse(&words) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    if !options.allows_only(&["enable-adapter", "confirm"]) {
+        return usage_error("opzioni non riconosciute per agents");
+    }
+    if let Some(program) = options.value("enable-adapter").cloned() {
+        let confirmation = Confirmation::from_flag(options.flag("confirm"));
+        return mutate(move |shared| {
+            let (mut journal, _) =
+                Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+            let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+            let applied = admin
+                .enable_adapter(&program, confirmation, &mut journal)
+                .map_err(|error| error.to_string())?;
+            if applied.change.changed {
+                println!(
+                    "Adapter {} abilitato, revisione {}.",
+                    applied.change.name, applied.change.revision
+                );
+            } else {
+                println!("Adapter {} già configurato.", applied.change.name);
+            }
+            Ok(())
+        });
+    }
+    if options.flag("confirm") {
+        return usage_error("--confirm non ha senso senza una modifica");
+    }
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("Nessuno stato: prima esecuzione.");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    match administration::load_adapters(&root) {
+        Ok(adapters) => {
+            let statuses = agents(&adapters);
+            if statuses.is_empty() {
+                println!("Nessun adapter configurato.");
+            } else {
+                for status in statuses {
+                    println!(
+                        "{} {} program={}",
+                        status.name,
+                        status.states(),
+                        status.program.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            println!("linked e controllable non sono disponibili in D10.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn autostart(rest: &[OsString]) -> ExitCode {
+    if rest.len() != 1 {
+        return usage_error("serve un'azione: status, install oppure remove");
+    }
+    let action = rest[0].to_string_lossy();
+    let autostart = match Autostart::current() {
+        Ok(autostart) => autostart,
+        Err(error) => return fail(error),
+    };
+    match action.as_ref() {
+        "status" => match autostart.status() {
+            Ok(status) => {
+                println!("{status:?}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(error),
+        },
+        "install" => {
+            if let Err(code) = reject_elevation() {
+                return code;
+            }
+            let binary = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(error) => return fail(error),
+            };
+            match autostart.install(&binary) {
+                Ok(report) => {
+                    println!("Avvio automatico registrato verso {}.", binary.display());
+                    println!("Durabilità: {:?}", report.durability);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => fail(error),
+            }
+        }
+        "remove" => {
+            if let Err(code) = reject_elevation() {
+                return code;
+            }
+            match autostart.remove() {
+                Ok(report) => {
+                    println!("Avvio automatico rimosso.");
+                    println!("Durabilità: {:?}", report.durability);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => fail(error),
+            }
+        }
+        _ => usage_error("azione sconosciuta: usare status, install oppure remove"),
+    }
+}
+
+fn doctor_command() -> ExitCode {
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("! radice: assente, prima esecuzione");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    let report = doctor::diagnose(&root);
+    for check in report.checks() {
+        println!(
+            "[{}] {}: {}",
+            check.level.as_str(),
+            check.name,
+            check.detail
+        );
+    }
+    if report.level() == doctor::Level::Failure {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Esegue una modifica sotto il lock esclusivo della radice.
+///
+/// Rifiuta l'esecuzione elevata, richiede che identità e registro siano già
+/// inizializzati e apre journal e amministrazione sulla radice bloccata. Se un
+/// altro processo detiene `state.lock` — tipicamente il daemon residente — la
+/// modifica è rifiutata senza attendere.
+fn mutate<F>(operation: F) -> ExitCode
+where
+    F: FnOnce(totum_daemon::platform::SharedRoot) -> Result<(), String>,
+{
+    if let Err(code) = reject_elevation() {
+        return code;
+    }
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let verified = match platform::prepare_root(&nominal) {
+        Ok(root) => root,
+        Err(error) => return fail(error),
+    };
+    match identity::classify(&verified) {
+        Ok(classification) => {
+            if let Err(error) = classification.require_initial() {
+                return fail(format!(
+                    "stato non inizializzato ({error}): avvia il daemon una volta"
+                ));
+            }
+        }
+        Err(error) => return fail(error),
+    }
+    let locked = match platform::lock(verified) {
+        Ok(locked) => locked,
+        Err(error) => {
+            return fail(format!(
+                "radice non disponibile: {error} (il daemon è in esecuzione?)"
+            ));
+        }
+    };
+    let shared = locked.share();
+    match operation(shared) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => fail(message),
+    }
+}
+
+fn reject_elevation() -> Result<(), ExitCode> {
+    match platform::is_elevated() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(fail(
+            "esecuzione elevata rifiutata: usare l'account dell'utente",
+        )),
+        Err(error) => Err(fail(error)),
+    }
+}
+
+fn report_registry_applied(time: &str, applied: &administration::RegistryApplied) {
+    if applied.change.changed {
+        println!(
+            "{}: controller {} con revisione {}.",
+            time, applied.change.controller, applied.change.grant_revision
         );
     } else {
-        eprintln!("totum: comando non supportato: {command}");
+        println!(
+            "{}: nessuna modifica per {}.",
+            time, applied.change.controller
+        );
     }
-    eprintln!("{USAGE}");
-    ExitCode::from(2)
+    if applied.durability == Some(administration::Durability::Unknown) {
+        println!("Durabilità della voce di directory non confermata.");
+    }
+}
+
+/// Opzioni `--nome valore`, `--nome=valore` e `--flag`.
+struct Options {
+    values: BTreeMap<String, Vec<String>>,
+    flags: BTreeSet<String>,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut options = Self {
+            values: BTreeMap::new(),
+            flags: BTreeSet::new(),
+        };
+        let mut index = 0;
+        while index < args.len() {
+            let word = args[index].as_str();
+            let Some(name) = word.strip_prefix("--") else {
+                return Err(format!("argomento inatteso: {word}"));
+            };
+            if name == "confirm" {
+                options.flags.insert(name.to_owned());
+                index += 1;
+                continue;
+            }
+            if let Some((name, value)) = name.split_once('=') {
+                options
+                    .values
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(value.to_owned());
+                index += 1;
+                continue;
+            }
+            let Some(value) = args.get(index + 1) else {
+                return Err(format!("manca il valore di --{name}"));
+            };
+            options
+                .values
+                .entry(name.to_owned())
+                .or_default()
+                .push(value.clone());
+            index += 2;
+        }
+        Ok(options)
+    }
+
+    fn allows_only(&self, names: &[&str]) -> bool {
+        self.values
+            .keys()
+            .all(|name| names.contains(&name.as_str()))
+            && self.flags.iter().all(|flag| names.contains(&flag.as_str()))
+    }
+
+    fn value(&self, name: &str) -> Option<&String> {
+        self.values.get(name).and_then(|values| values.first())
+    }
+
+    fn list(&self, name: &str) -> Vec<String> {
+        let mut items = Vec::new();
+        for value in self.values.get(name).into_iter().flatten() {
+            for item in value.split(',') {
+                let item = item.trim();
+                if !item.is_empty() {
+                    items.push(item.to_owned());
+                }
+            }
+        }
+        items
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
 }

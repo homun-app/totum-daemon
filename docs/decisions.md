@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4 e per D5.1, e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -796,3 +796,117 @@ eseguire sui runner nativi.
 **Conseguenze.** D4 e D5.1 possono uscire dalla bozza e `main` può riceverli. La documentazione continua a dichiarare P10 e D3 aperti e non presenta l'isolamento fra account come verificato. Release, installer e attivazione dell'avvio automatico restano bloccati finché P10 non è chiuso; le procedure manuali vanno eseguite su macchine o VM dedicate prima del primo uso distribuibile.
 
 **Revisione.** Alla chiusura di P10, prima di qualunque release o installer, e quando l'avvio automatico verrà attivato. Una nuova decisione che richieda garanzie di isolamento fra account deve citare la verifica eseguita, non questa deroga.
+
+## AD-017 — Autorizzazione D6–D10 e deroga circoscritta a P10
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario il 2 dicembre 2026. **Ambito:** progetto e codice di D6–D10 nel repository pubblico; preparazione documentale delle decisioni di sicurezza per D11–D13. Nessun'altra parte del prodotto.
+
+**Contesto.** Il proprietario ha autorizzato il programma «daemon, sicurezza, adapter» il 2 dicembre 2026. P10 e D3 restano aperti: isolamento fra account su macOS e Windows, rifiuto del proprietario errato di `state.lock` e `identity.json`, login reale e durabilità alla perdita di alimentazione. D6–D10 appartengono alla fase A del piano della fondazione e non richiedono crittografia, ma senza una decisione registrata l'integrazione con P10 aperto sarebbe una deroga implicita. D11–D13 richiedono invece l'uscita dello spike e le decisioni Q06, Q18 e Q19; il pairing richiede Q21 e Q31.
+
+**Decisione.** Sono autorizzati progettazione e implementazione di D6, D7, D8, D9 e D10 secondo il piano della fondazione, con P10 ancora aperto, alle stesse condizioni di AD-016: la deroga non chiude P10/D3 e non autorizza release, installer, pacchetti o attivazione dell'avvio automatico. D11–D13 restano sospesi finché il proprietario non registra le decisioni Q06, Q18 e Q19 (e Q21/Q31 per il pairing); la preparazione documentale è ammessa, il codice no. D8, D9 e D10 restano soggetti alle rispettive decisioni richieste (Q33, Q32, Q23): dove una decisione manca, l'implementazione si ferma al punto precedente e propone l'opzione, senza anticiparla.
+
+**Decisioni D6-P0 approvate.**
+
+- **Trasporto.** Adapter figlio avviato direttamente dall'host del daemon; stdin/stdout riservati ai frame; stderr separato, limitato e redatto; nessun listener, socket o accesso di rete nel riferimento.
+- **Framing.** Lo stesso codec di D5: prefisso di lunghezza unsigned a 32 bit big-endian più documento JSON del contratto, corpo limitato a `MAX_MESSAGE_BYTES` e validato prima dell'allocazione. Il codec condiviso vive in `totum-contract` (`frame`); l'amministrazione locale lo riusa e non esiste un secondo parser.
+- **Eseguibile.** Binario Cargo dedicato `totum-reference-adapter`; l'host riceve il percorso assoluto dal chiamante e non cerca mai in `PATH` né accetta comandi dai client. L'abilitazione nel daemon residente non è inclusa in D6.
+- **Stato dell'host e generazioni.** Stati interni dell'host distinti dallo stato di sessione; ogni avvio crea una generazione e i messaggi di una generazione precedente vengono rifiutati; il numero di generazione non entra nell'envelope pubblico.
+- **Riavvio.** Backoff 100/200/400/800/1600 ms, massimo 5 tentativi nella campagna di prova, poi quarantena. Non sono default di prodotto.
+- **Limiti di prova.** Hello entro 2 s, risposta health entro 2 s, shutdown cooperativo entro 2 s e terminazione entro altri 2 s; coda di invio 16 frame e 1 MiB. Non sono default di prodotto.
+- **Ambiente.** `env_clear` più una allowlist minima verificata sui tre sistemi (su Windows `SystemRoot`); handle di lock, file di stato e segreti non vengono ereditati.
+- **Manifest.** Nuovo membro `crates/totum-reference-adapter` con dipendenza normale da `totum-contract` e dipendenza di sviluppo da `totum-daemon` per le prove d'integrazione; il test di perimetro va aggiornato, mai disattivato.
+
+**Conseguenze.** D6–D10 possono essere implementati e sottoposti a revisione; la documentazione continua a dichiarare P10 e D3 aperti. L'adapter di riferimento non dimostra supporto reale di alcun agente e non abilita comandi a sessioni reali. L'adapter di prodotto Claude Code resta privato e fuori da questo repository: la sua collocazione richiede una decisione separata. Merge e rilascio restano del proprietario.
+
+**Esito implementativo (2 dicembre 2026).** La cornice è in `totum_contract::frame` e il canale amministrativo la riusa senza un secondo parser. L'host è `totum_daemon::adapter_host`; il riferimento è il membro `crates/totum-reference-adapter`. Le 13 prove d'integrazione C01–C12 sono eseguite localmente su macOS e il job `rust` della CI le esegue sui tre sistemi, con un passo esplicito per il pacchetto su Windows. C07 è provato come assenza di falsa capacità, non come rifiuto lessicale: il codec D2 ignora i campi non consumati e l'host non registra decisioni remote. C12 verifica l'assenza di processi residui solo su Unix. Gli esiti dei run CI e i limiti aperti sono in [adapter-host.md](adapter-host.md) e [ci-verification.md](ci-verification.md).
+
+**Revisione.** Alla chiusura di P10, prima di qualunque release, e quando saranno registrate le decisioni Q06/Q18/Q19 per D11–D13.
+
+## AD-018 — Capacità di runtime nel contratto C (D7)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata per il repository pubblico, con P10 aperto.
+
+La fondazione chiede che le capacità efficaci siano l'intersezione dei tre livelli `adapterCaps`, `runtimeCaps` e `sessionCaps`, ma il contratto C rappresenta oggi solo il livello dell'adapter (hello) e quello della sessione (descrittore). D7 aggiunge quindi a `RuntimeInstance` il campo facoltativo `declaredCapabilities`, serializzato solo quando non vuoto. Un adapter che omette il campo dichiara per il runtime le stesse capacità dell'adapter, quindi un peer precedente resta compatibile; il decoder D2 ignora i campi non consumati e il campo è additivo, perciò la versione 1.0 del contratto di lavoro non cambia.
+
+Le fixture `discovery-result.json` e `discovery-result-legacy.json` coprono rispettivamente il campo presente e assente, e la validazione rifiuta capability non riconosciute anche a livello di runtime. L'intersezione dei tre livelli, trasportata con la revisione della sessione, è responsabilità del registry di D7, non del contratto.
+
+**Conseguenze.** Nessuna nuova dipendenza, nessun cambio di versione, nessun comando. Il contratto resta di lavoro e non stabile.
+
+**Esito implementativo (2 dicembre 2026).** D7-P2 calcola l'intersezione nel `registry`, dove un runtime senza `declaredCapabilities` eredita le capacità dell'adapter; la revisione della sessione avanza una sola volta per evento applicato. D7-P3 journala discovery e differenze in documenti con schema 1, e D7-P4 collega host, catalogo e journal nel modulo `lifecycle`, con una prova sul riferimento sintetico. Nessun modulo è collegato al binario residente.
+
+**Revisione.** Con D7 e quando un adapter di prodotto dichiarerà capacità di runtime reali.
+
+## AD-019 — Classe di rischio effettiva e sospensione delle decisioni remote (Q33, D8)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `authz` e `requests` di D8 e la documentazione del modello di fiducia.
+
+La fondazione rinvia a Q33 la classe di rischio nell'hub, il trattamento di classi e provenienze non verificabili e la sospensione delle decisioni remote di un adapter in violazione. Il proprietario adotta il pacchetto prudente già proposto in `docs/architecture/api-surfaces.md` del monorepo, rendendolo vincolante.
+
+**Decisione.**
+
+- La classe effettiva di una richiesta è il più alto fra la classe riportata dall'adapter, la classe assegnata dalla policy all'azione strutturata e il minimo che la policy fissa per quel tipo di operazione. Un adapter può alzare il rischio, mai abbassarlo.
+- Le classi sono `low`, `medium` e `high`. Una classe assente, sconosciuta o non interpretabile vale come `high`, con conferma esplicita del controller; `high` richiede sempre conferma, `low` e `medium` no.
+- La richiesta porta la provenienza della classificazione, così che l'interfaccia non presenti come dichiarato dal runtime un rischio dedotto dall'hub. Una classe riportata inferiore a quella della policy produce la più alta e una voce nei log redatti.
+- Senza provenienza verificata — mittente del canale locale non verificato, sessione o superficie ignote, ruolo inadatto — l'evento non apre una richiesta decidibile da remoto ed è segnalato all'amministrazione locale.
+- Le decisioni remote di un adapter sono sospese alla prima violazione di provenienza e dopo tre discrepanze di classe in dieci minuti per lo stesso adapter. Le sessioni restano osservabili e marcate non verificate; la riattivazione avviene soltanto tramite l'amministrazione locale.
+
+**Conseguenze.** D8 implementa la semantica e la soglia come sopra; il confine preciso delle azioni di policy e le voci di log redatte saranno completati con D10. Nessuna nuova dipendenza e nessun cambio di versione del contratto di lavoro. Nessuna crittografia, nessun canale remoto e nessun adapter di prodotto sono inclusi: D8 usa il riferimento sintetico e un controller simulato.
+
+**Revisione.** Con D10, quando esisterà l'amministrazione locale che riattiva le decisioni, e con il primo adapter di prodotto.
+
+## AD-020 — Cursori opachi globali con avanzamento esplicito (Q32, D9)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `streaming` di D9 e la semantica del protocollo dei flussi.
+
+La fondazione rinvia a Q32 la forma dei cursori prima dello schema stabile. Le alternative erano lo stream per controller e la posizione in chiaro nel journal; il proprietario adotta la proposta già scritta in `docs/architecture/protocol.md` del monorepo.
+
+**Decisione.**
+
+- Il cursore è un token opaco emesso dall'hub, specifico del controller, che lega una posizione del journal alla revisione dei grant in cui è nato. Il controller lo conserva e lo restituisce senza interpretarlo; posizione ed epoch restano interne.
+- La visibilità è decisa alla consegna, con i grant correnti, e non soltanto quando l'evento è prodotto. Un evento non visibile non viene consegnato e non fa avanzare il cursore: l'avanzamento è esplicito e avviene soltanto su un evento consegnato e visibile.
+- Il numero di consegna (`streamSeq`) cresce di uno in uno sulla connessione; la consegna è almeno una volta e un evento ripetuto si scarta per identificativo.
+- `heartbeat` ripete l'ultimo cursore consegnato e dichiara che non esistono eventi visibili successivi; non rivela quanti eventi non visibili siano avvenuti.
+- `resume` verifica token, epoch, revisione dei grant e retention: risponde `resumed` con gli eventi visibili successivi, oppure `resyncRequired` con motivo `retentionExpired`, `epochChanged`, `grantsChanged` o `invalidCursor`. Un cursore contraffatto, di un altro hub o di un'altra revisione è rifiutato senza consegnare nulla che i grant correnti non autorizzano.
+- Un cambio dei grant incrementa la revisione, chiude gli stream di quel controller con `grantsChanged` e svuota code e sottoscrizioni; le connessioni nuove partono da uno snapshot. Con i grant ridotti nessun contenuto della destinazione rimossa viene più consegnato e letture, comandi e ripresa verso di essa sono respinti.
+- Le perdite sono dichiarate (`timeline truncated`, `rateLimited`, `resyncRequired`); il silenzio è confermato dal heartbeat. Le posizioni in chiaro e gli stream per controller sono esclusi.
+
+**Conseguenze.** D9 implementa la semantica sopra come libreria testabile, con un controller simulato e senza canale reale. Il token non è firmato e la sua tabella vive nel processo: dopo un riavvio dell'hub i cursori precedenti sono `invalidCursor`, e la protezione d'integrità arriva con D11. La retention di Q23 resta aperta: D9 implementa `retentionExpired` senza fissare durate. Nessuna nuova dipendenza.
+
+**Revisione.** Con D11, quando esisteranno identità crittografica e token firmati, e con il trasporto reale che emette `rateLimited` e `timeline truncated`.
+
+## AD-021 — Retention dei log tecnici (Q23, D10)
+
+**Data:** 2 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `diagnostics` e `totum-cli` di D10.
+
+Q23 rinvia la retention di log, journal e cache. D10 richiede soltanto la parte dei log; i valori di prodotto della retention del journal e la cache del telefono restano aperti.
+
+**Decisione.**
+
+- I log sono locali, per account, nella radice verificata e con protezione 0600; nessun invio in rete e nessuna telemetria. L'esportazione avviene soltanto su richiesta esplicita dell'utente e applica la stessa redazione.
+- Contengono identificativi opachi, codici, livelli e dimensioni. Mai payload, prompt, transcript, percorsi assoluti, token o impronte. In D10 non esiste una modalità che catturi contenuti.
+- Retention: tetto di 8 MiB complessivi per account e di 14 giorni, con rotazione a 1 MiB e al massimo otto file in totale; la cancellazione parte dal più vecchio ed è applicata all'apertura e a ogni rotazione.
+- L'azzeramento dell'identità (D11) rimuove i log; `totum doctor` non cancella nulla; la rimozione manuale è documentata.
+
+**Conseguenze.** D10 implementa i log strutturati redatti e il pacchetto diagnostico con questi limiti. I valori sono un tetto dichiarato, rivedibile con una nuova decisione dopo le misure; nessuna raccolta remota.
+
+**Revisione.** Con D11 per la cancellazione legata all'identità e con il client mobile per la cache del telefono.
+
+## AD-022 — Amministrazione locale e formati di D10 (D10)
+
+**Data:** 3 dicembre 2026. **Stato:** accettata dal proprietario per il repository pubblico, con P10 aperto. **Ambito:** `controller_registry`, `administration`, `doctor` e `totum-cli` di D10.
+
+D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, senza pairing, identità crittografica o canali. La decisione fissa i formati persistiti e le regole di conferma perché non vengano scelti implicitamente dal codice.
+
+**Decisione.**
+
+- `controllers.json` passa allo schema 2: `schemaVersion`, `grantRevision`, `controllers` con `id`, `name`, `state` (`active`/`revoked`), `revision` e `grants` (`maxClass`, `destinations`, `kinds`). Il contenitore v1 iniziale resta valido e vale un registro vuoto; un v1 con contenuto è rifiutato e non viene migrato. Identificativi opachi `[A-Za-z0-9._:-]` entro 128 caratteri, nomi stampabili entro 64, revisioni della voce non superiori a quella del documento. D10 non aggiunge voci: l'inserimento appartiene al pairing, fuori perimetro.
+- `policy.json` schema 1 contiene soltanto azioni (impronta esadecimale → classe) e minimi per `approval` e `input`. Un'azione assente e una classe assente valgono `high`; la conferma esplicita resta fissata a `high` da AD-019.
+- `adapters.json` schema 1 elenca soltanto l'adapter di riferimento sintetico `reference`, con percorso assoluto senza `..` e revisione.
+- Conferma esplicita obbligatoria per ampliare i grant, allentare la policy e abilitare o cambiare il percorso dell'adapter; revoca, riduzione dei grant, rinomina, inasprimento della policy e percorso identico non la richiedono. La conferma è la bandiera `--confirm`; la CLI non legge input interattivo.
+- Ogni modifica applicata è un punto di commit sul proprio file, con temporaneo protetto, sincronizzazione e sostituzione atomica, e pubblica nel journal condiviso, dominio `stream`, schema 1, destinazione hub, un evento redatto: `controllerChanged` (`controller`, `change`, `grantRevision`; senza `controller` per la policy) oppure `adapterChanged` (`adapter`, `revision`). Nessun percorso, prompt o impronta. Se la pubblicazione fallisce dopo il commit, la modifica resta applicata e l'errore lo dichiara.
+- I comandi di lettura (`controllers [list]`, `policy`, `agents`, `doctor`) non acquisiscono il lock; le modifiche e `autostart install|remove` richiedono la radice libera sotto il lock esclusivo e sono rifiutate mentre il daemon è in esecuzione. `autostart` non attiva la sessione e non esegue strumenti di sistema.
+- `doctor` è in sola lettura: non acquisisce il lock, non crea file, non applica retention e non cancella nulla; un controllo in errore produce uscita 1.
+
+**Conseguenze.** La CLI è locale e per account; nessun comando apre canali, esegue agenti, aggiunge controller o abilita adapter di prodotto. Pairing, chiavi, identità crittografica dei controller e cancellazione legata all'identità (D11) restano fuori perimetro.
+
+**Revisione.** Con il pairing (Q06/Q18/Q19) per l'inserimento delle voci e con D11 per la cancellazione legata all'identità.

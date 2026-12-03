@@ -18,14 +18,44 @@
 //! di libreria per stato, registrazione e rimozione dell'avvio automatico per
 //! account, non collegate all'avvio del binario e senza comandi CLI. Il journal
 //! D4 e il canale amministrativo D5.1 sono descritti nelle rispettive sezioni
-//! di `docs/decisions.md` (AD-014, AD-015).
+//! di `docs/decisions.md` (AD-014, AD-015). Il modulo [`adapter_host`] avvia un
+//! adapter figlio su stream standard e parla la superficie C (D6); non è
+//! collegato al binario residente. D7 aggiunge [`registry`] (catalogo con
+//! revisioni e capacità efficaci), [`event_normalizer`] (persistenza e replay
+//! nel journal) e [`lifecycle`] (il collegamento fra host, catalogo e journal).
+//! D8-P2 aggiunge [`authz`]: policy e grant in memoria, classe effettiva
+//! secondo AD-019 e sospensione delle decisioni remote; non è collegato al
+//! binario residente. D8-P3 aggiunge [`requests`]: ciclo di vita delle
+//! richieste e persistenza nel journal condiviso, anch'esso non collegato al
+//! binario. D8-P4 aggiunge [`command_dispatch`]: consegna dei comandi
+//! autorizzati all'host dell'adapter, deduplicazione e riconciliazione, senza
+//! collegamento al binario residente. D9 aggiunge [`streaming`]: snapshot,
+//! cursore opaco legato alla revisione dei grant, ripresa con
+//! `resyncRequired`, heartbeat e chiusura degli stream al cambio dei grant,
+//! secondo AD-020; nessun canale reale e nessun collegamento al binario.
+//! D10 aggiunge [`diagnostics`]: log strutturati redatti con i limiti di
+//! AD-021 (solo codici e identificativi opachi, 1 MiB per file, otto file e
+//! 14 giorni per account), lettura, esportazione esplicita e statistiche;
+//! nessun collegamento al binario residente.
 
+pub mod adapter_host;
+pub mod administration;
+pub mod authz;
 pub mod autostart;
+pub mod command_dispatch;
 pub mod config;
+pub mod controller_registry;
+pub mod diagnostics;
+pub mod doctor;
+pub mod event_normalizer;
 pub mod identity;
 pub mod journal;
+pub mod lifecycle;
 pub mod platform;
+pub mod registry;
+pub mod requests;
 pub mod startup;
+pub mod streaming;
 
 #[cfg(all(target_os = "macos", unix))]
 pub mod admin;

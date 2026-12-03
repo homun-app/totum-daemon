@@ -86,6 +86,12 @@ Le correzioni non aumentano timeout né aggiungono ritentativi. Esiti e limiti d
 
 Il successivo run [46423746578](https://github.com/homun-app/totum-daemon/actions/runs/46423746578) sul commit `d60198b` è parimenti verde, 12 job, con lo stesso perimetro.
 
+## Host degli adapter D6 verificato in CI
+
+Il [run 46884692365](https://github.com/homun-app/totum-daemon/actions/runs/46884692365) sul commit `8152e69` del branch `fabio/d6-adapter-host` ha superato tutti i **12 job**. Il primo tentativo ha annullato due job macOS senza assegnare un runner; la riesecuzione dei soli job falliti li ha completati entrambi. La matrice `rust` ha eseguito le 13 prove d'integrazione C01–C12 su Ubuntu, macOS e Windows; su Windows il passo esplicito `cargo test -p totum-reference-adapter --locked` ha eseguito il pacchetto dell'adapter oltre alla suite fuori dallo stato. Formato, `clippy` con warning come errori, build e il resto dei job sono verdi.
+
+Le prove coprono spawn reale del processo, handshake compatibile e incompatibile, discovery con due esecuzioni distinte della stessa conversazione, attach e detach, eventi contestuali, operazioni sintetiche, crash dopo l'accettazione, frame ostili, stderr continuo limitato, quarantena e arresto senza figli residui. C07 resta l'assenza di una decisione remota rappresentabile, non un rifiuto lessicale; C12 verifica i processi residui solo su Unix. Il riferimento non è abilitato nel daemon residente e nessun adapter di prodotto è coinvolto. Dettagli e limiti in [adapter-host.md](adapter-host.md).
+
 ## Prontezza letta a metà nei test
 
 Un'esecuzione locale completa del 2 dicembre 2026 ha fallito `the_daemon_reports_its_own_version_and_the_initial_identity` con la riga di prontezza troncata a «(al massimo 8»; la stessa prova, isolata, è passata cinque volte su cinque. La causa è la lettura del log appena compare « pronto:», prima che `eprintln!` termini la riga. Gli helper `wait_ready` di `tests/admin.rs`, `tests/startup.rs` e `tests/status.rs` attendono ora anche il terminatore di riga. Nessuna modifica al daemon, al formato della prontezza, ai tempi o ai limiti; la CI del ramo non aveva osservato il caso.
