@@ -1,6 +1,6 @@
 # Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux)
 
-**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux.** Windows conserva il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
+**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux.** Windows conserva il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`; l'equivalente con named pipe è progettato e registrato come AD-024 in [windows-pipe.md](windows-pipe.md), senza codice. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
 
 ## Endpoint
 
@@ -141,7 +141,7 @@ Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linu
 - **Saturazione degli 8 slot.** Il comportamento delle connessioni eccedenti è definito nel codice ma non è coperto da una prova dedicata.
 - **Backlog pieno.** Una sonda su un socket con coda di ascolto piena può non concludersi: diventa `AmbiguousEndpoint`, l'avvio è rifiutato senza rimozione e richiede un intervento manuale. La scelta è deliberata: meglio un rifiuto che una cancellazione incerta.
 - **Uscita del ciclo di servizio.** Un errore di `accept` termina il processo con codice 1, ma nessuna prova forza native quell'errore.
-- **Limite di percorso.** `sun_path` è 103 byte su macOS e 107 su Linux: radici più profonde non possono ospitare l'endpoint. Windows (named pipe) non ha un canale equivalente in D5.1 né D5.2.
+- **Limite di percorso.** `sun_path` è 103 byte su macOS e 107 su Linux: radici più profonde non possono ospitare l'endpoint. Windows non ha un canale equivalente in D5.1 né D5.2: il progetto con named pipe, DACL esplicita e verifica dei due estremi è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.
 - **Protezione su Linux senza `AT_SYMLINK_NOFOLLOW`.** `fchmodat` su Linux non implementa il flag: la modifica avviene dopo una classificazione della voce, che deve essere il socket dell'utente, e una rilettura di dispositivo e inode. Fra classificazione e modifica resta una finestra teorica per un processo dello stesso account, già fuori perimetro.
 - **Durabilità e riavvio del sistema.** Il recupero del residuo è provato dopo `SIGKILL`, non dopo un riavvio o una perdita di alimentazione.
 - **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); con D5.2 le stesse suite girano anche sul job Ubuntu della matrice, con `sun_path` di 107 byte, nel [run 47086270128](https://github.com/homun-app/totum-daemon/actions/runs/47086270128). Windows compila ed esegue il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
@@ -152,4 +152,4 @@ Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linu
 - Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
 - Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account.
 - Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.
-- Non è attivo su Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md).
+- Non è attivo su Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md); il progetto del canale Windows è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.

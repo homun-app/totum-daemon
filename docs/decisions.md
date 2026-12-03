@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4, per D5.1 e D5.2, e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4, per D5.1 e D5.2, per il progetto di D5.3 e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -946,3 +946,38 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Prove.** Le stesse suite di AD-015 — unità sul framing, integrazione del binario reale, prove della CLI e della suite `startup` — eseguite su macOS e sul job Linux della matrice.
 
 **Revisione.** Con D5.3 per Windows, con un secondo account reale nelle CI e con la chiusura di P10.
+
+## AD-024 — Canale amministrativo su Windows con named pipe e autenticazione dei due estremi (D5.3)
+
+**Data:** 3 dicembre 2026. **Stato:** progetto accettato come estensione autorizzata dal proprietario il 3 dicembre 2026, che ha chiesto di progettarla e registrarla prima del codice. Nessun codice è stato scritto. **Ambito:** backend Windows del modulo `admin`, primitive di `platform` per identità, descrittori e processi, `startup`, i binari `totum-daemon` e `totum`; soltanto Windows, in aggiunta a macOS e Linux. Il progetto completo è in [windows-pipe.md](windows-pipe.md).
+
+**Contesto.** AD-015 e AD-023 lasciano il canale su macOS e Linux. Su Windows non esiste un socket di dominio Unix assimilabile: servono una named pipe, una DACL esplicita e una verifica degli estremi che il sistema non fornisce con le primitive degli altri due sistemi. AD-023 ha rinviato a D5.3 la scelta del trasporto, dell'unicità e dell'autenticazione del server; le scelte non dovevano essere implicite nel porting.
+
+**Alternative valutate.**
+
+- **Socket TCP su indirizzo di loopback.** È un listener di rete, escluso dal perimetro di D5 su tutti i sistemi, e non lega l'accesso all'account al livello del kernel. Rifiutato.
+- **Named pipe senza descrittore di sicurezza.** Il default concede accesso a `Everyone` o `Users` secondo la policy del sistema: canale condiviso fra account. Rifiutato.
+- **Nome globale fisso senza SID e senza prima istanza.** Un altro account può creare il nome per primo e intercettare i client; nessuna verifica impedisce al client di parlare con un processo estraneo. Rifiutato.
+- **Verifica del client con `GetNamedPipeClientProcessId`.** Aggiunge una finestra di riassegnazione del PID e richiede l'apertura del processo, mentre l'impersonazione della pipe lega l'identità all'ultimo messaggio letto. Rifiutato come meccanismo principale.
+- **`ImpersonateNamedPipeClient` come meccanismo principale.** Scelto: la documentazione Microsoft dichiara che l'impersonazione è consentita senza `SeImpersonatePrivilege` quando l'identità autenticata è la stessa del chiamante — il caso del client dello stesso account — e fallisce per un'identità diversa.
+- **Named pipe per account con DACL esplicita, prima istanza esclusiva e verifica del processo server sul client.** Scelto.
+
+**Decisione.**
+
+- **Trasporto e nome.** Named pipe `\\.\pipe\totum-admin-<SID>` in modalità byte (`PIPE_TYPE_BYTE | PIPE_READMODE_BYTE`), con il SID letto dal token del processo; limite esplicito di 256 caratteri con diagnosi prima della creazione. Nessuna variabile d'ambiente o opzione può cambiare il nome. Framing, `MAX_MESSAGE_BYTES`, `EXCHANGE_TIMEOUT` di 5 secondi, limite di 8 connessioni e sola `getStatus` restano quelli di AD-015/AD-023.
+- **DACL esplicita e protetta.** SDDL `O:<SID>D:P(A;;FA;;;<SID>)` passato a ogni creazione; un solo controllo consentito, completo, per il SID dell'utente; nessun percorso senza descrittore e nessuna riparazione. Amministratori e `SYSTEM` restano fuori dal confine, come `root` sugli altri sistemi.
+- **Unicità e recupero.** `FILE_FLAG_FIRST_PIPE_INSTANCE` sulla prima istanza; fino a 8 istanze con la stessa DACL per servire le connessioni. Un nome già esistente produce un rifiuto esplicito senza rimuovere o terminare nulla. Non esistono residui, evidenze o sonde: l'oggetto sparisce con l'ultimo handle e il riavvio non riclassifica nulla.
+- **Autenticazione del client.** Il worker legge soltanto il prefisso di lunghezza, chiama `ImpersonateNamedPipeClient`, legge `TokenUser` con `OpenThreadToken` e richiede il SID del daemon; una impersonazione fallita chiude la connessione senza eseguire nulla, `RevertToSelf` segue sempre, e solo dopo la verifica si legge il corpo con i limiti invariati. Il server non verifica l'eseguibile del client.
+- **Autenticazione del server.** La CLI apre con `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, legge il PID del server con `GetNamedPipeServerProcessId`, apre il processo con `PROCESS_QUERY_LIMITED_INFORMATION` e il token con `TOKEN_QUERY`, richiede il SID corrente e il percorso immagine `totum-daemon.exe` accanto al binario `totum`; qualunque discrepanza produce `UnverifiedServer` senza risposta. La finestra di riassegnazione del PID e l'assenza di verifica della firma restano limiti dichiarati.
+- **Scoperta e comandi.** `status_endpoint` su Windows deriva il nome dal SID in sola lettura, senza aprire la pipe e senza creare stato; `totum status` interroga davvero il daemon e il ramo scaffold sparisce; `doctor` mostra nome e derivazione; `startup` crea l'endpoint dopo lock, identità, configurazione e journal e prima della prontezza.
+- **Dipendenze.** Nessuna nuova crate: `windows-sys` 0.61.2 con le sole feature aggiuntive `Win32_System_Pipes` e `Win32_System_IO`, con le altre già ammesse. Il controllo di perimetro va aggiornato nella stessa modifica che introduce il codice, mai disattivato.
+
+**Conseguenze.**
+
+- Il modulo `admin` esiste sui tre sistemi con la stessa superficie pubblica e lo stesso comportamento osservabile; su Windows non esistono `admin.sock`, l'evidenza o il recupero del residuo.
+- Le suite del canale e della CLI si estendono a Windows, con un job CI a token non elevato; l'isolamento fra due account reali resta una prova manuale o da progettare come TB-08.
+- P10/D3 restano aperti; nessuna release, distribuzione o attivazione dell'avvio automatico è autorizzata da questa decisione.
+
+**Prove.** Piano completo in [windows-pipe.md](windows-pipe.md): unità su nome, SDDL e confronto del percorso; pipe reale con prima istanza, seconda istanza e DACL interrogata; scambio e ostilità del framing; server fittizio respinto da `totum status`; startup e CLI reale; perimetro delle dipendenze. Nessuna prova è ancora eseguita.
+
+**Revisione.** Dopo l'implementazione, con un secondo account reale nelle CI, con la verifica della firma dell'eseguibile e con la chiusura di P10.
