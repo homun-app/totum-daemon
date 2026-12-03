@@ -199,10 +199,11 @@ fn run_daemon_and_refuse_second(binary: &Path) {
     );
     drop(slow);
 
-    // Una seconda istanza sullo stesso account è rifiutata dalla prima
-    // istanza esclusiva, senza rimuovere la pipe in servizio.
+    // Una seconda istanza con una radice diversa supera il lock e incontra il
+    // nome della pipe, che è per account e non per radice: è rifiutata dalla
+    // prima istanza esclusiva senza rimuovere la pipe in servizio.
     let mut second = Command::new(binary)
-        .env("LOCALAPPDATA", scratch.local_app_data())
+        .env("LOCALAPPDATA", scratch.path.join("second-appdata"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
