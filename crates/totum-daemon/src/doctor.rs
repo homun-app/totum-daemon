@@ -285,7 +285,7 @@ fn check_journal(root: &VerifiedRoot, report: &mut Report) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn check_admin_socket(root: &VerifiedRoot, report: &mut Report) {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
@@ -318,12 +318,12 @@ fn check_admin_socket(root: &VerifiedRoot, report: &mut Report) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn check_admin_socket(_root: &VerifiedRoot, report: &mut Report) {
     report.push(
         "canale amministrativo",
         Level::Note,
-        "nessun canale amministrativo su questa piattaforma in D10",
+        "nessun canale amministrativo su questa piattaforma",
     );
 }
 

@@ -16,7 +16,7 @@ fn version_reports_cli_version() {
     assert!(output.stderr.is_empty());
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn status_reports_connection_not_implemented() {
     let output = totum().arg("status").output().unwrap();
@@ -29,16 +29,49 @@ fn status_reports_connection_not_implemented() {
     assert!(output.stderr.is_empty());
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod local {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::totum;
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    /// Variabili d'ambiente che spostano la radice di stato sotto la base.
+    fn totum_at(base: &Path) -> Command {
+        let mut command = totum();
+        command.env("HOME", base);
+        #[cfg(target_os = "linux")]
+        command.env("XDG_STATE_HOME", base.join("state"));
+        command
+    }
+
+    /// Radice di stato per account sotto la base di prova.
+    fn state_under(base: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            base.join("Library/Application Support/Totum")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            base.join("state/totum")
+        }
+    }
+
+    /// Primo componente del percorso della radice, da bloccare con un file.
+    #[cfg(target_os = "macos")]
+    fn blocked_component(base: &Path) -> PathBuf {
+        base.join("Library")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn blocked_component(base: &Path) -> PathBuf {
+        base.join("state")
+    }
 
     pub struct Scratch {
         path: PathBuf,
@@ -78,8 +111,7 @@ mod macos {
     #[test]
     fn status_without_a_daemon_exits_one_without_creating_state() {
         let scratch = Scratch::new("status-absent");
-        let output = totum()
-            .env("HOME", scratch.base())
+        let output = totum_at(scratch.base())
             .arg("status")
             .output()
             .expect("totum eseguito");
@@ -115,12 +147,12 @@ mod macos {
 
     #[test]
     fn status_refuses_an_unusable_ancestor_without_creating_anything() {
-        // `Library` è un file, non una directory: la scoperta si ferma e non
-        // crea il resto della struttura.
+        // Il primo componente della radice è un file, non una directory: la
+        // scoperta si ferma e non crea il resto della struttura.
         let scratch = Scratch::new("status-blocked");
-        fs::write(scratch.base().join("Library"), b"non una directory").expect("file creato");
-        let output = totum()
-            .env("HOME", scratch.base())
+        let blocked = blocked_component(scratch.base());
+        fs::write(&blocked, b"non una directory").expect("file creato");
+        let output = totum_at(scratch.base())
             .arg("status")
             .output()
             .expect("totum eseguito");
@@ -133,15 +165,9 @@ mod macos {
             "diagnosi presente:\n{stderr}"
         );
         assert!(
-            !scratch
-                .base()
-                .join("Library/Application Support/Totum")
-                .exists(),
+            !state_under(scratch.base()).exists(),
             "nessuna radice creata"
         );
-        assert_eq!(
-            fs::read(scratch.base().join("Library")).unwrap(),
-            b"non una directory"
-        );
+        assert_eq!(fs::read(&blocked).unwrap(), b"non una directory");
     }
 }

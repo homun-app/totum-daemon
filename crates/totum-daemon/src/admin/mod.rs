@@ -1,4 +1,4 @@
-//! Canale amministrativo locale per account (D5.1, macOS).
+//! Canale amministrativo locale per account (D5.1 su macOS, D5.2 su Linux).
 //!
 //! Il modulo implementa **un solo endpoint** nella radice di stato verificata:
 //! `admin.sock`, un socket di dominio Unix creato dal daemon dopo il lock e
@@ -13,9 +13,9 @@
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'UID del peer con le credenziali fornite
-//!   dal sistema (`getpeereid`); un UID diverso o non leggibile chiude la
-//!   connessione. Due processi dello stesso account restano indistinguibili:
-//!   l'identità è dell'account, non dell'eseguibile;
+//!   dal sistema (`getpeereid` su macOS, `SO_PEERCRED` su Linux); un UID diverso
+//!   o non leggibile chiude la connessione. Due processi dello stesso account
+//!   restano indistinguibili: l'identità è dell'account, non dell'eseguibile;
 //! - la scoperta del client è in sola lettura: nessuna directory, file o ACL
 //!   viene creata, `state.lock` non viene aperto e nessun servizio parte;
 //! - un endpoint residuo viene rimosso soltanto sotto il lock, se esiste
@@ -28,8 +28,8 @@
 //! - lo scambio è limitato nel tempo complessivo e le connessioni servite sono
 //!   limitate; un client lento o malformato non arresta il daemon.
 //!
-//! Il modulo esiste soltanto su macOS: Linux e Windows mantengono il
-//! comportamento dei binari precedente a D5.1.
+//! Il modulo esiste su macOS e Linux: Windows mantiene il comportamento dei
+//! binari precedente a D5.1.
 
 mod client;
 mod endpoint;

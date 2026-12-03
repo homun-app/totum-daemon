@@ -251,12 +251,13 @@ pub fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, Platfo
 /// Identificativo effettivo dell'utente che ha aperto l'altro estremo di una
 /// connessione di dominio Unix.
 ///
-/// Su macOS usa `getpeereid`, l'unica primitiva documentata per l'UID e il GID
-/// del peer. Non restituisce un identificativo di processo né prova la firma
-/// dell'eseguibile: due processi dello stesso account sono indistinguibili.
-/// Un descrittore che non è un socket o un errore del sistema produce un
-/// errore esplicito, mai un UID predefinito.
-#[cfg(target_os = "macos")]
+/// Su macOS usa `getpeereid`, su Linux `SO_PEERCRED`: sono le primitive
+/// documentate dai rispettivi sistemi per l'UID del peer. Nessuna restituisce
+/// un identificativo di processo né prova la firma dell'eseguibile: due
+/// processi dello stesso account sono indistinguibili. Un descrittore che non
+/// è un socket o un errore del sistema produce un errore esplicito, mai un UID
+/// predefinito.
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
     unix::peer_uid(stream)
 }
@@ -322,15 +323,15 @@ pub struct LockedRoot {
 /// Configurazione, journal, diagnostica e amministrazione possono coesistere
 /// perché occupano slot distinti; due istanze dello stesso componente no, perché
 /// ognuna avrebbe la propria serializzazione interna e non vedrebbe le scritture
-/// dell'altra. Su macOS esiste inoltre lo slot dell'endpoint amministrativo, che
-/// impedisce due listener amministrativi sulla stessa radice.
+/// dell'altra. Su macOS e Linux esiste inoltre lo slot dell'endpoint
+/// amministrativo, che impedisce due listener amministrativi sulla stessa radice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consumer {
     Config,
     Journal,
     Diagnostics,
     Administration,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Admin,
 }
 
@@ -340,7 +341,7 @@ struct Consumers {
     journal: bool,
     diagnostics: bool,
     administration: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     admin: bool,
 }
 
@@ -351,7 +352,7 @@ impl Consumers {
             Consumer::Journal => &mut self.journal,
             Consumer::Diagnostics => &mut self.diagnostics,
             Consumer::Administration => &mut self.administration,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Consumer::Admin => &mut self.admin,
         }
     }

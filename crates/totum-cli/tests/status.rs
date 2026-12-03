@@ -1,13 +1,13 @@
 //! Prove di processo di `totum status` contro un daemon reale e contro server
-//! finti (D5.1, macOS).
+//! finti (D5.1 su macOS, D5.2 su Linux).
 //!
 //! Il daemon reale è il binario compilato accanto a `totum`: la prova richiede
 //! la build del workspace (`cargo test --workspace`), non solo del pacchetto
-//! CLI. `HOME` è reindirizzato sotto una base breve in `/private/tmp`, perché
-//! il percorso di `admin.sock` deve stare entro `sun_path`. Nessuna prova
-//! tocca il profilo reale.
+//! CLI. `HOME` (macOS) o `XDG_STATE_HOME` (Linux) è reindirizzato sotto una base
+//! breve in `/tmp`, perché il percorso di `admin.sock` deve stare entro
+//! `sun_path`. Nessuna prova tocca il profilo reale.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -51,7 +51,7 @@ impl Scratch {
     }
 
     fn state(&self) -> PathBuf {
-        self.path.join("Library/Application Support/Totum")
+        state_under(&self.path)
     }
 
     fn create_state(&self) -> PathBuf {
@@ -69,9 +69,28 @@ impl Drop for Scratch {
     }
 }
 
+/// Radice di stato per account sotto una base di prova.
+fn state_under(base: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        base.join("Library/Application Support/Totum")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        base.join("state/totum")
+    }
+}
+
+/// Variabili d'ambiente che spostano la radice di stato sotto la base di prova.
+fn state_environment(command: &mut Command, base: &Path) {
+    command.env("HOME", base);
+    #[cfg(target_os = "linux")]
+    command.env("XDG_STATE_HOME", base.join("state"));
+}
+
 fn totum(base: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_totum"));
-    command.env("HOME", base);
+    state_environment(&mut command, base);
     command
 }
 
@@ -97,8 +116,9 @@ struct Running {
 impl Running {
     fn spawn(base: &Path) -> Self {
         let stderr = base.join("daemon.err");
-        let child = Command::new(daemon_binary())
-            .env("HOME", base)
+        let mut command = Command::new(daemon_binary());
+        state_environment(&mut command, base);
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(

@@ -1,6 +1,6 @@
 //! CLI locale di Totum (D1, D5.1, D10).
 //!
-//! `status` interroga il canale amministrativo di macOS. `controllers`,
+//! `status` interroga il canale amministrativo di macOS e Linux. `controllers`,
 //! `policy`, `agents`, `autostart` e `doctor` usano la libreria del daemon:
 //! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
 //! in esecuzione; le modifiche richiedono la radice libera e falliscono con
@@ -25,7 +25,7 @@ use totum_daemon::platform;
 const USAGE: &str = "Uso: totum <comando> [opzioni]
 
 Comandi:
-  status                        stato del daemon in esecuzione (macOS)
+  status                        stato del daemon in esecuzione (macOS, Linux)
   controllers [list]            elenca i controller registrati
   controllers rename <id> <nome>
   controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
@@ -114,7 +114,7 @@ fn usage_error(message: impl std::fmt::Display) -> ExitCode {
 /// L'uscita è `0` soltanto dopo una risposta valida; la radice di stato viene
 /// solo verificata, mai creata, e il daemon non viene avviato né svegliato. La
 /// versione riportata è quella del daemon.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn report_status() -> ExitCode {
     use totum_daemon::admin::{IdentityState, query_status, status_endpoint};
 
@@ -138,7 +138,7 @@ fn report_status() -> ExitCode {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn report_status() -> ExitCode {
     println!("totum {}", env!("CARGO_PKG_VERSION"));
     println!("Collegamento al daemon: non implementato.");

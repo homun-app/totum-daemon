@@ -1,16 +1,16 @@
-# Canale amministrativo locale (D5.1, macOS)
+# Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux)
 
-**Stato al 29 novembre 2026: implementato, provato su macOS e verificato dalla CI macOS; attivo soltanto nel percorso operativo macOS.** Linux e Windows conservano il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
+**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux.** Windows conserva il comportamento precedente a D5.1: nessun endpoint, nessuna connessione e lo stesso output di `totum status`; l'equivalente con named pipe è progettato e registrato come AD-024 in [windows-pipe.md](windows-pipe.md), senza codice. Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti.
 
 ## Endpoint
 
-`totum-daemon` crea **un solo endpoint**, `admin.sock`, nella radice di stato per account già verificata (`~/Library/Application Support/Totum` su macOS). L'ordine è quello di `startup::open`: inizializzazione dell'identità, apertura di configurazione e journal sotto lo stesso lock, poi creazione e protezione dell'endpoint. La riga di prontezza arriva solo se anche il socket è in ascolto e protetto; un errore dell'endpoint è un avvio non riuscito con codice 1 e nessuna prontezza.
+`totum-daemon` crea **un solo endpoint**, `admin.sock`, nella radice di stato per account già verificata (`~/Library/Application Support/Totum` su macOS, `$XDG_STATE_HOME/totum` su Linux, con `~/.local/state/totum` predefinito). L'ordine è quello di `startup::open`: inizializzazione dell'identità, apertura di configurazione e journal sotto lo stesso lock, poi creazione e protezione dell'endpoint. La riga di prontezza arriva solo se anche il socket è in ascolto e protetto; un errore dell'endpoint è un avvio non riuscito con codice 1 e nessuna prontezza.
 
 - La radice è 0700 e i suoi ACL non concedono diritti ad altri account; il file del socket riceve comunque modalità 0600 imposta e verificata.
 - Il nome è un singolo componente della radice ancorata: non esistono percorsi con `..`, directory condivise, socket in `/tmp` o fallback TCP. Prima di `bind` il percorso ancorato viene riverificato: un antenato rinominato è un rifiuto (`PathChanged`) e nessun socket nasce fuori dalla radice.
-- macOS limita `sun_path` a 103 byte, terminatore escluso. Un percorso più lungo produce una diagnosi esplicita (`PathTooLong`, con byte osservati e limite) e nessun nome accorciato. Radici molto profonde non sono quindi utilizzabili: è un limite del sistema, non un ripiego silenzioso.
+- `sun_path` è limitato a 103 byte su macOS e 107 su Linux, terminatore escluso. Un percorso più lungo produce una diagnosi esplicita (`PathTooLong`, con byte osservati e limite) e nessun nome accorciato. Radici molto profonde non sono quindi utilizzabili: è un limite del sistema, non un ripiego silenzioso.
 - La creazione non sostituisce una voce esistente: se il nome compare fra la verifica e `bind`, l'esito è ambiguo e non viene cancellato nulla.
-- Dopo `bind` la modalità viene impostata a 0600 con `fchmodat` senza seguire collegamenti e la voce deve risultare un socket, posseduto dall'utente, con modalità esattamente 0600. Il legame fra descrittore e nome è verificato con `getsockname`, perché su macOS `fstat` di un socket non riporta l'inode della voce nel filesystem. Subito dopo `bind`, **prima** della protezione, il daemon persiste l'evidenza della creazione descritta sotto. Se la protezione non è confermata, il socket appena creato viene rimosso soltanto se l'evidenza è stata persistita e la voce coincide ancora con quella registrata; altrimenti resta e l'avvio fallisce.
+- Dopo `bind` la modalità viene impostata a 0600 e la voce deve risultare un socket, posseduto dall'utente, con modalità esattamente 0600. Su macOS `fchmodat` accetta `AT_SYMLINK_NOFOLLOW`; su Linux quel flag non è implementato, quindi la voce viene classificata **prima** della modifica, il solo socket dell'utente appena creato è ammesso, e dispositivo e inode vengono riletti **dopo** per escludere una sostituzione intervenuta nel frattempo. Il legame fra descrittore e nome è verificato con `getsockname`, perché su macOS `fstat` di un socket non riporta l'inode della voce nel filesystem. Subito dopo `bind`, **prima** della protezione, il daemon persiste l'evidenza della creazione descritta sotto. Se la protezione non è confermata, il socket appena creato viene rimosso soltanto se l'evidenza è stata persistita e la voce coincide ancora con quella registrata; altrimenti resta e l'avvio fallisce.
 - Alla chiusura dell'endpoint, compreso un errore, il `Drop` rimuove la voce soltanto se coincide ancora con quella creata e protetta (tipo, proprietario, modalità, dispositivo e inode); solo allora rimuove anche l'evidenza. Non esiste una cancellazione incondizionata.
 
 ## Evidenza della creazione
@@ -36,7 +36,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 - La lunghezza è validata **prima** dell'allocazione: zero è `EmptyFrame`, un valore oltre `MAX_MESSAGE_BYTES` (64 KiB) è `OversizedFrame` e nessun buffer viene allocato per il corpo.
 - Un frame troncato, una connessione chiusa a metà o un JSON non valido chiudono la connessione senza risposta di successo.
-- Lettura e scrittura usano una **scadenza assoluta** di 5 secondi (`EXCHANGE_TIMEOUT`) dalla connessione: ogni attesa è limitata al tempo residuo, quindi un mittente lento byte per byte non allunga lo scambio. Il client invia la richiesta e imposta i timeout alla prima lettura o scrittura: macOS rifiuta `SO_RCVTIMEO`/`SO_SNDTIMEO` con `EINVAL` su un socket AF_UNIX già disconnesso, e in quel caso il timeout non viene imposto; la lettura ottiene subito EOF e la scrittura un errore di peer, entrambi trattati come chiusura, non come successo.
+- Lettura e scrittura usano una **scadenza assoluta** di 5 secondi (`EXCHANGE_TIMEOUT`) dalla connessione: ogni attesa è limitata al tempo residuo, quindi un mittente lento byte per byte non allunga lo scambio. Il client invia la richiesta e imposta i timeout alla prima lettura o scrittura: macOS rifiuta `SO_RCVTIMEO`/`SO_SNDTIMEO` con `EINVAL` su un socket AF_UNIX già disconnesso, e in quel caso il timeout non viene imposto; la lettura ottiene subito EOF e la scrittura un errore di peer, entrambi trattati come chiusura, non come successo. Su Linux i timeout vengono imposti normalmente e il caso `EINVAL` resta gestito allo stesso modo.
 
 ## Messaggi serviti
 
@@ -49,7 +49,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 ## Verifica dell'account
 
-La verifica usa le credenziali del peer fornite dal sistema (`getpeereid` su macOS), in entrambe le direzioni:
+La verifica usa le credenziali del peer fornite dal sistema (`getpeereid` su macOS, `SO_PEERCRED` su Linux, fissate dal kernel al momento della connessione), in entrambe le direzioni:
 
 - il daemon controlla l'UID della connessione **prima** di leggere il frame; un UID diverso o non leggibile chiude **solo quella connessione**, con una riga su standard error, e il daemon continua a servire. La radice 0700 rende comunque l'endpoint irraggiungibile dagli altri account;
 - il client controlla l'UID del server **prima** di inviare la richiesta; un UID diverso o non leggibile è `ForeignServer`/`PeerUnavailable` e l'uscita è 1.
@@ -122,14 +122,14 @@ Le diagnosi sono redatte: nominano percorso, UID o limite, mai byte di un frame 
 
 ## Prove eseguite
 
-Su macOS (Apple Silicon) con la toolchain fissata 1.95.0 e radici temporanee sotto `/tmp`, perché i percorsi di `target/` superano `sun_path`:
+Su macOS (Apple Silicon) con la toolchain fissata 1.95.0 e radici temporanee sotto `/tmp`, perché i percorsi di `target/` superano `sun_path`; le stesse suite sono eseguite dal job Ubuntu della matrice `rust`:
 
 - 10 test di libreria in `crates/totum-daemon/src/admin/tests.rs`: round-trip con prefisso, riassemblaggio byte per byte, frame vuoto, oltre il limite senza allocazione, troncato, mittente bloccato che termina alla scadenza, nessuna risposta di successo oltre la scadenza, accettazione dello stesso account e rifiuto di un peer estraneo o non leggibile, rapporto con versione del daemon, identità reale e correlazione, versione incompatibile classificata;
 - 13 prove d'integrazione in `crates/totum-daemon/tests/admin.rs` con il binario reale: versione del daemon e identità non inizializzata; richiesta frammentata; frame ostili (vuoto, oltre il limite, troncato, JSON non valido, superficie adapter, `getHubIdentity`, versione maggiore) che chiudono solo la propria connessione mentre una richiesta valida successiva riesce; client lento limitato che non blocca un client valido; `SIGKILL` seguito da riavvio che recupera il residuo, rimuove e riscrive l'evidenza e ricrea il socket, poi risponde; file regolare e collegamento simbolico preesistenti che fanno rifiutare l'avvio prima della prontezza lasciando la voce intatta; socket proprio a 0600 chiuso **senza evidenza**, con evidenza invalida e con identità discordante dall'evidenza, che restano intatti mentre l'avvio esce con 1 senza prontezza; evidenza orfana (senza socket) a 0600 con contenuto estraneo, che resta con la stessa identità e gli stessi byte mentre l'avvio esce con 1 senza prontezza; percorso oltre `sun_path` rifiutato con byte e limite e senza prontezza; seconda istanza rifiutata mentre la prima risponde; tre interrogazioni che non modificano lo stato persistito (confronto nome, inode, modalità e byte);
 - 5 prove in `crates/totum-cli/tests/status.rs`: output esatto con la versione del daemon e lo stato non inizializzato, poi uscita 1 a daemon fermo; `SIGKILL` seguito da un nuovo processo `totum status` che, dopo il riavvio del daemon, riceve versione e identità reali e il recupero dichiarato del residuo; riavvio con evidenza orfana valida (socket rimosso dalla prova) che consente al daemon di ripartire e a un nuovo processo `totum status` di ricevere versione e identità reali; correlazione o versione diverse rifiutate senza stampare uno stato raggiungibile; server che non risponde mai, con diagnosi del limite di 5 secondi e tempo trascorso misurato;
-- la suite `startup` (16 prove) attende ora anche `admin.sock` fra i nomi persistenti su macOS e ne verifica tipo socket e modalità 0600; le prove di percorso usano una base corta sotto `/tmp` per rispettare `sun_path`.
+- la suite `startup` (16 prove) attende ora anche `admin.sock` fra i nomi persistenti su macOS e Linux e ne verifica tipo socket e modalità 0600; le prove di percorso usano una base corta sotto `/tmp` per rispettare `sun_path`.
 
-Tutte le prove usano radici temporanee e `HOME` reindirizzata; nessun profilo o servizio reale è stato usato.
+Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linux) reindirizzata; nessun profilo o servizio reale è stato usato.
 
 ## Prove non eseguite e limiti
 
@@ -141,9 +141,10 @@ Tutte le prove usano radici temporanee e `HOME` reindirizzata; nessun profilo o 
 - **Saturazione degli 8 slot.** Il comportamento delle connessioni eccedenti è definito nel codice ma non è coperto da una prova dedicata.
 - **Backlog pieno.** Una sonda su un socket con coda di ascolto piena può non concludersi: diventa `AmbiguousEndpoint`, l'avvio è rifiutato senza rimozione e richiede un intervento manuale. La scelta è deliberata: meglio un rifiuto che una cancellazione incerta.
 - **Uscita del ciclo di servizio.** Un errore di `accept` termina il processo con codice 1, ma nessuna prova forza native quell'errore.
-- **Limite di percorso.** `sun_path` su macOS è 103 byte: radici più profonde non possono ospitare l'endpoint. Linux (`sun_path` più ampio, semantica diversa) e Windows (named pipe) non hanno un canale equivalente in D5.1.
+- **Limite di percorso.** `sun_path` è 103 byte su macOS e 107 su Linux: radici più profonde non possono ospitare l'endpoint. Windows non ha un canale equivalente in D5.1 né D5.2: il progetto con named pipe, DACL esplicita e verifica dei due estremi è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.
+- **Protezione su Linux senza `AT_SYMLINK_NOFOLLOW`.** `fchmodat` su Linux non implementa il flag: la modifica avviene dopo una classificazione della voce, che deve essere il socket dell'utente, e una rilettura di dispositivo e inode. Fra classificazione e modifica resta una finestra teorica per un processo dello stesso account, già fuori perimetro.
 - **Durabilità e riavvio del sistema.** Il recupero del residuo è provato dopo `SIGKILL`, non dopo un riavvio o una perdita di alimentazione.
-- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); Linux e Windows compilano ed eseguono il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
+- **Esecuzione in CI.** La suite D5.1 è eseguita dal job macOS della matrice `rust` nel [run 46297097304](https://github.com/homun-app/totum-daemon/actions/runs/46297097304); con D5.2 le stesse suite girano anche sul job Ubuntu della matrice, con `sun_path` di 107 byte, nel [run 47086270128](https://github.com/homun-app/totum-daemon/actions/runs/47086270128). Windows compila ed esegue il workspace senza il canale. Restano non coperti gli altri limiti elencati sopra, in particolare il rifiuto fra due account reali per questo canale e la durabilità alla perdita di alimentazione.
 
 ## Cosa questo canale non fa
 
@@ -151,4 +152,4 @@ Tutte le prove usano radici temporanee e `HOME` reindirizzata; nessun profilo o 
 - Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
 - Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account.
 - Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.
-- Non è attivo su Linux o Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md).
+- Non è attivo su Windows: lì `totum status` resta lo scaffold descritto in [cli.md](cli.md); il progetto del canale Windows è in [windows-pipe.md](windows-pipe.md) (AD-024), senza codice.
