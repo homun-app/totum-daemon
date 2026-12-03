@@ -521,6 +521,12 @@ fn a_killed_daemon_leaves_a_socket_that_the_next_start_recovers() {
         "un socket senza listener non è un daemon raggiungibile"
     );
 
+    // Un collegamento fisico di prova tiene occupato l'inode del residuo: il
+    // filesystem non può riassegnarlo al nuovo socket (ext4 riusa subito
+    // l'inode appena liberato) e il confronto degli inode resta deterministico.
+    let keeper = scratch.base().join("socket-tenuto");
+    fs::hard_link(&endpoint, &keeper).expect("collegamento fisico di prova");
+
     let mut restarted = Running::spawn(scratch.base(), "residual-restart");
     let stderr = restarted.wait_ready();
     assert!(
