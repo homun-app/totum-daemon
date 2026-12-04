@@ -415,3 +415,41 @@ fn m2_3_r08_a_host_without_quarantine_keeps_retrying() {
     }
     assert_eq!(host.state(), HostState::Quarantined);
 }
+
+/// Righe scritte nel journal da un hub con l'adapter avviato e `rounds`
+/// discovery successive, misurate alla chiusura.
+fn high_water_after_rediscoveries(rounds: usize) -> u64 {
+    let scratch = Scratch::new();
+    let mut hub = open_hub(open_journal(&scratch.0), &[]);
+    hub.start_adapter(ADAPTER).expect("adapter avviato");
+    let before = records(&hub);
+    for round in 0..rounds {
+        let attached = hub.rediscover(ADAPTER).expect("discovery periodica");
+        assert_eq!(
+            attached, 0,
+            "round {round}: every session is already attached"
+        );
+    }
+    assert_eq!(
+        records(&hub),
+        before,
+        "an unchanged discovery changes nothing"
+    );
+    let journal = hub.close().expect("hub chiuso");
+    journal
+        .statistics()
+        .expect("statistiche del journal")
+        .high_water
+}
+
+#[test]
+fn m2_3_r09_an_unchanged_periodic_discovery_writes_nothing_to_the_journal() {
+    if skip_if_elevated() {
+        return;
+    }
+    assert_eq!(
+        high_water_after_rediscoveries(3),
+        high_water_after_rediscoveries(0),
+        "three identical discoveries must not grow the journal"
+    );
+}

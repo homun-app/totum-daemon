@@ -505,11 +505,16 @@ fn m2_3_p05_a_missing_adapter_program_does_not_block_readiness() {
 #[test]
 fn m2_3_p06_a_malformed_adapters_file_fails_the_startup() {
     let scratch = Scratch::new("p06");
-    fs::write(
-        scratch.state().join("adapters.json"),
-        br#"{"schemaVersion":1,"adapters":["#,
-    )
-    .expect("adapters.json malformato");
+    // Prima un avvio senza adapter, perché la radice sia completa; poi il file
+    // malformato con le protezioni che il daemon esige (0600), così il rifiuto
+    // viene dal contenuto e non dai permessi.
+    let mut first = Running::spawn(&scratch);
+    first.wait_ready();
+    first.stop();
+    let adapters = scratch.state().join("adapters.json");
+    fs::write(&adapters, br#"{"schemaVersion":1,"adapters":["#).expect("adapters.json malformato");
+    fs::set_permissions(&adapters, fs::Permissions::from_mode(0o600))
+        .expect("permessi di adapters.json");
     let mut daemon = Running::spawn(&scratch);
     let code = daemon.wait_exit();
     let stderr = daemon.stderr();
