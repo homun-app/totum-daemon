@@ -21,7 +21,11 @@
 //!   `cancelled` e `dispatched` senza esito a `outcomeUnknown`: nessun esito
 //!   viene inventato;
 //! - ogni transizione è un evento versionato persistito nel journal condiviso
-//!   con il dominio `commands`, e [`replay`] ricostruisce lo stesso stato.
+//!   con il dominio `commands`, e [`replay`] ricostruisce lo stesso stato;
+//! - [`dispatch_to`] è la variante che consegna l'operazione a una sessione
+//!   scelta dal chiamante: l'hub di M2.2 la usa per raggiungere, con
+//!   l'identificativo del runtime, la sessione che il comando indica con
+//!   l'identificativo Totum.
 //!
 //! Il comando `stop` non ha un percorso di autorizzazione in questo
 //! incremento: non esiste una richiesta su cui `authz` produca un token, e il
@@ -376,6 +380,24 @@ impl Commands {
         CommandLookupResult {
             command_id: command_id.clone(),
             result,
+        }
+    }
+
+    /// Cerca un comando già registrato con lo stesso identificativo e lo
+    /// stesso payload, senza autorizzare nulla: ne restituisce la ricevuta,
+    /// perché una ripetizione non produce una seconda dispatch. Lo stesso
+    /// identificativo con un payload diverso è un conflitto di idempotenza;
+    /// `None` se l'identificativo non è noto.
+    pub fn registered(
+        &self,
+        submit: &CommandSubmit,
+    ) -> Result<Option<CommandReceipt>, DispatchError> {
+        match self.records.get(&submit.command_id) {
+            None => Ok(None),
+            Some(record) if record.submission == Submission::from_submit(submit.clone()) => {
+                Ok(Some(record.receipt(&submit.command_id)))
+            }
+            Some(_) => Err(DispatchError::IdempotencyConflict),
         }
     }
 
@@ -775,6 +797,32 @@ pub fn dispatch(
     submit: CommandSubmit,
     now_unix_ms: u64,
 ) -> Result<CommandReceipt, DispatchError> {
+    let session = submit.session_id.clone();
+    dispatch_to(
+        commands,
+        journal,
+        host,
+        authorization,
+        submit,
+        now_unix_ms,
+        &session,
+    )
+}
+
+/// Come [`dispatch`], ma l'operazione raggiunge la sessione indicata invece di
+/// quella del comando. L'hub di M2.2 lo usa quando il comando parla di una
+/// sessione Totum: l'adapter conosce soltanto l'identificativo del runtime, che
+/// il catalogo associa alla sessione Totum. Registrazione, deduplicazione,
+/// scadenza ed esiti seguono [`dispatch`].
+pub fn dispatch_to(
+    commands: &mut Commands,
+    journal: &mut Journal,
+    host: &mut AdapterHost,
+    authorization: &Authorization,
+    submit: CommandSubmit,
+    now_unix_ms: u64,
+    runtime_session: &SessionId,
+) -> Result<CommandReceipt, DispatchError> {
     let outcome = commands.receive(authorization, submit, now_unix_ms)?;
     for event in &outcome.events {
         append(journal, event)?;
@@ -785,7 +833,6 @@ pub fn dispatch(
     }
 
     let record = commands.get(&command_id).expect("comando appena accettato");
-    let session = record.submission.session_id.clone();
     let operation =
         operation_body(&record.submission.command).ok_or(DispatchError::UnsupportedStop)?;
     let operation_id = OperationId::new(format!("totum.op.{command_id}")).map_err(|_| {
@@ -794,7 +841,7 @@ pub fn dispatch(
         }
     })?;
 
-    match host.operation(&session, operation_id.clone(), operation)? {
+    match host.operation(runtime_session, operation_id.clone(), operation)? {
         OperationResolution::Rejected(error) => {
             let event = commands.mark_rejected(&command_id, error)?;
             append(journal, &event)?;
@@ -996,6 +1043,43 @@ mod tests {
         };
         assert!(matches!(
             commands.receive(&authorization(), other, 2_000),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+    }
+
+    #[test]
+    fn a_registered_command_is_found_by_identifier_and_payload_without_a_token() {
+        let mut commands = Commands::new();
+        assert_eq!(
+            commands
+                .registered(&submit("cmd.one", None))
+                .expect("non registrato"),
+            None
+        );
+        let receipt = accepted(&mut commands, "cmd.one");
+        commands
+            .mark_dispatched(
+                &command_id("cmd.one"),
+                "totum.op.cmd.one".parse().expect("operazione"),
+            )
+            .expect("consegnato");
+        commands
+            .mark_succeeded(&command_id("cmd.one"), None)
+            .expect("esito");
+        let current = commands
+            .registered(&submit("cmd.one", None))
+            .expect("già registrato")
+            .expect("ricevuta corrente");
+        assert_eq!(current.state, CommandState::Succeeded);
+        assert_ne!(
+            current, receipt,
+            "la ricevuta è quella corrente, non quella dell'accettazione"
+        );
+
+        let mut other = submit("cmd.one", None);
+        other.expires_at_unix_ms = Some(5);
+        assert!(matches!(
+            commands.registered(&other),
             Err(DispatchError::IdempotencyConflict)
         ));
     }

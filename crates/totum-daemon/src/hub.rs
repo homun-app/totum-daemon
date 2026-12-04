@@ -1,0 +1,1281 @@
+//! Nucleo dell'hub: un solo proprietario di catalogo, journal, richieste,
+//! autorizzazione, comandi e stream (M2.2, AD-029).
+//!
+//! [`Hub`] possiede in modo esclusivo il [`Journal`], il [`Registry`], le
+//! [`Requests`], l'[`Authorizer`], i [`Commands`], l'[`HubStream`], la tabella
+//! dei controller e un [`AdapterLifecycle`] per ogni adapter configurato.
+//! Nessun lock e nessun thread: chi possiede l'hub lo usa da solo, e gli altri
+//! componenti vi arrivano con canali (M2.3).
+//!
+//! Regole dell'incremento:
+//!
+//! - `open` rifà il replay dei domini del catalogo, delle richieste e dei
+//!   comandi, riconcilia i comandi e non pubblica nulla; i cursori vivono
+//!   soltanto nell'istanza che li ha emessi;
+//! - `start_adapter` avvia il processo, completa l'handshake, esegue una
+//!   discovery, collega le sessioni non concluse e pubblica la vista di ogni
+//!   sessione che la discovery o il collegamento hanno creato o modificato;
+//! - `pump` legge i messaggi disponibili degli adapter in esecuzione: gli
+//!   eventi aggiornano il catalogo, le richieste del runtime passano dalla
+//!   verifica di provenienza (AD-019) prima di aprirsi, e le scadenze chiudono
+//!   le richieste ancora decidibili;
+//! - ogni transizione del catalogo o di una richiesta pubblica un documento
+//!   della superficie B (`sessionUpdate` oppure `requestUpdate`) nello stream
+//!   della sessione, con l'identificatore Totum e mai con quello del runtime;
+//! - `submit` verifica il grant del controller sulla sessione prima di ogni
+//!   altra informazione su richiesta o comando, poi segue l'ordine di M2.2 fino
+//!   alla consegna verso l'identificativo del runtime;
+//! - una scrittura rifiutata dal journal, o una vista che il contratto non
+//!   accetta, blocca l'hub fino alla riapertura: lo stato in memoria potrebbe
+//!   essere già avanti rispetto al journal e non si scrive più sopra.
+//!
+//! Il modulo non apre canali, non parla il protocollo dei controller e non è
+//! collegato al binario residente.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
+use totum_contract::error::{EncodeError, ErrorCode, ProtocolError};
+use totum_contract::ids::{
+    CommandId, InvalidValue, MessageId, ProductId, ProjectId, RequestId, SessionId,
+};
+use totum_contract::message::{Body, ControllerMessage, Message};
+use totum_contract::surface_b::{
+    CommandBody, CommandLookupResult, CommandReceipt, CommandState, CommandSubmit, RequestKind,
+    RequestState, RequestUpdate, SessionUpdate, SessionView,
+};
+use totum_contract::surface_c::{RequestRaised, RequestResolved, SessionEvent};
+use totum_contract::version::ADMIN_SURFACE_VERSION;
+
+use crate::adapter_host::{
+    AdapterEvent, AdapterHost, HostConfig, HostError, HostState, RESPONSE_TIMEOUT,
+};
+use crate::authz::{
+    Admission, Authorization, Authorizer, AuthzError, Grant, Policy, Provenance, ProvenanceFault,
+    RequestDraft, Suspension,
+};
+use crate::command_dispatch::{self, Commands, DispatchError};
+use crate::controller_registry::ControllerGrants;
+use crate::event_normalizer::{self, NormalizerError};
+use crate::journal::{Journal, JournalError};
+use crate::lifecycle::{AdapterLifecycle, DiscoveryOutcome, LifecycleError};
+use crate::registry::{Registry, RegistryError, SessionRecord, TotumSessionId};
+use crate::requests::{self, Decision, RequestError, RequestEvent, RequestKey, Requests};
+use crate::streaming::{
+    self, Destination, HubStream, Poll, Resume, Snapshot, StreamError, StreamEvent, StreamEventId,
+    StreamId,
+};
+
+/// Capability effettiva con cui una sessione può far aprire una richiesta di
+/// approvazione.
+const RECEIVE_APPROVAL: &str = "receiveApproval";
+/// Capability effettiva con cui una sessione può far aprire una richiesta di
+/// input.
+const RECEIVE_INPUT: &str = "receiveInput";
+/// Capability effettiva con cui una sessione può ricevere una decisione
+/// remota su un'approvazione.
+const DECIDE_APPROVAL: &str = "decideApproval";
+/// Capability effettiva con cui una sessione può ricevere una risposta a una
+/// richiesta di input.
+const REPLY: &str = "reply";
+
+/// Adapter configurato nell'hub: il nome con cui l'hub lo indica e la
+/// configurazione del suo host. Il processo non parte finché l'hub non riceve
+/// [`Hub::start_adapter`].
+pub struct HubAdapter {
+    pub name: String,
+    pub host: HostConfig,
+}
+
+/// Opzioni dell'hub. La policy predefinita è quella prudente di AD-019: ogni
+/// azione sconosciuta vale `high`.
+#[derive(Default)]
+pub struct HubOptions {
+    pub policy: Policy,
+}
+
+/// Errore dell'hub. Incapsula gli errori dei moduli sottostanti e aggiunge i
+/// rifiuti che appartengono al solo hub.
+#[derive(Debug)]
+pub enum HubError {
+    /// Non esiste un adapter configurato con quel nome.
+    UnknownAdapter,
+    /// Due adapter configurati con lo stesso nome.
+    DuplicateAdapter {
+        name: String,
+    },
+    /// Il controller non è registrato.
+    UnknownController,
+    /// Il controller è già registrato.
+    DuplicateController,
+    /// L'autorizzazione ha rifiutato la decisione.
+    Denied(AuthzError),
+    /// Una scrittura precedente è fallita e l'hub si è bloccato: lo stato in
+    /// memoria può essere avanti rispetto al journal e ogni mutazione è
+    /// rifiutata fino alla riapertura. `detail` descrive il primo errore.
+    Faulted {
+        detail: String,
+    },
+    /// Uno stato che l'hub non ammette: un record del catalogo senza il suo
+    /// runtime, una provenienza verificata senza sessione. È un errore
+    /// dell'hub, non dell'adapter o del controller.
+    Inconsistent {
+        detail: &'static str,
+    },
+    Host(HostError),
+    Lifecycle(LifecycleError),
+    Registry(RegistryError),
+    Requests(RequestError),
+    Dispatch(DispatchError),
+    Stream(StreamError),
+    Normalizer(NormalizerError),
+    Journal(JournalError),
+    Encode(EncodeError),
+    /// Un identificatore letto dal catalogo o dal journal non ha il formato
+    /// del contratto.
+    InvalidIdentifier(InvalidValue),
+}
+
+impl fmt::Display for HubError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownAdapter => formatter.write_str("adapter sconosciuto"),
+            Self::DuplicateAdapter { name } => write!(formatter, "adapter duplicato: {name}"),
+            Self::UnknownController => formatter.write_str("controller sconosciuto"),
+            Self::DuplicateController => formatter.write_str("controller già registrato"),
+            Self::Denied(error) => write!(formatter, "decisione negata: {error}"),
+            Self::Faulted { detail } => {
+                write!(formatter, "hub bloccato da una scrittura fallita: {detail}")
+            }
+            Self::Inconsistent { detail } => {
+                write!(formatter, "stato dell'hub incoerente: {detail}")
+            }
+            Self::Host(error) => write!(formatter, "host: {error}"),
+            Self::Lifecycle(error) => write!(formatter, "ciclo di vita: {error}"),
+            Self::Registry(error) => write!(formatter, "catalogo: {error}"),
+            Self::Requests(error) => write!(formatter, "richieste: {error}"),
+            Self::Dispatch(error) => write!(formatter, "consegna: {error}"),
+            Self::Stream(error) => write!(formatter, "flusso: {error}"),
+            Self::Normalizer(error) => write!(formatter, "normalizzatore: {error}"),
+            Self::Journal(error) => write!(formatter, "journal: {error}"),
+            Self::Encode(error) => write!(formatter, "codifica del documento B: {error}"),
+            Self::InvalidIdentifier(error) => {
+                write!(formatter, "identificatore non valido: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HubError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Denied(error) => Some(error),
+            Self::Host(error) => Some(error),
+            Self::Lifecycle(error) => Some(error),
+            Self::Registry(error) => Some(error),
+            Self::Requests(error) => Some(error),
+            Self::Dispatch(error) => Some(error),
+            Self::Stream(error) => Some(error),
+            Self::Normalizer(error) => Some(error),
+            Self::Journal(error) => Some(error),
+            Self::Encode(error) => Some(error),
+            Self::InvalidIdentifier(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<StreamError> for HubError {
+    fn from(error: StreamError) -> Self {
+        match error {
+            StreamError::UnknownController => Self::UnknownController,
+            StreamError::DuplicateController => Self::DuplicateController,
+            other => Self::Stream(other),
+        }
+    }
+}
+
+impl From<command_dispatch::DispatchError> for HubError {
+    fn from(error: command_dispatch::DispatchError) -> Self {
+        Self::Dispatch(error)
+    }
+}
+
+/// Vero se l'errore nasce da una scrittura che il journal non ha accettato o
+/// da un documento che il contratto non ha codificato: in entrambi i casi lo
+/// stato in memoria è già mutato e non coincide più con il journal.
+fn involves_a_write(error: &HubError) -> bool {
+    matches!(
+        error,
+        HubError::Journal(_)
+            | HubError::Normalizer(_)
+            | HubError::Stream(_)
+            | HubError::Encode(_)
+            | HubError::Inconsistent { .. }
+            | HubError::Lifecycle(LifecycleError::Normalizer(_))
+            | HubError::Requests(
+                RequestError::Journal(_) | RequestError::Encode(_) | RequestError::TooLarge { .. }
+            )
+            | HubError::Dispatch(
+                DispatchError::Journal(_)
+                    | DispatchError::Encode(_)
+                    | DispatchError::TooLarge { .. }
+            )
+    )
+}
+
+/// Propaga l'errore di una mutazione. Se la scrittura non è passata, l'hub si
+/// blocca: la prima causa è conservata e tutte le mutazioni successive sono
+/// rifiutate finché l'hub non viene riaperto.
+fn failed(fault: &mut Option<String>, error: HubError) -> HubError {
+    if fault.is_none() && involves_a_write(&error) {
+        *fault = Some(error.to_string());
+    }
+    error
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+impl From<NormalizerError> for HubError {
+    fn from(error: NormalizerError) -> Self {
+        Self::Normalizer(error)
+    }
+}
+
+impl From<RequestError> for HubError {
+    fn from(error: RequestError) -> Self {
+        Self::Requests(error)
+    }
+}
+
+impl From<JournalError> for HubError {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+/// Nucleo dell'hub (M2.2). Possiede in modo esclusivo journal, catalogo,
+/// richieste, autorizzazione, comandi, stream e adapter: non contiene lock né
+/// thread e si usa da un solo proprietario (AD-029).
+pub struct Hub {
+    /// Adapter configurati, per nome. Dichiarati prima del journal: se l'hub
+    /// viene abbandonato senza [`Hub::close`], i processi vengono terminati
+    /// prima che il journal rilasci la radice.
+    adapters: BTreeMap<String, AdapterLifecycle>,
+    /// Controller registrati con il grant di autorizzazione.
+    grants: BTreeMap<String, Grant>,
+    /// Ammissioni in memoria delle richieste ancora decidibili. Si perdono
+    /// alla riapertura: l'adapter deve ripresentare la richiesta.
+    admissions: BTreeMap<RequestKey, Admission>,
+    registry: Registry,
+    requests: Requests,
+    commands: Commands,
+    authz: Authorizer,
+    streams: HubStream,
+    /// Prossimo numero dell'identificativo di un evento pubblicato.
+    next_event: u64,
+    /// Prossimo nonce di un ping di barriera.
+    next_ping: u64,
+    /// Prima scrittura fallita, finché l'hub non viene riaperto.
+    fault: Option<String>,
+    journal: Journal,
+}
+
+/// Esito di una lettura degli adapter.
+#[derive(Default)]
+struct Drained {
+    /// Messaggi letti e applicati.
+    applied: usize,
+    /// Sessioni di cui la lettura ha pubblicato la vista.
+    views: BTreeSet<TotumSessionId>,
+}
+
+/// Sessioni del catalogo di un adapter, in ordine di identificativo Totum.
+fn adapter_sessions<'a>(
+    registry: &'a Registry,
+    adapter_instance_id: &'a str,
+) -> impl Iterator<Item = &'a SessionRecord> + 'a {
+    registry
+        .sessions()
+        .filter(move |record| record.adapter_instance_id == adapter_instance_id)
+}
+
+impl Hub {
+    /// Apre l'hub su un journal già aperto e rifà il replay dei domini del
+    /// catalogo, delle richieste e dei comandi; poi riconcilia i comandi e ne
+    /// journala gli eventi. Non avvia gli adapter e non pubblica nulla negli
+    /// stream: lo snapshot dopo la riapertura contiene esattamente gli eventi
+    /// di prima. I cursori precedenti non valgono (AD-020, AD-029).
+    pub fn open(
+        journal: Journal,
+        adapters: Vec<HubAdapter>,
+        options: HubOptions,
+    ) -> Result<Hub, HubError> {
+        let mut slots = BTreeMap::new();
+        for adapter in adapters {
+            if slots.contains_key(&adapter.name) {
+                return Err(HubError::DuplicateAdapter { name: adapter.name });
+            }
+            let host = AdapterHost::new(adapter.host);
+            slots.insert(adapter.name, AdapterLifecycle::new(host));
+        }
+
+        let mut journal = journal;
+        let mut registry = Registry::new();
+        event_normalizer::replay(&journal, &mut registry).map_err(HubError::Normalizer)?;
+        let mut requests = Requests::new();
+        requests::replay(&journal, &mut requests).map_err(HubError::Requests)?;
+        let mut commands = Commands::new();
+        command_dispatch::replay(&journal, &mut commands).map_err(HubError::Dispatch)?;
+        let reconciliation = commands.reconcile().map_err(HubError::Dispatch)?;
+        for event in &reconciliation {
+            command_dispatch::append(&mut journal, event).map_err(HubError::Dispatch)?;
+        }
+        // Gli identificativi degli eventi ripartono oltre l'ultima sequenza
+        // del journal: non coincidono con quelli di una vita precedente,
+        // perché ogni evento pubblicato occupa almeno un record.
+        let next_event = journal
+            .statistics()
+            .map_err(HubError::Journal)?
+            .high_water
+            .saturating_add(1);
+
+        Ok(Self {
+            adapters: slots,
+            grants: BTreeMap::new(),
+            admissions: BTreeMap::new(),
+            registry,
+            requests,
+            commands,
+            authz: Authorizer::new(options.policy),
+            streams: HubStream::new(),
+            next_event,
+            next_ping: 0,
+            fault: None,
+            journal,
+        })
+    }
+
+    /// Avvia un adapter configurato: processo, handshake, discovery e
+    /// collegamento di tutte le sessioni non concluse che la discovery dichiara.
+    /// Restituisce quante sessioni ha collegato.
+    ///
+    /// Prima di restituire attende, con un ping, che l'adapter abbia scritto
+    /// tutto ciò che i collegamenti hanno prodotto, e applica quei messaggi.
+    /// Pubblica poi la vista di ogni sessione che la discovery o il
+    /// collegamento hanno creato o modificato e di cui la lettura non ha già
+    /// pubblicato la vista. Una sessione ancora a revisione zero non ha una
+    /// vista rappresentabile — il contratto esige una revisione positiva — e
+    /// la pubblica alla sua prima transizione.
+    pub fn start_adapter(&mut self, name: &str) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        let instance = self.start(name)?;
+        let before: BTreeMap<TotumSessionId, SessionRecord> =
+            adapter_sessions(&self.registry, &instance)
+                .map(|record| (record.id.clone(), record.clone()))
+                .collect();
+        let outcome = self.discover(name)?;
+
+        let mut attached = 0usize;
+        for session_id in &outcome.session_ids {
+            let ended = self
+                .registry
+                .session_for_provider(&instance, session_id.as_str())
+                .is_some_and(SessionRecord::is_ended);
+            if ended {
+                continue;
+            }
+            self.lifecycle_mut(name)?
+                .attach(session_id)
+                .map_err(HubError::Lifecycle)?;
+            attached += 1;
+        }
+
+        // Barriera: l'adapter risponde al ping soltanto dopo aver scritto
+        // ciò che i collegamenti hanno prodotto, così la lettura che segue
+        // trova già in coda gli eventi di ogni sessione collegata.
+        self.next_ping = self.next_ping.wrapping_add(1);
+        let nonce = self.next_ping;
+        self.lifecycle_mut(name)?
+            .check_health(nonce)
+            .map_err(HubError::Lifecycle)?;
+
+        // La lettura ha un tetto: un adapter che continua a scrivere non
+        // blocca l'avvio, e il resto arriva con i giri successivi di `pump`.
+        let only = [name.to_owned()];
+        let limit = Instant::now().checked_add(RESPONSE_TIMEOUT);
+        let drained = self.drain(&only, limit)?;
+        for record in adapter_sessions(&self.registry, &instance)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let unchanged = before.get(&record.id) == Some(&record);
+            if drained.views.contains(&record.id) || unchanged || record.revision == 0 {
+                continue;
+            }
+            self.publish_session_view(&record)?;
+        }
+        Ok(attached)
+    }
+
+    /// Legge e applica i messaggi disponibili degli adapter in esecuzione,
+    /// finché non ce ne sono più o finché il budget non è esaurito. Almeno un
+    /// giro di sondaggio viene sempre fatto. Scaduti i messaggi, chiude le
+    /// richieste la cui scadenza è passata. Restituisce quanti messaggi ha
+    /// applicato.
+    pub fn pump(&mut self, budget: Duration) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        let running: Vec<String> = self
+            .adapters
+            .iter()
+            .filter(|(_, lifecycle)| lifecycle.state() == HostState::Ready)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let deadline = Instant::now().checked_add(budget);
+        let drained = self.drain(&running, deadline)?;
+        self.expire_requests()?;
+        Ok(drained.applied)
+    }
+
+    /// Ferma gli adapter e restituisce il journal, così che lo si possa
+    /// riaprire nello stesso processo. Il catalogo non cambia.
+    pub fn close(mut self) -> Result<Journal, HubError> {
+        for lifecycle in self.adapters.values_mut() {
+            lifecycle.stop().map_err(HubError::Lifecycle)?;
+        }
+        Ok(self.journal)
+    }
+
+    /// Stato dell'host di un adapter configurato.
+    pub fn adapter_state(&self, name: &str) -> Option<HostState> {
+        self.adapters.get(name).map(AdapterLifecycle::state)
+    }
+
+    /// Sospensione attiva delle decisioni remote di un adapter, per istanza.
+    pub fn suspension(&self, adapter_instance_id: &str) -> Option<Suspension> {
+        self.authz.suspension(adapter_instance_id)
+    }
+
+    /// Tutte le sessioni del catalogo, in ordine di identificativo Totum.
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionRecord> {
+        self.registry.sessions()
+    }
+
+    /// Sessione del catalogo che un adapter dichiara con quell'identificativo
+    /// del runtime.
+    pub fn session_for_provider(
+        &self,
+        adapter_instance_id: &str,
+        provider_session_id: &str,
+    ) -> Option<&SessionRecord> {
+        self.registry
+            .session_for_provider(adapter_instance_id, provider_session_id)
+    }
+
+    /// Richiesta per sessione Totum e identificativo del runtime.
+    pub fn request(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Option<&requests::RequestRecord> {
+        self.requests
+            .get(&RequestKey::new(session.clone(), request.clone()))
+    }
+
+    /// Tutte le richieste note, in ordine di chiave.
+    pub fn requests(&self) -> impl Iterator<Item = (&RequestKey, &requests::RequestRecord)> {
+        self.requests.iter()
+    }
+
+    /// Stato corrente di un comando, dopo una disconnessione avvenuta fra
+    /// invio e ack.
+    pub fn lookup(&self, command: &CommandId) -> CommandLookupResult {
+        self.commands.lookup(command)
+    }
+
+    /// Registra un controller con i suoi grant. Dai grant ricava le
+    /// destinazioni visibili negli stream e il grant di autorizzazione: le
+    /// sessioni delle destinazioni, i tipi di richiesta e la classe massima.
+    pub fn register_controller(
+        &mut self,
+        id: &str,
+        grants: ControllerGrants,
+    ) -> Result<(), HubError> {
+        if self.grants.contains_key(id) {
+            return Err(HubError::DuplicateController);
+        }
+        let mut grant = Grant::new(id, grants.max_class);
+        for destination in &grants.destinations {
+            if let Destination::Session(session_id) = destination {
+                grant = grant.with_session(session_id.clone());
+            }
+        }
+        for kind in grants.kinds {
+            grant = grant.with_kind(kind);
+        }
+        self.streams
+            .register(id, streaming::Grants::new(grants.destinations))?;
+        self.grants.insert(id.to_owned(), grant);
+        Ok(())
+    }
+
+    /// Snapshot coerente alla posizione corrente del journal, limitato ai
+    /// grant correnti del controller.
+    pub fn snapshot(&mut self, controller: &str) -> Result<Snapshot, HubError> {
+        self.streams
+            .snapshot(&self.journal, controller)
+            .map_err(HubError::from)
+    }
+
+    /// Riprende da un cursore emesso da questa istanza.
+    pub fn resume(
+        &mut self,
+        controller: &str,
+        cursor: &streaming::Cursor,
+    ) -> Result<Resume, HubError> {
+        self.streams
+            .resume(&self.journal, controller, cursor)
+            .map_err(HubError::from)
+    }
+
+    /// Consegna gli eventi visibili successivi di uno stream aperto.
+    pub fn poll(&mut self, stream: StreamId, limit: usize) -> Result<Poll, HubError> {
+        self.streams
+            .poll(&self.journal, stream, limit)
+            .map_err(HubError::from)
+    }
+
+    /// Decisione di una richiesta, nell'ordine fissato da M2.2:
+    ///
+    /// 1. controller sconosciuto: [`HubError::UnknownController`];
+    /// 2. il grant si verifica prima di ogni altra informazione su richiesta e
+    ///    comando: una sessione fuori dal grant è `SessionNotGranted`;
+    /// 3. un comando già registrato con lo stesso identificativo restituisce
+    ///    la sua ricevuta, senza una seconda consegna; un payload diverso è un
+    ///    conflitto di idempotenza;
+    /// 4. richiesta assente, o presente senza ammissione in memoria (dopo una
+    ///    riapertura, finché l'adapter non la ripresenta): ricevuta `rejected`
+    ///    con `targetUnavailable`, riprovabile;
+    /// 5. richiesta non più decidibile: `alreadyResolved`, oppure
+    ///    `requestExpired` se scaduta;
+    /// 6. revisione o impronta diverse: `staleRevision`; tipo di decisione che
+    ///    non corrisponde alla richiesta: `invalidPayload`; capability effettiva
+    ///    mancante per la consegna: `unsupportedCapability`;
+    /// 7. [`Authorizer::authorize`]: un rifiuto è [`HubError::Denied`];
+    /// 8. la decisione si journala e si pubblica come `decided`, poi la consegna
+    ///    raggiunge l'adapter con l'identificativo del runtime della sessione;
+    /// 9. l'esito chiude la richiesta: `succeeded` in `applied`, `rejected` o
+    ///    `failed` in `deliveryFailed`, un esito incerto in `outcomeUnknown`.
+    ///
+    /// I rifiuti dal punto 4 al punto 6 sono ricevute non registrate: non si
+    /// journala nulla e la richiesta resta com'era. `stop` non ha una richiesta
+    /// su cui decidere e riceve `unsupportedCapability`.
+    pub fn submit(
+        &mut self,
+        controller: &str,
+        submit: CommandSubmit,
+    ) -> Result<CommandReceipt, HubError> {
+        self.require_healthy()?;
+        let grant = self
+            .grants
+            .get(controller)
+            .ok_or(HubError::UnknownController)?;
+        let now = unix_millis();
+
+        if !grant.allows_session(&submit.session_id) {
+            return Err(HubError::Denied(AuthzError::SessionNotGranted));
+        }
+
+        if let Some(receipt) = self.commands.registered(&submit)? {
+            return Ok(receipt);
+        }
+
+        let CommandSubmit {
+            command_id,
+            session_id,
+            expires_at_unix_ms,
+            command,
+        } = submit;
+        let (request_id, request_revision, action_digest, confirmed, decision) = match &command {
+            CommandBody::Approve {
+                request_id,
+                request_revision,
+                action_digest,
+                confirmed,
+            } => (
+                request_id,
+                *request_revision,
+                action_digest,
+                *confirmed,
+                Decision::Approve {
+                    digest: action_digest.clone(),
+                },
+            ),
+            CommandBody::Reject {
+                request_id,
+                request_revision,
+                action_digest,
+                confirmed,
+                reason,
+            } => (
+                request_id,
+                *request_revision,
+                action_digest,
+                *confirmed,
+                Decision::Reject {
+                    digest: action_digest.clone(),
+                    reason: reason.clone(),
+                },
+            ),
+            CommandBody::Reply {
+                request_id,
+                request_revision,
+                action_digest,
+                confirmed,
+                text,
+            } => (
+                request_id,
+                *request_revision,
+                action_digest,
+                *confirmed,
+                Decision::Reply {
+                    digest: action_digest.clone(),
+                    text: text.clone(),
+                },
+            ),
+            CommandBody::Stop => {
+                return Ok(rejection(
+                    &command_id,
+                    ProtocolError::new(ErrorCode::UnsupportedCapability, false),
+                ));
+            }
+        };
+        let key = RequestKey::new(session_id.clone(), request_id.clone());
+
+        let Some(record) = self.requests.get(&key) else {
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::new(ErrorCode::TargetUnavailable, true),
+            ));
+        };
+        let (revision, digest, kind) = (
+            record.revision(),
+            record.descriptor().action.digest.clone(),
+            record.descriptor().kind,
+        );
+        if !record.is_decidable() {
+            let code = if record.state() == RequestState::Expired {
+                ErrorCode::RequestExpired
+            } else {
+                ErrorCode::AlreadyResolved
+            };
+            return Ok(rejection(&command_id, ProtocolError::new(code, false)));
+        }
+        let expired = record
+            .descriptor()
+            .expires_at_unix_ms
+            .is_some_and(|expires| expires <= now);
+        if expired {
+            // La scadenza è passata ma la chiusura arriva con il prossimo giro
+            // di `pump`: nessuna decisione la prende nel frattempo.
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::new(ErrorCode::RequestExpired, false),
+            ));
+        }
+        let Some(admission) = self.admissions.get(&key) else {
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::new(ErrorCode::TargetUnavailable, true),
+            ));
+        };
+        if request_revision != revision || action_digest != &digest {
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::new(ErrorCode::StaleRevision, false),
+            ));
+        }
+        if decision.kind() != kind {
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::invalid_payload("the decision kind does not match the request kind"),
+            ));
+        }
+        let Some(session) = self.registry.session_by_id(&session_id) else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "la richiesta appartiene a una sessione che il catalogo non ha",
+            }));
+        };
+        let delivery_capability = match kind {
+            RequestKind::Approval => DECIDE_APPROVAL,
+            RequestKind::Input => REPLY,
+        };
+        let capable = session
+            .capabilities
+            .iter()
+            .any(|capability| capability.as_str() == delivery_capability);
+        let runtime_session =
+            SessionId::new(&session.provider_session_id).map_err(HubError::InvalidIdentifier)?;
+        let adapter_instance = session.adapter_instance_id.clone();
+        if !capable {
+            return Ok(rejection(
+                &command_id,
+                ProtocolError::new(ErrorCode::UnsupportedCapability, false),
+            ));
+        }
+
+        let authorization = self
+            .authz
+            .authorize(admission, grant, confirmed)
+            .map_err(HubError::Denied)?;
+        let submit = CommandSubmit {
+            command_id,
+            session_id,
+            expires_at_unix_ms,
+            command,
+        };
+        if expires_at_unix_ms.is_some_and(|expires| expires <= now) {
+            // Scaduto all'arrivo: registrato come scaduto, come in D8, senza
+            // operazioni e senza toccare la richiesta.
+            return self.deliver(
+                &authorization,
+                submit,
+                &adapter_instance,
+                &runtime_session,
+                now,
+            );
+        }
+
+        let event = self
+            .requests
+            .decide(&key, request_revision, decision)
+            .map_err(HubError::Requests)?;
+        self.commit_request(&event)?;
+
+        let receipt = self.deliver(
+            &authorization,
+            submit,
+            &adapter_instance,
+            &runtime_session,
+            now,
+        )?;
+        let outcome = match receipt.state {
+            CommandState::Succeeded => self.requests.mark_applied(&key),
+            CommandState::Rejected | CommandState::Failed => {
+                self.requests.mark_delivery_failed(&key)
+            }
+            CommandState::OutcomeUnknown => self.requests.mark_outcome_unknown(&key),
+            CommandState::Submitted
+            | CommandState::Accepted
+            | CommandState::Dispatched
+            | CommandState::Cancelled
+            | CommandState::Expired => return Ok(receipt),
+        };
+        let event = outcome.map_err(HubError::Requests)?;
+        self.commit_request(&event)?;
+        Ok(receipt)
+    }
+
+    /// Rifiuta ogni mutazione dopo una scrittura fallita.
+    fn require_healthy(&self) -> Result<(), HubError> {
+        match &self.fault {
+            None => Ok(()),
+            Some(detail) => Err(HubError::Faulted {
+                detail: detail.clone(),
+            }),
+        }
+    }
+
+    /// Propaga un errore bloccando l'hub.
+    fn blocked(&mut self, error: HubError) -> HubError {
+        failed(&mut self.fault, error)
+    }
+
+    /// Propaga l'esito di una scrittura sul journal.
+    fn committed<T, E>(&mut self, result: Result<T, E>) -> Result<T, HubError>
+    where
+        HubError: From<E>,
+    {
+        result.map_err(|error| self.blocked(HubError::from(error)))
+    }
+
+    /// Avvia il processo di un adapter e restituisce l'identificativo
+    /// dell'istanza dichiarato nell'handshake.
+    fn start(&mut self, name: &str) -> Result<String, HubError> {
+        let lifecycle = self
+            .adapters
+            .get_mut(name)
+            .ok_or(HubError::UnknownAdapter)?;
+        lifecycle.start().map_err(HubError::Lifecycle)?;
+        let identity = lifecycle
+            .identity()
+            .ok_or(LifecycleError::NotStarted)
+            .map_err(HubError::Lifecycle)?;
+        Ok(identity.adapter_instance_id.clone())
+    }
+
+    /// Esegue una discovery e journala lo snapshot nel catalogo.
+    fn discover(&mut self, name: &str) -> Result<DiscoveryOutcome, HubError> {
+        let Self {
+            journal,
+            registry,
+            adapters,
+            fault,
+            ..
+        } = self;
+        let lifecycle = adapters.get_mut(name).ok_or(HubError::UnknownAdapter)?;
+        lifecycle
+            .discover(registry, journal)
+            .map_err(|error| failed(fault, HubError::Lifecycle(error)))
+    }
+
+    fn lifecycle_mut(&mut self, name: &str) -> Result<&mut AdapterLifecycle, HubError> {
+        self.adapters.get_mut(name).ok_or(HubError::UnknownAdapter)
+    }
+
+    /// Adapter in esecuzione che ha dichiarato quell'identificativo d'istanza.
+    fn adapter_of(&self, adapter_instance_id: &str) -> Option<&AdapterLifecycle> {
+        self.adapters.values().find(|lifecycle| {
+            lifecycle
+                .identity()
+                .is_some_and(|identity| identity.adapter_instance_id == adapter_instance_id)
+        })
+    }
+
+    /// Legge il prossimo messaggio già disponibile di un adapter in
+    /// esecuzione, con l'identificativo della sua istanza. `None` se non ha
+    /// nulla da leggere.
+    fn next_event_of(&mut self, name: &str) -> Result<Option<(AdapterEvent, String)>, HubError> {
+        let lifecycle = self
+            .adapters
+            .get_mut(name)
+            .ok_or(HubError::UnknownAdapter)?;
+        if lifecycle.state() != HostState::Ready {
+            return Ok(None);
+        }
+        let Some(instance) = lifecycle
+            .identity()
+            .map(|identity| identity.adapter_instance_id.clone())
+        else {
+            return Ok(None);
+        };
+        match lifecycle.host_mut().next_adapter_event(Duration::ZERO) {
+            Ok(event) => Ok(Some((event, instance))),
+            Err(HostError::Timeout { .. }) => Ok(None),
+            Err(error) => Err(HubError::Host(error)),
+        }
+    }
+
+    /// Legge e applica i messaggi già disponibili degli adapter indicati, un
+    /// messaggio per adapter a ogni giro. Senza scadenza continua finché non
+    /// resta nulla; con una scadenza fa sempre almeno un giro e poi si ferma
+    /// quando la scadenza è passata.
+    fn drain(&mut self, names: &[String], deadline: Option<Instant>) -> Result<Drained, HubError> {
+        let mut drained = Drained::default();
+        loop {
+            let mut read = false;
+            for name in names {
+                let Some((event, instance)) = self.next_event_of(name)? else {
+                    continue;
+                };
+                read = true;
+                drained.applied += 1;
+                match event {
+                    AdapterEvent::Session(event) => {
+                        if let Some(view) = self.apply_session_event(&instance, event)? {
+                            drained.views.insert(view);
+                        }
+                    }
+                    AdapterEvent::RequestRaised(raised) => self.raise_request(&instance, raised)?,
+                    AdapterEvent::RequestResolved(resolved) => {
+                        self.resolve_request(&instance, resolved)?;
+                    }
+                }
+            }
+            let expired = deadline.is_some_and(|limit| Instant::now() >= limit);
+            if !read || expired {
+                break;
+            }
+        }
+        Ok(drained)
+    }
+
+    /// Applica un evento di sessione al catalogo come in D7: un duplicato non
+    /// produce nulla. Se il catalogo cambia, journala l'evento e pubblica la
+    /// vista della sessione. Restituisce la sessione di cui ha pubblicato la
+    /// vista.
+    fn apply_session_event(
+        &mut self,
+        instance: &str,
+        event: SessionEvent,
+    ) -> Result<Option<TotumSessionId>, HubError> {
+        let provider = event.session_id.to_string();
+        let Some(applied) = self
+            .registry
+            .apply_session_event(instance, event)
+            .map_err(HubError::Registry)?
+        else {
+            return Ok(None);
+        };
+        let written = event_normalizer::append(&mut self.journal, &applied);
+        self.committed(written)?;
+        let Some(record) = self.registry.session_for_provider(instance, &provider) else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "la sessione dell'evento applicato non è nel catalogo",
+            }));
+        };
+        let record = record.clone();
+        self.publish_session_view(&record)?;
+        Ok(Some(record.id))
+    }
+
+    /// Apre una richiesta del runtime. La provenienza si verifica prima: senza,
+    /// l'adapter viene sospeso e la richiesta non si apre, non si journala e
+    /// non si pubblica. Con provenienza verificata, una chiave nuova si apre;
+    /// una chiave già nota non si riapre e, se è ancora decidibile e l'hub non
+    /// ha l'ammissione in memoria, viene ammessa di nuovo senza eventi nuovi.
+    fn raise_request(&mut self, instance: &str, raised: RequestRaised) -> Result<(), HubError> {
+        let capability = match raised.kind {
+            RequestKind::Approval => RECEIVE_APPROVAL,
+            RequestKind::Input => RECEIVE_INPUT,
+        };
+        let provenance = self.provenance(instance, &raised.session_id, &[capability]);
+        // Senza sessione nel catalogo il messaggio serve soltanto a sospendere
+        // l'adapter: la chiave usa allora l'identificatore dichiarato.
+        let session_id = self
+            .registry
+            .session_for_provider(instance, raised.session_id.as_str())
+            .map(|record| SessionId::new(record.id.as_str()))
+            .transpose()
+            .map_err(HubError::InvalidIdentifier)?
+            .unwrap_or_else(|| raised.session_id.clone());
+        let key = RequestKey::new(session_id.clone(), raised.request_id.clone());
+        let now = Instant::now();
+
+        if let Some(record) = self.requests.get(&key) {
+            if !provenance.is_verified() {
+                self.authz.suspend_for_provenance(instance, now);
+            } else if record.is_decidable() && !self.admissions.contains_key(&key) {
+                let descriptor = record.descriptor().clone();
+                self.admissions
+                    .insert(key, self.authz.readmit(instance, descriptor));
+            }
+            return Ok(());
+        }
+
+        let draft = RequestDraft {
+            request_id: raised.request_id,
+            session_id,
+            session_revision: raised.session_revision,
+            kind: raised.kind,
+            action: raised.action,
+            explanation: raised.explanation,
+            expires_at_unix_ms: raised.expires_at_unix_ms,
+            reported_risk: raised.reported_risk,
+        };
+        match self.authz.admit(instance, provenance, draft, now) {
+            Ok(admission) => {
+                let descriptor = admission.request().clone();
+                let event = self.requests.open(descriptor).map_err(HubError::Requests)?;
+                self.commit_request(&event)?;
+                self.admissions.insert(key, admission);
+                Ok(())
+            }
+            Err(AuthzError::UnverifiedProvenance(_)) => Ok(()),
+            Err(error) => Err(HubError::Denied(error)),
+        }
+    }
+
+    /// Chiude una richiesta con l'esito comunicato dal runtime, con le stesse
+    /// verifiche di provenienza dell'apertura. Una richiesta ignota o già
+    /// chiusa non ha nulla da chiudere.
+    fn resolve_request(
+        &mut self,
+        instance: &str,
+        resolved: RequestResolved,
+    ) -> Result<(), HubError> {
+        let provenance = self.provenance(
+            instance,
+            &resolved.session_id,
+            &[RECEIVE_APPROVAL, RECEIVE_INPUT],
+        );
+        if !provenance.is_verified() {
+            self.authz.suspend_for_provenance(instance, Instant::now());
+            return Ok(());
+        }
+        let Some(record) = self
+            .registry
+            .session_for_provider(instance, resolved.session_id.as_str())
+        else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "provenienza verificata per una sessione che il catalogo non ha",
+            }));
+        };
+        let session_id = SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)?;
+        let key = RequestKey::new(session_id, resolved.request_id);
+        match self.requests.resolve_by_runtime(&key, resolved.resolution) {
+            Ok(event) => self.commit_request(&event),
+            Err(RequestError::UnknownRequest) | Err(RequestError::AlreadyResolved { .. }) => Ok(()),
+            Err(error) => Err(HubError::Requests(error)),
+        }
+    }
+
+    /// Provenienza di un messaggio con cui l'adapter parla di una sessione del
+    /// runtime. È verificata soltanto se la sessione è nel catalogo per lo
+    /// stesso adapter, è collegata e ha fra le capability effettive almeno una
+    /// di quelle richieste dal messaggio (M2.2, AD-019).
+    fn provenance(&self, instance: &str, session_id: &SessionId, required: &[&str]) -> Provenance {
+        let Some(record) = self
+            .registry
+            .session_for_provider(instance, session_id.as_str())
+        else {
+            return Provenance::Unverified(ProvenanceFault::UnknownSession);
+        };
+        let linked = self.adapter_of(instance).is_some_and(|lifecycle| {
+            lifecycle.is_attached(session_id)
+                && required.iter().any(|capability| {
+                    record
+                        .capabilities
+                        .iter()
+                        .any(|effective| effective.as_str() == *capability)
+                })
+        });
+        if linked {
+            Provenance::Verified
+        } else {
+            Provenance::Unverified(ProvenanceFault::WrongRole)
+        }
+    }
+
+    /// Journala una transizione di una richiesta e pubblica il nuovo stato.
+    /// Una richiesta che si chiude lascia la memoria.
+    fn commit_request(&mut self, event: &RequestEvent) -> Result<(), HubError> {
+        let written = requests::append(&mut self.journal, event);
+        self.committed(written)?;
+        let key = event.key();
+        self.publish_request(&key)?;
+        let closed = matches!(
+            event,
+            RequestEvent::Applied { .. }
+                | RequestEvent::OutcomeUnknown { .. }
+                | RequestEvent::ResolvedByRuntime { .. }
+                | RequestEvent::Expired { .. }
+        );
+        if closed {
+            self.admissions.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// Chiude le richieste ancora decidibili la cui scadenza è passata.
+    fn expire_requests(&mut self) -> Result<(), HubError> {
+        for event in self.requests.expire(unix_millis()) {
+            self.commit_request(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Consegna un comando autorizzato all'adapter che possiede la sessione,
+    /// verso l'identificativo del runtime.
+    fn deliver(
+        &mut self,
+        authorization: &Authorization,
+        submit: CommandSubmit,
+        adapter_instance: &str,
+        runtime_session: &SessionId,
+        now_unix_ms: u64,
+    ) -> Result<CommandReceipt, HubError> {
+        let Self {
+            journal,
+            commands,
+            adapters,
+            fault,
+            ..
+        } = self;
+        let lifecycle = adapters
+            .values_mut()
+            .find(|lifecycle| {
+                lifecycle
+                    .identity()
+                    .is_some_and(|identity| identity.adapter_instance_id == adapter_instance)
+            })
+            .ok_or_else(|| HubError::Lifecycle(LifecycleError::NotStarted))?;
+        command_dispatch::dispatch_to(
+            commands,
+            journal,
+            lifecycle.host_mut(),
+            authorization,
+            submit,
+            now_unix_ms,
+            runtime_session,
+        )
+        .map_err(|error| failed(fault, HubError::Dispatch(error)))
+    }
+
+    /// Pubblica lo stato corrente di una richiesta come `requestUpdate`.
+    fn publish_request(&mut self, key: &RequestKey) -> Result<(), HubError> {
+        let Some(record) = self.requests.get(key) else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "la richiesta di cui pubblicare lo stato non è nota",
+            }));
+        };
+        let update = RequestUpdate {
+            request: record.descriptor().clone(),
+            state: record.state(),
+        };
+        self.publish(
+            MessageType::RequestUpdate,
+            ControllerMessage::RequestUpdate(update),
+            Destination::session(key.session_id.clone()),
+        )
+    }
+
+    /// Pubblica la vista di una sessione del catalogo come `sessionUpdate`.
+    /// Porta soltanto identificatori Totum: il prodotto è quello del runtime
+    /// che possiede la sessione.
+    fn publish_session_view(&mut self, record: &SessionRecord) -> Result<(), HubError> {
+        let record = record.clone();
+        let Some(runtime) = self.registry.runtimes().find(|runtime| {
+            runtime.adapter_instance_id == record.adapter_instance_id
+                && runtime.runtime_id == record.runtime_id
+        }) else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "la sessione del catalogo non ha un runtime",
+            }));
+        };
+        let session_id = session_id_of(&record)?;
+        let view = SessionView {
+            session_id: session_id.clone(),
+            product_id: ProductId::new(runtime.product_id.as_str())
+                .map_err(HubError::InvalidIdentifier)?,
+            project_id: ProjectId::new(record.project_id.as_str())
+                .map_err(HubError::InvalidIdentifier)?,
+            revision: record.revision,
+            mode: record.mode,
+            state: record.state,
+            capabilities: record.capabilities.clone(),
+            unavailable_capabilities: record.unavailable_capabilities.clone(),
+            ended: record.ended,
+        };
+        self.publish(
+            MessageType::SessionUpdate,
+            ControllerMessage::SessionUpdate(SessionUpdate { session: view }),
+            Destination::session(session_id),
+        )
+    }
+
+    /// Pubblica un documento della superficie B nello stream di una
+    /// destinazione. L'identificatore del documento coincide con quello
+    /// dell'evento: unico per ogni pubblicazione e stabile, perché il journal
+    /// lo conserva con l'evento.
+    fn publish(
+        &mut self,
+        message_type: MessageType,
+        body: ControllerMessage,
+        destination: Destination,
+    ) -> Result<(), HubError> {
+        let sequence = self.next_event;
+        self.next_event = sequence.saturating_add(1);
+        let id = format!("totum.event.{sequence}");
+        let message = Message {
+            envelope: Envelope::new(
+                ApiSurface::Controller,
+                ADMIN_SURFACE_VERSION,
+                MessageId::new(id.clone()).map_err(HubError::InvalidIdentifier)?,
+                message_type,
+            ),
+            body: Body::Controller(body),
+        };
+        let payload = totum_contract::encode(&message)
+            .map_err(|error| self.blocked(HubError::Encode(error)))?;
+        let event = StreamEvent {
+            event_id: StreamEventId::new(id)?,
+            destination,
+            payload,
+        };
+        let published = streaming::publish(&mut self.journal, &event);
+        self.committed(published.map(|_| ()))
+    }
+}
+
+/// Identificatore Totum di una sessione del catalogo, col tipo del contratto.
+fn session_id_of(record: &SessionRecord) -> Result<SessionId, HubError> {
+    SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)
+}
+
+/// Ricevuta di un rifiuto che l'hub decide prima di registrare il comando.
+fn rejection(command_id: &CommandId, error: ProtocolError) -> CommandReceipt {
+    CommandReceipt {
+        command_id: command_id.clone(),
+        state: CommandState::Rejected,
+        outcome: None,
+        error: Some(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_write_blocks_the_hub() {
+        let mut fault = None;
+        // Un errore dell'host o un rifiuto dell'autorizzazione non blocca:
+        // journal e stato in memoria coincidono ancora.
+        failed(&mut fault, HubError::Host(HostError::NotRunning));
+        failed(
+            &mut fault,
+            HubError::Denied(AuthzError::ConfirmationRequired),
+        );
+        assert!(fault.is_none());
+
+        // Una scrittura che il journal non ha accettato blocca, e resta la
+        // prima causa anche se una seconda scrittura fallisce.
+        failed(
+            &mut fault,
+            HubError::Requests(RequestError::Journal(JournalError::InvalidBatch)),
+        );
+        let first = fault.clone().expect("l'hub si è bloccato");
+        assert!(first.contains("richieste: journal"), "{first}");
+        failed(&mut fault, HubError::Journal(JournalError::InvalidPage));
+        assert_eq!(fault.as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn a_refusal_is_a_receipt_the_contract_accepts() {
+        let receipt = rejection(
+            &CommandId::new("cmd.one").expect("comando"),
+            ProtocolError::new(ErrorCode::StaleRevision, false),
+        );
+        assert_eq!(receipt.state, CommandState::Rejected);
+        assert!(receipt.outcome.is_none());
+        assert_eq!(
+            receipt.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::StaleRevision)
+        );
+        let message = Message {
+            envelope: Envelope::new(
+                ApiSurface::Controller,
+                ADMIN_SURFACE_VERSION,
+                MessageId::new("receipt").expect("identificatore"),
+                MessageType::CommandReceipt,
+            ),
+            body: Body::Controller(ControllerMessage::CommandReceipt(receipt)),
+        };
+        assert!(totum_contract::encode(&message).is_ok());
+    }
+
+    #[test]
+    fn the_catalog_time_is_the_unix_time_in_milliseconds() {
+        let before = unix_millis();
+        assert!(before > 1_700_000_000_000, "{before}");
+        assert!(unix_millis() >= before);
+    }
+}

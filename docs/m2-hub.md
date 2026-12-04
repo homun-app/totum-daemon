@@ -9,7 +9,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
 | **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
-| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (9), `m2_2_hub.rs` (12) |
+| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (9), `m2_2_hub.rs` (12) — **verdi**, più 8 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
 | **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
 
 Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive si scrivono quando la fase inizia, perché dipendono dalle API che la fase precedente fissa.
@@ -96,6 +96,8 @@ Le modalità sono parametri di prova dell'adapter sintetico, come quelle di D6. 
 `crates/totum-contract/src/` (envelope, message, surface_c, eventuali re-export), `crates/totum-reference-adapter/src/main.rs`, `docs/protocol.md` (tabella dei messaggi C, nuova sezione «Richieste del runtime», elenco delle fixture), questo file (riga «Eseguito»).
 
 ## M2.2 — Nucleo dell'hub
+
+**Implementata il 4 dicembre 2026** sul ramo `fabio/m2-2-hub-core`.
 
 **Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (9) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (12).
 
@@ -229,7 +231,7 @@ Una decisione arrivata dopo la decisione locale del runtime riceve quindi `alrea
 
 ### Adapter di riferimento: modalità `stray-request`
 
-Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, invia un `requestRaised` per la sessione `sess.ghost`, che non esiste nella discovery, invece di `req.approval.one`. Serve alla prova della provenienza violata. Le altre modalità non cambiano.
+Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, invia un `requestRaised` per la sessione `sess.ghost`, che non esiste nella discovery, invece di `req.approval.one`. Serve alla prova della provenienza violata. Le altre modalità non cambiano, salvo le due dichiarazioni della discovery aggiunte alle modalità con richieste e annotate nell'«Esito dell'implementazione» più sotto.
 
 ### Prove
 
@@ -252,6 +254,21 @@ Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, in
 ### File che M2.2 tocca
 
 `crates/totum-contract/src/` (`surface_b`, `message`, `envelope` e re-export per `sessionUpdate`), `crates/totum-daemon/src/` (nuovo `hub.rs`, `lib.rs`, `adapter_host.rs`, `lifecycle.rs`, `requests.rs`, `command_dispatch.rs`), `crates/totum-reference-adapter/src/main.rs` (modalità `stray-request`), `docs/protocol.md` (`sessionUpdate`, nuova modalità), questo file (riga «Implementata»).
+
+### Esito dell'implementazione (4 dicembre 2026)
+
+Le 21 prove di accettazione passano, insieme alle prove esistenti di D6–D10 e M2.1. Otto prove supplementari in `crates/totum-reference-adapter/tests/m2_2_hub_rules.rs` coprono l'ordine di consegna dell'host, il sondaggio a attesa zero, i rifiuti di `submit` che precedono ogni consegna, il comando scaduto all'arrivo e la lettura dello stream dopo lo snapshot. Scelte e scostamenti rispetto al testo sopra, che resta la specifica:
+
+- **Le dodici prove dell'hub dipendono dall'umask.** `Scratch::new` crea la radice con `std::fs::create_dir`, che con l'umask 022 produce la modalità 0755, e `platform::prepare_root` rifiuta una radice preesistente che non sia 0700 (`WrongMode`). Con l'umask 022 le prove falliscono prima di raggiungere l'hub; con `umask 077` passano. Il file delle prove non è stato toccato: la correzione è fargli usare una sottochiave che la piattaforma crea, come fanno `lifecycle.rs` e `dispatch.rs`, oppure creare la radice con modalità 0700.
+- **Due dichiarazioni della discovery nelle modalità con richieste.** Con la discovery di M2.1 le prove dalla `h03` alla `h06` e dalla `h08` alla `h11` non possono passare: le capability effettive sono l'intersezione dei tre livelli (D7) e `rt.beta` non dichiara `receiveInput`, quindi la richiesta di input di `sess.two` non aveva provenienza verificata e l'hub sospendeva l'adapter; inoltre l'host D6 consegna un'operazione `approve` soltanto a una sessione che dichiara `decideApproval`, che a `sess.one` mancava. Nelle modalità `requests`, `local-decision` e `stray-request` la discovery dichiara ora `receiveInput` su `rt.beta` e `decideApproval` su `sess.one`. La modalità `normal` non cambia e la prova D8 della capability mancante continua a valere.
+- **Sessione a revisione zero.** Il contratto esige `revision` maggiore di zero, ma una sessione appena scoperta è a revisione zero finché non riceve un evento. L'hub pubblica la vista di ogni sessione che la discovery o il collegamento hanno creato o modificato soltanto quando la sua revisione è positiva; una sessione che al collegamento non produce alcun evento la pubblica alla prima transizione.
+- **Barriera di `start_adapter`.** Dopo i collegamenti l'host invia un ping e attende il pong: un adapter che risponde in ordine ha già scritto ciò che i collegamenti hanno prodotto. L'hub applica quei messaggi prima di pubblicare le viste, senza un'attesa fissa.
+- **Identificatori degli eventi.** `totum.event.<n>`, con `n` che riparte oltre l'ultima sequenza del journal all'apertura: ogni evento pubblicato occupa almeno un record, quindi un identificatore non si ripete fra una vita dell'hub e la seguente. L'identificatore del documento B coincide con quello dell'evento.
+- **Riammissione dopo la riapertura.** Una richiesta ripresentata dall'adapter dopo la riapertura non passa più da `admit`: `Authorizer::readmit` ricostituisce l'ammissione dalla descrizione journalata. La classificazione resta quella che il controller ha visto e la stessa richiesta non conta due volte nella finestra delle discrepanze di classe. `requestResolved` con provenienza non verificata sospende l'adapter con `Authorizer::suspend_for_provenance`, perché non ha una richiesta da passare ad `admit`.
+- **Rifiuti prima della consegna.** Le ricevute dei punti 4, 5 e 6 di `submit` non sono registrate. `stop` riceve `unsupportedCapability`; una decisione di tipo diverso da quello della richiesta riceve `invalidPayload`; una sessione senza la capability effettiva per ricevere la decisione riceve `unsupportedCapability`, così la richiesta non resta decisa senza possibile consegna; una richiesta la cui scadenza è passata ma che il giro di `pump` non ha ancora chiuso riceve `requestExpired`. Un comando già scaduto all'arrivo viene registrato `expired` come in D8, senza toccare la richiesta.
+- **Hub bloccato.** Se il journal rifiuta una scrittura o una vista non si codifica, lo stato in memoria può essere già avanti rispetto al journal: l'hub risponde con `HubError::Faulted` a ogni mutazione successiva, finché non viene riaperto. Un errore dell'host non lo blocca.
+- **File toccati oltre l'elenco.** `authz.rs` (`allows_session`, `readmit`, `suspend_for_provenance`), `registry.rs` (`session_by_id`), `surface_c.rs` (le due validazioni di AD-027 diventano `pub(crate)` per essere riusate senza copie) e le fixture elencate in `fixtures.rs`.
+- **Resta aperto per M2.3.** Un adapter che riparte ripresenta revisioni di sessione che il catalogo può giudicare regressive; una richiesta rimasta `decided`, per un errore dell'host o per un arresto fra la decisione e la registrazione del comando, non viene riaperta: la riconciliazione chiude soltanto i comandi; dopo una consegna fallita la revisione corrente della richiesta non viaggia sulla superficie B; la sospensione di un adapter non è journalata e si perde alla riapertura.
 
 ## M2.3 — Daemon residente (anticipazione, da dettagliare all'avvio)
 

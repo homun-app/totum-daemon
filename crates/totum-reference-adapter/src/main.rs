@@ -11,10 +11,12 @@
 //!
 //! Le modalità di guasto servono soltanto alle prove di D6 e non sono opzioni
 //! del daemon di produzione. La modalità predefinita è `normal`. Le modalità
-//! `requests` e `local-decision` servono alle prove di M2.1 e M2.2: l'adapter
-//! segnala le richieste del runtime con `requestRaised` e, soltanto in
-//! `local-decision`, chiude nel terminale quella di `sess.one` con
-//! `requestResolved`. Anche queste non sono opzioni del daemon di produzione.
+//! `requests`, `local-decision` e `stray-request` servono alle prove di M2.1 e
+//! M2.2: l'adapter segnala le richieste del runtime con `requestRaised`;
+//! soltanto in `local-decision` chiude nel terminale quella di `sess.one` con
+//! `requestResolved`, e soltanto in `stray-request` la richiesta di `sess.one`
+//! riguarda una sessione che la discovery non dichiara. Anche queste non sono
+//! opzioni del daemon di produzione.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -86,7 +88,8 @@ fn run(mode: &str) -> Result<(), Failure> {
         | "silent"
         | "stderr-flood"
         | "requests"
-        | "local-decision" => serve(mode),
+        | "local-decision"
+        | "stray-request" => serve(mode),
         "incompatible-major" | "foreign-product" => hello_then_wait(mode),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
@@ -189,10 +192,10 @@ fn hello(mode: &str) -> AdapterHello {
     }
 }
 
-/// Vero nelle modalità di prova di M2.1, in cui l'adapter segnala le richieste
-/// del runtime: `requests` e `local-decision`.
+/// Vero nelle modalità di prova di M2.1 e M2.2 in cui l'adapter segnala le
+/// richieste del runtime: `requests`, `local-decision` e `stray-request`.
 fn raises_requests(mode: &str) -> bool {
-    matches!(mode, "requests" | "local-decision")
+    matches!(mode, "requests" | "local-decision" | "stray-request")
 }
 
 /// Capability dichiarate dall'adapter. Nelle modalità con richieste si aggiunge
@@ -354,11 +357,7 @@ fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
                 technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
                 runtime_version: ADAPTER_VERSION.to_owned(),
                 state: RuntimeState::Available,
-                declared_capabilities: vec![
-                    ident::<CapabilityId>("discoverSessions"),
-                    ident::<CapabilityId>("readStatus"),
-                    ident::<CapabilityId>("reply"),
-                ],
+                declared_capabilities: input_runtime_capabilities(mode),
             },
         ],
         projects: vec![
@@ -384,11 +383,7 @@ fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
                 execution: ExecutionRef {
                     execution_id: ident::<ExecutionId>("exec.one"),
                 },
-                declared_capabilities: vec![
-                    ident::<CapabilityId>("readStatus"),
-                    ident::<CapabilityId>("receiveApproval"),
-                    ident::<CapabilityId>("stop"),
-                ],
+                declared_capabilities: approval_session_capabilities(mode),
                 unavailable_capabilities: Vec::new(),
             },
             SessionDescriptor {
@@ -425,6 +420,24 @@ fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
     }
 }
 
+/// Capability di `rt.beta`, il runtime di `sess.two` e `sess.three`. Nelle
+/// modalità con richieste dichiara anche `receiveInput`: le capability
+/// effettive di una sessione sono l'intersezione dei tre livelli dichiarati
+/// (D7), quindi senza questa la `receiveInput` di `sess.two` non sarebbe
+/// effettiva e l'hub di M2.2 rifiuterebbe la provenienza della richiesta di
+/// input. In `normal` l'elenco non cambia.
+fn input_runtime_capabilities(mode: &str) -> Vec<CapabilityId> {
+    let names: &[&str] = if raises_requests(mode) {
+        &["discoverSessions", "readStatus", "reply", "receiveInput"]
+    } else {
+        &["discoverSessions", "readStatus", "reply"]
+    };
+    names
+        .iter()
+        .map(|name| ident::<CapabilityId>(name))
+        .collect()
+}
+
 /// Capability di `sess.two`. Nelle modalità con richieste la sessione riceve
 /// anche le richieste di input del runtime; in `normal` non cambia.
 fn input_session_capabilities(mode: &str) -> Vec<CapabilityId> {
@@ -432,6 +445,23 @@ fn input_session_capabilities(mode: &str) -> Vec<CapabilityId> {
         &["readStatus", "reply", "receiveInput"]
     } else {
         &["readStatus", "reply"]
+    };
+    names
+        .iter()
+        .map(|name| ident::<CapabilityId>(name))
+        .collect()
+}
+
+/// Capability di `sess.one`. Nelle modalità con richieste la sessione dichiara
+/// anche `decideApproval`: l'hub di M2.2 consegna una decisione remota come
+/// operazione `approve`, che l'host D6 accetta soltanto per una sessione che
+/// dichiara quella capability. In `normal` l'elenco non cambia, così la prova
+/// D8 della capability mancante continua a valere.
+fn approval_session_capabilities(mode: &str) -> Vec<CapabilityId> {
+    let names: &[&str] = if raises_requests(mode) {
+        &["readStatus", "receiveApproval", "decideApproval", "stop"]
+    } else {
+        &["readStatus", "receiveApproval", "stop"]
     };
     names
         .iter()
@@ -471,26 +501,41 @@ fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
 /// un input, senza classe riportata; entrambe con la revisione 1 dell'evento
 /// appena inviato. Le altre sessioni non chiedono nulla. In `local-decision`
 /// l'approvazione di `sess.one` è chiusa subito nel terminale, prima che una
-/// decisione remota possa arrivare.
+/// decisione remota possa arrivare. In `stray-request` (M2.2) la richiesta che
+/// `sess.one` avrebbe aperto riguarda invece `sess.ghost`, che la discovery
+/// non dichiara: serve alla prova della provenienza violata.
 fn raise_requests(peer: &mut Peer, mode: &str, attach: &Attach) -> Result<(), Failure> {
-    let (request_id, kind, description, reported_risk) = match attach.session_id.as_str() {
-        "sess.one" => (
-            "req.approval.one",
+    let stray = mode == "stray-request" && attach.session_id.as_str() == "sess.one";
+    let (session_id, request_id, kind, description, reported_risk) = if stray {
+        (
+            ident::<SessionId>("sess.ghost"),
+            "req.approval.ghost",
             RequestKind::Approval,
             "Run the synthetic test command",
             Some(RiskClass::Low),
-        ),
-        "sess.two" => (
-            "req.input.two",
-            RequestKind::Input,
-            "Answer the synthetic runtime question",
-            None,
-        ),
-        _ => return Ok(()),
+        )
+    } else {
+        match attach.session_id.as_str() {
+            "sess.one" => (
+                attach.session_id.clone(),
+                "req.approval.one",
+                RequestKind::Approval,
+                "Run the synthetic test command",
+                Some(RiskClass::Low),
+            ),
+            "sess.two" => (
+                attach.session_id.clone(),
+                "req.input.two",
+                RequestKind::Input,
+                "Answer the synthetic runtime question",
+                None,
+            ),
+            _ => return Ok(()),
+        }
     };
     let request_id = ident::<RequestId>(request_id);
     peer.send(AdapterMessage::RequestRaised(RequestRaised {
-        session_id: attach.session_id.clone(),
+        session_id,
         session_revision: 1,
         request_id: request_id.clone(),
         kind,

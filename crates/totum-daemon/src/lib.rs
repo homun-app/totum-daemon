@@ -36,7 +36,10 @@
 //! D10 aggiunge [`diagnostics`]: log strutturati redatti con i limiti di
 //! AD-021 (solo codici e identificativi opachi, 1 MiB per file, otto file e
 //! 14 giorni per account), lettura, esportazione esplicita e statistiche;
-//! nessun collegamento al binario residente.
+//! nessun collegamento al binario residente. M2.2 aggiunge [`hub`]: il nucleo
+//! dell'hub in libreria, un solo proprietario di catalogo, journal, richieste,
+//! autorizzazione, comandi, stream e adapter (AD-029), senza thread e senza
+//! collegamento al binario residente.
 
 pub mod adapter_host;
 pub mod administration;
@@ -48,6 +51,7 @@ pub mod controller_registry;
 pub mod diagnostics;
 pub mod doctor;
 pub mod event_normalizer;
+pub mod hub;
 pub mod identity;
 pub mod journal;
 pub mod lifecycle;
