@@ -423,28 +423,31 @@ impl Registry {
                     // Lo stato dichiarato si applica soltanto finché la
                     // generazione corrente non ha prodotto eventi per la
                     // sessione: un evento già applicato non viene sovrascritto
-                    // da uno snapshot meno recente. Quando cambia, è un cambio
-                    // della sessione e la revisione Totum avanza.
+                    // da uno snapshot meno recente. Modo, capability efficaci
+                    // e capability assenti seguono l'ultima discovery che ha
+                    // dichiarato la sessione. Ogni cambio della vista è un
+                    // cambio della sessione: la revisione Totum avanza una
+                    // volta sola per discovery, così il controller non riceve
+                    // mai due viste diverse con la stessa revisione.
+                    let mut session_changed = false;
                     if record.source_revision == 0 && record.state != session.state {
                         record.state = session.state;
-                        record.revision = record.revision.saturating_add(1);
-                        changed = true;
+                        session_changed = true;
                     }
-                    // Modo, capability efficaci e capability assenti seguono
-                    // l'ultima discovery che ha dichiarato la sessione: sono
-                    // un cambio del catalogo, ma non fanno avanzare la
-                    // revisione Totum, che una discovery fa avanzare soltanto
-                    // quando cambia lo stato dichiarato.
                     if record.mode != session.mode {
                         record.mode = session.mode;
-                        changed = true;
+                        session_changed = true;
                     }
                     if record.capabilities != capabilities {
                         record.capabilities = capabilities;
-                        changed = true;
+                        session_changed = true;
                     }
                     if record.unavailable_capabilities != session.unavailable_capabilities {
                         record.unavailable_capabilities = session.unavailable_capabilities.clone();
+                        session_changed = true;
+                    }
+                    if session_changed {
+                        record.revision = record.revision.saturating_add(1);
                         changed = true;
                     }
                 }
@@ -1463,5 +1466,45 @@ mod tests {
         let session = record(&registry);
         assert_eq!(session.state, SessionState::Paused);
         assert_eq!((session.revision, session.source_revision), (1, 1));
+    }
+
+    #[test]
+    fn a_discovery_that_changes_the_view_advances_the_totum_revision_once() {
+        let mut registry = Registry::new();
+        registry.apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"));
+        let before = registry
+            .session_for_provider("ref.adapter", "sess.one")
+            .expect("sessione")
+            .clone();
+
+        // Modo e capability assenti cambiano insieme: una sola revisione nuova.
+        let mut changed = discovery("ref.adapter");
+        let declared = &mut changed.sessions[0];
+        declared.mode = SessionMode::Prepared;
+        declared
+            .declared_capabilities
+            .retain(|capability| capability.as_str() != "reply");
+        let event = registry.apply_discovery(adapter(), adapter_capabilities(), changed.clone());
+        assert!(event.is_some(), "a changed view is journaled");
+        let after = registry
+            .session_for_provider("ref.adapter", "sess.one")
+            .expect("sessione")
+            .clone();
+        assert_ne!(after.mode, before.mode);
+        assert_eq!(after.revision, before.revision + 1);
+
+        // La stessa discovery ripetuta non cambia nulla.
+        assert!(
+            registry
+                .apply_discovery(adapter(), adapter_capabilities(), changed)
+                .is_none()
+        );
+        assert_eq!(
+            registry
+                .session_for_provider("ref.adapter", "sess.one")
+                .expect("sessione")
+                .revision,
+            after.revision
+        );
     }
 }

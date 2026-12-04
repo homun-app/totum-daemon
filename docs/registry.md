@@ -86,8 +86,12 @@ Una discovery è uno snapshot riconciliato:
 - le sessioni già note mantengono l'identificativo Totum; lo stato dichiarato
   si applica soltanto se `source_revision` è zero, cioè se la generazione
   corrente non ha ancora prodotto eventi per la sessione, così un evento già
-  applicato non viene sovrascritto da uno snapshot meno recente. Quando lo
-  stato cambia è un cambio della sessione e la revisione Totum avanza di uno;
+  applicato non viene sovrascritto da uno snapshot meno recente. Modo,
+  capability efficaci e capability assenti seguono l'ultima discovery che ha
+  dichiarato la sessione. Ogni cambio della vista (stato, modo o capability) è
+  un cambio della sessione: la revisione Totum avanza di uno, una volta sola per
+  discovery, così il controller non riceve due viste diverse con la stessa
+  revisione;
 - le sessioni note all'adapter ma assenti dallo snapshot passano a `offline`
   con revisione Totum incrementata, salvo quelle già concluse o già offline;
   anche una sessione in stato `unknown` segue questa regola, perché `offline`
