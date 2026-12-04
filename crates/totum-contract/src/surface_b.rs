@@ -19,7 +19,10 @@
 //! - comando (`CommandId`), distinto dall'operazione della superficie C: è
 //!   l'unità deduplicabile e tracciabile del controller;
 //! - accettazione e stato del comando, distinti dall'esito che arriva dal
-//!   runtime; l'esito incerto resta distinto da un errore certo.
+//!   runtime; l'esito incerto resta distinto da un errore certo;
+//! - messaggi che controllano lo stream (M3.1): apertura, snapshot a parti,
+//!   ripresa, richiesta di risincronizzazione, consegna e battito. Il
+//!   contratto ne fissa il formato; l'hub li produce dall'endpoint di M3.2.
 
 use std::fmt;
 use std::str::FromStr;
@@ -31,6 +34,7 @@ use crate::ids::{
     CapabilityId, CommandId, InvalidValue, ProductId, ProjectId, RequestId, SessionId,
 };
 use crate::limits;
+use crate::message::Message;
 use crate::surface_c::{
     CompletionReason, OperationOutcome, SessionMode, SessionState, UnavailableCapability,
     validate_capabilities, validate_unavailable_capabilities,
@@ -588,4 +592,259 @@ impl CommandLookupResult {
         }
         Ok(())
     }
+}
+
+// --- Messaggi dello stream (M3.1) --------------------------------------------
+
+/// Cursore opaco di uno stream. Il controller lo conserva e lo restituisce
+/// senza interpretarlo: è una stringa da 1 a 128 byte ASCII stampabili, senza
+/// spazi, che l'hub emette e verifica.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct StreamCursor(String);
+
+impl StreamCursor {
+    /// Crea il cursore se rispetta il formato di lavoro.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidValue> {
+        let value = value.into();
+        limits::check_cursor(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Restituisce il cursore come stringa.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StreamCursor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for StreamCursor {
+    type Err = InvalidValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamCursor {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Motivo per cui l'hub chiede un nuovo snapshot invece di riprendere lo
+/// stream. Lo stesso insieme di motivi vale per la ripresa di una connessione
+/// e per la chiusura di uno stream aperto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResyncReason {
+    /// Il cursore presentato non è stato emesso da questo hub, oppure lo è
+    /// stato da un'altra vita dell'hub: i cursori non sopravvivono al riavvio.
+    InvalidCursor,
+    /// La revisione dei grant del controller è cambiata.
+    GrantsChanged,
+    /// Il journal è stato azzerato: l'epoch è diversa.
+    EpochChanged,
+    /// La posizione del cursore non è più nel journal.
+    RetentionExpired,
+}
+
+/// Apertura di uno stream, client → hub. Senza `cursor` l'hub risponde con
+/// uno snapshot nuovo; con il cursore di uno stream precedente tenta la
+/// ripresa.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamOpen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<StreamCursor>,
+}
+
+impl StreamOpen {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            cursor: reader.take_optional("cursor")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Parte di uno snapshot, hub → client. Uno snapshot occupa uno o più
+/// messaggi con lo stesso `correlationId`: soltanto l'ultimo ha `final` vero
+/// e porta il cursore della posizione dello snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamSnapshot {
+    /// Documenti dello stream visibili al controller, al più
+    /// [`limits::MAX_SNAPSHOT_EVENTS`], già nell'ordine del journal.
+    pub events: Vec<Message>,
+    /// Vero soltanto nell'ultima parte dello snapshot.
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    /// Il cursore della posizione dello snapshot: obbligatorio nell'ultima
+    /// parte e vietato nelle altre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<StreamCursor>,
+}
+
+impl StreamSnapshot {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            events: reader.take_stream_documents("events", limits::MAX_SNAPSHOT_EVENTS)?,
+            is_final: reader.take("final")?,
+            cursor: reader.take_optional("cursor")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::check_len("events", self.events.len(), limits::MAX_SNAPSHOT_EVENTS)?;
+        for event in &self.events {
+            validate_stream_document("events", event)?;
+        }
+        match (self.is_final, &self.cursor) {
+            (true, None) => Err(ValidationError::invalid(
+                "cursor",
+                "is required by the final part of a snapshot",
+            )),
+            (false, Some(_)) => Err(ValidationError::invalid(
+                "cursor",
+                "is present only in the final part of a snapshot",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Ripresa accettata, hub → client: il cursore era valido e gli eventi
+/// visibili successivi sono consegnati dallo stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamResumed {
+    pub cursor: StreamCursor,
+    pub up_to_date: bool,
+}
+
+impl StreamResumed {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            cursor: reader.take("cursor")?,
+            up_to_date: reader.take("upToDate")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Richiesta di risincronizzazione, hub → client: risponde a uno `streamOpen`
+/// con un cursore che non si può riprendere, oppure arriva senza correlazione
+/// a uno stream aperto quando i grant del controller cambiano. Dopo non si
+/// inventa nulla: serve uno snapshot nuovo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResyncRequired {
+    pub reason: ResyncReason,
+}
+
+impl ResyncRequired {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            reason: reader.take("reason")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Consegna spontanea, hub → client: un documento dello stream, con il numero
+/// d'ordine sulla connessione e il cursore da conservare. Il documento è
+/// dietro un puntatore perché un messaggio contiene un corpo, che può essere
+/// a sua volta una consegna.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDelivery {
+    /// Numero d'ordine della consegna sulla connessione, da 1 in su.
+    pub seq: u64,
+    pub cursor: StreamCursor,
+    pub message: Box<Message>,
+}
+
+impl StreamDelivery {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            seq: reader.take("seq")?,
+            cursor: reader.take("cursor")?,
+            message: Box::new(reader.take_stream_document("message")?),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if self.seq == 0 {
+            return Err(ValidationError::invalid("seq", "must be greater than zero"));
+        }
+        validate_stream_document("message", &self.message)
+    }
+}
+
+/// Battito dello stream, hub → client: ripete l'ultimo cursore consegnato —
+/// assente finché non è stata fatta alcuna consegna — e dichiara se restano
+/// eventi visibili oltre. Non emette token nuovi e non rivela quanti eventi
+/// invisibili siano passati.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heartbeat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<StreamCursor>,
+    pub up_to_date: bool,
+}
+
+impl Heartbeat {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            cursor: reader.take_optional("cursor")?,
+            up_to_date: reader.take("upToDate")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Un documento incorporato in un messaggio di stream deve essere un
+/// `sessionUpdate` oppure un `requestUpdate` valido. Un errore del documento
+/// è riportato sul campo che lo contiene, così il rifiuto nomma `events` o
+/// `message` e non un sottocampo che il mittente non sa posizionare.
+fn validate_stream_document(field: &str, message: &Message) -> Result<(), ValidationError> {
+    if !message.message_type().is_stream_document() {
+        return Err(ValidationError::invalid(
+            field,
+            "must embed a sessionUpdate or a requestUpdate",
+        ));
+    }
+    message.validate().map_err(|error| match error {
+        ValidationError::LimitExceeded { limit, found, .. } => ValidationError::LimitExceeded {
+            field: field.to_owned(),
+            limit,
+            found,
+        },
+        ValidationError::InvalidField { reason, .. } => ValidationError::InvalidField {
+            field: field.to_owned(),
+            reason,
+        },
+    })
 }

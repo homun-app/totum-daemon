@@ -14,15 +14,22 @@
 //! dieci minuti sospendono con la stessa regola, e soltanto l'amministrazione
 //! locale riattiva. Le sessioni sospese restano osservabili e classificabili;
 //! a essere rifiutate sono le decisioni remote.
+//!
+//! I grant sono a destinazioni e la copertura è gerarchica (M3.1, AD-031):
+//! `hub` copre ogni sessione, `project:<p>` copre le sessioni del progetto
+//! `<p>` e `session:<s>` copre la sola sessione `<s>`. È la stessa regola con
+//! cui [`crate::streaming`] decide la visibilità degli eventi.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use totum_contract::ids::{RequestId, SessionId};
+use totum_contract::ids::{ProjectId, RequestId, SessionId};
 use totum_contract::surface_b::{
     ActionDigest, RequestDescriptor, RequestKind, RiskBasis, RiskClass, StructuredAction,
 };
+
+use crate::streaming::Destination;
 
 /// Finestra delle discrepanze di classe: dieci minuti (AD-019).
 pub const DISCREPANCY_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -190,12 +197,16 @@ impl fmt::Display for ProvenanceFault {
     }
 }
 
-/// Dati della richiesta come l'adapter li ha riportati. La classe effettiva e
-/// la base non fanno parte della bozza: le decide la policy.
+/// Dati della richiesta come l'hub la presenta all'authorizer. La classe
+/// effettiva e la base non fanno parte della bozza: le decide la policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestDraft {
     pub request_id: RequestId,
     pub session_id: SessionId,
+    /// Progetto della sessione, che l'hub legge dal catalogo: con la sessione
+    /// forma l'ambito che i grant devono coprire. Manca a una sessione che il
+    /// catalogo non conosce.
+    pub project: Option<ProjectId>,
     pub session_revision: u64,
     pub kind: RequestKind,
     pub action: StructuredAction,
@@ -211,6 +222,7 @@ pub struct Admission {
     adapter: String,
     request: RequestDescriptor,
     classification: Classification,
+    project: Option<ProjectId>,
 }
 
 impl Admission {
@@ -228,32 +240,45 @@ impl Admission {
     pub fn classification(&self) -> &Classification {
         &self.classification
     }
+
+    /// Progetto della sessione della richiesta, se l'hub lo conosceva al
+    /// momento dell'ammissione.
+    pub fn project(&self) -> Option<&ProjectId> {
+        self.project.as_ref()
+    }
 }
 
-/// Grant di un controller: sessioni consentite, tipi di richiesta ammessi e
+/// Grant di un controller: destinazioni coperte, tipi di richiesta ammessi e
 /// classe massima decidibile. Un grant vuoto non consente nulla.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     controller_id: String,
-    sessions: BTreeSet<SessionId>,
+    destinations: BTreeSet<Destination>,
     kinds: BTreeSet<RequestKind>,
     max_class: RiskClass,
 }
 
 impl Grant {
-    /// Grant senza sessioni e senza tipi consentiti.
+    /// Grant senza destinazioni e senza tipi consentiti.
     pub fn new(controller_id: impl Into<String>, max_class: RiskClass) -> Self {
         Self {
             controller_id: controller_id.into(),
-            sessions: BTreeSet::new(),
+            destinations: BTreeSet::new(),
             kinds: BTreeSet::new(),
             max_class,
         }
     }
 
-    /// Consente le richieste della sessione indicata.
+    /// Copre una destinazione: `hub`, `project:<p>` oppure `session:<s>`.
+    pub fn with_destination(mut self, destination: Destination) -> Self {
+        self.destinations.insert(destination);
+        self
+    }
+
+    /// Copre le richieste della sessione indicata: come una destinazione
+    /// `session:<s>`.
     pub fn with_session(mut self, session: SessionId) -> Self {
-        self.sessions.insert(session);
+        self.destinations.insert(Destination::session(session));
         self
     }
 
@@ -273,10 +298,21 @@ impl Grant {
         self.max_class
     }
 
-    /// Vero se il grant copre la sessione indicata. L'hub lo verifica prima di
-    /// ogni altra informazione su richiesta o comando (M2.2).
-    pub fn allows_session(&self, session_id: &SessionId) -> bool {
-        self.sessions.contains(session_id)
+    /// Vero se il grant copre una sessione, con la regola gerarchica di
+    /// AD-031: contiene `hub`, oppure `session:<s>`, oppure `project:<p>` e
+    /// la sessione appartiene a `<p>`. Una sessione senza progetto — il
+    /// catalogo non la conosce — non è coperta da `project:<p>` e resta
+    /// coperta da `hub` e da `session:<s>`. L'hub lo verifica prima di ogni
+    /// altra informazione su richiesta o comando (M2.2).
+    pub fn covers_session(&self, session_id: &SessionId, project: Option<&ProjectId>) -> bool {
+        self.destinations.contains(&Destination::Hub)
+            || self
+                .destinations
+                .contains(&Destination::Session(session_id.clone()))
+            || project.is_some_and(|project| {
+                self.destinations
+                    .contains(&Destination::Project(project.clone()))
+            })
     }
 }
 
@@ -453,8 +489,14 @@ impl Authorizer {
     /// riapertura, finché l'adapter non ripresenta la richiesta). La
     /// classificazione è quella conservata nella descrizione: non si ricalcola
     /// con la policy corrente e una discrepanza già registrata all'apertura non
-    /// viene contata una seconda volta.
-    pub fn readmit(&self, adapter: &str, request: RequestDescriptor) -> Admission {
+    /// viene contata una seconda volta. `project` è il progetto della sessione
+    /// che l'hub legge dal catalogo, come all'apertura.
+    pub fn readmit(
+        &self,
+        adapter: &str,
+        request: RequestDescriptor,
+        project: Option<ProjectId>,
+    ) -> Admission {
         let classification = Classification {
             risk: request.risk,
             basis: request.risk_basis,
@@ -465,6 +507,7 @@ impl Authorizer {
             adapter: adapter.to_owned(),
             request,
             classification,
+            project,
         }
     }
 
@@ -517,12 +560,15 @@ impl Authorizer {
             adapter: adapter.to_owned(),
             request,
             classification,
+            project: draft.project,
         })
     }
 
     /// Autorizza una decisione su una richiesta ammessa. Rifiuta quando
-    /// l'adapter è sospeso, quando il grant non copre sessione, tipo o classe,
-    /// e quando una classe `high` arriva senza conferma esplicita.
+    /// l'adapter è sospeso, quando il grant non copre la sessione — con la
+    /// regola gerarchica di [`Grant::covers_session`], sul progetto che
+    /// l'ammissione conserva —, il tipo o la classe, e quando una classe `high`
+    /// arriva senza conferma esplicita.
     pub fn authorize(
         &self,
         admission: &Admission,
@@ -535,7 +581,7 @@ impl Authorizer {
             });
         }
         let request = admission.request();
-        if !grant.sessions.contains(&request.session_id) {
+        if !grant.covers_session(&request.session_id, admission.project.as_ref()) {
             return Err(AuthzError::SessionNotGranted);
         }
         if !grant.kinds.contains(&request.kind) {
@@ -598,6 +644,7 @@ mod tests {
         RequestDraft {
             request_id: "request-1".parse().expect("richiesta"),
             session_id: "session-1".parse().expect("sessione"),
+            project: None,
             session_revision: 1,
             kind: RequestKind::Approval,
             action: action(),
@@ -885,7 +932,11 @@ mod tests {
                 .with_minimum(RequestKind::Approval, RiskClass::Low),
         );
         for _ in 0..DISCREPANCY_THRESHOLD {
-            let restored = changed.readmit("ref.adapter", opened.request().clone());
+            let restored = changed.readmit(
+                "ref.adapter",
+                opened.request().clone(),
+                opened.project().cloned(),
+            );
             assert_eq!(restored.request(), opened.request());
             assert_eq!(restored.classification().risk(), RiskClass::High);
             assert_eq!(restored.classification().basis(), RiskBasis::Policy);
@@ -922,8 +973,69 @@ mod tests {
     #[test]
     fn a_grant_states_whether_it_covers_a_session() {
         let grant = grant(RiskClass::High);
-        assert!(grant.allows_session(&"session-1".parse().expect("sessione")));
-        assert!(!grant.allows_session(&"session-2".parse().expect("sessione")));
+        assert!(grant.covers_session(&"session-1".parse().expect("sessione"), None));
+        assert!(!grant.covers_session(&"session-2".parse().expect("sessione"), None));
+    }
+
+    #[test]
+    fn a_hub_grant_covers_every_session_and_a_project_grant_its_own() {
+        let one: SessionId = "session-1".parse().expect("sessione");
+        let other: SessionId = "session-2".parse().expect("sessione");
+        let project = |id: &str| id.parse::<ProjectId>().expect("progetto");
+
+        let hub = Grant::new("controller-1", RiskClass::High).with_destination(Destination::hub());
+        assert!(hub.covers_session(&one, Some(&project("proj.one"))));
+        assert!(hub.covers_session(&other, None));
+
+        let scoped = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::project(project("proj.one")));
+        assert!(scoped.covers_session(&one, Some(&project("proj.one"))));
+        assert!(!scoped.covers_session(&other, Some(&project("proj.two"))));
+        // Una sessione che il catalogo non conosce non è coperta dal progetto.
+        assert!(!scoped.covers_session(&one, None));
+    }
+
+    #[test]
+    fn authorize_follows_the_hierarchical_coverage_of_the_grant() {
+        let project = |id: &str| id.parse::<ProjectId>().expect("progetto");
+        let mut authz = authorizer();
+        let mut scoped = draft();
+        scoped.project = Some(project("proj.one"));
+        let admission = authz
+            .admit("ref.adapter", Provenance::Verified, scoped, Instant::now())
+            .expect("richiesta ammessa");
+        assert_eq!(admission.project().map(ProjectId::as_str), Some("proj.one"));
+
+        // Il progetto conservato nell'ammissione è quello che conta.
+        let of_project = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::project(project("proj.one")))
+            .with_kind(RequestKind::Approval);
+        authz
+            .authorize(&admission, &of_project, true)
+            .expect("the grant covers the project of the session");
+
+        let other_project = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::project(project("proj.two")))
+            .with_kind(RequestKind::Approval);
+        assert_eq!(
+            authz.authorize(&admission, &other_project, true),
+            Err(AuthzError::SessionNotGranted)
+        );
+
+        // Senza progetto nell'ammissione, un grant di progetto non copre.
+        let plain = authz
+            .admit("ref.adapter", Provenance::Verified, draft(), Instant::now())
+            .expect("richiesta ammessa");
+        assert_eq!(
+            authz.authorize(&plain, &of_project, true),
+            Err(AuthzError::SessionNotGranted)
+        );
+        let hub = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::hub())
+            .with_kind(RequestKind::Approval);
+        authz
+            .authorize(&plain, &hub, true)
+            .expect("hub copre anche una sessione senza progetto");
     }
 
     #[test]

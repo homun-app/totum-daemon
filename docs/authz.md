@@ -55,11 +55,40 @@ operazione raggiunge l'host senza una decisione registrata.
 
 ## Grant
 
-`Grant` lega un controller a un insieme di sessioni e di tipi di richiesta,
-con una classe massima decidibile. Un grant vuoto non consente nulla. Una
-decisione viene rifiutata con `SessionNotGranted`, `KindNotGranted` o
-`ClassAboveGrant`; una classe `high` arriva all'esecuzione soltanto con
-`confirmed` esplicito, altrimenti `ConfirmationRequired`.
+`Grant` lega un controller a un insieme di destinazioni — `hub`, `project:<p>`
+e `session:<s>` — e di tipi di richiesta, con una classe massima decidibile. Un
+grant vuoto non consente nulla. Una decisione viene rifiutata con
+`SessionNotGranted`, `KindNotGranted` o `ClassAboveGrant`; una classe `high`
+arriva all'esecuzione soltanto con `confirmed` esplicito, altrimenti
+`ConfirmationRequired`.
+
+La copertura della sessione è gerarchica (M3.1, [AD-031](decisions.md)), con
+la stessa regola che decide la visibilità negli stream
+([d9-cursors.md](d9-cursors.md)): `Grant::covers_session(&SessionId,
+Option<&ProjectId>)` è vero se il grant contiene `hub`, oppure `session:<s>`,
+oppure `project:<p>` e la sessione appartiene a `<p>`. Una sessione senza
+progetto — il catalogo non la conosce — non è coperta da `project:<p>` e resta
+coperta da `hub` e da `session:<s>`.
+
+- **Il progetto arriva con la richiesta.** L'hub legge il progetto della
+  sessione dal catalogo quando apre la richiesta e lo mette nel `RequestDraft`;
+  l'ammissione lo conserva (`Admission::project`) e `authorize` lo usa per la
+  copertura. Dopo una riapertura `readmit` riceve lo stesso progetto. Il
+  descrittore sulla rete non cambia: il progetto è quello che la vista
+  `sessionUpdate` già pubblica.
+- **L'ordine in `submit` non cambia.** L'hub legge il progetto della sessione
+  dal catalogo e verifica la copertura come primo controllo dopo il
+  controller: una sessione fuori dalla copertura è `SessionNotGranted` anche se
+  la richiesta non esiste e anche se la revisione o l'impronta sono sbagliate,
+  così da un rifiuto non si apprende nulla su richiesta o comando. Una sessione
+  che il catalogo non conosce, con grant `hub`, passa al controllo successivo e
+  riceve `targetUnavailable`, come una richiesta assente.
+- **Limiti dichiarati.** Il progetto è l'identificativo dichiarato
+  dall'adapter: due adapter che dichiarano lo stesso `projectId` sono coperti
+  dallo stesso grant di progetto. Un controller con `project:<p>` distingue una
+  sessione del proprio progetto — per la quale riceve poi l'esito della
+  richiesta — da una assente o di un altro progetto, per la quale riceve
+  `SessionNotGranted`.
 
 ## Sospensione e riattivazione
 

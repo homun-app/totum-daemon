@@ -23,6 +23,14 @@
 //! cursore precedente a un riavvio dell'hub è `invalidCursor`. La protezione
 //! d'integrità arriva con D11. Il modulo non apre canali e non è collegato al
 //! binario residente.
+//!
+//! I grant sono gerarchici (M3.1, AD-031): `hub` copre ogni evento, un
+//! progetto copre i propri eventi e le proprie sessioni, una sessione copre
+//! soltanto se stessa. Per decidere senza consultare il catalogo, ogni evento
+//! di sessione porta il progetto della sessione ([`StreamEvent::project`]):
+//! un evento scritto prima di M3.1 non lo ha ed è coperto soltanto da `hub` e
+//! dalla propria sessione. Un evento si consegna una volta, anche quando più
+//! destinazioni dei grant lo coprono.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,9 +99,10 @@ impl<'de> Deserialize<'de> for StreamEventId {
     }
 }
 
-/// Destinazione di un evento: il solo criterio di visibilità. Un controller
-/// vede esattamente le destinazioni elencate nei propri grant, senza
-/// implicazioni gerarchiche.
+/// Destinazione di un evento: il criterio di visibilità. La copertura è
+/// gerarchica (AD-031): `hub` copre ogni destinazione, `project:<p>` copre
+/// `project:<p>` e le sessioni del progetto `<p>`, `session:<s>` copre
+/// soltanto la sessione `<s>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "camelCase")]
 pub enum Destination {
@@ -123,6 +132,13 @@ impl Destination {
 pub struct StreamEvent {
     pub event_id: StreamEventId,
     pub destination: Destination,
+    /// Progetto della sessione a cui l'evento si riferisce (M3.1, AD-031).
+    /// È presente per gli eventi di sessione che l'hub pubblica, così la
+    /// visibilità non dipende dal catalogo corrente; manca agli eventi con
+    /// destinazione `hub` o progetto e a quelli scritti prima di M3.1. Nel
+    /// journal si chiama `project` e si omette quando manca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
     pub payload: String,
 }
 
@@ -210,8 +226,62 @@ impl Grants {
         &self.destinations
     }
 
-    pub fn allows(&self, destination: &Destination) -> bool {
-        self.destinations.contains(destination)
+    /// Vero se i grant coprono l'evento (AD-031):
+    ///
+    /// - un evento con destinazione `hub` è coperto soltanto da `hub`;
+    /// - un evento con destinazione `project:<p>` è coperto da `hub` o da
+    ///   `project:<p>`;
+    /// - un evento con destinazione `session:<s>` è coperto da `hub`, da
+    ///   `session:<s>` o da `project:<p>` quando l'evento porta `project`
+    ///   uguale a `p`.
+    ///
+    /// Le destinazioni annidate fra loro, per esempio `hub` e `session:<s>`,
+    /// non contano due volte: la risposta è un sì o un no, e l'evento si
+    /// consegna una volta.
+    pub fn covers(&self, event: &StreamEvent) -> bool {
+        match &event.destination {
+            Destination::Hub => self.covers_hub(),
+            Destination::Project(project) => self.covers_project(project),
+            Destination::Session(session) => {
+                self.covers_hub()
+                    || self
+                        .destinations
+                        .contains(&Destination::Session(session.clone()))
+                    || event
+                        .project
+                        .as_ref()
+                        .is_some_and(|project| self.covers_project(project))
+            }
+        }
+    }
+
+    /// Copertura di una destinazione di cui non si conosce l'ambito della
+    /// sessione, come in una sottoscrizione: `hub` copre ogni destinazione e
+    /// ogni altra destinazione copre soltanto se stessa. Una sessione di un
+    /// progetto concesso resta fuori, perché senza l'evento non c'è un
+    /// progetto da confrontare.
+    fn covers_destination(&self, destination: &Destination) -> bool {
+        match destination {
+            Destination::Hub => self.destinations.contains(&Destination::Hub),
+            Destination::Project(project) => self.covers_project(project),
+            Destination::Session(session) => {
+                self.covers_hub()
+                    || self
+                        .destinations
+                        .contains(&Destination::Session(session.clone()))
+            }
+        }
+    }
+
+    fn covers_hub(&self) -> bool {
+        self.destinations.contains(&Destination::Hub)
+    }
+
+    fn covers_project(&self, project: &ProjectId) -> bool {
+        self.covers_hub()
+            || self
+                .destinations
+                .contains(&Destination::Project(project.clone()))
     }
 }
 
@@ -521,7 +591,7 @@ impl HubStream {
             .controllers
             .get(&state.controller)
             .ok_or(StreamError::UnknownController)?;
-        if !grants.allows(&destination) {
+        if !grants.covers_destination(&destination) {
             return Err(StreamError::PermissionDenied);
         }
         state.subscriptions.insert(destination);
@@ -539,14 +609,15 @@ impl HubStream {
             .controllers
             .get(controller)
             .ok_or(StreamError::UnknownController)?;
-        if grants.allows(destination) {
+        if grants.covers_destination(destination) {
             Ok(())
         } else {
             Err(StreamError::PermissionDenied)
         }
     }
 
-    /// Apre uno snapshot alla posizione corrente del journal.
+    /// Apre uno snapshot alla posizione corrente del journal. Consegna gli
+    /// eventi che i grant coprono, con la regola gerarchica di [`Grants::covers`].
     pub fn snapshot(
         &mut self,
         journal: &Journal,
@@ -571,7 +642,7 @@ impl HubStream {
             }
             for record in &page.events {
                 if let Decoded::Event(event) = decode(&record.payload)?
-                    && grants.allows(&event.destination)
+                    && grants.covers(&event)
                 {
                     events.push(event);
                     if events.len() > MAX_SNAPSHOT_EVENTS {
@@ -679,7 +750,6 @@ impl HubStream {
             .get(&controller)
             .ok_or(StreamError::UnknownController)?;
         let revision = grants.revision;
-        let destinations = &grants.destinations;
         let epoch = journal.epoch().map_err(StreamError::Journal)?;
         let mut deliveries = Vec::new();
         let mut position = Position::new(epoch, state.scan);
@@ -698,7 +768,7 @@ impl HubStream {
                 let Decoded::Event(event) = decode(&record.payload)? else {
                     continue;
                 };
-                if !destinations.contains(&event.destination) {
+                if !grants.covers(&event) {
                     continue;
                 }
                 state.stream_seq += 1;
@@ -758,7 +828,6 @@ impl HubStream {
         let grants = controllers
             .get(&state.controller)
             .ok_or(StreamError::UnknownController)?;
-        let destinations = &grants.destinations;
         let epoch = journal.epoch().map_err(StreamError::Journal)?;
         let mut position = Position::new(epoch, state.scan);
         let up_to_date;
@@ -777,7 +846,7 @@ impl HubStream {
                     state.scan = record.sequence;
                     continue;
                 };
-                if destinations.contains(&event.destination) {
+                if grants.covers(&event) {
                     visible = true;
                     break;
                 }
@@ -916,4 +985,139 @@ pub fn decode(payload: &[u8]) -> Result<Decoded, StreamError> {
     }
     let document: Document = serde_json::from_slice(payload).map_err(|_| StreamError::Decode)?;
     Ok(Decoded::Event(document.event))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(destination: Destination, project: Option<&str>) -> StreamEvent {
+        StreamEvent {
+            event_id: StreamEventId::new("evt.one").expect("identificativo"),
+            destination,
+            project: project.map(|id| id.parse().expect("progetto")),
+            payload: "payload of evt.one".to_owned(),
+        }
+    }
+
+    fn session_event(session: &str, project: Option<&str>) -> StreamEvent {
+        event(
+            Destination::session(session.parse().expect("sessione")),
+            project,
+        )
+    }
+
+    #[test]
+    fn a_hub_grant_covers_every_destination() {
+        let grants = Grants::new([Destination::hub()]);
+        assert!(grants.covers(&event(Destination::hub(), None)));
+        assert!(grants.covers(&event(Destination::project(project("proj.one")), None)));
+        assert!(grants.covers(&session_event("sess.one", None)));
+        assert!(grants.covers(&session_event("sess.one", Some("proj.one"))));
+    }
+
+    #[test]
+    fn a_project_grant_covers_its_events_and_its_sessions() {
+        let grants = Grants::new([Destination::project(project("proj.one"))]);
+        assert!(!grants.covers(&event(Destination::hub(), None)));
+        assert!(grants.covers(&event(Destination::project(project("proj.one")), None)));
+        assert!(!grants.covers(&event(Destination::project(project("proj.two")), None)));
+        assert!(grants.covers(&session_event("sess.one", Some("proj.one"))));
+        assert!(!grants.covers(&session_event("sess.one", Some("proj.two"))));
+        // Senza l'ambito nell'evento il progetto non si può confrontare.
+        assert!(!grants.covers(&session_event("sess.one", None)));
+    }
+
+    #[test]
+    fn a_session_grant_covers_only_its_session() {
+        let grants = Grants::new([Destination::session("sess.one".parse().expect("sessione"))]);
+        assert!(grants.covers(&session_event("sess.one", None)));
+        assert!(grants.covers(&session_event("sess.one", Some("proj.one"))));
+        assert!(!grants.covers(&session_event("sess.two", None)));
+        assert!(!grants.covers(&event(Destination::project(project("proj.one")), None)));
+        assert!(!grants.covers(&event(Destination::hub(), None)));
+    }
+
+    #[test]
+    fn a_hub_event_is_covered_only_by_hub() {
+        for destination in [
+            Destination::project(project("proj.one")),
+            Destination::session("sess.one".parse().expect("sessione")),
+        ] {
+            let grants = Grants::new([destination]);
+            assert!(
+                !grants.covers(&event(Destination::hub(), None)),
+                "hub events belong to whoever holds `hub`"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_destinations_do_not_change_the_coverage() {
+        let one = Destination::session("sess.one".parse().expect("sessione"));
+        let nested = Grants::new([
+            Destination::hub(),
+            Destination::project(project("proj.one")),
+            one.clone(),
+            one,
+        ]);
+        let hub = Grants::new([Destination::hub()]);
+        for candidate in [
+            event(Destination::hub(), None),
+            session_event("sess.one", Some("proj.one")),
+            session_event("sess.two", Some("proj.two")),
+        ] {
+            assert_eq!(nested.covers(&candidate), hub.covers(&candidate));
+            assert!(nested.covers(&candidate));
+        }
+    }
+
+    #[test]
+    fn an_empty_grant_covers_nothing() {
+        let grants = Grants::new([]);
+        assert!(!grants.covers(&session_event("sess.one", Some("proj.one"))));
+        assert!(!grants.covers(&event(Destination::hub(), None)));
+    }
+
+    #[test]
+    fn an_event_written_before_m3_1_is_read_without_a_project_and_rewritten_the_same_way() {
+        let document = br#"{"domain":"stream","schemaVersion":1,"event":{"eventId":"evt.old","destination":{"kind":"session","id":"sess.one"},"payload":"payload of evt.old"}}"#;
+        let Decoded::Event(event) = decode(document).expect("un evento del dominio stream") else {
+            panic!("il documento è del dominio stream");
+        };
+        assert_eq!(event.project, None);
+        let rewritten = serde_json::to_value(Document {
+            domain: DOMAIN.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            event,
+        })
+        .expect("documento codificabile");
+        assert!(
+            rewritten["event"].get("project").is_none(),
+            "un progetto assente non si scrive: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn a_session_event_carries_its_project_in_the_journal() {
+        let event = session_event("sess.one", Some("proj.one"));
+        let bytes = serde_json::to_vec(&Document {
+            domain: DOMAIN.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            event: event.clone(),
+        })
+        .expect("documento codificabile");
+        let Decoded::Event(decoded) = decode(&bytes).expect("un evento del dominio stream") else {
+            panic!("il documento è del dominio stream");
+        };
+        assert_eq!(decoded, event);
+        assert_eq!(
+            decoded.project.as_ref().map(ProjectId::as_str),
+            Some("proj.one")
+        );
+    }
+
+    fn project(id: &str) -> ProjectId {
+        id.parse().expect("progetto")
+    }
 }

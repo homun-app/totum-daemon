@@ -19,6 +19,16 @@ panici sui byte troncati o alterati. `request-update.json` porta `revision`
 accanto a `state`: la revisione corrente della richiesta, che il controller
 rimanda nel comando.
 
+Da M3.1, otto fixture dei messaggi che controllano lo stream sulla superficie
+del controller: `stream-open.json` e `stream-open-fresh.json` (apertura con e
+senza cursore), `stream-snapshot.json` (ultima parte di uno snapshot: due
+documenti incorporati e il cursore), `stream-snapshot-part.json` (parte non
+finale, senza cursore), `stream-resumed.json`, `resync-required.json`,
+`stream-delivery.json` e `heartbeat.json`. I documenti incorporati in `events`
+e in `message` sono messaggi completi — `sessionUpdate` oppure `requestUpdate`,
+con il loro envelope — e soltanto quelli. Anche queste fixture sono
+nell'elenco `VALID_FIXTURES` di `fixtures.rs`.
+
 ## `invalid/`
 
 Input che la decodifica deve rifiutare senza panico: superficie e tipo

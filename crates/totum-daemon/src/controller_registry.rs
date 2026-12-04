@@ -19,6 +19,13 @@
 //! - il modulo è puro: non legge file, non usa orologi e non genera
 //!   identificativi. La persistenza e l'evento `controller changed`
 //!   appartengono a [`administration`](crate::administration).
+//!
+//! M3.1 aggiunge una sola voce, quella del controller di prova locale
+//! (`local-test`): nome e grant sono fissi, si attiva con
+//! [`Registry::enable_local_test`] e si disattiva con
+//! [`Registry::disable_local_test`]. È l'unico controller che può tornare
+//! attivo dopo una revoca, perché la sua identità è l'account stesso e non
+//! esiste una chiave da revocare; per ogni altro la revoca resta definitiva.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -38,6 +45,11 @@ pub const INITIAL_SCHEMA_VERSION: u64 = 1;
 pub const MAX_ID_CHARS: usize = 128;
 /// Massimo numero di caratteri di un nome di controller.
 pub const MAX_NAME_CHARS: usize = 64;
+/// Identificativo riservato al controller di prova locale (M3.1): la voce che
+/// l'amministrazione locale abilita e disabilita.
+pub const LOCAL_TEST_ID: &str = "local-test";
+/// Nome fisso della voce del controller di prova locale.
+pub const LOCAL_TEST_NAME: &str = "Prova locale";
 
 /// Stato di un controller nel registro.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -101,6 +113,13 @@ impl ControllerGrants {
                 .into_iter()
                 .collect(),
         }
+    }
+
+    /// Grant fissi del controller di prova locale (M3.1): classe massima
+    /// `high`, entrambi i tipi di richiesta e la sola destinazione `hub`, che
+    /// copre tutto ciò che l'hub pubblica (AD-031).
+    pub fn local_test() -> Self {
+        Self::with_destinations(RiskClass::High, [Destination::hub()])
     }
 
     /// Indica se i grant coprono tutte le destinazioni e i tipi dati: usato per
@@ -206,9 +225,11 @@ impl Registry {
         Ok(())
     }
 
-    /// Rinomina un controller e avanza la revisione dei grant.
+    /// Rinomina un controller e avanza la revisione dei grant. Il nome del
+    /// controller di prova locale è fisso: [`RegistryError::FixedGrants`].
     pub fn rename(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
         validate_name(name)?;
+        check_fixed(id)?;
         let next_revision = self.next_revision()?;
         let controller = self
             .controllers
@@ -237,7 +258,8 @@ impl Registry {
     /// Sostituisce i grant di un controller attivo.
     ///
     /// Un insieme identico non cambia nulla; ogni differenza avanza la
-    /// revisione. Un controller revocato non può ricevere grant nuovi.
+    /// revisione. Un controller revocato non può ricevere grant nuovi. I grant
+    /// del controller di prova locale sono fissi: [`RegistryError::FixedGrants`].
     pub fn set_grants(
         &mut self,
         id: &str,
@@ -246,6 +268,7 @@ impl Registry {
         for destination in &grants.destinations {
             validate_destination(destination)?;
         }
+        check_fixed(id)?;
         let current = self
             .controllers
             .iter()
@@ -314,6 +337,67 @@ impl Registry {
         })
     }
 
+    /// Abilita il controller di prova locale (M3.1) con nome e grant fissi.
+    ///
+    /// Se la voce manca, la crea attiva; se è revocata, la riporta attiva con
+    /// nome e grant fissi; in entrambi i casi la revisione della voce e quella
+    /// del registro avanzano. Se è già attiva non cambia nulla. Una voce attiva
+    /// con grant diversi da quelli fissi — si ottiene soltanto modificando il
+    /// file a mano — resta com'è.
+    pub fn enable_local_test(&mut self) -> Result<Change, RegistryError> {
+        let active = self.controllers.iter().any(|controller| {
+            controller.id == LOCAL_TEST_ID && controller.state == ControllerState::Active
+        });
+        if active {
+            return Ok(unchanged(
+                LOCAL_TEST_ID,
+                ChangeKind::Enabled,
+                self.grant_revision,
+            ));
+        }
+        let next_revision = self.next_revision()?;
+        let change = Change {
+            controller: LOCAL_TEST_ID.to_owned(),
+            kind: ChangeKind::Enabled,
+            grant_revision: next_revision,
+            changed: true,
+        };
+        match self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == LOCAL_TEST_ID)
+        {
+            None => self.controllers.push(Controller {
+                id: LOCAL_TEST_ID.to_owned(),
+                name: LOCAL_TEST_NAME.to_owned(),
+                state: ControllerState::Active,
+                revision: next_revision,
+                grants: ControllerGrants::local_test(),
+            }),
+            Some(controller) => {
+                controller.state = ControllerState::Active;
+                controller.name = LOCAL_TEST_NAME.to_owned();
+                controller.grants = ControllerGrants::local_test();
+                controller.revision = next_revision;
+            }
+        }
+        self.grant_revision = next_revision;
+        Ok(change)
+    }
+
+    /// Disabilita il controller di prova locale (M3.1): equivale a revocarlo.
+    /// Una voce assente o già revocata non cambia nulla.
+    pub fn disable_local_test(&mut self) -> Result<Change, RegistryError> {
+        if self.get(LOCAL_TEST_ID).is_none() {
+            return Ok(unchanged(
+                LOCAL_TEST_ID,
+                ChangeKind::Revoked,
+                self.grant_revision,
+            ));
+        }
+        self.revoke(LOCAL_TEST_ID)
+    }
+
     /// Revisione successiva, rifiutando l'overflow.
     fn next_revision(&self) -> Result<u64, RegistryError> {
         self.grant_revision
@@ -334,8 +418,10 @@ pub enum ChangeKind {
     Renamed,
     /// Grant cambiati.
     GrantsChanged,
-    /// Controller revocato.
+    /// Controller revocato; per il controller di prova locale, disabilitato.
     Revoked,
+    /// Controller di prova locale abilitato o riabilitato (M3.1).
+    Enabled,
     /// Policy dell'hub cambiata.
     PolicyChanged,
 }
@@ -347,8 +433,19 @@ impl ChangeKind {
             ChangeKind::Renamed => "renamed",
             ChangeKind::GrantsChanged => "grantsChanged",
             ChangeKind::Revoked => "revoked",
+            ChangeKind::Enabled => "enabled",
             ChangeKind::PolicyChanged => "policyChanged",
         }
+    }
+}
+
+/// Esito di una richiesta che non ha cambiato nulla.
+fn unchanged(controller: &str, kind: ChangeKind, grant_revision: u64) -> Change {
+    Change {
+        controller: controller.to_owned(),
+        kind,
+        grant_revision,
+        changed: false,
     }
 }
 
@@ -388,6 +485,11 @@ pub enum RegistryError {
         /// Identificativo richiesto.
         id: String,
     },
+    /// Nome e grant del controller di prova locale sono fissi (M3.1).
+    FixedGrants {
+        /// Identificativo richiesto.
+        id: String,
+    },
     /// Revisione al massimo.
     Overflow,
 }
@@ -403,6 +505,10 @@ impl fmt::Display for RegistryError {
             }
             RegistryError::Unknown { id } => write!(formatter, "controller sconosciuto: {id}"),
             RegistryError::Revoked { id } => write!(formatter, "controller revocato: {id}"),
+            RegistryError::FixedGrants { id } => write!(
+                formatter,
+                "i grant di {id} sono fissi: si abilita e si disabilita con `totum controllers {id}`"
+            ),
             RegistryError::Overflow => formatter.write_str("revisione dei grant al massimo"),
         }
     }
@@ -578,6 +684,22 @@ pub fn is_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b':'))
+}
+
+/// Vero per il controller di prova locale (M3.1), il cui nome e i cui grant
+/// sono fissi.
+pub fn is_local_test(id: &str) -> bool {
+    id == LOCAL_TEST_ID
+}
+
+/// Rifiuta una modifica di nome o di grant al controller di prova locale:
+/// i suoi grant si cambiano soltanto abilitando e disabilitando la voce.
+pub fn check_fixed(id: &str) -> Result<(), RegistryError> {
+    if is_local_test(id) {
+        Err(RegistryError::FixedGrants { id: id.to_owned() })
+    } else {
+        Ok(())
+    }
 }
 
 fn validate_id(id: &str) -> Result<(), RegistryError> {
@@ -768,5 +890,127 @@ mod tests {
             registry.rename("b", "B"),
             Err(RegistryError::Unknown { .. })
         )
+    }
+
+    #[test]
+    fn local_test_is_enabled_disabled_and_reativated_with_fixed_grants() {
+        let mut registry = Registry::empty();
+        let absent = registry
+            .disable_local_test()
+            .expect("disabilitazione senza voce");
+        assert!(!absent.changed);
+        assert_eq!(absent.kind, ChangeKind::Revoked);
+        assert_eq!(registry.grant_revision(), 0);
+
+        let created = registry.enable_local_test().expect("abilitazione");
+        assert!(created.changed);
+        assert_eq!(created.kind, ChangeKind::Enabled);
+        assert_eq!(created.grant_revision, 1);
+        let controller = registry.get(LOCAL_TEST_ID).expect("voce");
+        assert_eq!(controller.name, LOCAL_TEST_NAME);
+        assert_eq!(controller.state, ControllerState::Active);
+        assert_eq!(controller.revision, 1);
+        assert_eq!(controller.grants, ControllerGrants::local_test());
+        assert_eq!(controller.grants.max_class, RiskClass::High);
+        assert_eq!(
+            controller.grants.destinations,
+            BTreeSet::from([Destination::hub()])
+        );
+        assert_eq!(
+            controller.grants.kinds,
+            BTreeSet::from([RequestKind::Approval, RequestKind::Input])
+        );
+
+        let same = registry.enable_local_test().expect("abilitazione identica");
+        assert!(!same.changed);
+        assert_eq!(same.grant_revision, 1);
+
+        let disabled = registry.disable_local_test().expect("disabilitazione");
+        assert!(disabled.changed);
+        assert_eq!(disabled.kind, ChangeKind::Revoked);
+        assert_eq!(disabled.grant_revision, 2);
+        assert_eq!(
+            registry.get(LOCAL_TEST_ID).expect("voce").state,
+            ControllerState::Revoked
+        );
+        let again = registry
+            .disable_local_test()
+            .expect("seconda disabilitazione");
+        assert!(!again.changed);
+        assert_eq!(again.grant_revision, 2);
+
+        // Una voce revocata torna attiva soltanto per `local-test`, con nome e
+        // grant fissi anche se la voce conservata ne aveva altri.
+        if let Some(controller) = registry
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == LOCAL_TEST_ID)
+        {
+            controller.grants.max_class = RiskClass::Low;
+            controller.name = "Drift".to_owned();
+        }
+        let reactivated = registry.enable_local_test().expect("riabilitazione");
+        assert!(reactivated.changed);
+        assert_eq!(reactivated.grant_revision, 3);
+        let controller = registry.get(LOCAL_TEST_ID).expect("voce");
+        assert_eq!(controller.state, ControllerState::Active);
+        assert_eq!(controller.revision, 3);
+        assert_eq!(controller.name, LOCAL_TEST_NAME);
+        assert_eq!(controller.grants, ControllerGrants::local_test());
+
+        // Per ogni altro controller la revoca resta definitiva.
+        registry
+            .insert(Controller::new("ctrl-1", "Telefono").expect("voce"))
+            .expect("inserimento");
+        registry.set_grants("ctrl-1", grants()).expect("grant");
+        registry.revoke("ctrl-1").expect("revoca");
+        assert!(matches!(
+            registry.set_grants("ctrl-1", ControllerGrants::none()),
+            Err(RegistryError::Revoked { .. })
+        ));
+    }
+
+    #[test]
+    fn local_test_grants_and_name_are_fixed() {
+        let mut registry = Registry::empty();
+        assert!(matches!(
+            registry.rename(LOCAL_TEST_ID, "Altro"),
+            Err(RegistryError::FixedGrants { .. })
+        ));
+        assert!(matches!(
+            registry.set_grants(LOCAL_TEST_ID, ControllerGrants::local_test()),
+            Err(RegistryError::FixedGrants { .. })
+        ));
+        assert!(
+            registry.get(LOCAL_TEST_ID).is_none(),
+            "un rifiuto non lascia traccia"
+        );
+        assert_eq!(registry.grant_revision(), 0);
+
+        registry.enable_local_test().expect("abilitazione");
+        assert!(matches!(
+            registry.rename(LOCAL_TEST_ID, "Altro nome"),
+            Err(RegistryError::FixedGrants { id }) if id == LOCAL_TEST_ID
+        ));
+        assert!(matches!(
+            registry.set_grants(LOCAL_TEST_ID, ControllerGrants::none()),
+            Err(RegistryError::FixedGrants { .. })
+        ));
+        assert_eq!(
+            registry.get(LOCAL_TEST_ID).expect("voce").name,
+            LOCAL_TEST_NAME
+        );
+        assert_eq!(registry.grant_revision(), 1);
+
+        assert!(is_local_test(LOCAL_TEST_ID));
+        assert!(!is_local_test("ctrl-1"));
+        assert!(!is_local_test("local-test-2"));
+        assert!(is_token(LOCAL_TEST_ID));
+        // La voce si serializza e si rilegge come ogni altra.
+        let bytes = serialize(&registry).expect("serializzazione");
+        let Parsed::Registered(parsed) = parse(&bytes) else {
+            panic!("registro non riconosciuto");
+        };
+        assert_eq!(parsed, registry);
     }
 }

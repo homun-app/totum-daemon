@@ -1142,7 +1142,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-031 — Grant gerarchici (M3)
 
-**Data:** 4 dicembre 2026. **Stato:** accettata dal proprietario, si attua con M3.1. **Ambito:** `streaming`, `authz`, `hub`; sostituisce la regola di D9 (AD-020) secondo cui un controller vede «esattamente le destinazioni elencate nei propri grant, senza implicazioni gerarchiche».
+**Data:** 4 dicembre 2026. **Stato:** accettata, attuata con M3.1 il 4 dicembre 2026; scelte e scostamenti nell'[esito dell'implementazione](m3-controller.md#esito-dellimplementazione-4-dicembre-2026). **Ambito:** `streaming`, `authz`, `hub`; sostituisce la regola di D9 (AD-020) secondo cui un controller vede «esattamente le destinazioni elencate nei propri grant, senza implicazioni gerarchiche».
 
 **Problema.** Gli eventi di M2.2 hanno destinazione `session:<id Totum>`, e gli identificativi nascono con la discovery. Un controller con grant fissi non può elencarli in anticipo: con `hub` non vede nulla, perché nessun evento ha destinazione `hub`. Il controller `local-test` di M3 e ogni controller futuro hanno bisogno di grant che restino validi mentre nascono sessioni.
 
@@ -1160,6 +1160,8 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 - **Risolvere il progetto dal catalogo al momento del filtro:** la visibilità di un evento passato dipenderebbe dallo stato corrente del catalogo, e lo snapshot dopo la riapertura non sarebbe più riproducibile.
 
 **Conseguenze.** Il modello di permessi diventa a ambiti, quello standard. Il controller `local-test` ha il grant `hub` e vede tutto ciò che l'hub pubblica.
+
+**Attuazione (M3.1, 4 dicembre 2026).** `streaming::Grants::covers` e `authz::Grant::covers_session` applicano la stessa regola alla visibilità degli eventi e all'autorizzazione delle decisioni; `StreamEvent.project` porta l'ambito nell'evento, che l'hub valorizza per ogni `sessionUpdate` e `requestUpdate`; in `submit` l'hub legge il progetto della sessione dal catalogo e verifica la copertura come primo controllo dopo il controller. Le sottoscrizioni e le letture per destinazione, che non hanno un evento da leggere, seguono la regola senza progetto: `hub` copre ogni destinazione e ogni altra copre soltanto se stessa. Nessun journal migrato e nessuno schema nuovo. Dettagli in [m3-controller.md](m3-controller.md).
 
 **Limiti.** Il progetto è l'identificativo dichiarato dall'adapter, quello che la vista `sessionUpdate` pubblica già. Due adapter che dichiarano lo stesso `projectId` sono coperti dallo stesso grant di progetto finché non esisteranno identificativi Totum per i progetti. In M3 nessun controller usa grant di progetto.
 

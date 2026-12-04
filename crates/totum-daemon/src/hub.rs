@@ -21,15 +21,20 @@
 //!   le richieste ancora decidibili;
 //! - ogni transizione del catalogo o di una richiesta pubblica un documento
 //!   della superficie B (`sessionUpdate` oppure `requestUpdate`) nello stream
-//!   della sessione, con l'identificatore Totum e mai con quello del runtime;
-//! - `submit` verifica il grant del controller sulla sessione prima di ogni
+//!   della sessione, con l'identificatore Totum e mai con quello del runtime,
+//!   e con il progetto della sessione nell'evento: così la visibilità non
+//!   consulta il catalogo (M3.1, AD-031);
+//! - `submit` verifica che i grant del controller coprano la sessione — `hub`,
+//!   il progetto della sessione o la sessione stessa — prima di ogni
 //!   altra informazione su richiesta o comando, poi segue l'ordine di M2.2 fino
 //!   alla consegna verso l'identificativo del runtime; un comando registrato
 //!   appartiene al controller che l'ha inviato, e lo stesso identificativo da
 //!   un altro controller è un conflitto di idempotenza, mai la ricevuta altrui;
 //! - `register_controller` rifiuta una destinazione di sessione che il catalogo
 //!   non ha: gli id Totum sono sequenziali, e un grant su un id futuro
-//!   coprirebbe una sessione mai vista;
+//!   coprirebbe una sessione mai vista. Le destinazioni `hub` e di progetto
+//!   non si verificano, perché coprono anche le sessioni che non esistono
+//!   ancora;
 //! - una scrittura rifiutata dal journal, o una vista che il contratto non
 //!   accetta, blocca l'hub fino alla riapertura: lo stato in memoria potrebbe
 //!   essere già avanti rispetto al journal e non si scrive più sopra.
@@ -635,14 +640,17 @@ impl Hub {
 
     /// Registra un controller con i suoi grant. Dai grant ricava le
     /// destinazioni visibili negli stream e il grant di autorizzazione: le
-    /// sessioni delle destinazioni, i tipi di richiesta e la classe massima.
+    /// stesse destinazioni, i tipi di richiesta e la classe massima. La
+    /// copertura è gerarchica (AD-031): `hub` copre ogni sessione, un progetto
+    /// le proprie sessioni e una sessione soltanto se stessa.
     ///
     /// Una destinazione di sessione che il catalogo non ha è
     /// [`HubError::UnknownDestination`]: gli id Totum sono sequenziali, e un
     /// grant su un id futuro coprirebbe una sessione che nessuno ha ancora
-    /// visto. Ogni destinazione è verificata prima di qualunque mutazione,
-    /// quindi una registrazione rifiutata non lascia traccia. Come ogni
-    /// mutazione, la registrazione è rifiutata dopo [`HubError::Faulted`].
+    /// visto. `hub` e i progetti non si verificano. Ogni destinazione è
+    /// verificata prima di qualunque mutazione, quindi una registrazione
+    /// rifiutata non lascia traccia. Come ogni mutazione, la registrazione è
+    /// rifiutata dopo [`HubError::Faulted`].
     pub fn register_controller(
         &mut self,
         id: &str,
@@ -660,10 +668,8 @@ impl Hub {
             }
         }
         let mut grant = Grant::new(id, grants.max_class);
-        for destination in &grants.destinations {
-            if let Destination::Session(session_id) = destination {
-                grant = grant.with_session(session_id.clone());
-            }
+        for destination in grants.destinations.iter().cloned() {
+            grant = grant.with_destination(destination);
         }
         for kind in grants.kinds {
             grant = grant.with_kind(kind);
@@ -704,7 +710,8 @@ impl Hub {
     ///
     /// 1. controller sconosciuto: [`HubError::UnknownController`];
     /// 2. il grant si verifica prima di ogni altra informazione su richiesta e
-    ///    comando: una sessione fuori dal grant è `SessionNotGranted`;
+    ///    comando: una sessione fuori dalla copertura dei grant — `hub`, il
+    ///    suo progetto o la sessione stessa (AD-031) — è `SessionNotGranted`;
     /// 3. un comando già registrato dallo stesso controller con lo stesso
     ///    identificativo restituisce la sua ricevuta, senza una seconda
     ///    consegna; un payload diverso, oppure lo stesso identificativo da un
@@ -738,7 +745,11 @@ impl Hub {
             .ok_or(HubError::UnknownController)?;
         let now = unix_millis();
 
-        if !grant.allows_session(&submit.session_id) {
+        // 2. La copertura della sessione precede ogni altra informazione. Il
+        // progetto si legge dal catalogo: una sessione sconosciuta non è
+        // coperta da `project:<p>` e resta coperta da `hub` e da `session:<s>`.
+        let project = self.session_project(&submit.session_id)?;
+        if !grant.covers_session(&submit.session_id, project.as_ref()) {
             return Err(HubError::Denied(AuthzError::SessionNotGranted));
         }
 
@@ -1292,13 +1303,19 @@ impl Hub {
             }));
         };
         let session_id = SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)?;
+        // Il progetto della sessione accompanga la richiesta nell'ammissione:
+        // con la sessione è l'ambito che i grant devono coprire (AD-031).
+        let project = record_project(record)?;
         let key = RequestKey::new(session_id.clone(), raised.request_id.clone());
 
         if let Some(record) = self.requests.get(&key) {
             if record.is_decidable() && !self.admissions.contains_key(&key) {
                 let descriptor = record.descriptor().clone();
-                self.admissions
-                    .insert(key, self.authz.readmit(instance, descriptor));
+                self.admissions.insert(
+                    key,
+                    self.authz
+                        .readmit(instance, descriptor, Some(project.clone())),
+                );
             }
             return Ok(());
         }
@@ -1306,6 +1323,7 @@ impl Hub {
         let draft = RequestDraft {
             request_id: raised.request_id,
             session_id,
+            project: Some(project),
             session_revision: raised.session_revision,
             kind: raised.kind,
             action: raised.action,
@@ -1484,7 +1502,8 @@ impl Hub {
     }
 
     /// Pubblica lo stato corrente di una richiesta come `requestUpdate`, con
-    /// la revisione corrente che il controller rimanda nella decisione.
+    /// la revisione corrente che il controller rimanda nella decisione e il
+    /// progetto della sessione nell'evento (AD-031).
     fn publish_request(&mut self, key: &RequestKey) -> Result<(), HubError> {
         let Some(record) = self.requests.get(key) else {
             return Err(self.blocked(HubError::Inconsistent {
@@ -1496,10 +1515,14 @@ impl Hub {
             state: record.state(),
             revision: record.revision(),
         };
+        let project = self
+            .session_project(&key.session_id)
+            .map_err(|error| self.blocked(error))?;
         self.publish(
             MessageType::RequestUpdate,
             ControllerMessage::RequestUpdate(update),
             Destination::session(key.session_id.clone()),
+            project,
         )
     }
 
@@ -1507,7 +1530,9 @@ impl Hub {
     /// Porta soltanto identificatori Totum: il prodotto è quello del runtime
     /// che possiede la sessione. Come ogni fallimento di una pubblicazione, che
     /// arriva dopo l'evento di catalogo già journalato, un identificatore che
-    /// il contratto non accetta blocca l'hub.
+    /// il contratto non accetta blocca l'hub. Il progetto della sessione
+    /// viaggia anche nell'evento (AD-031), così la visibilità non consulta il
+    /// catalogo.
     fn publish_session_view(&mut self, record: &SessionRecord) -> Result<(), HubError> {
         let record = record.clone();
         let Some(product_id) = self
@@ -1528,8 +1553,7 @@ impl Hub {
                 .map_err(|error| self.unpublished_identifier(error))?,
             product_id: ProductId::new(product_id.as_str())
                 .map_err(|error| self.unpublished_identifier(error))?,
-            project_id: ProjectId::new(record.project_id.as_str())
-                .map_err(|error| self.unpublished_identifier(error))?,
+            project_id: record_project(&record).map_err(|error| self.blocked(error))?,
             revision: record.revision,
             mode: record.mode,
             state: record.state,
@@ -1538,10 +1562,12 @@ impl Hub {
             ended: record.ended,
         };
         let destination = Destination::session(view.session_id.clone());
+        let project = view.project_id.clone();
         self.publish(
             MessageType::SessionUpdate,
             ControllerMessage::SessionUpdate(SessionUpdate { session: view }),
             destination,
+            Some(project),
         )
     }
 
@@ -1553,17 +1579,28 @@ impl Hub {
         self.blocked(HubError::InvalidIdentifier(error))
     }
 
+    /// Progetto di una sessione del catalogo, come identificatore del
+    /// contratto. `None` per una sessione che il catalogo non ha.
+    fn session_project(&self, session_id: &SessionId) -> Result<Option<ProjectId>, HubError> {
+        self.registry
+            .session_by_id(session_id)
+            .map(record_project)
+            .transpose()
+    }
+
     /// Pubblica un documento della superficie B nello stream di una
     /// destinazione. L'identificatore del documento coincide con quello
     /// dell'evento: unico per ogni pubblicazione e stabile, perché il journal
-    /// lo conserva con l'evento. Ogni errore, di identificatore come di
-    /// codifica o di journal, blocca l'hub: la transizione che il documento
-    /// annunciava è già stata journalata.
+    /// lo conserva con l'evento. `project` è il progetto della sessione a cui
+    /// il documento si riferisce e viaggia con l'evento (AD-031). Ogni errore,
+    /// di identificatore come di codifica o di journal, blocca l'hub: la
+    /// transizione che il documento annunciava è già stata journalata.
     fn publish(
         &mut self,
         message_type: MessageType,
         body: ControllerMessage,
         destination: Destination,
+        project: Option<ProjectId>,
     ) -> Result<(), HubError> {
         let sequence = self.next_event;
         self.next_event = sequence.saturating_add(1);
@@ -1583,11 +1620,17 @@ impl Hub {
             event_id: StreamEventId::new(id)
                 .map_err(|error| self.blocked(HubError::Stream(error)))?,
             destination,
+            project,
             payload,
         };
         let published = streaming::publish(&mut self.journal, &event);
         self.committed(published.map(|_| ()))
     }
+}
+
+/// Progetto di una sessione del catalogo, come identificatore del contratto.
+fn record_project(record: &SessionRecord) -> Result<ProjectId, HubError> {
+    ProjectId::new(record.project_id.as_str()).map_err(HubError::InvalidIdentifier)
 }
 
 /// Ricevuta di un rifiuto che l'hub decide prima di registrare il comando.

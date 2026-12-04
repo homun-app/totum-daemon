@@ -97,6 +97,7 @@ fn authorization(session_id: &SessionId, request_id: &str) -> Authorization {
             RequestDraft {
                 request_id: request_id.parse().expect("richiesta"),
                 session_id: session_id.clone(),
+                project: None,
                 session_revision: 1,
                 kind: RequestKind::Input,
                 action: StructuredAction {
@@ -256,6 +257,7 @@ fn d8_an_accepted_command_that_never_left_the_hub_is_cancelled_at_restart() {
             RequestDraft {
                 request_id: "request-1".parse().expect("richiesta"),
                 session_id: session("sess.one"),
+                project: None,
                 session_revision: 1,
                 kind: RequestKind::Approval,
                 action: StructuredAction {

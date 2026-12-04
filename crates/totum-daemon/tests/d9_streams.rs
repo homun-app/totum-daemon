@@ -62,6 +62,7 @@ fn event(id: &str, destination: Destination) -> StreamEvent {
     StreamEvent {
         event_id: StreamEventId::new(id).expect("identificativo"),
         destination,
+        project: None,
         payload: format!("payload of {id}"),
     }
 }
@@ -612,6 +613,7 @@ fn d9_records_of_other_domains_and_future_schemas_are_distinguished() {
     let oversized = StreamEvent {
         event_id: StreamEventId::new("evt.big").expect("identificativo"),
         destination: Destination::hub(),
+        project: None,
         payload: "x".repeat(64 * 1024),
     };
     assert!(matches!(

@@ -9,14 +9,21 @@
 //! Ogni modifica applicata è un punto di commit sul proprio file, scritto con
 //! un temporaneo protetto e una sostituzione atomica secondo [[`Durability`]].
 //! Dopo il commit viene pubblicato nel journal, nel dominio `stream`, un evento
-//! già redatto destinato all'hub: `controllerChanged` per nome, grant, revoca e
-//! policy, `adapterChanged` per l'abilitazione dell'adapter di riferimento. Se
+//! già redatto destinato all'hub: `controllerChanged` per nome, grant, revoca,
+//! policy e per l'abilitazione del controller di prova locale (M3.1),
+//! `adapterChanged` per l'abilitazione dell'adapter di riferimento. Se
 //! la pubblicazione fallisce la modifica resta applicata: l'errore lo dichiara.
 //!
 //! Conferme: revoca e riduzione dei grant non ne richiedono, un ampliamento dei
-//! grant, un allentamento della policy o l'abilitazione di un adapter sono
-//! rifiutati senza [`Confirmation::Confirmed`]. Gli eventi non contengono
-//! percorsi, prompt, impronte o altri contenuti.
+//! grant, un allentamento della policy, l'abilitazione di un adapter e quella
+//! del controller di prova locale sono rifiutati senza [`Confirmation::Confirmed`].
+//! Gli eventi non contengono percorsi, prompt, impronte o altri contenuti.
+//!
+//! Il controller di prova locale `local-test` (M3.1) è l'unica voce che
+//! l'amministrazione crea: nome e grant sono fissi, si attiva con
+//! [`Administration::enable_local_test`] e si disattiva con
+//! [`Administration::disable_local_test`]. Ogni altro controller resta fuori:
+//! l'inserimento appartiene al pairing.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -297,13 +304,14 @@ impl Administration {
         load_adapters(self.root())
     }
 
-    /// Rinomina un controller.
+    /// Rinomina un controller. Il nome del controller di prova locale è fisso.
     pub fn rename(
         &self,
         id: &str,
         name: &str,
         journal: &mut Journal,
     ) -> Result<RegistryApplied, AdminError> {
+        controller_registry::check_fixed(id)?;
         let mut registry = load_registry(self.root())?;
         let change = registry.rename(id, name)?;
         self.commit_registry(registry, change, journal)
@@ -312,6 +320,7 @@ impl Administration {
     /// Sostituisce i grant di un controller attivo.
     ///
     /// Un ampliamento richiede [`Confirmation::Confirmed`]; una riduzione no.
+    /// I grant del controller di prova locale sono fissi.
     pub fn set_grants(
         &self,
         id: &str,
@@ -319,6 +328,7 @@ impl Administration {
         confirmation: Confirmation,
         journal: &mut Journal,
     ) -> Result<RegistryApplied, AdminError> {
+        controller_registry::check_fixed(id)?;
         let mut registry = load_registry(self.root())?;
         let current = registry
             .get(id)
@@ -345,10 +355,52 @@ impl Administration {
         self.commit_registry(registry, change, journal)
     }
 
-    /// Revoca un controller; non richiede conferma.
+    /// Revoca un controller; non richiede conferma. Per il controller di prova
+    /// locale equivale a disabilitarlo.
     pub fn revoke(&self, id: &str, journal: &mut Journal) -> Result<RegistryApplied, AdminError> {
+        if controller_registry::is_local_test(id) {
+            return self.disable_local_test(journal);
+        }
         let mut registry = load_registry(self.root())?;
         let change = registry.revoke(id)?;
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Abilita il controller di prova locale (M3.1) con nome e grant fissi.
+    ///
+    /// L'abilitazione è un ampliamento e richiede [`Confirmation::Confirmed`]:
+    /// senza, nulla cambia e nessun evento viene pubblicato. Una voce già
+    /// attiva non cambia nulla, anche senza conferma. È l'unico controller che
+    /// può tornare attivo dopo una revoca; il cambio pubblica
+    /// `controllerChanged` con il tipo `enabled`.
+    pub fn enable_local_test(
+        &self,
+        confirmation: Confirmation,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let change = registry.enable_local_test()?;
+        if !change.changed {
+            return Ok(RegistryApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        if confirmation.is_missing() {
+            return Err(AdminError::ConfirmationRequired {
+                operation: "l'abilitazione del controller local-test",
+            });
+        }
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Disabilita il controller di prova locale (M3.1): lo revoca e pubblica
+    /// `controllerChanged` con il tipo `revoked`. Non richiede conferma; una
+    /// voce assente o già revocata non cambia nulla.
+    pub fn disable_local_test(&self, journal: &mut Journal) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let change = registry.disable_local_test()?;
         self.commit_registry(registry, change, journal)
     }
 
@@ -586,6 +638,7 @@ fn publish_event(journal: &mut Journal, payload: String) -> Result<u64, AdminErr
     let event = StreamEvent {
         event_id,
         destination: Destination::hub(),
+        project: None,
         payload,
     };
     streaming::publish(journal, &event).map_err(AdminError::Stream)

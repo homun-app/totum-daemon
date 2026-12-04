@@ -972,6 +972,7 @@ mod tests {
                 RequestDraft {
                     request_id: "request-1".parse().expect("richiesta"),
                     session_id: session(),
+                    project: None,
                     session_revision: 1,
                     kind: RequestKind::Approval,
                     action: StructuredAction {
