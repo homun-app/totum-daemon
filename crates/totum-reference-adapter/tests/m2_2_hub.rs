@@ -68,8 +68,10 @@ fn skip_if_elevated() -> bool {
     elevated
 }
 
-fn open_journal(root: &Path) -> Journal {
-    let verified = platform::prepare_root(root).expect("radice verificata");
+/// La radice di stato è una sottocartella che la piattaforma crea con i
+/// permessi che esige, indipendentemente dall'umask del processo di prova.
+fn open_journal(scratch: &Path) -> Journal {
+    let verified = platform::prepare_root(&scratch.join("state")).expect("radice verificata");
     let locked = platform::lock(verified).expect("lock della radice");
     Journal::open(locked.share())
         .expect("apertura del journal")
@@ -165,6 +167,19 @@ fn document(event: &StreamEvent) -> Value {
     );
     let value: Value = serde_json::from_str(&event.payload).expect("payload JSON");
     assert_eq!(value["surface"], json!("controller"));
+    match value["type"].as_str() {
+        Some("requestUpdate") => assert!(
+            value["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision >= 1),
+            "a requestUpdate carries the current request revision: {value}"
+        ),
+        Some("sessionUpdate") => assert!(
+            value["session"]["revision"].as_u64().is_some(),
+            "a sessionUpdate carries the catalog revision: {value}"
+        ),
+        other => panic!("unexpected stream message type {other:?}: {value}"),
+    }
     value
 }
 
@@ -195,15 +210,15 @@ fn snapshot_documents(hub: &mut Hub) -> Vec<Value> {
     documents(&hub.snapshot(CONTROLLER).expect("snapshot").events)
 }
 
-fn approve(command: &str, session: &SessionId, request: &Value, confirmed: bool) -> CommandSubmit {
+fn approve(command: &str, session: &SessionId, update: &Value, confirmed: bool) -> CommandSubmit {
     CommandSubmit {
         command_id: command.parse::<CommandId>().expect("comando"),
         session_id: session.clone(),
         expires_at_unix_ms: None,
         command: CommandBody::Approve {
-            request_id: request_id(request["requestId"].as_str().expect("requestId")),
-            request_revision: 1,
-            action_digest: request["action"]["digest"]
+            request_id: request_id(update["request"]["requestId"].as_str().expect("requestId")),
+            request_revision: update["revision"].as_u64().expect("request revision"),
+            action_digest: update["request"]["action"]["digest"]
                 .as_str()
                 .expect("digest")
                 .parse()
@@ -213,15 +228,15 @@ fn approve(command: &str, session: &SessionId, request: &Value, confirmed: bool)
     }
 }
 
-fn reply(command: &str, session: &SessionId, request: &Value) -> CommandSubmit {
+fn reply(command: &str, session: &SessionId, update: &Value) -> CommandSubmit {
     CommandSubmit {
         command_id: command.parse::<CommandId>().expect("comando"),
         session_id: session.clone(),
         expires_at_unix_ms: None,
         command: CommandBody::Reply {
-            request_id: request_id(request["requestId"].as_str().expect("requestId")),
-            request_revision: 1,
-            action_digest: request["action"]["digest"]
+            request_id: request_id(update["request"]["requestId"].as_str().expect("requestId")),
+            request_revision: update["revision"].as_u64().expect("request revision"),
+            action_digest: update["request"]["action"]["digest"]
                 .as_str()
                 .expect("digest")
                 .parse()
@@ -232,7 +247,9 @@ fn reply(command: &str, session: &SessionId, request: &Value) -> CommandSubmit {
     }
 }
 
-/// Descrittore della richiesta visto dal controller nell'ultimo snapshot.
+/// Ultimo `requestUpdate` della richiesta visto dal controller nello snapshot:
+/// il descrittore in `request`, lo stato e la revisione corrente della
+/// richiesta, che il controller usa nel comando.
 fn seen_request(hub: &mut Hub, session: &SessionId, request: &str) -> Value {
     let documents = snapshot_documents(hub);
     of_type(&documents, "requestUpdate")
@@ -242,7 +259,7 @@ fn seen_request(hub: &mut Hub, session: &SessionId, request: &str) -> Value {
             document["request"]["sessionId"] == json!(session.as_str())
                 && document["request"]["requestId"] == json!(request)
         })
-        .unwrap_or_else(|| panic!("request {request} must be visible to the controller"))["request"]
+        .unwrap_or_else(|| panic!("request {request} must be visible to the controller"))
         .clone()
 }
 
@@ -321,7 +338,14 @@ fn m2_2_h02_an_approval_request_is_admitted_with_the_hub_classification() {
     );
     grant_sessions(&mut hub, &["sess.one"]);
 
-    let request = seen_request(&mut hub, &session, "req.approval.one");
+    let update = seen_request(&mut hub, &session, "req.approval.one");
+    assert_eq!(update["state"], json!("pending"));
+    assert_eq!(
+        update["revision"],
+        json!(1),
+        "a new request starts at revision 1 and the controller sees it"
+    );
+    let request = &update["request"];
     assert_eq!(request["sessionId"], json!(session.as_str()));
     assert_eq!(request["kind"], json!("approval"));
     assert_eq!(request["reportedRisk"], json!("low"));
@@ -415,7 +439,7 @@ fn m2_2_h05_a_reply_answers_the_input_request() {
     let session = wait_for_request(&mut hub, "sess.two", "req.input.two");
     grant_sessions(&mut hub, &["sess.two"]);
     let request = seen_request(&mut hub, &session, "req.input.two");
-    assert_eq!(request["kind"], json!("input"));
+    assert_eq!(request["request"]["kind"], json!("input"));
 
     let receipt = hub
         .submit(CONTROLLER, reply("cmd.reply.1", &session, &request))
@@ -447,7 +471,7 @@ fn m2_2_h06_a_grant_limits_both_visibility_and_decisions() {
     }
     let approval = seen_request(&mut hub, &one, "req.approval.one");
     let mut forged = approval.clone();
-    forged["requestId"] = json!("req.input.two");
+    forged["request"]["requestId"] = json!("req.input.two");
     let error = hub
         .submit(CONTROLLER, reply("cmd.forged", &two, &forged))
         .expect_err("the session is not granted");
@@ -546,7 +570,7 @@ fn m2_2_h09_a_cursor_resumes_in_the_same_process() {
         .into_iter()
         .rev()
         .find(|document| document["type"] == json!("requestUpdate"))
-        .expect("pending request")["request"]
+        .expect("pending request")
         .clone();
 
     let receipt = hub

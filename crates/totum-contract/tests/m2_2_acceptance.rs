@@ -1,5 +1,6 @@
 //! Prove di accettazione di M2.2 sul contratto: messaggio `sessionUpdate`
-//! della superficie B, la vista della sessione per il controller.
+//! della superficie B, la vista della sessione per il controller, e la
+//! revisione corrente della richiesta in `requestUpdate`.
 //! Specifica: `docs/m2-hub.md`, sezione M2.2.
 //!
 //! Le prove fissano il formato wire, non i nomi Rust. L'implementatore non
@@ -87,9 +88,20 @@ fn m2_2_c04_session_update_does_not_exist_on_the_adapter_surface() {
 }
 
 #[test]
-fn m2_2_c05_revision_must_be_positive() {
-    let value = fixture_json("invalid/session-update-zero-revision.json");
-    assert_eq!(refused_field(&value), "revision");
+fn m2_2_c05_revision_zero_is_the_state_from_discovery_and_negative_is_refused() {
+    let mut value = fixture_json("valid/session-update.json");
+    value["session"]["revision"] = json!(0);
+    assert_eq!(
+        round_trip(&value),
+        value,
+        "a session just discovered has revision 0 and must be publishable"
+    );
+    let negative = fixture_json("invalid/session-update-negative-revision.json");
+    let field = refused_field(&negative);
+    assert!(
+        field == "session" || field == "revision",
+        "unexpected field {field}"
+    );
 }
 
 #[test]
@@ -128,4 +140,28 @@ fn m2_2_c09_an_unknown_capability_reason_is_refused() {
         field == "session" || field == "unavailableCapabilities",
         "unexpected field {field}"
     );
+}
+
+// --- requestUpdate: revisione corrente della richiesta ----------------------
+
+#[test]
+fn m2_2_c10_request_update_carries_the_current_request_revision() {
+    let value = fixture_json("valid/request-update.json");
+    let encoded = round_trip(&value);
+    assert_eq!(encoded, value);
+    assert_eq!(encoded["revision"], json!(1));
+}
+
+#[test]
+fn m2_2_c11_request_update_without_revision_is_refused() {
+    let mut value = fixture_json("valid/request-update.json");
+    value.as_object_mut().expect("object").remove("revision");
+    assert_eq!(refused_field(&value), "revision");
+}
+
+#[test]
+fn m2_2_c12_request_revision_starts_at_one() {
+    let mut value = fixture_json("valid/request-update.json");
+    value["revision"] = json!(0);
+    assert_eq!(refused_field(&value), "revision");
 }

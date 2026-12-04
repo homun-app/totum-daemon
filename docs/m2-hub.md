@@ -9,7 +9,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
 | **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
-| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (9), `m2_2_hub.rs` (12) — **verdi**, più 8 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
+| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (12), `m2_2_hub.rs` (12), più 8 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
 | **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
 
 Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive si scrivono quando la fase inizia, perché dipendono dalle API che la fase precedente fissa.
@@ -99,7 +99,7 @@ Le modalità sono parametri di prova dell'adapter sintetico, come quelle di D6. 
 
 **Implementata il 4 dicembre 2026** sul ramo `fabio/m2-2-hub-core`.
 
-**Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (9) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (12).
+**Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (12) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (12).
 
 M2.2 è una libreria: nessun thread, nessun canale, nessuna modifica a `main.rs` del daemon o alla superficie A. Il processo residente arriva in M2.3.
 
@@ -130,11 +130,15 @@ La vista della sessione per il controller. Esiste **solo sulla superficie `contr
 | --- | --- |
 | `sessionId` | obbligatorio: l'identificatore **Totum** della sessione (`totum.session.N`), mai quello del runtime |
 | `productId`, `projectId` | obbligatori; servono al controller per l'identità dell'agente e per il raggruppamento |
-| `revision` | obbligatorio, maggiore di zero: la revisione Totum del catalogo; errore sul campo `revision` |
+| `revision` | obbligatorio, intero non negativo: la revisione Totum del catalogo. `0` è lo stato che la discovery ha appena creato, prima di ogni evento della sessione: una sessione scoperta e ferma deve comunque essere visibile al controller |
 | `mode`, `state` | obbligatori, gli stessi `SessionMode` e `SessionState` della superficie C, compreso `unknown` |
 | `capabilities` | obbligatorio, anche vuoto: le capability **effettive** del catalogo |
 | `unavailableCapabilities` | facoltativo, con le stesse regole di AD-027: nessun duplicato, nessuna voce anche in `capabilities` (errore sul campo `unavailableCapabilities`), motivi chiusi. La lista vuota non si scrive |
 | `ended` | facoltativo: il `CompletionReason` di una sessione conclusa |
+
+### `requestUpdate` porta la revisione della richiesta
+
+`requestUpdate` riceve il campo obbligatorio `revision`, accanto a `state`: la revisione corrente del record in `Requests`, maggiore di zero (errore sul campo `revision`). È il valore che il controller rimanda in `requestRevision`: senza, dopo una consegna fallita che porta la richiesta a una revisione nuova, il controller non saprebbe con quale revisione ritentare. Il messaggio non è ancora stato distribuito, quindi si corregge sulla 1.0 come in AD-027; la fixture `valid/request-update.json` è aggiornata.
 
 Un campo sconosciuto di `state`, `mode` o del motivo è un errore di decodifica (sul campo `session` o sul campo interno). Nessun campo del runtime (id del provider, conversazione, esecuzione) entra nel messaggio. La versione resta 1.0, per la stessa ragione di AD-027.
 
@@ -211,7 +215,7 @@ Ogni transizione del catalogo o di una richiesta pubblica **un** evento con `str
 - `destination`: `Destination::Session` con l'id Totum;
 - `event_id`: unico per transizione e stabile (per esempio derivato da sessione, richiesta, stato e revisione); l'id del documento B coincide con l'`event_id`.
 
-Gli id del runtime non compaiono in alcun payload. `start_adapter` pubblica un `sessionUpdate` per ogni sessione che la discovery crea o modifica.
+Gli id del runtime non compaiono in alcun payload. `start_adapter` pubblica un `sessionUpdate` per ogni sessione che la discovery crea o modifica, **anche a revisione 0**; un evento successivo pubblica la vista nuova.
 
 ### Controller e decisioni
 
@@ -237,7 +241,8 @@ Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, in
 
 | Prova | Che cosa fissa |
 | --- | --- |
-| `m2_2_c01`–`c09` | formato wire di `sessionUpdate`, superficie, validazione |
+| `m2_2_c01`–`c09` | formato wire di `sessionUpdate`, superficie, validazione, revisione 0 ammessa |
+| `m2_2_c10`–`c12` | `revision` obbligatoria e positiva in `requestUpdate` |
 | `m2_2_h01` | collegamento delle sessioni e `sessionUpdate` con gli id Totum, senza id del runtime |
 | `m2_2_h02` | richiesta ammessa con la classificazione dell'hub (`high` per la policy prudente) |
 | `m2_2_h03` | decisione confermata consegnata, `pending → decided → applied`, idempotenza |
@@ -255,9 +260,19 @@ Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, in
 
 `crates/totum-contract/src/` (`surface_b`, `message`, `envelope` e re-export per `sessionUpdate`), `crates/totum-daemon/src/` (nuovo `hub.rs`, `lib.rs`, `adapter_host.rs`, `lifecycle.rs`, `requests.rs`, `command_dispatch.rs`), `crates/totum-reference-adapter/src/main.rs` (modalità `stray-request`), `docs/protocol.md` (`sessionUpdate`, nuova modalità), questo file (riga «Implementata»).
 
+### Revisione della prima tornata (4 dicembre 2026)
+
+Tre rilievi dell'implementatore erano difetti della specifica o delle prove, corretti prima della seconda tornata:
+
+- le prove dell'hub creano ora la radice di stato in una sottocartella che la piattaforma crea con i permessi che esige, indipendentemente dall'umask;
+- `sessionUpdate` ammette la revisione 0 e `start_adapter` pubblica anche le sessioni a revisione 0: non si aspetta il primo evento;
+- `requestUpdate` porta la revisione corrente della richiesta e le prove la usano nei comandi, invece di un `1` fisso.
+
+Le due dichiarazioni aggiunte alla discovery delle modalità con richieste sono accettate.
+
 ### Esito dell'implementazione (4 dicembre 2026)
 
-Le 21 prove di accettazione passano, insieme alle prove esistenti di D6–D10 e M2.1. Otto prove supplementari in `crates/totum-reference-adapter/tests/m2_2_hub_rules.rs` coprono l'ordine di consegna dell'host, il sondaggio a attesa zero, i rifiuti di `submit` che precedono ogni consegna, il comando scaduto all'arrivo e la lettura dello stream dopo lo snapshot. Scelte e scostamenti rispetto al testo sopra, che resta la specifica:
+Prima tornata: le 21 prove di accettazione di allora passano, insieme alle prove esistenti di D6–D10 e M2.1. Otto prove supplementari in `crates/totum-reference-adapter/tests/m2_2_hub_rules.rs` coprono l'ordine di consegna dell'host, il sondaggio a attesa zero, i rifiuti di `submit` che precedono ogni consegna, il comando scaduto all'arrivo e la lettura dello stream dopo lo snapshot. Scelte e scostamenti rispetto al testo sopra, che resta la specifica:
 
 - **Le dodici prove dell'hub dipendono dall'umask.** `Scratch::new` crea la radice con `std::fs::create_dir`, che con l'umask 022 produce la modalità 0755, e `platform::prepare_root` rifiuta una radice preesistente che non sia 0700 (`WrongMode`). Con l'umask 022 le prove falliscono prima di raggiungere l'hub; con `umask 077` passano. Il file delle prove non è stato toccato: la correzione è fargli usare una sottochiave che la piattaforma crea, come fanno `lifecycle.rs` e `dispatch.rs`, oppure creare la radice con modalità 0700.
 - **Due dichiarazioni della discovery nelle modalità con richieste.** Con la discovery di M2.1 le prove dalla `h03` alla `h06` e dalla `h08` alla `h11` non possono passare: le capability effettive sono l'intersezione dei tre livelli (D7) e `rt.beta` non dichiara `receiveInput`, quindi la richiesta di input di `sess.two` non aveva provenienza verificata e l'hub sospendeva l'adapter; inoltre l'host D6 consegna un'operazione `approve` soltanto a una sessione che dichiara `decideApproval`, che a `sess.one` mancava. Nelle modalità `requests`, `local-decision` e `stray-request` la discovery dichiara ora `receiveInput` su `rt.beta` e `decideApproval` su `sess.one`. La modalità `normal` non cambia e la prova D8 della capability mancante continua a valere.
@@ -300,7 +315,7 @@ nice -n 19 env CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked --work
 
 ## Checklist della revisione (M2.2)
 
-- [ ] Le 21 prove M2.2 passano; nessuna prova esistente è indebolita.
+- [ ] Le 24 prove M2.2 passano; nessuna prova esistente è indebolita.
 - [ ] `git diff <base> -- .github Cargo.lock rust-toolchain.toml AGENTS.md crates/totum-daemon/tests/dependency_perimeter.rs` è vuoto.
 - [ ] Nessun lock, `Mutex`, `Rc<RefCell>` o thread nel modulo `hub`.
 - [ ] Il grant si verifica prima di rivelare lo stato di una richiesta.
