@@ -18,6 +18,12 @@
 //! la generazione che riparte ricomincia dalle proprie revisioni senza che il
 //! catalogo le giudichi regressive.
 //!
+//! Sempre dal M2.3 una discovery produce un evento da journalare soltanto se
+//! cambia il catalogo: il daemon residente la ripete a intervalli e una
+//! discovery identica alla precedente non scriverebbe che una copia. Il replay
+//! resta identico, perché applicare lo snapshot che non ha cambiato nulla non
+//! cambierebbe nulla nemmeno al replay.
+//!
 //! Non invia comandi, non legge file e non conosce policy o grant.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -262,7 +268,15 @@ impl Registry {
         Self::default()
     }
 
-    /// Applica uno snapshot di discovery e restituisce l'evento da journalare.
+    /// Applica uno snapshot di discovery e restituisce l'evento da journalare,
+    /// oppure `None` quando lo snapshot non ha cambiato il catalogo (M2.3,
+    /// AD-030). Cambia il catalogo tutto ciò che l'evento porterebbe: runtime,
+    /// progetti, sessioni nuove, stato, modo, capability efficaci, capability
+    /// assenti e il passaggio ad `offline`, oltre all'identità dichiarata
+    /// dell'adapter. Una discovery identica alla precedente non produce un
+    /// evento, e il replay ricostruisce lo stesso catalogo perché applicarla
+    /// non cambierebbe nulla.
+    ///
     /// Le capability assenti dichiarate da una sessione sostituiscono quelle
     /// della discovery precedente, senza unirle. Le sessioni note all'adapter
     /// ma assenti dallo snapshot passano a `offline`, anche se il loro stato
@@ -273,7 +287,7 @@ impl Registry {
         adapter: AdapterIdentity,
         adapter_capabilities: Vec<CapabilityId>,
         result: DiscoveryResult,
-    ) -> RegistryEvent {
+    ) -> Option<RegistryEvent> {
         let runtimes: Vec<RuntimeSnapshot> = result
             .runtimes
             .iter()
@@ -309,22 +323,25 @@ impl Registry {
                 unavailable_capabilities: session.unavailable_capabilities.clone(),
             })
             .collect();
-        self.apply_snapshot(
+        let changed = self.apply_snapshot(
             &adapter,
             &adapter_capabilities,
             &runtimes,
             &projects,
             &sessions,
         );
-        RegistryEvent::Discovery {
+        changed.then_some(RegistryEvent::Discovery {
             adapter,
             adapter_capabilities,
             runtimes,
             projects,
             sessions,
-        }
+        })
     }
 
+    /// Applica lo snapshot al catalogo e dice se qualcosa è cambiato. Ogni
+    /// scrittura è preceduta dal confronto con ciò che il catalogo già ha:
+    /// ciò che non cambia non viene riscritto e non fa produrre un evento.
     fn apply_snapshot(
         &mut self,
         adapter: &AdapterIdentity,
@@ -332,9 +349,13 @@ impl Registry {
         runtimes: &[RuntimeSnapshot],
         projects: &[ProjectSnapshot],
         sessions: &[SessionSnapshot],
-    ) {
-        self.adapters
-            .insert(adapter.adapter_instance_id.clone(), adapter.clone());
+    ) -> bool {
+        let mut changed = false;
+        if self.adapters.get(&adapter.adapter_instance_id) != Some(adapter) {
+            self.adapters
+                .insert(adapter.adapter_instance_id.clone(), adapter.clone());
+            changed = true;
+        }
 
         for runtime in runtimes {
             let capabilities = if runtime.declared_capabilities.is_empty() {
@@ -342,35 +363,39 @@ impl Registry {
             } else {
                 deduplicate(&runtime.declared_capabilities)
             };
-            self.runtimes.insert(
-                (
-                    adapter.adapter_instance_id.clone(),
-                    runtime.runtime_id.clone(),
-                ),
-                RuntimeRecord {
-                    adapter_instance_id: adapter.adapter_instance_id.clone(),
-                    runtime_id: runtime.runtime_id.clone(),
-                    product_id: runtime.product_id.clone(),
-                    technical_surface_id: runtime.technical_surface_id.clone(),
-                    runtime_version: runtime.runtime_version.clone(),
-                    state: runtime.state,
-                    capabilities,
-                },
+            let key = (
+                adapter.adapter_instance_id.clone(),
+                runtime.runtime_id.clone(),
             );
+            let record = RuntimeRecord {
+                adapter_instance_id: adapter.adapter_instance_id.clone(),
+                runtime_id: runtime.runtime_id.clone(),
+                product_id: runtime.product_id.clone(),
+                technical_surface_id: runtime.technical_surface_id.clone(),
+                runtime_version: runtime.runtime_version.clone(),
+                state: runtime.state,
+                capabilities,
+            };
+            if self.runtimes.get(&key) != Some(&record) {
+                self.runtimes.insert(key, record);
+                changed = true;
+            }
         }
 
         for project in projects {
-            self.projects.insert(
-                (
-                    adapter.adapter_instance_id.clone(),
-                    project.project_id.clone(),
-                ),
-                ProjectRecord {
-                    adapter_instance_id: adapter.adapter_instance_id.clone(),
-                    project_id: project.project_id.clone(),
-                    label: project.label.clone(),
-                },
+            let key = (
+                adapter.adapter_instance_id.clone(),
+                project.project_id.clone(),
             );
+            let record = ProjectRecord {
+                adapter_instance_id: adapter.adapter_instance_id.clone(),
+                project_id: project.project_id.clone(),
+                label: project.label.clone(),
+            };
+            if self.projects.get(&key) != Some(&record) {
+                self.projects.insert(key, record);
+                changed = true;
+            }
         }
 
         let mut seen = BTreeSet::new();
@@ -403,12 +428,28 @@ impl Registry {
                     if record.source_revision == 0 && record.state != session.state {
                         record.state = session.state;
                         record.revision = record.revision.saturating_add(1);
+                        changed = true;
                     }
-                    record.mode = session.mode;
-                    record.capabilities = capabilities;
-                    record.unavailable_capabilities = session.unavailable_capabilities.clone();
+                    // Modo, capability efficaci e capability assenti seguono
+                    // l'ultima discovery che ha dichiarato la sessione: sono
+                    // un cambio del catalogo, ma non fanno avanzare la
+                    // revisione Totum, che una discovery fa avanzare soltanto
+                    // quando cambia lo stato dichiarato.
+                    if record.mode != session.mode {
+                        record.mode = session.mode;
+                        changed = true;
+                    }
+                    if record.capabilities != capabilities {
+                        record.capabilities = capabilities;
+                        changed = true;
+                    }
+                    if record.unavailable_capabilities != session.unavailable_capabilities {
+                        record.unavailable_capabilities = session.unavailable_capabilities.clone();
+                        changed = true;
+                    }
                 }
             } else {
+                changed = true;
                 self.next_session += 1;
                 let totum_id = TotumSessionId(format!("totum.session.{}", self.next_session));
                 self.by_provider.insert(key.clone(), totum_id.clone());
@@ -451,8 +492,10 @@ impl Registry {
             if !seen.contains(&key) && !record.is_ended() && record.state != SessionState::Offline {
                 record.state = SessionState::Offline;
                 record.revision = record.revision.saturating_add(1);
+                changed = true;
             }
         }
+        changed
     }
 
     /// Applica un evento di sessione. Una revisione uguale a quella d'origine
@@ -597,6 +640,9 @@ impl Registry {
                 projects,
                 sessions,
             } => {
+                // Al replay lo snapshot è già nel journal perché aveva
+                // cambiato il catalogo: qui lo applica di nuovo, nello stesso
+                // ordine, e l'esito del confronto non serve.
                 self.apply_snapshot(
                     &adapter,
                     &adapter_capabilities,
@@ -946,13 +992,23 @@ mod tests {
         let mut empty = discovery("ref.adapter");
         empty.sessions.clear();
         let second = registry.apply_discovery(adapter(), adapter_capabilities(), empty);
+        // La sessione conclusa non passa a `offline` e non c'è altro da
+        // cambiare: una discovery che lascia il catalogo com'è non produce un
+        // evento da journalare (M2.3).
+        assert!(
+            second.is_none(),
+            "una discovery che non cambia il catalogo non produce un evento"
+        );
         let original: Vec<SessionRecord> = registry.sessions().cloned().collect();
         assert_eq!(original[0].state, SessionState::Working);
         assert!(original[0].is_ended());
 
         let mut rebuilt = Registry::new();
         rebuilt
-            .replay(vec![first, ended, second])
+            .replay(vec![
+                first.expect("la prima discovery crea il catalogo"),
+                ended,
+            ])
             .expect("replay coerente");
         let replayed: Vec<SessionRecord> = rebuilt.sessions().cloned().collect();
         assert_eq!(replayed, original);
@@ -1031,8 +1087,9 @@ mod tests {
     #[test]
     fn the_loss_replays_to_the_same_catalog() {
         let mut live = Registry::new();
-        let discovery =
-            live.apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"));
+        let discovery = live
+            .apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"))
+            .expect("la prima discovery crea il catalogo");
         let first = live
             .apply_session_event("ref.adapter", event(3, SessionState::Input))
             .expect("evento")
@@ -1128,6 +1185,283 @@ mod tests {
         let session = record(&registry);
         assert_eq!(session.state, SessionState::Working);
         assert!(session.is_ended());
+        assert_eq!((session.revision, session.source_revision), (1, 1));
+    }
+
+    /// Applica una discovery e conserva l'evento che ha prodotto; vero se lo
+    /// ha prodotto, cioè se il catalogo è cambiato.
+    fn apply(
+        registry: &mut Registry,
+        who: AdapterIdentity,
+        capabilities: Vec<CapabilityId>,
+        result: DiscoveryResult,
+        events: &mut Vec<RegistryEvent>,
+    ) -> bool {
+        match registry.apply_discovery(who, capabilities, result) {
+            Some(event) => {
+                events.push(event);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Tutto ciò che il catalogo conserva: sessioni, runtime e progetti.
+    fn whole_catalog(
+        registry: &Registry,
+    ) -> (Vec<SessionRecord>, Vec<RuntimeRecord>, Vec<ProjectRecord>) {
+        (
+            registry.sessions().cloned().collect(),
+            registry.runtimes().cloned().collect(),
+            registry.projects().cloned().collect(),
+        )
+    }
+
+    #[test]
+    fn a_discovery_produces_an_event_only_when_it_changes_the_catalog() {
+        let mut registry = Registry::new();
+        let mut events = Vec::new();
+        let mut snapshot = discovery("ref.adapter");
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                adapter_capabilities(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "la prima discovery crea il catalogo"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                adapter_capabilities(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "una discovery identica non produce un evento"
+        );
+
+        // Lo stato dichiarato, finché la generazione non ha prodotto eventi.
+        snapshot.sessions[0].state = SessionState::Input;
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                adapter_capabilities(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "lo stato dichiarato cambia"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                adapter_capabilities(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "uno stato ridichiarato non cambia più"
+        );
+
+        // Il modo.
+        snapshot.sessions[0].mode = SessionMode::Prepared;
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                adapter_capabilities(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "il modo cambia"
+        );
+
+        // Le capability efficaci: l'adapter ne dichiara una in meno.
+        let narrower: Vec<CapabilityId> = adapter_capabilities()
+            .into_iter()
+            .filter(|capability| capability.as_str() != "reply")
+            .collect();
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "le capability efficaci cambiano"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "le stesse capability dichiarate non cambiano più"
+        );
+
+        // Le capability assenti con il motivo.
+        snapshot.sessions[0]
+            .declared_capabilities
+            .retain(|capability| capability.as_str() != "stop");
+        snapshot.sessions[0].unavailable_capabilities = vec![UnavailableCapability {
+            capability: capability("stop"),
+            reason: UnavailableCapabilityReason::NotImplemented,
+        }];
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "le capability assenti cambiano"
+        );
+
+        // Una sessione nuova: la seconda esecuzione della stessa conversazione.
+        let mut second = snapshot.sessions[0].clone();
+        second.execution.execution_id = "exec.two".parse().expect("esecuzione");
+        snapshot.sessions.push(second);
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "una sessione nuova cambia il catalogo"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "le stesse sessioni non cambiano più"
+        );
+
+        // Il passaggio ad `offline` della prima esecuzione.
+        snapshot.sessions.remove(0);
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "la sessione assente dallo snapshot passa a offline"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "una sessione già offline non cambia più"
+        );
+
+        // Un runtime e un progetto.
+        snapshot.runtimes[0].state = RuntimeState::Degraded;
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "lo stato del runtime cambia"
+        );
+        snapshot.projects[0].label = Some("Rinominato".to_owned());
+        assert!(
+            apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "l'etichetta del progetto cambia"
+        );
+        assert!(
+            !apply(
+                &mut registry,
+                adapter(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "né il runtime né il progetto cambiano più"
+        );
+
+        // L'identità dichiarata dell'adapter.
+        let mut upgraded = adapter();
+        upgraded.adapter_version = "0.2.0".to_owned();
+        assert!(
+            apply(
+                &mut registry,
+                upgraded.clone(),
+                narrower.clone(),
+                snapshot.clone(),
+                &mut events
+            ),
+            "la versione dell'adapter cambia"
+        );
+        assert!(
+            !apply(&mut registry, upgraded, narrower, snapshot, &mut events),
+            "la stessa identità non cambia più"
+        );
+
+        // Gli eventi prodotti, e soltanto quelli, ricostruiscono il catalogo
+        // live: le discovery che non hanno cambiato nulla non servono al
+        // replay.
+        let mut rebuilt = Registry::new();
+        rebuilt.replay(events).expect("replay coerente");
+        assert_eq!(whole_catalog(&rebuilt), whole_catalog(&registry));
+    }
+
+    #[test]
+    fn a_snapshot_superseded_by_an_event_of_the_generation_is_not_a_change() {
+        let mut registry = Registry::new();
+        registry
+            .apply_discovery(
+                adapter(),
+                adapter_capabilities(),
+                discovery_in_state(SessionState::Working),
+            )
+            .expect("la prima discovery crea il catalogo");
+        registry
+            .apply_session_event("ref.adapter", event(1, SessionState::Paused))
+            .expect("evento")
+            .expect("nuovo");
+
+        // La generazione ha già prodotto un evento: lo stato dichiarato non
+        // si applica, e uno snapshot che non cambia nulla più non è un cambio
+        // del catalogo né produce un evento.
+        assert!(
+            registry
+                .apply_discovery(
+                    adapter(),
+                    adapter_capabilities(),
+                    discovery_in_state(SessionState::Input),
+                )
+                .is_none(),
+            "uno snapshot superato da un evento non produce un evento"
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Paused);
         assert_eq!((session.revision, session.source_revision), (1, 1));
     }
 }

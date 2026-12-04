@@ -60,7 +60,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 ### Riepilogo dell'hub
 
-Il daemon ospita l'hub in un thread proprio, che ne è l'unico proprietario (AD-029). `getStatus` non legge il journal e non parla con quel thread: legge una **cella del riepilogo**, l'unica memoria condivisa fra i due thread, che il thread dell'hub aggiorna alla fine di un giro in cui qualcosa è cambiato. Il lock della cella è tenuto soltanto per copiare o sostituire il valore, mai durante un'operazione di I/O: `getStatus` non attende mai il thread dell'hub, e viceversa.
+Il daemon ospita l'hub in un thread proprio, che ne è l'unico proprietario (AD-029). `getStatus` non legge il journal e non parla con quel thread: legge una **cella del riepilogo**, l'unica memoria condivisa fra i due thread, che il thread dell'hub aggiorna alla fine di un giro in cui qualcosa è cambiato. Il lock della cella è tenuto soltanto per copiare l'`Arc` del riepilogo o sostituire il valore — il riepilogo stesso è copiato fuori dal lock — e mai durante un'operazione di I/O: `getStatus` non attende mai il thread dell'hub, e viceversa.
 
 ```json
 "hub": {

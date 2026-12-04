@@ -100,6 +100,17 @@ Una discovery è uno snapshot riconciliato:
 - una sessione conclusa conserva il proprio esito anche se una discovery
   successiva non la riporta.
 
+**Una discovery si journala soltanto se cambia il catalogo** (M2.3, AD-030).
+Cambia il catalogo tutto ciò che l'evento porterebbe: runtime, progetti,
+sessioni nuove, stato, modo, capability efficaci, capability assenti e il
+passaggio ad `offline`, oltre all'identità dichiarata dell'adapter. Una
+discovery identica alla precedente non produce `RegistryEvent::Discovery`:
+`Registry::apply_discovery` restituisce `None`, `AdapterLifecycle::discover`
+non scrive nulla e l'hub non pubblica viste. Il daemon residente ripete la
+discovery ogni trenta secondi: senza questa regola scriverebbe circa 1,5 KiB a
+giro, cioè circa 4 MiB al giorno per adapter. Il replay resta identico, perché
+applicare uno snapshot che non ha cambiato nulla non cambiereva nulla.
+
 ## Perdita dell'adapter
 
 Quando l'hub perde un adapter — il processo termina, il canale si chiude, un
@@ -119,6 +130,20 @@ journala `AdapterLost` per ogni istanza che ha sessioni non concluse e nessun
 adapter pronto a sostenerle, perché lo stato journalato di una vita precedente
 non è attuale finché l'adapter non lo ridichiara.
 
+**Ogni passaggio dallo stato `Ready` a uno stato diverso produce la perdita.**
+L'hub la applica nel punto in cui vede l'host cambiare stato: nella lettura di
+`pump`, durante l'avvio e la discovery, e anche quando è una consegna a
+lasciare l'host non pronto — un evento incoerente arrivato mentre l'host
+attendeva un'operazione mette fine alla generazione. `Hub::mark_lost(name)`
+applica la stessa perdita a un adapter configurato che non è più pronto ed è
+idempotente: una perdita già applicata, un adapter ancora pronto o un adapter
+che non ha mai completato l'handshake non cambiano nulla e non scrivono. Il
+supervisore la chiama ogni volta che conclude che un adapter non è pronto, così
+un percorso che lasciasse la perdita indietro la troverebbe applicata dal giro
+successivo. Restano fuori, per scelta, `Hub::close` e l'arresto dell'hub
+bloccato: lì il catalogo non cambia e all'avvio seguente è
+`mark_detached_unknown` a segnare le sessioni scollegate.
+
 Il catalogo vive in memoria e viene ricostruito dal journal: non esistono
 scritture del catalogo fuori dai record descritti sotto.
 
@@ -128,9 +153,10 @@ Gli eventi di dominio sono `RegistryEvent::Discovery`,
 `RegistryEvent::Session` e, dal M2.3, `RegistryEvent::AdapterLost`, con campi in
 camelCase (`{"kind":"adapterLost","adapterInstanceId":"…"}`). Il normalizzatore
 li avvolge in un documento `{"schemaVersion":1,"event":…}`, rifiuta documenti
-oltre 64 KiB, schemi futuri e JSON non valido. La discovery viene journalata
-sempre; un evento di sessione solo quando produce una transizione; la perdita
-solo quando cambia almeno una sessione.
+oltre 64 KiB, schemi futuri e JSON non valido. Una discovery si journala
+soltanto se cambia il catalogo; un evento di sessione solo quando produce una
+transizione; la perdita solo quando cambia almeno una sessione. Un journal
+scritto quando ogni discovery veniva journalata si rilegge senza migrazione.
 
 La `revision` di `RegistryEvent::Session` resta la revisione dell'adapter: il
 journal non cambia forma per gli eventi esistenti e il replay ricalcola entrambi
@@ -158,8 +184,11 @@ aperta.
 
 - `start` e `restart` avviano il processo, completano l'handshake e fissano
   l'identità logica dell'adapter dall'hello;
-- `discover` esegue una discovery, riconcilia il catalogo e journala lo
-  snapshot, restituendo i conteggi e la posizione del record;
+- `discover` esegue una discovery e riconcilia il catalogo; journala lo
+  snapshot soltanto se cambia il catalogo. `DiscoveryOutcome` riporta i
+  conteggi e le sessioni dichiarate e dice se l'evento è stato journalato:
+  `is_journaled()` è vero e `journal_sequence` porta la posizione del record
+  soltanto quando qualcosa è stato scritto;
 - `pump_event` consegna il prossimo evento al catalogo e lo journala solo se
   applicato; uno scadere del timeout significa `None`, non un errore;
 - `check_health` invia un ping e restituisce l'ultimo stato di salute ricevuto,
@@ -197,13 +226,16 @@ journalare `AdapterLost`.
 
 ## Prove
 
-- `crates/totum-daemon/src/registry.rs`: 12 prove di unità su esecuzioni
+- `crates/totum-daemon/src/registry.rs`: 14 prove di unità su esecuzioni
   distinte, duplicati, revisioni regressive, istanze distinte, intersezione
   delle capacità, sessione assente, capacità conservate da una sessione passata
   a `offline` e replay; dal M2.3 la perdita che tocca solo le sessioni non
   concluse dell'istanza, il replay della perdita, lo stato dichiarato che si
   applica solo prima del primo evento della generazione e la sessione conclusa
-  che la perdita non cambia.
+  che la perdita non cambia; dalla seconda tornata la discovery che produce un
+  evento per ogni aspetto che cambia il catalogo e per nessuno di quelli che
+  non lo cambiano, con il replay degli eventi prodotti, e lo snapshot superato
+  da un evento della generazione che non è un cambio.
 - `crates/totum-daemon/src/event_normalizer.rs`: 8 prove su round trip,
   dominio del documento, documento senza dominio, schema futuro, dimensione,
   replay, elenco vuoto assente dal documento e perdita dell'adapter nello
@@ -217,15 +249,23 @@ journalare `AdapterLost`.
 - `crates/totum-daemon/tests/registry_journal.rs`: riapertura del journal e
   catalogo ricostruito; payload estraneo.
 - `crates/totum-reference-adapter/tests/lifecycle.rs`: discovery, evento,
-  riavvio con identificativi stabili e replay con il riferimento sintetico.
-- Dal M2.3, `crates/totum-reference-adapter/tests/m2_3_hub.rs` (8 prove di
+  riavvio con identificativi stabili e replay con il riferimento sintetico;
+  dal M2.3 la discovery identica che segue il riavvio non si journala.
+- Dal M2.3, `crates/totum-reference-adapter/tests/m2_3_hub.rs` (9 prove di
   accettazione) copre sull'hub in libreria l'attesa crescente, la perdita con
   stato `unknown` e revisione nuova, la vista `unknown` nello stream, il
   riavvio con gli stessi identificativi e senza regressioni, le sessioni
-  scollegate dopo la riapertura, la perdita riletta dal replay e l'host senza
-  quarantena; `m2_3_supervisor.rs` (3 prove dell'implementatore) copre il
-  supervisore con un istante iniettato: primo tentativo dovuto subito e
-  raddoppio dell'attesa a ogni fallimento, perdita e riavvio con revisione
-  Totum crescente fino all'azzeramento dopo la stabilità, e una scrittura
+  scollegate dopo la riapertura, la perdita riletta dal replay, l'host senza
+  quarantena e la discovery identica che non fa crescere il journal;
+  `m2_3_hub_rules.rs` (3 prove dell'implementatore, seconda tornata) copre una
+  consegna che lascia l'adapter non pronto e applica la perdita nello stesso
+  punto, `Hub::mark_lost` idempotente su una perdita già applicata, su un
+  adapter mai avviato e su uno pronto, e il ciclo di vita che journala la
+  discovery soltanto quando il catalogo cambia; `m2_3_supervisor.rs` (4 prove
+  dell'implementatore) copre il supervisore con un istante iniettato: primo
+  tentativo dovuto subito e raddoppio dell'attesa a ogni fallimento, perdita e
+  riavvio con revisione Totum crescente fino all'azzeramento dopo la
+  stabilità, la perdita osservata dal supervisore che arriva al catalogo una
+  sola volta con la discovery periodica che non scrive nulla, e una scrittura
   rifiutata dal journal che blocca il supervisore, ferma l'adapter e pubblica
   `faulted`.

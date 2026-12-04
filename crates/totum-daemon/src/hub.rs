@@ -42,10 +42,15 @@
 //!   `AdapterLost` per la sua istanza e pubblica la vista di ogni sessione
 //!   cambiata, che passa a `unknown`; `pump` prosegue con gli altri adapter e
 //!   restituisce `Ok`, e un avvio fallito non è un errore dell'hub;
+//! - ogni passaggio dallo stato `Ready` a uno stato diverso passa di qui: la
+//!   perdita si applica dove l'hub vede l'host cambiare stato — anche quando è
+//!   una consegna a lasciarlo non pronto — e [`Hub::mark_lost`] la applica a
+//!   richiesta, in modo idempotente, a un adapter che non è più pronto;
 //! - `mark_detached_unknown` applica la stessa perdita, all'avvio, alle istanze
 //!   il cui stato journalato non è più attuale;
 //! - `rediscover` ripete discovery e collegamenti di un adapter `Ready`, così
-//!   una sessione nata fuori da Totum viene vista senza riavviarlo.
+//!   una sessione nata fuori da Totum viene vista senza riavviarlo; una
+//!   discovery che non cambia il catalogo non si journala e non pubblica viste;
 //!
 //! Il modulo non apre canali e non parla il protocollo dei controller; il
 //! thread che lo usa in modo esclusivo è nel modulo `resident`.
@@ -354,7 +359,8 @@ pub struct Hub {
 /// Esito di una lettura degli adapter.
 #[derive(Default)]
 struct Drained {
-    /// Messaggi letti e applicati.
+    /// Messaggi letti e applicati. Un messaggio che il catalogo rifiuta e che
+    /// fa perdere l'adapter non è stato applicato e non conta.
     applied: usize,
     /// Sessioni di cui la lettura, o una perdita avvenuta durante la lettura,
     /// ha pubblicato la vista.
@@ -504,6 +510,24 @@ impl Hub {
         Ok(changed)
     }
 
+    /// Applica al catalogo la perdita di un adapter configurato che non è più
+    /// pronto (M2.3): journala `AdapterLost` per la sua istanza, pubblica la
+    /// vista di ogni sessione cambiata e restituisce quante sessioni sono
+    /// cambiate. È l'operazione idempotente con cui chi supervisiona l'hub fa
+    /// arrivare al catalogo ogni passaggio da `Ready` a uno stato diverso:
+    /// l'hub applica già la perdita dove vede l'host cambiare stato, quindi
+    /// ripeterla trova sessioni già `unknown` e non scrive nulla.
+    ///
+    /// Un adapter ancora pronto, o che non ha mai completato l'handshake in
+    /// questo hub e non ha un'istanza da perdere, non cambia nulla.
+    pub fn mark_lost(&mut self, name: &str) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        if self.adapter_state(name) == Some(HostState::Ready) {
+            return Ok(0);
+        }
+        self.lose(name, &mut BTreeSet::new())
+    }
+
     /// Generazione dell'host di un adapter configurato: avanza a ogni avvio,
     /// anche fallito, ed è zero prima del primo.
     pub fn adapter_generation(&self, name: &str) -> Option<u64> {
@@ -514,7 +538,8 @@ impl Hub {
     /// finché non ce ne sono più o finché il budget non è esaurito. Almeno un
     /// giro di sondaggio viene sempre fatto. Scaduti i messaggi, chiude le
     /// richieste la cui scadenza è passata. Restituisce quanti messaggi ha
-    /// applicato.
+    /// applicato: un messaggio che il catalogo rifiuta e che fa perdere
+    /// l'adapter non conta.
     ///
     /// Un adapter la cui lettura fallisce, o che il catalogo rifiuta, viene
     /// perso durante il giro: la lettura prosegue con gli altri adapter e
@@ -1037,8 +1062,13 @@ impl Hub {
     /// Perde un adapter (M2.3): ne ferma il processo, journala `AdapterLost`
     /// per la sua istanza e pubblica la vista di ogni sessione cambiata. Una
     /// perdita senza istanza dichiarata — l'handshake non è stato completato —
-    /// o che non cambia alcuna sessione non journala nulla.
-    fn lose(&mut self, name: &str, views: &mut BTreeSet<TotumSessionId>) -> Result<(), HubError> {
+    /// o che non cambia alcuna sessione non journala nulla. Restituisce quante
+    /// sessioni sono cambiate.
+    fn lose(
+        &mut self,
+        name: &str,
+        views: &mut BTreeSet<TotumSessionId>,
+    ) -> Result<usize, HubError> {
         // L'istanza si legge prima dell'arresto: l'arresto cooperativo entro
         // la grazia di D6 chiude il processo, ma l'identità che ha dichiarato
         // resta quella a cui appartengono le sessioni da segnare.
@@ -1050,9 +1080,9 @@ impl Hub {
             .map(|identity| identity.adapter_instance_id.clone());
         self.stop_adapter(name);
         let Some(instance) = instance else {
-            return Ok(());
+            return Ok(0);
         };
-        self.apply_loss(&instance, views).map(|_| ())
+        self.apply_loss(&instance, views)
     }
 
     /// Applica al catalogo la perdita di un'istanza e la journala, se cambia
@@ -1086,7 +1116,9 @@ impl Hub {
         Ok(changed)
     }
 
-    /// Esegue una discovery e journala lo snapshot nel catalogo.
+    /// Esegue una discovery. Lo snapshot si journala soltanto se cambia il
+    /// catalogo (M2.3, AD-030): una discovery identica alla precedente non
+    /// scrive nulla.
     fn discover(&mut self, name: &str) -> Result<DiscoveryOutcome, HubError> {
         let Self {
             journal,
@@ -1158,9 +1190,8 @@ impl Hub {
                 match self.next_event_of(name) {
                     Ok(Some((event, instance))) => {
                         read = true;
-                        drained.applied += 1;
                         match self.apply_event(&instance, event, &mut drained.views) {
-                            Ok(()) => {}
+                            Ok(()) => drained.applied += 1,
                             Err(error) if is_adapter_fault(&error) => fault = true,
                             Err(error) => return Err(error),
                         }
@@ -1399,6 +1430,12 @@ impl Hub {
 
     /// Consegna un comando autorizzato all'adapter che possiede la sessione,
     /// verso l'identificativo del runtime.
+    ///
+    /// Se la consegna fallisce lasciando l'host non più pronto — per esempio
+    /// un evento incoerente arrivato mentre l'host attendeva l'operazione mette
+    /// fine alla generazione — l'adapter è perso qui, nel punto in cui l'hub
+    /// vede lo stato cambiato (M2.3): la perdita arriva al catalogo senza
+    /// aspettare la lettura successiva. L'errore della consegna resta quello.
     fn deliver(
         &mut self,
         authorization: &Authorization,
@@ -1407,31 +1444,43 @@ impl Hub {
         runtime_session: &SessionId,
         now_unix_ms: u64,
     ) -> Result<CommandReceipt, HubError> {
-        let Self {
-            journal,
-            commands,
-            adapters,
-            fault,
-            ..
-        } = self;
-        let lifecycle = adapters
-            .values_mut()
-            .find(|lifecycle| {
-                lifecycle
-                    .identity()
-                    .is_some_and(|identity| identity.adapter_instance_id == adapter_instance)
-            })
-            .ok_or_else(|| HubError::Lifecycle(LifecycleError::NotStarted))?;
-        command_dispatch::dispatch_to(
-            commands,
-            journal,
-            lifecycle.host_mut(),
-            authorization,
-            submit,
-            now_unix_ms,
-            runtime_session,
-        )
-        .map_err(|error| failed(fault, HubError::Dispatch(error)))
+        let (name, delivered) = {
+            let Self {
+                journal,
+                commands,
+                adapters,
+                ..
+            } = self;
+            let (name, lifecycle) = adapters
+                .iter_mut()
+                .find(|(_, lifecycle)| {
+                    lifecycle
+                        .identity()
+                        .is_some_and(|identity| identity.adapter_instance_id == adapter_instance)
+                })
+                .ok_or_else(|| HubError::Lifecycle(LifecycleError::NotStarted))?;
+            let delivered = command_dispatch::dispatch_to(
+                commands,
+                journal,
+                lifecycle.host_mut(),
+                authorization,
+                submit,
+                now_unix_ms,
+                runtime_session,
+            );
+            (name.clone(), delivered)
+        };
+        let error = match delivered {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) => self.blocked(HubError::Dispatch(error)),
+        };
+        // Una scrittura rifiutata ha già bloccato l'hub, che non scrive più:
+        // l'adapter lo ferma chi lo supervisiona. Per ogni altro errore, un
+        // host che non è più pronto è una perdita, applicata come in `pump`.
+        if !involves_a_write(&error) && self.adapter_state(&name) != Some(HostState::Ready) {
+            self.mark_lost(&name)?;
+        }
+        Err(error)
     }
 
     /// Pubblica lo stato corrente di una richiesta come `requestUpdate`, con

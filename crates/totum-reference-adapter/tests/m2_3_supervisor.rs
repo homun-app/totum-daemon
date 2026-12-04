@@ -1,6 +1,6 @@
 //! Prove supplementari di M2.3 sul supervisore dell'hub residente
 //! (`totum_daemon::resident`), aggiunte dall'implementatore a completamento
-//! delle otto di accettazione di `m2_3_hub.rs`, che provano l'hub in libreria:
+//! delle nove di accettazione di `m2_3_hub.rs`, che provano l'hub in libreria:
 //! qui l'hub è posseduto dal supervisore e i giri sono guidati con un istante
 //! iniettato, così le attese crescenti, l'intervallo di discovery e la
 //! stabilità si provano senza attendere davvero.
@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use totum_contract::surface_a::{AdapterSummaryState, HubSummaryState};
 use totum_contract::surface_c::SessionState;
 use totum_daemon::adapter_host::{HostConfig, HostState};
+use totum_daemon::event_normalizer::{self, Decoded};
 use totum_daemon::hub::{Hub, HubAdapter, HubError, HubOptions};
-use totum_daemon::journal::{Journal, JournalBudget, JournalError};
+use totum_daemon::journal::{Journal, JournalBudget, JournalError, Position};
 use totum_daemon::platform;
-use totum_daemon::registry::SessionRecord;
+use totum_daemon::registry::{RegistryEvent, SessionRecord};
 use totum_daemon::resident::{Round, SummaryCell, Supervisor};
 
 const ADAPTER: &str = "reference";
@@ -438,4 +439,125 @@ fn a_failed_write_halts_the_supervisor_stops_the_adapter_and_reports_faulted() {
         cell.current().map(|summary| summary.state),
         Some(HubSummaryState::Faulted)
     );
+}
+
+/// Eventi del dominio `registry` conservati nel journal, in ordine di
+/// sequenza: si legge una pagina alla volta come fa il replay.
+fn registry_events(journal: &Journal) -> Vec<RegistryEvent> {
+    let stats = journal.statistics().expect("statistiche del journal");
+    let mut events = Vec::new();
+    let mut seq = stats.floor;
+    while seq < stats.high_water {
+        let page = journal
+            .read_from(Position::new(stats.epoch, seq), 16)
+            .expect("pagina del journal");
+        assert!(
+            !page.events.is_empty(),
+            "una pagina sotto l'high-water non è vuota"
+        );
+        for event in &page.events {
+            if let Decoded::Event(event) =
+                event_normalizer::decode(&event.payload).expect("documento del journal")
+            {
+                events.push(event);
+            }
+            seq = event.sequence;
+        }
+    }
+    events
+}
+
+fn discoveries(events: &[RegistryEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, RegistryEvent::Discovery { .. }))
+        .count()
+}
+
+fn losses(events: &[RegistryEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, RegistryEvent::AdapterLost { .. }))
+        .count()
+}
+
+#[test]
+fn a_loss_observed_by_the_supervisor_reaches_the_catalog_once() {
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let cell = SummaryCell::new();
+    let mut supervisor = supervisor(open_journal(&scratch), &exit_once(&scratch), &cell);
+
+    // Prima generazione: avvio, discovery, collegamenti ed eventi.
+    assert_eq!(supervisor.tick(Instant::now()).expect("giro"), Round::Busy);
+    assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 1, 0));
+    assert_eq!(sessions(&cell), (3, 0, vec![("input", 3)]));
+    let first = records(&supervisor);
+
+    // L'adapter esce da solo. Il giro che trova il canale chiuso perde
+    // l'adapter e, nello stesso giro, osservando che non è più pronto, chiede
+    // all'hub la perdita: era già applicata e non si riscrive.
+    let mut lost_at = None;
+    let deadline = Instant::now() + PATIENCE;
+    while lost_at.is_none() {
+        assert!(Instant::now() < deadline, "l'adapter non è stato perso");
+        let now = Instant::now();
+        let _ = supervisor
+            .tick(now)
+            .expect("la perdita non è un errore dell'hub");
+        if adapter(&cell).0 == AdapterSummaryState::Backoff {
+            lost_at = Some(now);
+        } else {
+            std::thread::sleep(POLL);
+        }
+    }
+    assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 1, 1));
+    assert_eq!(sessions(&cell), (3, 0, vec![("unknown", 3)]));
+    let lost = records(&supervisor);
+    for (before, after) in first.iter().zip(&lost) {
+        assert_eq!(before.id, after.id);
+        assert_eq!(after.state, SessionState::Unknown);
+        assert_eq!(after.revision, before.revision + 1, "{after:?}");
+        assert_eq!(after.source_revision, 0);
+    }
+
+    // Prima che l'adapter riparta i giri non hanno lavoro.
+    let lost_at = lost_at.expect("istante della perdita");
+    assert_eq!(
+        supervisor
+            .tick(lost_at + Duration::from_millis(999))
+            .expect("giro"),
+        Round::Idle
+    );
+
+    // Alla scadenza dell'attesa riparte: la seconda generazione ridichiara le
+    // sessioni e la discovery, che cambia il catalogo, si journala.
+    assert_eq!(
+        supervisor
+            .tick(lost_at + Duration::from_secs(1))
+            .expect("giro"),
+        Round::Busy
+    );
+    assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
+    assert_eq!(sessions(&cell), (3, 0, vec![("input", 3)]));
+
+    // La discovery periodica è identica alla precedente: il giro ha fatto
+    // lavoro, ma il journal non cresce (AD-030).
+    let ready_at = lost_at + Duration::from_secs(1);
+    assert_eq!(
+        supervisor
+            .tick(ready_at + Duration::from_secs(30))
+            .expect("giro"),
+        Round::Busy
+    );
+    assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
+
+    // Nel journal restano la perdita, una sola, e le due discovery che hanno
+    // cambiato il catalogo.
+    let journal = supervisor.close().expect("hub chiuso");
+    let events = registry_events(&journal);
+    assert_eq!(losses(&events), 1, "{events:?}");
+    assert_eq!(discoveries(&events), 2, "{events:?}");
 }

@@ -14,7 +14,13 @@
 //! - il primo avvio di ogni adapter è dovuto subito; dopo un fallimento, o
 //!   dopo una perdita osservata dal giro, il tentativo successivo è dovuto
 //!   dopo [`backoff_delay`], che cresce fino a 60 secondi e non scende mai
-//!   sotto il secondo;
+//!   sotto il secondo; l'attesa è una durata misurata dall'ultimo fallimento,
+//!   mai un istante calcolato in anticipo, così non esiste un trabocco che la
+//!   renda immediata;
+//! - ogni volta che il supervisore conclude che un adapter non è pronto — un
+//!   tentativo fallito, una discovery che lo ha perso, una perdita osservata
+//!   dal giro — chiede all'hub di applicare la perdita con [`Hub::mark_lost`],
+//!   che è idempotente: nulla si journala se nessuna sessione cambia;
 //! - se una chiamata all'hub fallisce, il supervisore pubblica il riepilogo
 //!   con stato `faulted`, ferma gli adapter e il ciclo termina: il daemon resta
 //!   in esecuzione e continua a rispondere a `getStatus`, che legge la cella.
@@ -42,6 +48,7 @@ use totum_contract::surface_c::SessionState;
 use crate::adapter_host::{HostConfig, HostState};
 use crate::administration::{self, AdapterEntry};
 use crate::hub::{Hub, HubAdapter, HubError, HubOptions};
+use crate::journal::Journal;
 use crate::platform::VerifiedRoot;
 
 /// Budget di lettura degli adapter in ogni giro.
@@ -83,14 +90,22 @@ pub fn backoff_delay(consecutive_failures: u32) -> Duration {
 ///
 /// In D10 l'unico nome ammesso è `reference`, l'adapter sintetico di D6:
 /// prodotto e superficie attesi sono quelli che dichiara nell'hello, senza
-/// argomenti. L'host non entra mai in quarantena, perché la politica di
-/// riavvio appartiene al [`Supervisor`] e non all'host.
+/// argomenti. Il nome è verificato anche qui, voce per voce, e non soltanto
+/// dal lettore di D10: se un incremento futuro ammettesse nel file un adapter
+/// di prodotto, l'hub residente continuerebbe a rifiutarlo finché non sarà
+/// collegato esplicitamente. L'host non entra mai in quarantena, perché la
+/// politica di riavvio appartiene al [`Supervisor`] e non all'host.
 pub fn configured_adapters(root: &VerifiedRoot) -> Result<Vec<HubAdapter>, ResidentError> {
     let adapters = administration::load_adapters(root).map_err(ResidentError::Adapters)?;
     adapters.entries().iter().map(resident_adapter).collect()
 }
 
 fn resident_adapter(entry: &AdapterEntry) -> Result<HubAdapter, ResidentError> {
+    if entry.name != administration::REFERENCE_ADAPTER {
+        return Err(ResidentError::UnsupportedAdapter {
+            name: entry.name.clone(),
+        });
+    }
     let mut host = HostConfig::new(
         entry.program.clone(),
         ProductId::new(REFERENCE_PRODUCT).map_err(ResidentError::InvalidIdentifier)?,
@@ -117,6 +132,13 @@ pub enum ResidentError {
     Host(crate::adapter_host::HostError),
     /// Un identificatore della configurazione non ha il formato del contratto.
     InvalidIdentifier(totum_contract::ids::InvalidValue),
+    /// Una voce di `adapters.json` nomina un adapter che l'hub residente non
+    /// avvia: in questo incremento esiste soltanto `reference`, l'adapter
+    /// sintetico di D6.
+    UnsupportedAdapter {
+        /// Nome dell'adapter non ammesso.
+        name: String,
+    },
     /// Il journal è già stato ceduto a un hub residente.
     AlreadyStarted,
     /// Il thread dell'hub non è stato creato.
@@ -139,6 +161,12 @@ impl fmt::Display for ResidentError {
             Self::InvalidIdentifier(error) => {
                 write!(formatter, "identificatore non valido: {error}")
             }
+            Self::UnsupportedAdapter { name } => write!(
+                formatter,
+                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}`",
+                administration::ADAPTERS_FILE,
+                administration::REFERENCE_ADAPTER
+            ),
             Self::AlreadyStarted => {
                 formatter.write_str("l'hub residente è già stato avviato su questo stato")
             }
@@ -156,7 +184,7 @@ impl std::error::Error for ResidentError {
             Self::Hub(error) => Some(error),
             Self::Host(error) => Some(error),
             Self::InvalidIdentifier(error) => Some(error),
-            Self::AlreadyStarted | Self::Thread { .. } => None,
+            Self::AlreadyStarted | Self::Thread { .. } | Self::UnsupportedAdapter { .. } => None,
         }
     }
 }
@@ -166,12 +194,14 @@ impl std::error::Error for ResidentError {
 ///
 /// Lo scrittore è uno solo, il thread dell'hub, che vi sostituisce il valore
 /// alla fine di un giro in cui qualcosa è cambiato. Il canale amministrativo
-/// la copia per rispondere a `getStatus` e non attende mai l'hub: il lock resta
-/// tenuto solo per il tempo di una copia o di una sostituzione, mai durante
-/// un'operazione di I/O. Non contiene stato di dominio: soltanto nomi, stati e
-/// conteggi.
+/// la legge per rispondere a `getStatus` e non attende mai l'hub: sotto il
+/// lock si copia soltanto un [`Arc`] — il riepilogo è immutabile e chi ne
+/// tiene una copia vede il valore di quando lo ha letto — e il valore, se
+/// serve possederlo, è clonato fuori dal lock. Il lock non è mai tenuto
+/// durante un'operazione di I/O. Non contiene stato di dominio: soltanto nomi,
+/// stati e conteggi.
 #[derive(Clone, Debug, Default)]
-pub struct SummaryCell(Arc<Mutex<Option<HubSummary>>>);
+pub struct SummaryCell(Arc<Mutex<Option<Arc<HubSummary>>>>);
 
 impl SummaryCell {
     /// Cella vuota: il rapporto che la legge non porta il riepilogo.
@@ -181,15 +211,24 @@ impl SummaryCell {
 
     /// Sostituisce il riepilogo corrente.
     pub fn publish(&self, summary: HubSummary) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(summary);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(summary));
     }
 
-    /// Copia del riepilogo corrente, `None` finché non è stato pubblicato.
-    pub fn current(&self) -> Option<HubSummary> {
+    /// Riepilogo corrente condiviso, `None` finché non è stato pubblicato.
+    /// Sotto il lock si copia soltanto l'`Arc`: due letture senza una
+    /// pubblicazione in mezzo condividono lo stesso valore.
+    fn shared(&self) -> Option<Arc<HubSummary>> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Copia del riepilogo corrente, `None` finché non è stato pubblicato.
+    /// L'`Arc` è copiato sotto il lock e il valore è clonato fuori, così chi
+    /// attende il lock non aspetta mai una copia del riepilogo.
+    pub fn current(&self) -> Option<HubSummary> {
+        self.shared().map(|summary| (*summary).clone())
     }
 }
 
@@ -209,9 +248,10 @@ struct Supervision {
     /// Fallimenti consecutivi: crescono a ogni tentativo fallito o perdita e
     /// tornano a zero dopo [`STABLE_AFTER`] di adapter pronto.
     consecutive_failures: u32,
-    /// Istante del prossimo tentativo. `None` quando nessun tentativo è in
-    /// attesa: prima del primo, che è dovuto subito, e dopo un avvio riuscito.
-    next_attempt: Option<Instant>,
+    /// Istante dell'ultimo fallimento, da cui si misura l'attesa del tentativo
+    /// successivo. `None` quando nessun fallimento è pendente: prima del primo
+    /// tentativo, che è dovuto subito, e dopo un avvio riuscito.
+    failed_at: Option<Instant>,
     /// Da quando l'adapter è pronto; `None` quando non lo è.
     ready_since: Option<Instant>,
     /// Istante dell'ultima discovery, all'avvio o a intervallo di discovery.
@@ -219,21 +259,32 @@ struct Supervision {
 }
 
 impl Supervision {
-    /// Un fallimento o una perdita: conta e fissa il tentativo successivo.
+    /// Un fallimento o una perdita: conta e riparte l'attesa da qui.
     fn failed(&mut self, now: Instant) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.next_attempt = now
-            .checked_add(backoff_delay(self.consecutive_failures))
-            .or(Some(now));
+        self.failed_at = Some(now);
         self.ready_since = None;
     }
 
-    /// Un avvio riuscito: azzera il prossimo tentativo e riparte da qui sia
-    /// la stabilità sia l'intervallo di discovery.
+    /// Un avvio riuscito: azzera l'attesa e riparte da qui sia la stabilità
+    /// sia l'intervallo di discovery.
     fn became_ready(&mut self, now: Instant) {
         self.ready_since = Some(now);
-        self.next_attempt = None;
+        self.failed_at = None;
         self.last_discovery = Some(now);
+    }
+
+    /// Vero se il tentativo successivo è dovuto all'istante dato: subito
+    /// quando nessun fallimento è pendente, altrimenti quando dall'ultimo
+    /// fallimento è trascorsa l'attesa crescente.
+    ///
+    /// L'attesa è una durata, misurata con una sottrazione satura, e non un
+    /// istante calcolato in anticipo: non esiste un trabocco che possa rendere
+    /// il tentativo immediato, qualunque sia il numero di fallimenti.
+    fn attempt_due(&self, now: Instant) -> bool {
+        self.failed_at.is_none_or(|failed_at| {
+            now.saturating_duration_since(failed_at) >= backoff_delay(self.consecutive_failures)
+        })
     }
 }
 
@@ -279,6 +330,13 @@ impl Supervisor {
         &self.hub
     }
 
+    /// Ferma gli adapter e restituisce il journal, come [`Hub::close`]: chi
+    /// ha finito di supervisionare chiude l'hub e può rileggere ciò che ha
+    /// scritto. Il supervisore non esiste più, quindi nessun altro giro segue.
+    pub fn close(self) -> Result<Journal, HubError> {
+        self.hub.close()
+    }
+
     /// Riepilogo corrente dell'hub, nello stato in cui si trova: è ciò che
     /// viene pubblicato nella cella.
     pub fn summary(&self) -> HubSummary {
@@ -299,6 +357,10 @@ impl Supervisor {
     ///    [`STABLE_AFTER`];
     /// 4. `rediscover` per ogni adapter pronto ogni [`DISCOVERY_INTERVAL`];
     /// 5. se qualcosa è cambiato, pubblicazione del riepilogo.
+    ///
+    /// Ogni volta che il giro conclude che un adapter non è pronto, la perdita
+    /// passa dall'hub al catalogo con [`Hub::mark_lost`], in modo idempotente,
+    /// prima di contare il fallimento.
     ///
     /// Un errore di qualunque chiamata all'hub — lo stato `faulted` o una
     /// scrittura rifiutata — blocca il supervisore: pubblica il riepilogo con
@@ -368,28 +430,45 @@ fn settle(
 ) -> Result<bool, HubError> {
     let ready = hub.adapter_state(name) == Some(HostState::Ready);
 
-    // Perdita osservata dal giro: era pronto e non lo è più. Conta come un
-    // fallimento, così il riavvio segue la stessa attesa crescente.
+    // Perdita osservata dal giro: era pronto e non lo è più. La perdita arriva
+    // al catalogo qui, in modo idempotente, e conta come un fallimento, così
+    // il riavvio segue la stessa attesa crescente.
     if !ready && supervision.ready_since.take().is_some() {
-        supervision.failed(now);
-        return Ok(true);
+        return departed(hub, name, supervision, now);
     }
     if ready {
         return settle_ready(hub, name, supervision, now);
     }
-    if supervision
-        .next_attempt
-        .is_none_or(|attempt| attempt <= now)
-    {
+    if supervision.attempt_due(now) {
         hub.start_adapter(name)?;
         if hub.adapter_state(name) == Some(HostState::Ready) {
             supervision.became_ready(now);
         } else {
-            supervision.failed(now);
+            return departed(hub, name, supervision, now);
         }
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Conclude che l'adapter non è pronto — un tentativo fallito, una discovery
+/// che lo ha perso oppure una perdita osservata dal giro — e fa arrivare la
+/// perdita al catalogo prima di contare il fallimento.
+///
+/// [`Hub::mark_lost`] journala `AdapterLost` soltanto se qualche sessione
+/// cambia: l'hub applica già la perdita dove vede l'host cambiare stato, e
+/// ripeterla qui non scrive nulla; un percorso che la lasciasse indietro la
+/// troverebbe comunque applicata da questo giro. Restituisce `true`, perché un
+/// fallimento cambia il riepilogo.
+fn departed(
+    hub: &mut Hub,
+    name: &str,
+    supervision: &mut Supervision,
+    now: Instant,
+) -> Result<bool, HubError> {
+    hub.mark_lost(name)?;
+    supervision.failed(now);
+    Ok(true)
 }
 
 /// Il giro di un adapter pronto: la discovery a intervalli e l'azzeramento
@@ -412,8 +491,7 @@ fn settle_ready(
     supervision.last_discovery = Some(now);
     if hub.adapter_state(name) != Some(HostState::Ready) {
         // La discovery ha perso l'adapter: è un fallimento di questo giro.
-        supervision.failed(now);
-        return Ok(true);
+        return departed(hub, name, supervision, now);
     }
     settle_stable(supervision, stable);
     Ok(true)
@@ -628,9 +706,10 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
 mod tests {
     use super::*;
     use crate::event_normalizer;
-    use crate::journal::Journal;
     use crate::platform;
     use crate::registry::{AdapterIdentity, Registry};
+    use std::ffi::OsStr;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use totum_contract::surface_a::HubSummaryState;
@@ -722,11 +801,13 @@ mod tests {
                 descriptor("sess.two", "exec.two", SessionState::Input),
             ],
         };
-        let snapshot = registry.apply_discovery(
-            adapter,
-            vec!["readStatus".parse().expect("capability")],
-            discovery,
-        );
+        let snapshot = registry
+            .apply_discovery(
+                adapter,
+                vec!["readStatus".parse().expect("capability")],
+                discovery,
+            )
+            .expect("la prima discovery crea il catalogo");
         event_normalizer::append(&mut journal, &snapshot).expect("snapshot nel journal");
         let ended = registry
             .apply_session_event(
@@ -783,16 +864,149 @@ mod tests {
             },
         };
         cell.publish(summary.clone());
-        // La copia è indipendente dalla cella: sostituire il valore non la cambia.
+        // Finché nulla viene pubblicato due letture condividono lo stesso
+        // riepilogo: sotto il lock si copia soltanto l'`Arc`.
         let copy = cell.current().expect("riepilogo pubblicato");
+        let shared = cell.shared().expect("riepilogo pubblicato");
+        assert!(Arc::ptr_eq(
+            &shared,
+            &cell.shared().expect("riepilogo pubblicato")
+        ));
+        // La copia non cambia quando la cella ne riceve una nuova: il
+        // riepilogo è immutabile e la pubblicazione ne crea un altro.
         cell.publish(HubSummary {
             state: HubSummaryState::Faulted,
             ..summary
         });
         assert_eq!(copy.state, HubSummaryState::Running);
-        assert_eq!(
-            cell.current().map(|hub| hub.state),
-            Some(HubSummaryState::Faulted)
+        let current = cell.current().expect("riepilogo pubblicato");
+        assert_eq!(current.state, HubSummaryState::Faulted);
+        assert!(
+            !Arc::ptr_eq(&shared, &cell.shared().expect("riepilogo pubblicato")),
+            "una pubblicazione crea un riepilogo nuovo"
+        );
+    }
+
+    #[test]
+    fn a_failure_never_makes_the_next_attempt_due_at_once() {
+        // L'attesa è una durata dall'ultimo fallimento, non un istante da
+        // sommare: con qualunque numero di fallimenti consecutivi, fino al
+        // massimo, il tentativo non è dovuto nello stesso istante e lo è
+        // quando l'attesa è trascorsa.
+        for previous in [0u32, 1, 2, 5, 6, 30, u32::MAX - 1] {
+            let mut supervision = Supervision {
+                consecutive_failures: previous,
+                ..Supervision::default()
+            };
+            let now = Instant::now();
+            supervision.failed(now);
+            let failures = previous.saturating_add(1);
+            assert_eq!(supervision.consecutive_failures, failures);
+            let wait = backoff_delay(failures);
+            assert!(
+                !wait.is_zero(),
+                "{failures} fallimenti: l'attesa non è nulla"
+            );
+            assert!(
+                !supervision.attempt_due(now),
+                "{failures} fallimenti: il tentativo non è dovuto nello stesso istante"
+            );
+            assert!(
+                supervision.attempt_due(
+                    now.checked_add(wait)
+                        .expect("un istante dopo l'attesa crescente")
+                ),
+                "{failures} fallimenti: il tentativo è dovuto dopo {wait:?}"
+            );
+        }
+        // Prima di qualunque fallimento il tentativo è dovuto subito.
+        assert!(
+            Supervision::default().attempt_due(Instant::now()),
+            "il primo tentativo è dovuto subito"
+        );
+    }
+
+    #[test]
+    fn an_adapter_other_than_the_reference_is_refused_before_its_program_is_read() {
+        let foreign = AdapterEntry {
+            name: "other".to_owned(),
+            program: "/nonexistent/adapter".to_owned(),
+            revision: 1,
+        };
+        let error = resident_adapter(&foreign)
+            .err()
+            .expect("adapter non ammesso");
+        assert!(
+            matches!(&error, ResidentError::UnsupportedAdapter { name } if name == "other"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("other"),
+            "il messaggio nomina l'adapter: {message}"
+        );
+        assert!(
+            message.contains(administration::ADAPTERS_FILE),
+            "il messaggio nomina il file: {message}"
+        );
+        assert!(
+            message.contains(administration::REFERENCE_ADAPTER),
+            "il messaggio nomina l'unico ammesso: {message}"
+        );
+
+        // La voce di riferimento è ammessa con il programma della voce e senza
+        // quarantena: la politica di riavvio appartiene al supervisore. Il
+        // programma è un percorso assoluto su ogni piattaforma.
+        let program = std::env::current_exe()
+            .expect("eseguibile della prova")
+            .to_string_lossy()
+            .into_owned();
+        let reference = AdapterEntry {
+            name: administration::REFERENCE_ADAPTER.to_owned(),
+            program: program.clone(),
+            revision: 1,
+        };
+        let adapter = resident_adapter(&reference).expect("la voce di riferimento è ammessa");
+        assert_eq!(adapter.name, administration::REFERENCE_ADAPTER);
+        assert!(!adapter.host.quarantine, "nessuna quarantena nel daemon");
+        assert_eq!(adapter.host.executable, PathBuf::from(&program));
+    }
+
+    #[test]
+    fn a_file_that_lists_another_adapter_fails_naming_the_file() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let root = platform::prepare_root(&scratch.root()).expect("radice verificata");
+        let program = std::env::current_exe().expect("eseguibile della prova");
+        let document = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "adapters": [{
+                "name": "other",
+                "program": program.to_string_lossy(),
+                "revision": 1
+            }]
+        }))
+        .expect("documento JSON");
+        let mut file = root
+            .create_file(OsStr::new(administration::ADAPTERS_FILE))
+            .expect("adapters.json creato");
+        file.write_all(&document).expect("documento scritto");
+        drop(file);
+
+        let error = configured_adapters(&root)
+            .err()
+            .expect("un adapter diverso da reference è rifiutato");
+        let message = error.to_string();
+        assert!(
+            message.contains(administration::ADAPTERS_FILE),
+            "la diagnosi nomina il file: {message}"
+        );
+        assert!(
+            message.contains("other"),
+            "la diagnosi nomina l'adapter: {message}"
         );
     }
 

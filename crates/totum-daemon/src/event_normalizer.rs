@@ -13,6 +13,11 @@
 //! retrocompatibile in lettura. Un documento scritto prima di M1 non ha il
 //! campo e si legge con una lista vuota; la lista vuota non viene scritta.
 //!
+//! Dal M2.3 (AD-030) una discovery che non cambia il catalogo non viene
+//! scritta: il daemon residente la ripete a intervalli e il journal conserva
+//! soltanto gli snapshot che hanno cambiato qualcosa. Il replay non cambia,
+//! perché applicare uno snapshot che non ha cambiato nulla non cambiava nulla.
+//!
 //! La perdita di un adapter (M2.3) è il terzo evento del dominio,
 //! `RegistryEvent::AdapterLost`, nello stesso documento e con lo stesso
 //! schema: il replay la riapplica e un journal scritto prima di M2.3 si rilegge
@@ -315,11 +320,13 @@ mod tests {
             technical_surface_id: "synthetic".to_owned(),
             adapter_version: "0.1.0".to_owned(),
         };
-        let first = live.apply_discovery(
-            adapter,
-            vec!["readStatus".parse().expect("capability")],
-            discovery(),
-        );
+        let first = live
+            .apply_discovery(
+                adapter,
+                vec!["readStatus".parse().expect("capability")],
+                discovery(),
+            )
+            .expect("la prima discovery crea il catalogo");
         let second = live
             .apply_session_event(
                 "ref.adapter",
@@ -356,11 +363,13 @@ mod tests {
             technical_surface_id: "synthetic".to_owned(),
             adapter_version: "0.1.0".to_owned(),
         };
-        let event = registry.apply_discovery(
-            adapter,
-            vec!["readStatus".parse().expect("capability")],
-            discovery(),
-        );
+        let event = registry
+            .apply_discovery(
+                adapter,
+                vec!["readStatus".parse().expect("capability")],
+                discovery(),
+            )
+            .expect("la prima discovery crea il catalogo");
         let encoded = encode(&event).expect("codifica");
         let document: serde_json::Value = serde_json::from_slice(&encoded).expect("JSON");
         let session = &document["event"]["sessions"][0];

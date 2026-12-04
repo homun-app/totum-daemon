@@ -21,7 +21,11 @@
 //! collegamento non produce alcun evento, così le sessioni restano alla
 //! revisione zero della discovery; `failed-delivery` è identica a `requests`,
 //! ma il runtime rifiuta con `operationRejected` la prima decisione consegnata
-//! a ogni sessione e applica le successive. La modalità `exit-once <marcatore>`
+//! a ogni sessione e applica le successive. `stray-event-on-operation` serve
+//! alle prove supplementari dell'hub di M2.3: è identica a `requests`, ma prima
+//! di rispondere a un'operazione invia un evento di sessione per `sess.ghost`,
+//! che la discovery non dichiara; l'host lo rifiuta e mette fine alla
+//! generazione durante la consegna. La modalità `exit-once <marcatore>`
 //! serve alle prove di M2.3 sulla perdita dell'adapter: se il file marcatore
 //! non esiste lo crea, si comporta come `normal` e termina con codice zero
 //! 300 ms dopo aver risposto al primo ping; se il marcatore esiste si comporta
@@ -111,7 +115,8 @@ fn run(mode: &str, marker: Option<&str>) -> Result<(), Failure> {
         | "local-decision"
         | "stray-request"
         | "no-attach-event"
-        | "failed-delivery" => serve(mode, false),
+        | "failed-delivery"
+        | "stray-event-on-operation" => serve(mode, false),
         "exit-once" => {
             let marker = marker.ok_or("exit-once richiede il percorso del marcatore")?;
             serve("normal", create_marker(marker)?)
@@ -233,13 +238,17 @@ fn hello(mode: &str) -> AdapterHello {
     }
 }
 
-/// Vero nelle modalità di prova di M2.1 e M2.2 in cui l'adapter segnala le
-/// richieste del runtime: `requests`, `local-decision`, `stray-request` e
-/// `failed-delivery`.
+/// Vero nelle modalità di prova di M2.1, M2.2 e M2.3 in cui l'adapter segnala
+/// le richieste del runtime: `requests`, `local-decision`, `stray-request`,
+/// `failed-delivery` e `stray-event-on-operation`.
 fn raises_requests(mode: &str) -> bool {
     matches!(
         mode,
-        "requests" | "local-decision" | "stray-request" | "failed-delivery"
+        "requests"
+            | "local-decision"
+            | "stray-request"
+            | "failed-delivery"
+            | "stray-event-on-operation"
     )
 }
 
@@ -622,6 +631,20 @@ fn handle_operation(
     refused: &mut BTreeSet<String>,
     operation: Operation,
 ) -> Result<(), Failure> {
+    // In `stray-event-on-operation` (prove dell'hub di M2.3) il runtime, prima
+    // di rispondere all'operazione, invia un evento per una sessione che la
+    // discovery non dichiara: l'host D6 lo rifiuta e mette fine alla
+    // generazione durante la consegna.
+    if mode == "stray-event-on-operation" {
+        peer.send(AdapterMessage::SessionEvent(SessionEvent {
+            session_id: ident::<SessionId>("sess.ghost"),
+            revision: 1,
+            event: SessionEventKind::Updated {
+                state: SessionState::Working,
+                mode: None,
+            },
+        }))?;
+    }
     if !attached.contains(operation.session_id.as_str()) {
         return peer.send(AdapterMessage::OperationRejected(OperationRejected {
             operation_id: operation.operation_id.clone(),
