@@ -1,0 +1,28 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-session-update-also-declared",
+  "type": "sessionUpdate",
+  "session": {
+    "sessionId": "totum.session.1",
+    "productId": "reference",
+    "projectId": "proj.alpha",
+    "revision": 2,
+    "mode": "observed",
+    "state": "approval",
+    "capabilities": [
+      "readStatus",
+      "receiveApproval",
+      "decideApproval"
+    ],
+    "unavailableCapabilities": [
+      {
+        "capability": "receiveApproval",
+        "reason": "notImplemented"
+      }
+    ]
+  }
+}
