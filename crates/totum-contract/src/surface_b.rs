@@ -9,6 +9,9 @@
 //! Distinzioni rappresentate:
 //!
 //! - richiesta (`RequestId`) e revisione della sessione che l'ha prodotta;
+//! - revisione corrente della richiesta (`requestUpdate.revision`), che il
+//!   controller rimanda in `requestRevision`: cresce quando una consegna
+//!   fallisce, così un nuovo tentativo non presenta una revisione vecchia;
 //! - classe effettiva e base della classificazione, così la UI non presenta
 //!   come dichiarato dal runtime un rischio dedotto dalla policy dell'hub;
 //! - decisione legata all'azione: il digest lega la decisione alla specifica
@@ -73,7 +76,9 @@ pub struct SessionView {
     pub session_id: SessionId,
     pub product_id: ProductId,
     pub project_id: ProjectId,
-    /// Revisione Totum del catalogo, maggiore di zero.
+    /// Revisione Totum del catalogo. `0` è lo stato che la discovery ha
+    /// appena creato, prima di ogni evento della sessione: una sessione
+    /// scoperta e ferma è comunque visibile al controller.
     pub revision: u64,
     pub mode: SessionMode,
     pub state: SessionState,
@@ -88,12 +93,6 @@ pub struct SessionView {
 
 impl SessionView {
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
-        if self.revision == 0 {
-            return Err(ValidationError::invalid(
-                "revision",
-                "must be greater than zero",
-            ));
-        }
         validate_capabilities("capabilities", &self.capabilities)?;
         validate_unavailable_capabilities(&self.capabilities, &self.unavailable_capabilities)
     }
@@ -307,6 +306,11 @@ impl RequestDescriptor {
 pub struct RequestUpdate {
     pub request: RequestDescriptor,
     pub state: RequestState,
+    /// Revisione corrente della richiesta nel ciclo di vita dell'hub: è il
+    /// valore che il controller rimanda in `requestRevision` del comando.
+    /// Parte dalla `sessionRevision` del descrittore e cresce di uno a ogni
+    /// consegna fallita; non è mai zero.
+    pub revision: u64,
 }
 
 impl RequestUpdate {
@@ -314,10 +318,17 @@ impl RequestUpdate {
         Ok(Self {
             request: reader.take("request")?,
             state: reader.take("state")?,
+            revision: reader.take("revision")?,
         })
     }
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if self.revision == 0 {
+            return Err(ValidationError::invalid(
+                "revision",
+                "must be greater than zero",
+            ));
+        }
         self.request.validate()
     }
 }

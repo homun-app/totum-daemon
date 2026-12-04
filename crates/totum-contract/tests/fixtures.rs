@@ -388,6 +388,7 @@ fn controller_fixtures_decode_with_expected_values() {
             assert_eq!(request.risk_basis, RiskBasis::Policy);
             assert_eq!(request.reported_risk, Some(RiskClass::Medium));
             assert_eq!(update.state, RequestState::Pending);
+            assert_eq!(update.revision, 1);
         }
         other => panic!("expected a request update, found {other:?}"),
     }
@@ -499,7 +500,7 @@ fn session_update_fixtures_decode_with_expected_values() {
 
 #[test]
 fn an_absent_risk_class_is_always_high() {
-    let absent = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-absent-risk","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"input","action":{"description":"Answer the runtime question","digest":"0123456789abcdef"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    let absent = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-absent-risk","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"input","action":{"description":"Answer the runtime question","digest":"0123456789abcdef"},"risk":"high","riskBasis":"absent"},"state":"pending","revision":1}"#;
     let decoded = decode(absent.as_bytes()).expect("an absent class is accepted as high");
     match controller(&decoded) {
         ControllerMessage::RequestUpdate(update) => {
@@ -539,7 +540,7 @@ fn action_digests_follow_the_working_format() {
     assert!(ActionDigest::new("0123456789abcdeg").is_err());
     assert!(ActionDigest::new("0".repeat(130)).is_err());
 
-    let bad = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-bad-digest","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"approval","action":{"description":"Run the tests","digest":"not-a-digest"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    let bad = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-bad-digest","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"approval","action":{"description":"Run the tests","digest":"not-a-digest"},"risk":"high","riskBasis":"absent"},"state":"pending","revision":1}"#;
     assert!(matches!(
         decode(bad.as_bytes()),
         Err(DecodeError::InvalidField { field, .. }) if field == "request"
@@ -803,8 +804,11 @@ fn a_runtime_without_declared_capabilities_stays_compatible() {
 
 #[test]
 fn invalid_session_update_fixtures_name_the_refused_field() {
+    // Una revisione negativa non è un intero senza segno: è un errore di
+    // decodifica dell'intera vista, come il prodotto mancante. La revisione
+    // zero, invece, è lo stato appena scoperto dalla discovery ed è ammessa.
     for (fixture, field) in [
-        ("invalid/session-update-zero-revision.json", "revision"),
+        ("invalid/session-update-negative-revision.json", "session"),
         (
             "invalid/session-update-also-declared.json",
             "unavailableCapabilities",

@@ -371,9 +371,10 @@ impl Hub {
     /// tutto ciò che i collegamenti hanno prodotto, e applica quei messaggi.
     /// Pubblica poi la vista di ogni sessione che la discovery o il
     /// collegamento hanno creato o modificato e di cui la lettura non ha già
-    /// pubblicato la vista. Una sessione ancora a revisione zero non ha una
-    /// vista rappresentabile — il contratto esige una revisione positiva — e
-    /// la pubblica alla sua prima transizione.
+    /// pubblicato la vista, anche a revisione zero: una sessione che la
+    /// discovery ha appena creato e che al collegamento non ha prodotto alcun
+    /// evento è visibile al controller senza aspettare la sua prima
+    /// transizione, che pubblicherà la vista nuova.
     pub fn start_adapter(&mut self, name: &str) -> Result<usize, HubError> {
         self.require_healthy()?;
         let instance = self.start(name)?;
@@ -417,7 +418,7 @@ impl Hub {
             .collect::<Vec<_>>()
         {
             let unchanged = before.get(&record.id) == Some(&record);
-            if drained.views.contains(&record.id) || unchanged || record.revision == 0 {
+            if drained.views.contains(&record.id) || unchanged {
                 continue;
             }
             self.publish_session_view(&record)?;
@@ -1119,7 +1120,8 @@ impl Hub {
         .map_err(|error| failed(fault, HubError::Dispatch(error)))
     }
 
-    /// Pubblica lo stato corrente di una richiesta come `requestUpdate`.
+    /// Pubblica lo stato corrente di una richiesta come `requestUpdate`, con
+    /// la revisione corrente che il controller rimanda nella decisione.
     fn publish_request(&mut self, key: &RequestKey) -> Result<(), HubError> {
         let Some(record) = self.requests.get(key) else {
             return Err(self.blocked(HubError::Inconsistent {
@@ -1129,6 +1131,7 @@ impl Hub {
         let update = RequestUpdate {
             request: record.descriptor().clone(),
             state: record.state(),
+            revision: record.revision(),
         };
         self.publish(
             MessageType::RequestUpdate,

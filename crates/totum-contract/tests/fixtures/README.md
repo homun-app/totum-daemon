@@ -15,7 +15,9 @@ controller con le capability effettive e una capability assente con il motivo;
 `session-update-ended.json` mostra una sessione conclusa, con `ended` e senza
 l'elenco vuoto delle capability assenti. Sono nell'elenco `VALID_FIXTURES` di
 `fixtures.rs`, quindi soggette anche alle prove di round-trip e di assenza di
-panici sui byte troncati o alterati.
+panici sui byte troncati o alterati. `request-update.json` porta `revision`
+accanto a `state`: la revisione corrente della richiesta, che il controller
+rimanda nel comando.
 
 ## `invalid/`
 
@@ -28,9 +30,11 @@ classificazione di rischio incoerente con la base dichiarata, ricevuta con
 stato ed esito incoerenti e consultazione che restituisce la ricevuta di un
 altro comando.
 
-Di M2.2: revisione della vista zero (`session-update-zero-revision.json`),
-capability insieme efficace e assente (`session-update-also-declared.json`) e
-prodotto mancante dalla vista (`session-update-missing-product.json`).
+Di M2.2: revisione della vista negativa
+(`session-update-negative-revision.json`; la revisione zero è valida, è lo
+stato appena scoperto dalla discovery), capability insieme efficace e assente
+(`session-update-also-declared.json`) e prodotto mancante dalla vista
+(`session-update-missing-product.json`).
 
 I casi fuori limite (65 capability, testo oltre 4096 caratteri, messaggio oltre
 64 KiB) sono costruiti nei test per restare leggibili.

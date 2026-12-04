@@ -1,7 +1,9 @@
 //! Prove supplementari di M2.2, aggiunte dall'implementatore a completamento
 //! delle dodici di accettazione di `m2_2_hub.rs`: l'ordine di consegna
 //! dell'host per le richieste del runtime, il sondaggio a attesa zero, i
-//! rifiuti di `submit` che precedono ogni consegna e la lettura dello stream.
+//! rifiuti di `submit` che precedono ogni consegna, la lettura dello stream,
+//! la vista di una sessione scoperta e mai cambiata e la revisione nuova che
+//! `requestUpdate` porta dopo una consegna fallita.
 //!
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
@@ -335,6 +337,29 @@ fn document_type(event: &totum_daemon::streaming::StreamEvent) -> String {
     value["type"].as_str().expect("type").to_owned()
 }
 
+/// Documenti della superficie B pubblicati, nello snapshot del controller.
+fn snapshot_documents(hub: &mut Hub) -> Vec<Value> {
+    hub.snapshot(CONTROLLER)
+        .expect("snapshot")
+        .events
+        .iter()
+        .map(|event| serde_json::from_str(&event.payload).expect("payload JSON"))
+        .collect()
+}
+
+/// Ultimo `requestUpdate` di una richiesta visto dal controller nello snapshot.
+fn seen_update(hub: &mut Hub, session: &SessionId, request: &str) -> Value {
+    snapshot_documents(hub)
+        .into_iter()
+        .rev()
+        .find(|document| {
+            document["type"] == json!("requestUpdate")
+                && document["request"]["sessionId"] == json!(session.as_str())
+                && document["request"]["requestId"] == json!(request)
+        })
+        .unwrap_or_else(|| panic!("request {request} must be visible to the controller"))
+}
+
 #[test]
 fn submit_refuses_before_any_delivery_and_records_nothing() {
     if skip_if_elevated() {
@@ -577,6 +602,19 @@ fn a_stream_delivers_what_follows_the_snapshot_and_the_document_id_is_the_event_
         .map(|delivery| document_type(&delivery.event))
         .collect();
     assert_eq!(kinds, ["requestUpdate", "requestUpdate"]);
+    let updates: Vec<Value> = poll
+        .deliveries
+        .iter()
+        .map(|delivery| serde_json::from_str(&delivery.event.payload).expect("payload JSON"))
+        .collect();
+    assert_eq!(
+        updates
+            .iter()
+            .map(|document| (document["state"].clone(), document["revision"].clone()))
+            .collect::<Vec<_>>(),
+        [(json!("decided"), json!(1)), (json!("applied"), json!(1))],
+        "every published requestUpdate carries the current request revision"
+    );
     assert!(poll.up_to_date);
     let stream_seq: Vec<u64> = poll
         .deliveries
@@ -655,4 +693,149 @@ fn starting_a_running_adapter_is_refused_without_a_second_process() {
     ));
     assert_eq!(hub.adapter_state(ADAPTER), Some(HostState::Ready));
     hub.close().expect("hub chiuso");
+}
+
+#[test]
+fn start_publishes_the_view_of_a_session_the_discovery_created_and_no_event_changed() {
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    // Al collegamento nessuna sessione produce un evento: restano allo stato
+    // e alla revisione zero della discovery.
+    let mut hub = started_hub(&scratch.state(), "no-attach-event");
+    let sessions = grant(&mut hub, &["sess.one", "sess.two", "sess.three"]);
+
+    let documents = snapshot_documents(&mut hub);
+    assert_eq!(
+        documents.len(),
+        3,
+        "one view per catalog session: {documents:?}"
+    );
+    for (provider, session) in ["sess.one", "sess.two", "sess.three"].iter().zip(&sessions) {
+        let record = hub
+            .session_for_provider("ref.adapter", provider)
+            .unwrap_or_else(|| panic!("{provider} must be in the catalog"));
+        assert_eq!(record.revision, 0, "{provider} received no event");
+        let view = documents
+            .iter()
+            .find(|document| document["session"]["sessionId"] == json!(session.as_str()))
+            .unwrap_or_else(|| panic!("the view of {provider} must be published: {documents:?}"));
+        assert_eq!(view["type"], json!("sessionUpdate"));
+        assert_eq!(
+            view["session"]["revision"],
+            json!(0),
+            "a discovered, idle session is visible at revision 0: {view}"
+        );
+        assert_eq!(
+            view["session"]["state"],
+            serde_json::to_value(record.state).expect("stato")
+        );
+        assert_eq!(
+            view["session"]["mode"],
+            serde_json::to_value(record.mode).expect("modo")
+        );
+        assert_eq!(
+            view["session"]["capabilities"],
+            serde_json::to_value(&record.capabilities).expect("capability")
+        );
+    }
+}
+
+#[test]
+fn a_failed_delivery_publishes_the_new_revision_and_the_retry_carries_it() {
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut hub = started_hub(&scratch.state(), "failed-delivery");
+    let one = grant(&mut hub, &["sess.one"])[0].clone();
+
+    let seen = seen_update(&mut hub, &one, "req.approval.one");
+    assert_eq!(seen["state"], json!("pending"));
+    assert_eq!(seen["revision"], json!(1));
+
+    // Il runtime rifiuta la prima decisione: la consegna fallisce e la
+    // richiesta torna decidibile con una revisione nuova, che il controller
+    // legge dal `requestUpdate` pubblicato.
+    let receipt = hub
+        .submit(
+            CONTROLLER,
+            approve(
+                "cmd.refused",
+                &one,
+                "req.approval.one",
+                1,
+                DIGEST,
+                true,
+                None,
+            ),
+        )
+        .expect("ricevuta");
+    assert_eq!(receipt.state, CommandState::Rejected, "{receipt:?}");
+    assert_eq!(
+        receipt.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::AdapterFailure)
+    );
+    assert_eq!(
+        request_state(&hub, &one, "req.approval.one"),
+        Some(RequestState::DeliveryFailed)
+    );
+    let seen = seen_update(&mut hub, &one, "req.approval.one");
+    assert_eq!(seen["state"], json!("deliveryFailed"));
+    assert_eq!(
+        seen["revision"],
+        json!(2),
+        "a failed delivery publishes the new revision: {seen}"
+    );
+
+    // La revisione vista prima è vecchia; quella pubblicata è quella che il
+    // nuovo tentativo rimanda.
+    assert_eq!(
+        refusal(
+            &hub.submit(
+                CONTROLLER,
+                approve("cmd.stale", &one, "req.approval.one", 1, DIGEST, true, None),
+            )
+            .expect("ricevuta")
+        ),
+        (&ErrorCode::StaleRevision, false)
+    );
+    let retry = seen["revision"].as_u64().expect("revisione pubblicata");
+    let receipt = hub
+        .submit(
+            CONTROLLER,
+            approve(
+                "cmd.retry",
+                &one,
+                "req.approval.one",
+                retry,
+                DIGEST,
+                true,
+                None,
+            ),
+        )
+        .expect("submit");
+    assert_eq!(receipt.state, CommandState::Succeeded, "{receipt:?}");
+    assert_eq!(
+        request_state(&hub, &one, "req.approval.one"),
+        Some(RequestState::Applied)
+    );
+
+    // Ogni transizione è pubblicata una volta, con la revisione corrente.
+    let published: Vec<(Value, Value)> = snapshot_documents(&mut hub)
+        .into_iter()
+        .filter(|document| document["type"] == json!("requestUpdate"))
+        .map(|document| (document["state"].clone(), document["revision"].clone()))
+        .collect();
+    assert_eq!(
+        published,
+        [
+            (json!("pending"), json!(1)),
+            (json!("decided"), json!(1)),
+            (json!("deliveryFailed"), json!(2)),
+            (json!("decided"), json!(2)),
+            (json!("applied"), json!(2)),
+        ]
+    );
 }

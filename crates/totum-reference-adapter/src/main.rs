@@ -15,8 +15,13 @@
 //! M2.2: l'adapter segnala le richieste del runtime con `requestRaised`;
 //! soltanto in `local-decision` chiude nel terminale quella di `sess.one` con
 //! `requestResolved`, e soltanto in `stray-request` la richiesta di `sess.one`
-//! riguarda una sessione che la discovery non dichiara. Anche queste non sono
-//! opzioni del daemon di produzione.
+//! riguarda una sessione che la discovery non dichiara. Due modalità servono
+//! alle prove supplementari dell'hub di M2.2: in `no-attach-event` il
+//! collegamento non produce alcun evento, così le sessioni restano alla
+//! revisione zero della discovery; `failed-delivery` è identica a `requests`,
+//! ma il runtime rifiuta con `operationRejected` la prima decisione consegnata
+//! a ogni sessione e applica le successive. Anche queste non sono opzioni del
+//! daemon di produzione.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -89,7 +94,9 @@ fn run(mode: &str) -> Result<(), Failure> {
         | "stderr-flood"
         | "requests"
         | "local-decision"
-        | "stray-request" => serve(mode),
+        | "stray-request"
+        | "no-attach-event"
+        | "failed-delivery" => serve(mode),
         "incompatible-major" | "foreign-product" => hello_then_wait(mode),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
@@ -193,9 +200,13 @@ fn hello(mode: &str) -> AdapterHello {
 }
 
 /// Vero nelle modalità di prova di M2.1 e M2.2 in cui l'adapter segnala le
-/// richieste del runtime: `requests`, `local-decision` e `stray-request`.
+/// richieste del runtime: `requests`, `local-decision`, `stray-request` e
+/// `failed-delivery`.
 fn raises_requests(mode: &str) -> bool {
-    matches!(mode, "requests" | "local-decision" | "stray-request")
+    matches!(
+        mode,
+        "requests" | "local-decision" | "stray-request" | "failed-delivery"
+    )
 }
 
 /// Capability dichiarate dall'adapter. Nelle modalità con richieste si aggiunge
@@ -279,6 +290,9 @@ fn serve(mode: &str) -> Result<(), Failure> {
     hello.verify_hub_hello(&hub)?;
 
     let mut attached: BTreeSet<String> = BTreeSet::new();
+    // Sessioni a cui il runtime ha già rifiutato una decisione: in
+    // `failed-delivery` rifiuta soltanto la prima.
+    let mut refused: BTreeSet<String> = BTreeSet::new();
     loop {
         let message = peer.receive()?;
         match message {
@@ -319,7 +333,7 @@ fn serve(mode: &str) -> Result<(), Failure> {
                 attached.remove(detach.session_id.as_str());
             }
             AdapterMessage::Operation(operation) => {
-                handle_operation(&mut peer, mode, &attached, operation)?;
+                handle_operation(&mut peer, mode, &attached, &mut refused, operation)?;
             }
             AdapterMessage::Ping(ping) => {
                 peer.send(AdapterMessage::Pong(Pong { nonce: ping.nonce }))?;
@@ -487,6 +501,9 @@ fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
             updated(SessionState::Input, 2),
             updated(SessionState::Input, 1),
         ],
+        // Il collegamento non produce alcun evento (prove dell'hub di M2.2):
+        // le sessioni restano allo stato e alla revisione zero della discovery.
+        "no-attach-event" => Vec::new(),
         // La richiesta di approvazione di `sess.one` segue un evento che porta
         // la sessione in `approval`, con la stessa revisione della richiesta.
         _ if raises_requests(mode) && attach.session_id.as_str() == "sess.one" => {
@@ -561,12 +578,22 @@ fn handle_operation(
     peer: &mut Peer,
     mode: &str,
     attached: &BTreeSet<String>,
+    refused: &mut BTreeSet<String>,
     operation: Operation,
 ) -> Result<(), Failure> {
     if !attached.contains(operation.session_id.as_str()) {
         return peer.send(AdapterMessage::OperationRejected(OperationRejected {
             operation_id: operation.operation_id.clone(),
             error: ProtocolError::new(ErrorCode::TargetUnavailable, false),
+        }));
+    }
+    // In `failed-delivery` (prove dell'hub di M2.2) il runtime rifiuta la
+    // prima decisione consegnata a una sessione e applica le successive: la
+    // consegna fallisce e l'hub riapre la richiesta con una revisione nuova.
+    if mode == "failed-delivery" && refused.insert(operation.session_id.as_str().to_owned()) {
+        return peer.send(AdapterMessage::OperationRejected(OperationRejected {
+            operation_id: operation.operation_id.clone(),
+            error: ProtocolError::new(ErrorCode::AdapterFailure, true),
         }));
     }
     if let Some(capability) = capability_for(&operation.operation)
