@@ -7,6 +7,11 @@
 //! documenti propri. Il replay applica gli stessi eventi nell'ordine di
 //! sequenza e ricostruisce il catalogo; un evento duplicato è già un no-op nel
 //! registry.
+//!
+//! Le capability assenti di una sessione (M1) viaggiano nello snapshot come
+//! `unavailableCapabilities`, senza cambiare `SCHEMA_VERSION`: è un'aggiunta
+//! retrocompatibile in lettura. Un documento scritto prima di M1 non ha il
+//! campo e si legge con una lista vuota; la lista vuota non viene scritta.
 
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +217,7 @@ mod tests {
                     execution_id: "exec.one".parse::<ExecutionId>().expect("esecuzione"),
                 },
                 declared_capabilities: vec!["readStatus".parse().expect("capability")],
+                unavailable_capabilities: Vec::new(),
             }],
         }
     }
@@ -312,5 +318,29 @@ mod tests {
         let live_sessions: Vec<_> = live.sessions().cloned().collect();
         let replayed_sessions: Vec<_> = replayed.sessions().cloned().collect();
         assert_eq!(live_sessions, replayed_sessions);
+    }
+
+    #[test]
+    fn an_empty_list_of_reasons_of_absence_is_not_written_to_the_document() {
+        let mut registry = Registry::new();
+        let adapter = AdapterIdentity {
+            adapter_instance_id: "ref.adapter".to_owned(),
+            product_id: "reference".to_owned(),
+            technical_surface_id: "synthetic".to_owned(),
+            adapter_version: "0.1.0".to_owned(),
+        };
+        let event = registry.apply_discovery(
+            adapter,
+            vec!["readStatus".parse().expect("capability")],
+            discovery(),
+        );
+        let encoded = encode(&event).expect("codifica");
+        let document: serde_json::Value = serde_json::from_slice(&encoded).expect("JSON");
+        let session = &document["event"]["sessions"][0];
+        assert!(
+            session.get("unavailableCapabilities").is_none(),
+            "una lista vuota non viene scritta: {session}"
+        );
+        assert_eq!(decode(&encoded).expect("decodifica"), Decoded::Event(event));
     }
 }

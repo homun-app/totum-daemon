@@ -363,6 +363,7 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                     ident::<CapabilityId>("receiveApproval"),
                     ident::<CapabilityId>("stop"),
                 ],
+                unavailable_capabilities: Vec::new(),
             },
             SessionDescriptor {
                 session_id: ident::<SessionId>("sess.two"),
@@ -380,6 +381,7 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                     ident::<CapabilityId>("readStatus"),
                     ident::<CapabilityId>("reply"),
                 ],
+                unavailable_capabilities: Vec::new(),
             },
             SessionDescriptor {
                 session_id: ident::<SessionId>("sess.three"),
@@ -394,6 +396,7 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                     execution_id: ident::<ExecutionId>("exec.three"),
                 },
                 declared_capabilities: vec![ident::<CapabilityId>("readStatus")],
+                unavailable_capabilities: Vec::new(),
             },
         ],
     }

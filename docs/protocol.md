@@ -1,6 +1,6 @@
 # Contratti di lavoro delle superfici A, B e C
 
-**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La superficie B esiste soltanto come tipi del crate secondo AD-019: nessun canale, nessun controller reale e nessuna autorizzazione implementata. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
+**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1); stato `unknown` e capability assenti con motivo dal 4 dicembre 2026 (M1, AD-027).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La superficie B esiste soltanto come tipi del crate secondo AD-019: nessun canale, nessun controller reale e nessuna autorizzazione implementata. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
 
 ## Ambito
 
@@ -55,6 +55,7 @@ La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianz
 - Un intervallo `supportedProtocol` / `hubSupported` copre una sola maggiore, con minimo non superiore al massimo.
 - La negoziazione sceglie la **versione più alta in comune** fra i due intervalli. Se non esiste, o se le maggiori differiscono, il risultato è l'errore applicativo `protocolIncompatible`.
 - Questa revisione supporta `1.0` per le superfici A e B, che condividono la stessa versione, e `1.0` per la superficie C, con intervallo `1.0..=1.0`. Una differenza minore è additiva soltanto entro la stessa maggiore; un lettore precedente ignora i campi nuovi ma rifiuta i tipi di messaggio nuovi.
+- Lo stato `unknown` e il campo `unavailableCapabilities` (M1) sono entrati nel contratto di lavoro della superficie C senza una versione minore, secondo AD-027: il contratto non è ancora stabile e nessun adapter o hub è distribuito fuori da questo repository. Per le revisioni successive alla prima distribuzione vale invece la regola di AD-027: un valore nuovo di un insieme chiuso richiede una versione minore e non viene inviato a un interlocutore che ha negoziato la precedente, perché un lettore precedente lo rifiuterebbe invece di ignorarlo.
 - La negoziazione non finge compatibilità: una versione sconosciuta produce un rifiuto, non una selezione arbitraria.
 
 ## Superficie A: amministrazione locale
@@ -157,7 +158,7 @@ Distinzioni rappresentate:
 - una capability non riconosciuta resta un dato valido fra quelle dichiarate, ma non può comparire fra quelle riconosciute: la validazione di `hubHello` ammette solo capability note a questa revisione e la verifica dell'handshake richiede inoltre che l'adapter le abbia dichiarate; le capability sono identificatori aperti, così un elenco futuro non interrompe la decodifica;
 - il riconoscimento non è un'autorizzazione: una capability riconosciuta dice soltanto che il contratto la comprende, non che l'operazione sia permessa.
 
-Capability riconosciute da questa revisione: `discoverSessions`, `readStatus`, `readTimeline`, `readFiles`, `readDiff`, `receiveApproval`, `decideApproval`, `receiveInput`, `reply`, `startTask`, `pause`, `resume`, `stop`, `retry`.
+Capability riconosciute da questa revisione: `discoverSessions`, `readStatus`, `readTimeline`, `readFiles`, `readDiff`, `receiveApproval`, `decideApproval`, `receiveInput`, `reply`, `startTask`, `pause`, `resume`, `stop`, `retry`. Non esiste una capability `observe`: l'osservazione è già `discoverSessions` + `readStatus`, e due nomi per la stessa cosa sarebbero un'ambiguità permanente (AD-027).
 
 ### Discovery e sessioni
 
@@ -172,12 +173,57 @@ Una istanza runtime dichiara `runtimeId`, prodotto, superficie tecnica, versione
 
 - `sessionId`, `projectId`, `runtimeId`;
 - `mode`: `observed`, `prepared`, `managed`, `ended`;
-- `state`: uno dei sette stati visivi `approval`, `error`, `input`, `working`, `completed`, `paused`, `offline`;
+- `state`: uno degli otto stati visivi `approval`, `error`, `input`, `working`, `completed`, `paused`, `offline`, `unknown`;
 - `conversation.conversationId`, la conversazione persistita nel fornitore;
 - `execution.executionId`, l'esecuzione viva collegata alla conversazione;
-- `declaredCapabilities`, le capability dichiarate per quella sessione.
+- `declaredCapabilities`, le capability dichiarate per quella sessione;
+- `unavailableCapabilities`, facoltativo: le capability che mancano in quella sessione, con il motivo dell'assenza.
 
 Due esecuzioni della stessa conversazione sono due sessioni: conversazione persistita ed esecuzione viva non vengono fuse. I riferimenti a progetto e runtime devono esistere nell'elenco dichiarato; identificatori duplicati o riferimenti sconosciuti sono rifiutati.
+
+#### Stato `unknown`
+
+`unknown` dice che l'adapter non può stabilire in che stato è la sessione — un segnale manca o è incoerente — e che non sceglie uno degli altri stati al posto suo. È ammesso dov'è ammesso uno stato di sessione: in `state` della sessione dichiarata e in `event.state` di un `sessionEvent` di tipo `updated` ([fixture](../crates/totum-contract/tests/fixtures/valid/session-event-unknown.json)).
+
+È distinto da `offline`. `offline` dice che la sessione non è più dichiarata dalla discovery — è la riconciliazione del catalogo, descritta in [registry.md](registry.md) — non che lo stato è ignoto. Un adapter che non sa che cosa sta facendo una sessione dichiara `unknown`; una sessione in stato `unknown` che scompare da una discovery successiva passa a `offline` come qualunque altra.
+
+#### Capability assenti con motivo
+
+Una sessione può spiegare quali capability le mancano e perché, così che l'app possa dirlo invece di nascondere un pulsante senza motivo ([fixture](../crates/totum-contract/tests/fixtures/valid/discovery-result-unknown.json)):
+
+```json
+{
+  "sessionId": "session-observed",
+  "projectId": "project-alpha",
+  "runtimeId": "runtime-1",
+  "mode": "observed",
+  "state": "unknown",
+  "conversation": { "conversationId": "conversation-1" },
+  "execution": { "executionId": "execution-1" },
+  "declaredCapabilities": ["readStatus", "receiveApproval", "decideApproval"],
+  "unavailableCapabilities": [
+    { "capability": "reply", "reason": "sessionNotPrepared" }
+  ]
+}
+```
+
+`unavailableCapabilities` è una lista di voci `{ "capability": ..., "reason": ... }` con entrambi i campi obbligatori. `capability` è una stringa con le stesse regole di `CapabilityId`; `reason` ha quattro valori e un valore diverso è un errore di decodifica:
+
+| `reason` | Significato |
+| --- | --- |
+| `sessionNotPrepared` | La sessione non è nata tramite Totum: il runtime non permette questa capability su di essa. Caso tipico: `reply` su una sessione `observed` |
+| `runtimeVersionUnsupported` | La versione installata del runtime non offre la funzione |
+| `previewNotEnabled` | La funzione esiste in anteprima ma non è attiva o non risponde |
+| `notImplemented` | L'adapter non implementa ancora la capability |
+
+Regole:
+
+- assente oppure `[]` significa «nessun motivo dichiarato»; in scrittura una lista vuota non si serializza, come già avviene per `RuntimeInstance.declaredCapabilities`;
+- una stessa capability compare al massimo una volta e non può essere insieme in `declaredCapabilities` e in `unavailableCapabilities` della stessa sessione: in entrambi i casi l'errore è `InvalidField` con campo `unavailableCapabilities`;
+- al massimo 64 voci, come le capability dichiarate; oltre, è un errore di limite con lo stesso campo;
+- una capability non riconosciuta da questa revisione è ammessa: un adapter più recente può spiegare l'assenza di una capability che l'hub non conosce ancora;
+- **il motivo non concede nulla.** L'hub non abilita mai una capability perché compare in questa lista, che spiega soltanto l'assenza;
+- il campo esiste soltanto per la sessione: non si aggiunge a `RuntimeInstance`, ad `adapterHello` né a `sessionEvent`. Un cambio di disponibilità arriva con la discovery successiva.
 
 ### Eventi, operazioni ed esiti
 
@@ -193,7 +239,7 @@ Due esecuzioni della stessa conversazione sono due sessioni: conversazione persi
 | `shutdown` | bidirezionale | `reason` |
 | `error` | bidirezionale | `error` |
 
-`sessionEvent.event` è `{ "kind": "updated", "state": ..., "mode": ... }` oppure `{ "kind": "ended", "completion": ... }`. La `revision` della sessione è distinta dall'identificatore del messaggio.
+`sessionEvent.event` è `{ "kind": "updated", "state": ..., "mode": ... }` oppure `{ "kind": "ended", "completion": ... }`. In `updated` lo `state` accetta anche `unknown`. La `revision` della sessione è distinta dall'identificatore del messaggio.
 
 `operation.operation` è un'azione strutturata, **non un comando shell generico**:
 
@@ -269,6 +315,7 @@ Sono parametri di lavoro, non valori misurati del prodotto; potranno cambiare do
 | Etichetta breve (progetto, riassunto) | 256 caratteri |
 | Testo di risposta a una richiesta di input | 4096 caratteri |
 | Capability dichiarate per handshake o sessione | 64 |
+| Capability assenti per sessione | 64 |
 | Istanze runtime in una discovery | 64 |
 | Progetti in una discovery | 256 |
 | Sessioni in una discovery | 512 |
@@ -280,11 +327,11 @@ Gli identificatori sono opachi: il contratto non impone un formato Totum o del f
 
 Le fixture sono in [`crates/totum-contract/tests/fixtures/`](../crates/totum-contract/tests/fixtures/README.md), con dati interamente sintetici:
 
-- `valid/` — un esempio per ogni messaggio supportato, inclusi i cinque della superficie B;
-- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando;
+- `valid/` — un esempio per ogni messaggio supportato, inclusi i cinque della superficie B, più due documenti di M1: `discovery-result-unknown.json`, con una sessione in stato `unknown` e `reply` assente per `sessionNotPrepared`, e `session-event-unknown.json`, con un evento che porta una sessione a `unknown`;
+- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando; di M1, motivo di assenza sconosciuto (`unavailable-unknown-reason.json`), capability dichiarata e assente insieme (`unavailable-also-declared.json`), capability assente due volte (`unavailable-duplicate.json`), sessione senza `conversation` o senza `execution` (`session-missing-conversation.json`, `session-missing-execution.json`);
 - `incompatible/` — handshake con maggiore 2.0, rifiutato come incompatibile.
 
-I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
+I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le 17 prove di [`m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) fissano il formato wire di M1: lo stato `unknown` distinto da `offline` e i sette stati precedenti invariati, il round-trip delle capability assenti, l'omissione della lista vuota, i quattro motivi, i rifiuti, il limite di 64 voci, la capability sconosciuta ammessa, i riferimenti a conversazione ed esecuzione ancora obbligatori, la versione che resta `1.0` e nessuna capability `observe`. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
 
 ## Non obiettivi
 

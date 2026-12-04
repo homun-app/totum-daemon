@@ -2,9 +2,11 @@
 //!
 //! Il registry non parla il protocollo: riceve discovery ed eventi già
 //! decodificati dall'host D6, assegna identificativi Totum stabili e calcola le
-//! capacità efficaci come intersezione dei tre livelli dichiarati. Gli eventi
-//! restituiti sono documenti serializzabili destinati al journal; il replay
-//! ricostruisce lo stesso catalogo nello stesso ordine.
+//! capacità efficaci come intersezione dei tre livelli dichiarati. Conserva
+//! inoltre lo stato `unknown` e le capability assenti con il motivo come le
+//! dichiara l'adapter: le seconde non entrano mai nel calcolo delle capacità
+//! efficaci. Gli eventi restituiti sono documenti serializzabili destinati al
+//! journal; il replay ricostruisce lo stesso catalogo nello stesso ordine.
 //!
 //! Non invia comandi, non legge file e non conosce policy o grant.
 
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use totum_contract::ids::CapabilityId;
 use totum_contract::surface_c::{
     CompletionReason, DiscoveryResult, RuntimeState, SessionEvent, SessionEventKind, SessionMode,
-    SessionState,
+    SessionState, UnavailableCapability,
 };
 
 /// Identificativo Totum opaco di una sessione, stabile fra riavvii finché la
@@ -84,6 +86,14 @@ pub struct SessionRecord {
     pub revision: u64,
     /// Intersezione di adapter, runtime e sessione.
     pub capabilities: Vec<CapabilityId>,
+    /// Capability assenti con il motivo, come le ha dichiarate l'ultima
+    /// discovery che ha dichiarato la sessione: una discovery successiva
+    /// sostituisce la lista e non la unisce. Spiegano l'assenza e non
+    /// concedono nulla: nessuna voce di questa lista entra in `capabilities`.
+    /// Nel JSON il campo è `unavailableCapabilities` e manca quando la lista
+    /// è vuota.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_capabilities: Vec<UnavailableCapability>,
 }
 
 impl SessionRecord {
@@ -122,6 +132,11 @@ pub struct SessionSnapshot {
     pub conversation_id: String,
     pub execution_id: String,
     pub declared_capabilities: Vec<CapabilityId>,
+    /// Capability assenti con il motivo, come nella sessione dichiarata. Un
+    /// documento scritto prima di M1 non ha il campo: si legge come lista
+    /// vuota, senza cambiare `SCHEMA_VERSION`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_capabilities: Vec<UnavailableCapability>,
 }
 
 /// Evento di dominio destinato al journal. Il replay applica la stessa
@@ -225,8 +240,11 @@ impl Registry {
     }
 
     /// Applica uno snapshot di discovery e restituisce l'evento da journalare.
-    /// Le sessioni note all'adapter ma assenti dallo snapshot passano a
-    /// `offline`, salvo quelle già concluse; non viene dedotto alcun esito.
+    /// Le capability assenti dichiarate da una sessione sostituiscono quelle
+    /// della discovery precedente, senza unirle. Le sessioni note all'adapter
+    /// ma assenti dallo snapshot passano a `offline`, anche se il loro stato
+    /// era `unknown`, salvo quelle già concluse; non viene dedotto alcun
+    /// esito.
     pub fn apply_discovery(
         &mut self,
         adapter: AdapterIdentity,
@@ -265,6 +283,7 @@ impl Registry {
                 conversation_id: session.conversation.conversation_id.to_string(),
                 execution_id: session.execution.execution_id.to_string(),
                 declared_capabilities: session.declared_capabilities.clone(),
+                unavailable_capabilities: session.unavailable_capabilities.clone(),
             })
             .collect();
         self.apply_snapshot(
@@ -360,6 +379,7 @@ impl Registry {
                         record.state
                     };
                     record.capabilities = capabilities;
+                    record.unavailable_capabilities = session.unavailable_capabilities.clone();
                 }
             } else {
                 self.next_session += 1;
@@ -380,6 +400,7 @@ impl Registry {
                         ended: None,
                         revision: 0,
                         capabilities,
+                        unavailable_capabilities: session.unavailable_capabilities.clone(),
                     },
                 );
             }
@@ -395,6 +416,9 @@ impl Registry {
                 session_id: record.provider_session_id.clone(),
                 execution_id: record.execution_id.clone(),
             };
+            // Una sessione assente dallo snapshot cambia soltanto stato e
+            // revisione: capability efficaci e capability assenti restano
+            // quelle dell'ultima discovery che l'ha dichiarata.
             if !seen.contains(&key) && !record.is_ended() && record.state != SessionState::Offline {
                 record.state = SessionState::Offline;
                 record.revision += 1;
@@ -604,7 +628,7 @@ mod tests {
     };
     use totum_contract::surface_c::{
         ConversationRef, ExecutionRef, ProjectDescriptor, RuntimeInstance, SessionDescriptor,
-        SessionEventKind,
+        SessionEventKind, UnavailableCapability, UnavailableCapabilityReason,
     };
 
     fn capability(value: &str) -> CapabilityId {
@@ -663,6 +687,7 @@ mod tests {
                     capability("reply"),
                     capability("stop"),
                 ],
+                unavailable_capabilities: Vec::new(),
             }],
         }
     }
@@ -776,6 +801,48 @@ mod tests {
         assert_eq!(session.state, SessionState::Offline);
         assert!(!session.is_ended());
         assert_eq!(session.revision, 1);
+    }
+
+    #[test]
+    fn an_offline_session_keeps_the_lists_of_the_last_declaring_discovery() {
+        let mut registry = Registry::new();
+        let mut result = discovery("ref.adapter");
+        let declared = &mut result.sessions[0];
+        declared.state = SessionState::Unknown;
+        declared
+            .declared_capabilities
+            .retain(|capability| capability.as_str() != "reply");
+        declared.unavailable_capabilities = vec![UnavailableCapability {
+            capability: capability("reply"),
+            reason: UnavailableCapabilityReason::SessionNotPrepared,
+        }];
+        registry.apply_discovery(adapter(), adapter_capabilities(), result);
+
+        let mut empty = discovery("ref.adapter");
+        empty.sessions.clear();
+        registry.apply_discovery(adapter(), adapter_capabilities(), empty);
+
+        let session = registry
+            .session_for_provider("ref.adapter", "sess.one")
+            .expect("sessione");
+        assert_eq!(session.state, SessionState::Offline);
+        assert_eq!(session.revision, 1);
+        let reasons: Vec<(&str, UnavailableCapabilityReason)> = session
+            .unavailable_capabilities
+            .iter()
+            .map(|entry| (entry.capability.as_str(), entry.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [("reply", UnavailableCapabilityReason::SessionNotPrepared)]
+        );
+        // Il motivo spiega l'assenza e non concede la capability.
+        let names: Vec<&str> = session
+            .capabilities
+            .iter()
+            .map(CapabilityId::as_str)
+            .collect();
+        assert_eq!(names, ["readStatus"]);
     }
 
     #[test]
