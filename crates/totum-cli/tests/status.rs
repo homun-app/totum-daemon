@@ -230,7 +230,7 @@ fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
         );
         let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
         let expected = format!(
-            "Daemon: raggiungibile\nVersione del daemon: {version}\nIdentità: non inizializzata\n"
+            "Daemon: raggiungibile\nVersione del daemon: {version}\nIdentità: non inizializzata\nHub: attivo\nSessioni: 0, concluse 0\n"
         );
         assert_eq!(stdout, expected, "la risposta è quella del daemon reale");
         assert!(output.stderr.is_empty(), "stderr vuoto");

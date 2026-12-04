@@ -1,0 +1,46 @@
+{
+  "surface": "admin",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-admin-report",
+  "correlationId": "fixture-admin-request",
+  "type": "statusReport",
+  "hubVersion": "0.1.0",
+  "identity": {
+    "state": "present",
+    "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "hub": {
+    "state": "running",
+    "adapters": [
+      {
+        "name": "reference",
+        "state": "ready",
+        "generation": 2,
+        "consecutiveFailures": 1
+      },
+      {
+        "name": "reference",
+        "state": "ready",
+        "generation": 2,
+        "consecutiveFailures": 1
+      }
+    ],
+    "sessions": {
+      "total": 4,
+      "ended": 1,
+      "byState": [
+        {
+          "state": "input",
+          "count": 2
+        },
+        {
+          "state": "unknown",
+          "count": 1
+        }
+      ]
+    }
+  }
+}

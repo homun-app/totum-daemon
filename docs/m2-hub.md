@@ -10,7 +10,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 | --- | --- | --- |
 | **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
 | **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (12), `m2_2_hub.rs` (14), più 12 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
-| **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
+| **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | `m2_3_acceptance.rs` (8), `m2_3_hub.rs` (8), `m2_3_resident.rs` (7) |
 
 Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive si scrivono quando la fase inizia, perché dipendono dalle API che la fase precedente fissa.
 
@@ -305,14 +305,126 @@ Terza tornata: le 26 prove di accettazione passano con l'umask predefinito, insi
 - **Grant su sessioni future.** `register_controller` rifiuta con `UnknownDestination` una destinazione di sessione che il catalogo non ha, verificando ogni destinazione prima di qualunque mutazione. Le destinazioni `hub` e di progetto non vengono verificate, perché l'hub non pubblica verso di esse.
 - **Bassa.** `requestResolved` richiede la capability di ricezione del tipo della richiesta che chiude, con l'helper `receive_capability` condiviso con `requestRaised`; per una richiesta ignota o già chiusa resta una capability di ricezione qualunque. `register_controller` è rifiutata dopo `Faulted`. Gli errori di identificatore in `publish` bloccano l'hub come gli altri errori di pubblicazione e, per la stessa ragione, anche quelli di `publish_session_view`. Il ramo non verificato di `requestRaised` sospende l'adapter senza costruire chiavi con l'id del runtime.
 
-## M2.3 — Daemon residente (anticipazione, da dettagliare all'avvio)
+## M2.3 — Daemon residente
 
-- `totum-daemon` legge `adapters.json` all'avvio e non lo rilegge: le modifiche richiedono il daemon fermo, come già in D10. Avvia un thread dell'hub che possiede `Hub`; il thread principale resta sul canale amministrativo.
-- **La prontezza non dipende dagli adapter.** `pronto:` arriva come oggi. Un adapter che non parte non ferma il daemon.
-- Supervisione: un adapter che termina viene riavviato con attesa crescente (1, 2, 4… fino a 60 secondi). Mentre è giù, le sue sessioni non concluse passano a `unknown` con una revisione nuova nel journal. Lo stato non resta quello vecchio e non diventa `offline`.
-- Discovery all'avvio dell'adapter e poi a intervalli; `attach` automatico delle sessioni scoperte.
-- `totum status` riporta un riepilogo facoltativo dell'hub: adapter con stato e generazione, numero di sessioni per stato. Il campo è additivo nella superficie A.
-- Prove di processo sul binario: adapter di riferimento abilitato e sessioni visibili in `totum status`; riavvio del daemon con catalogo ricostruito; adapter che muore, sessioni in `unknown` e poi riavvio; adapter assente che non blocca la prontezza.
+**Specifica del 4 dicembre 2026.** M2.3 collega l'hub di M2.2 al binario `totum-daemon`. Restano fuori: endpoint della superficie B, controller, CLI `watch`/`decide`/`reply` (M3), rete, avvio automatico, adapter di prodotto. Decisioni nuove in AD-030 (da registrare con l'implementazione): revisione Totum distinta dalla revisione dell'adapter; supervisione senza quarantena; riepilogo pubblicato dal thread dell'hub.
+
+### Revisione Totum e revisione dell'adapter (AD-030)
+
+**Problema.** Oggi `SessionRecord.revision` è la revisione che l'adapter scrive nei suoi eventi, ma l'hub la fa avanzare anche da sé: la discovery porta a `offline` con `revision += 1`. Un adapter che riparte ricomincia dalle sue revisioni (l'adapter di riferimento riparte da 1) e il catalogo le rifiuta come regressive: è il punto lasciato aperto in M2.2. Lo stato `unknown` dopo la perdita dell'adapter aggiunge un terzo scrittore.
+
+**Decisione.** Due contatori distinti, come nei sistemi in cui il server assegna la versione e il client ne porta una propria solo per l'ordine:
+
+- `SessionRecord.revision` diventa la **revisione Totum**: avanza di uno a ogni cambio applicato alla sessione, qualunque ne sia l'origine (evento dell'adapter, discovery, perdita dell'adapter). È quella che `sessionUpdate.revision` pubblica e che il controller vede crescere sempre, anche fra generazioni.
+- `SessionRecord.source_revision` (campo nuovo, `u64`) è la **revisione dell'adapter nella generazione corrente**: serve soltanto a scartare i duplicati e rifiutare le regressioni. Un evento con revisione uguale a `source_revision` è un duplicato; minore è `RegressiveRevision` come oggi; maggiore è applicato: `source_revision` prende la revisione dell'evento e `revision` avanza di uno.
+- Una sessione nuova nasce con `revision` e `source_revision` a zero, come oggi.
+- La discovery applica lo stato dichiarato a una sessione nota soltanto se `source_revision` è zero, cioè se la generazione corrente non ha ancora prodotto eventi per lei. È la regola di oggi (`record.revision == 0`) riferita al contatore giusto. Se lo stato cambia, `revision` avanza di uno. Il passaggio a `offline` resta com'è: `revision` avanza, `source_revision` non cambia.
+- `RegistryEvent::Session.revision` resta la revisione dell'adapter: il journal non cambia forma per gli eventi esistenti e il replay ricalcola entrambi i contatori.
+- Nessuna migrazione e nessun cambio di `SCHEMA_VERSION`: un journal scritto prima di M2.3 si rilegge; le revisioni Totum ricalcolate possono differire da quelle pubblicate allora, ma nessun journal è stato distribuito e i cursori non sopravvivono alla riapertura (AD-020).
+- `sessionRevision` delle richieste (M2.1) resta la revisione dell'adapter e non viene confrontata con la revisione Totum.
+
+### Perdita dell'adapter e stato `unknown`
+
+- Nuovo evento del catalogo `RegistryEvent::AdapterLost { adapter_instance_id }`. Applicato, ogni sessione non conclusa di quell'istanza che non sia già `unknown` con `source_revision` zero passa a `unknown`: `revision` avanza di uno e `source_revision` torna a zero. Se nessuna sessione cambia, il registry non produce l'evento e nulla si journala. Il replay lo riapplica allo stesso modo.
+- **Perdita durante la lettura.** Se la lettura di un adapter in `pump` o in `start_adapter` fallisce con un errore dell'host (processo terminato, canale chiuso, frame ostile, messaggio inatteso), o se un suo messaggio è rifiutato dal catalogo con un errore contestuale (`UnknownSession`, `AmbiguousSession`, `RegressiveRevision`), l'hub **perde** quell'adapter: termina il processo, journala `AdapterLost` per la sua istanza e pubblica la vista di ogni sessione cambiata. `pump` prosegue con gli altri adapter e restituisce `Ok`. Gli errori di journal e di codifica restano `Faulted` come in M2.2.
+- Le richieste aperte di un adapter perso non cambiano in M2.3: la loro scadenza le chiude come oggi. Una richiesta ripresentata dalla generazione nuova passa da `readmit` come dopo la riapertura.
+- **Sessioni scollegate all'avvio.** `Hub::mark_detached_unknown(&mut self) -> Result<usize, HubError>` journala `AdapterLost` per ogni istanza che ha sessioni non concluse e nessun adapter `Ready` con quell'identità in questo hub, pubblica le viste e restituisce quante sessioni sono cambiate. Il daemon la chiama una volta dopo `Hub::open`: lo stato journalato di una vita precedente non è attuale finché l'adapter non lo ridichiara. `Hub::open` non la chiama da sé: la riapertura di M2.2 continua a non pubblicare nulla.
+- Dopo una perdita `adapter_state(name)` restituisce `Some(HostState::Stopped)`: la supervisione legge da lì che l'adapter va riavviato, senza un'API dedicata.
+
+### Riavvio e nuova discovery nell'hub
+
+- `start_adapter` su un adapter `Stopped` dopo una perdita avvia una generazione nuova (l'host incrementa `generation`), rifà discovery e collegamenti e pubblica le viste come in M2.2. Le sessioni tornano con gli stessi identificativi Totum perché l'adapter di riferimento conserva `adapter_instance_id`.
+- `Hub::rediscover(&mut self, name: &str) -> Result<usize, HubError>`: discovery di un adapter `Ready`, collegamento delle sessioni non concluse non ancora collegate, barriera con ping e pubblicazione delle viste cambiate, come la seconda metà di `start_adapter`, che la riusa. Restituisce quante sessioni ha collegato.
+- `Hub::adapter_generation(&self, name: &str) -> Option<u64>`: la generazione dell'host.
+- **Niente quarantena nel daemon.** `HostConfig` riceve il campo pubblico `quarantine: bool`, vero con `HostConfig::new` come oggi. Con `false` l'host non entra mai in `Quarantined`: un avvio fallito lo lascia `Stopped`. `restart` e le costanti di prova dell'host restano per le prove di D6. La politica di riavvio del daemon è nel modulo nuovo, non nell'host.
+
+### Modulo `resident` e thread dell'hub
+
+Modulo nuovo `totum_daemon::resident`, in libreria:
+
+- `pub fn backoff_delay(consecutive_failures: u32) -> Duration`: zero con zero fallimenti; poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi, senza overflow.
+- `Supervisor`, che possiede `Hub` e per ogni adapter configurato tiene fallimenti consecutivi, istante del prossimo tentativo e istante dell'ultima volta in cui è diventato `Ready`. `Supervisor::tick(&mut self, now: Instant)` fa un giro:
+  1. `pump` con budget `PUMP_BUDGET` (100 ms);
+  2. per ogni adapter non `Ready` il cui tentativo è dovuto: `start_adapter`. Un successo azzera il prossimo tentativo; un fallimento, o una perdita osservata dal giro, incrementa i fallimenti consecutivi e fissa il tentativo dopo `backoff_delay`. Il primo avvio di ogni adapter è dovuto subito;
+  3. i fallimenti consecutivi tornano a zero quando l'adapter resta `Ready` per `STABLE_AFTER` (60 secondi);
+  4. `rediscover` per ogni adapter `Ready` ogni `DISCOVERY_INTERVAL` (30 secondi);
+  5. pubblicazione del riepilogo.
+  Se `pump` o un'altra chiamata restituisce `Faulted` o un errore di journal, il supervisore pubblica il riepilogo con stato `faulted`, ferma gli adapter e il thread termina; il daemon resta in esecuzione e continua a rispondere a `getStatus`.
+- Se un giro non applica messaggi e non avvia nulla, il thread attende al più `IDLE_WAIT` (50 ms) prima del giro seguente: niente attesa attiva.
+- Le costanti sono pubbliche nel modulo e non sono configurabili in M2.3.
+
+### Avvio del daemon
+
+L'ordine di `run_daemon` diventa:
+
+1. `start()` come oggi: identità, configurazione, journal, endpoint amministrativo;
+2. lettura di `adapters.json` dalla radice di stato con il lettore di D10. File assente: nessun adapter. File malformato o con un adapter non ammesso: avvio non riuscito con codice 1, messaggio che nomina `adapters.json`, nessuna prontezza. Non viene riletto;
+3. per l'adapter `reference`: `HostConfig` con il programma della voce, nessun argomento, prodotto `reference`, superficie `synthetic`, `quarantine: false`;
+4. `Hub::open` con il journal di `Startup`, poi `mark_detached_unknown`, poi primo riepilogo pubblicato (adapter in `starting`, generazione zero);
+5. thread dell'hub con il `Supervisor`;
+6. riga di prontezza ` pronto:` come oggi, senza attendere gli adapter; poi il canale amministrativo sul thread principale.
+
+`Startup` cede il journal all'hub (per esempio con un metodo che lo consuma restituendo journal e listener). Un adapter che non parte, o un programma assente, non impedisce la prontezza.
+
+### Riepilogo nella superficie A
+
+`statusReport` riceve il campo facoltativo `hub`. Un rapporto senza il campo resta valido. Il daemon di M2.3 lo scrive sempre.
+
+```json
+"hub": {
+  "state": "running",
+  "adapters": [
+    { "name": "reference", "state": "ready", "generation": 2, "consecutiveFailures": 1 }
+  ],
+  "sessions": {
+    "total": 3,
+    "ended": 0,
+    "byState": [ { "state": "input", "count": 3 } ]
+  }
+}
+```
+
+- `state`: `running` oppure `faulted`.
+- `adapters`: in ordine di nome, nomi distinti; al più 16 voci. `state` è `starting` (nessun tentativo ancora concluso), `ready` (host `Ready`) o `backoff` (in attesa del prossimo tentativo). `generation` è la generazione dell'host, zero prima del primo avvio. `consecutiveFailures` sono i fallimenti consecutivi del supervisore.
+- `sessions.total`: sessioni nel catalogo; `ended`: quante sono concluse. `byState` conta le sessioni non concluse per stato: voci in ordine di nome dello stato, stati distinti, `count` maggiore di zero, al più una voce per stato. La somma dei `count` più `ended` è `total`; altrimenti il messaggio è rifiutato su `hub`.
+- La decodifica rifiuta su `hub` un valore sconosciuto di un insieme chiuso, un campo obbligatorio assente e ogni vincolo violato; i campi sconosciuti si ignorano come nel resto del contratto.
+
+Il thread dell'hub pubblica il riepilogo in una cella condivisa con `Status` (un `Arc<Mutex<…>>` tenuto soltanto per copiare o sostituire il valore, mai durante un'operazione di I/O). `getStatus` legge la cella e non attende mai il thread dell'hub. È l'unica memoria condivisa fra i due thread e non contiene stato di dominio: lo scrittore resta uno solo (AD-029).
+
+### `totum status`
+
+Dopo le righe di oggi, se il rapporto porta `hub`:
+
+```text
+Hub: attivo
+Adapter reference: pronto, generazione 2, fallimenti consecutivi 1
+Sessioni: 3, concluse 0
+Sessioni input: 3
+```
+
+`Hub: bloccato` per `faulted`; stato dell'adapter `in avvio`, `pronto` o `in attesa di riavvio`; una riga `Sessioni <stato>: <n>` per voce di `byState`, nell'ordine del rapporto. Senza `hub` non stampa nulla di nuovo.
+
+### Adapter di riferimento: modalità `exit-once`
+
+`exit-once <marcatore>`: se il file marcatore non esiste lo crea, si comporta come `normal` e termina con codice zero 300 ms dopo aver risposto al primo ping. Se il marcatore esiste si comporta come `normal`. Serve a provare la perdita e il riavvio con lo stesso programma. Nessun'altra modalità cambia.
+
+### Prove
+
+| Prova | File | Cosa fissa |
+| --- | --- | --- |
+| c01–c08 | `crates/totum-contract/tests/m2_3_acceptance.rs` | `statusReport` con `hub` (round-trip, vuoto, senza `hub`), rifiuti su `hub`: somma discordante, `count` zero, stato ripetuto, adapter ripetuto, stato dell'adapter o dell'hub sconosciuto |
+| r01–r08 | `crates/totum-reference-adapter/tests/m2_3_hub.rs` | `backoff_delay`; perdita in `pump` con `unknown` e revisione nuova, `pump` che resta `Ok`; vista `unknown` nello stream; riavvio con stessi id, revisione che cresce e nessuna regressione; `mark_detached_unknown` dopo la riapertura, idempotente; avvio dopo la riapertura; `AdapterLost` riletto dal replay; host senza quarantena |
+| p01–p07 | `crates/totum-daemon/tests/m2_3_resident.rs` (Unix) | Binario reale: sessioni dell'adapter abilitato nel riepilogo; daemon senza adapter; riavvio del daemon con catalogo ricostruito e sessioni `unknown`; adapter che muore, `unknown` e poi riavvio con generazione 2; programma assente che non blocca la prontezza e riprova; `adapters.json` malformato che fa fallire l'avvio; righe di `totum status` |
+
+Le prove di processo usano script `/bin/sh` scritti dalla prova come programma dell'adapter, perché `adapters.json` non porta argomenti e l'host avvia l'adapter con l'ambiente vuoto: lo script contiene percorsi assoluti e usa soltanto comandi interni della shell e `exec`.
+
+Nella stessa modifica delle prove, `crates/totum-cli/tests/status.rs` e `status_windows.rs` attendono dopo le righe di oggi anche `Hub: attivo` e `Sessioni: 0, concluse 0`, perché il daemon reale senza adapter scrive ora il riepilogo.
+
+Le prove esistenti che confrontano `SessionRecord.revision` con una revisione dell'adapter non consecutiva si adattano confrontando `source_revision`: è l'unico adattamento ammesso oltre a quelli meccanici, e l'elenco delle prove toccate va nel rapporto.
+
+### File che M2.3 tocca
+
+`registry.rs`, `event_normalizer.rs` (se serve al replay di `AdapterLost`), `hub.rs`, `adapter_host.rs` (`quarantine`), `resident.rs` nuovo, `lib.rs`, `main.rs`, `startup.rs`, `admin/status.rs` e i server che lo clonano, `administration/adapters.rs` (solo lettura dall'avvio, se serve), `totum-contract` (`surface_a.rs` e validazione), `totum-cli/src/main.rs`, l'adapter di riferimento, `docs/admin.md`, `docs/registry.md`, `docs/decisions.md` (AD-030) e questa sezione con l'esito.
 
 ## Regole per l'implementatore (tutte le fasi)
 
@@ -332,6 +444,17 @@ nice -n 19 cargo fmt --check
 nice -n 19 env CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
 nice -n 19 env CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked --workspace
 ```
+
+## Checklist della revisione (M2.3)
+
+- Le 23 prove di accettazione di M2.3 passano senza modifiche, insieme a tutte le prove esistenti; `status.rs` e `status_windows.rs` cambiano soltanto per le due righe dell'hub.
+- `revision` avanza di uno per ogni cambio applicato, qualunque sia l'origine; `source_revision` decide duplicati e regressioni e torna a zero soltanto con `AdapterLost`. Nessun altro punto del codice confronta la revisione Totum con quella dell'adapter.
+- `AdapterLost` non si journala quando non cambia nulla e il replay lo riapplica in modo identico.
+- Un errore dell'host o un errore contestuale del catalogo di un adapter non esce da `pump` né da `start_adapter` come errore dell'hub; journal e codifica restano `Faulted`.
+- Il thread dell'hub non attende mai in modo attivo: con nulla da fare dorme al più `IDLE_WAIT`. `getStatus` non attende mai il thread dell'hub e il lock della cella non è tenuto durante l'I/O.
+- La prontezza non attende alcun adapter; `adapters.json` malformato ferma l'avvio con codice 1 prima della prontezza.
+- Nessuna quarantena nel daemon; le prove di D6 sulla quarantena restano verdi con `HostConfig::new`.
+- Nessuna dipendenza nuova, nessun `unwrap`/`expect`/`panic!` su input esterni nel codice di libreria, commenti in italiano.
 
 ## Checklist della revisione (M2.2)
 
