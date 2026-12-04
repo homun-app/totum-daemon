@@ -167,6 +167,7 @@ dependencies = [
 name = "totum-reference-adapter"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "totum-contract",
  "totum-daemon",
 ]

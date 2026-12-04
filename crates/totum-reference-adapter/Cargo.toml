@@ -13,4 +13,5 @@ path = "src/main.rs"
 totum-contract = { path = "../totum-contract" }
 
 [dev-dependencies]
+serde_json = "1.0"
 totum-daemon = { path = "../totum-daemon" }

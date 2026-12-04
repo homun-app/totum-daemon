@@ -1,0 +1,17 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-request-raised-minimal",
+  "type": "requestRaised",
+  "sessionId": "session-1",
+  "sessionRevision": 1,
+  "requestId": "request-2",
+  "kind": "input",
+  "action": {
+    "description": "Answer the runtime question",
+    "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

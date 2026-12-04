@@ -1,0 +1,20 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-request-raised-bad-digest",
+  "type": "requestRaised",
+  "sessionId": "session-1",
+  "sessionRevision": 2,
+  "requestId": "request-1",
+  "kind": "approval",
+  "action": {
+    "description": "Run the project test suite",
+    "digest": "not-hex"
+  },
+  "explanation": "The runtime needs permission to execute the test command",
+  "expiresAtUnixMs": 1893456000000,
+  "reportedRisk": "medium"
+}

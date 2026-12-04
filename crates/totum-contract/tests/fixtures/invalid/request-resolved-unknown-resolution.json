@@ -1,0 +1,12 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-request-resolved-unknown-resolution",
+  "type": "requestResolved",
+  "sessionId": "session-1",
+  "requestId": "request-1",
+  "resolution": "approvedInTerminal"
+}
