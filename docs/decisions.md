@@ -1150,7 +1150,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 - **Copertura gerarchica.** `hub` ⊇ `project:<p>` ⊇ `session:<s>`. Un grant copre una sessione se contiene `hub`, il progetto della sessione o la sessione stessa. La stessa copertura vale per la visibilità negli stream e per l'autorizzazione delle decisioni.
 - **Ambito completo nell'evento.** Un evento di sessione porta anche il progetto della sessione (`project`, facoltativo nel journal), così il filtro non consulta il catalogo e la visibilità di un evento passato non cambia se il catalogo cambia.
-- **Compatibilità.** Un evento senza `project`, scritto prima di M3.1, è coperto soltanto da `hub` e dalla sua sessione. Nessuna migrazione e nessun `SCHEMA_VERSION` nuovo.
+- **Compatibilità.** Un evento senza `project`, scritto prima di M3.1, è coperto soltanto da `hub` e dalla sua sessione. Nessuna migrazione e nessun `SCHEMA_VERSION` nuovo. Un registro dei controller salvato prima di M3.1 con grant `hub` o di progetto ne vede allargato il significato: da corrispondenza esatta a copertura di ogni sessione dell'ambito, anche nell'autorizzazione. Il cambio è accettato senza migrazione perché il daemon non è mai stato distribuito e quei registri esistono soltanto in prove locali; dopo il primo rilascio un cambio di semantica dei grant richiederà una nuova versione del registro e una nuova conferma.
 - **Cursori e revisione dei grant invariati** (AD-020): un cambio dei grant chiude gli stream con `grantsChanged`.
 
 **Alternative scartate.**

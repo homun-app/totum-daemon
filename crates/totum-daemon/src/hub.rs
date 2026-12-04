@@ -748,7 +748,10 @@ impl Hub {
         // 2. La copertura della sessione precede ogni altra informazione. Il
         // progetto si legge dal catalogo: una sessione sconosciuta non è
         // coperta da `project:<p>` e resta coperta da `hub` e da `session:<s>`.
-        let project = self.session_project(&submit.session_id)?;
+        // Un progetto che non si converte vale come assente: prima della
+        // copertura il controller non deve distinguere un errore di catalogo
+        // da `SessionNotGranted`.
+        let project = self.session_project(&submit.session_id).ok().flatten();
         if !grant.covers_session(&submit.session_id, project.as_ref()) {
             return Err(HubError::Denied(AuthzError::SessionNotGranted));
         }
