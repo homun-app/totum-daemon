@@ -1035,3 +1035,21 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Limiti.** Un secondo account ottenuto con `sudo -u` o con il token di un utente standard esercita identità e permessi del file system, non una sessione grafica: FileVault, TCC, dominio `launchd` per utente su macOS e profilo interattivo su Windows restano a T15. I casi T19 che richiedono configurazioni non costruibili nel runner (ACL di rete, volumi condivisi) restano fuori.
 
 **Conseguenze.** Con i due job verdi su `main` D3 è chiuso; gli incrementi successivi non richiedono le deroghe AD-016 e AD-017, che restano valide per ciò che hanno coperto. Nessuna release, installer o attivazione dell'avvio automatico è autorizzata da questa decisione.
+
+## AD-027 — Stato `unknown` e capability assenti con motivo (M1)
+
+**Data:** 4 dicembre 2026. **Stato:** accettata e attuata; M1 autorizzato dal proprietario il 4 dicembre 2026 e implementato nella [PR #11](https://github.com/homun-app/totum-daemon/pull/11), con le 24 prove di accettazione e i 14 job della CI verdi nel run 47332816051. **Ambito:** `totum-contract` (superficie C), `registry` ed `event_normalizer` del daemon. Specifica: [M1](m1-contract.md).
+
+**Contesto.** Il primo adapter di prodotto attraverserà questi contratti. Il 4 dicembre 2026 il proprietario ha deciso un nuovo stato `unknown`, distinto da `offline`. Un runtime può permettere di osservare e decidere una sessione avviata fuori da Totum, ma non di risponderle. Il contratto non sa dire né «stato ignoto» né «capability assente per questo motivo».
+
+**Decisione.**
+
+- `SessionState` ha l'ottavo valore `unknown`: l'adapter non può stabilire lo stato e non lo inventa. È diverso da `offline`, che resta la riconciliazione del catalogo per una sessione non più dichiarata.
+- La sessione dichiarata nella discovery ha il campo facoltativo `unavailableCapabilities`, con voci `{ capability, reason }`. I motivi sono un insieme chiuso: `sessionNotPrepared`, `runtimeVersionUnsupported`, `previewNotEnabled`, `notImplemented`. Una capability non può essere insieme dichiarata e assente; il limite è quello delle capability dichiarate; una capability sconosciuta a questa revisione è ammessa. Il motivo spiega l'assenza e non concede mai la capability.
+- Non si introduce una capability `observe`: l'osservazione è `discoverSessions` + `readStatus`.
+- **La superficie C resta alla versione 1.0.** La revisione modifica il contratto di lavoro al suo posto, invece di negoziare una 1.1. Motivi: il contratto non è ancora stabile; nessun adapter o hub è distribuito fuori da questo repository; un lettore precedente ignora già il campo nuovo. Per le revisioni successive alla prima distribuzione vale invece questa regola: un valore nuovo di un insieme chiuso richiede una versione minore e non viene inviato a un interlocutore che ha negoziato la precedente.
+- Il journal conserva stato e motivi con `SCHEMA_VERSION` invariato. I documenti scritti prima di M1 si leggono con una lista vuota.
+
+**Alternative scartate.** Usare `offline` per lo stato ignoto, perché confonde «non vedo la sessione» con «non so cosa fa». Usare un testo libero come motivo, perché l'app non potrebbe tradurlo né scegliere la spiegazione. Introdurre subito la 1.1, che aggiungerebbe una negoziazione senza alcun interlocutore precedente da proteggere.
+
+**Conseguenze.** L'app dovrà avere un glifo per `unknown` e testi per i quattro motivi. La vista delle sessioni sulla superficie B, in M3, riusa gli stessi tipi.

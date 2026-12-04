@@ -1,0 +1,15 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-m1-session-event-unknown",
+  "type": "sessionEvent",
+  "sessionId": "session-prepared",
+  "revision": 4,
+  "event": {
+    "kind": "updated",
+    "state": "unknown"
+  }
+}

@@ -13,6 +13,9 @@ Nessuno dei tre è collegato al percorso di avvio del binario residente, non
 esiste un comando che li esponga e il daemon continua a non avviare adapter.
 L'unica istanza usata dalle prove è `totum-reference-adapter`.
 
+Dal 4 dicembre 2026 il catalogo conserva anche lo stato `unknown` e le
+capacità assenti con il motivo dichiarati dall'adapter (M1, [AD-027](decisions.md#ad-027--stato-unknown-e-capability-assenti-con-motivo-m1)).
+
 ## Modello
 
 | Livello | Chiave | Contenuto |
@@ -20,7 +23,7 @@ L'unica istanza usata dalle prove è `totum-reference-adapter`.
 | Adapter | `adapterInstanceId` dell'hello | prodotto, superficie tecnica, versione, capacità dichiarate |
 | Runtime | adapter + `runtimeId` | stato, versione, capacità del runtime (o quelle dell'adapter se assenti) |
 | Progetto | adapter + `projectId` | etichetta facoltativa |
-| Sessione | adapter + runtime + `sessionId` + `executionId` | stato, modalità, conversazione, esecuzione, revisione, capacità efficaci |
+| Sessione | adapter + runtime + `sessionId` + `executionId` | stato, modalità, conversazione, esecuzione, revisione, capacità efficaci, capacità assenti con motivo |
 
 Una conversazione può avere più esecuzioni: `conversationId` condivide la
 conversazione, `executionId` distingue le sessioni. Il catalogo conserva una
@@ -34,6 +37,14 @@ capacità dell'adapter, del runtime e della sessione — nell'ordine dichiarato
 dalla sessione, senza duplicati. Un runtime che omette `declaredCapabilities`
 eredita le capacità dell'adapter (AD-018).
 
+Le capacità assenti (`unavailableCapabilities`) sono un elenco separato: ogni
+voce porta una capacità e un motivo chiuso fra `sessionNotPrepared`,
+`runtimeVersionUnsupported`, `previewNotEnabled` e `notImplemented`. Il
+catalogo le conserva come le ha dichiarate la sessione e non le usa nel
+calcolo delle capacità efficaci: il motivo spiega l'assenza, non concede nulla,
+e una capacità assente non è mai fra quelle dichiarate dalla sessione. I
+motivi sono descritti in [protocol.md](protocol.md).
+
 ## Revisioni e riconciliazione
 
 Ogni evento di sessione porta una revisione. La prima sessione creata da una
@@ -45,14 +56,25 @@ discovery ha revisione 0.
 - Sessione del fornitore sconosciuta o ambigua fra runtime dello stesso
   adapter: errore contestuale, senza dedurre una sessione.
 
+Lo stato `unknown` è dichiarato dall'adapter, con la discovery o con un evento
+`updated`, e il catalogo lo conserva come gli altri stati: un evento può
+portare una sessione a `unknown` senza cambiarne la modalità. Il catalogo non
+lo deduce mai. È distinto da `offline`: `unknown` dice che l'adapter non sa in
+che stato è la sessione, `offline` che il catalogo non la vede più.
+
 Una discovery è uno snapshot riconciliato:
 
 - le sessioni già note mantengono l'identificativo Totum e la revisione; lo
   stato viene preso dalla discovery solo alla revisione 0, così un evento già
   applicato non viene sovrascritto da uno snapshot meno recente;
 - le sessioni note all'adapter ma assenti dallo snapshot passano a `offline`
-  con revisione incrementata, salvo quelle già concluse o già offline; non
-  viene inventato alcun esito;
+  con revisione incrementata, salvo quelle già concluse o già offline; anche
+  una sessione in stato `unknown` segue questa regola, perché `offline` non
+  dipende dallo stato precedente; non viene inventato alcun esito;
+- una sessione dichiarata porta anche le sue capacità assenti: l'elenco
+  sostituisce quello della discovery precedente e non vi si unisce. Una
+  sessione assente dallo snapshot conserva invece le capacità efficaci e le
+  capacità assenti dell'ultima discovery che l'ha dichiarata;
 - una sessione conclusa conserva il proprio esito anche se una discovery
   successiva non la riporta.
 
@@ -66,6 +88,11 @@ Gli eventi di dominio sono `RegistryEvent::Discovery` e
 in un documento `{"schemaVersion":1,"event":…}`, rifiuta documenti oltre
 64 KiB, schemi futuri e JSON non valido. La discovery viene journalata sempre;
 un evento di sessione solo quando produce una transizione.
+
+Lo snapshot di una sessione porta anche `unavailableCapabilities`. Lo schema
+resta 1: i documenti scritti prima di M1 non hanno il campo e il replay li
+legge con un elenco vuoto. Un elenco vuoto non viene scritto, quindi una
+discovery senza capacità assenti produce lo stesso documento di prima di M1.
 
 Il replay legge dal floor corrente dell'epoch fino all'high-water a pagine di
 16 record e applica gli eventi nello stesso ordine, ricostruendo lo stesso
@@ -102,6 +129,8 @@ non registra l'esito di un comando.
 - Il catalogo è in memoria; la persistenza è il journal e il replay dal floor.
 - Lo stato `offline` è una riconciliazione, non una prova che l'esecuzione sia
   terminata.
+- Lo stato `unknown` e le capacità assenti sono soltanto ciò che l'adapter ha
+  dichiarato: il catalogo non li deduce e non ha motivi propri.
 - Il coordinatore non copre ancora la ripresa dopo un arresto del daemon con
   adapter ancora in esecuzione: quella riconciliazione richiede il percorso
   operativo e resta aperta.
@@ -114,11 +143,19 @@ non registra l'esito di un comando.
 
 ## Prove
 
-- `crates/totum-daemon/src/registry.rs`: 7 prove di unità su esecuzioni
+- `crates/totum-daemon/src/registry.rs`: 8 prove di unità su esecuzioni
   distinte, duplicati, revisioni regressive, istanze distinte, intersezione
-  delle capacità, sessione assente e replay.
-- `crates/totum-daemon/src/event_normalizer.rs`: 4 prove su round trip, schema
-  futuro, dimensione e replay.
+  delle capacità, sessione assente, capacità conservate da una sessione passata
+  a `offline` e replay.
+- `crates/totum-daemon/src/event_normalizer.rs`: 7 prove su round trip,
+  dominio del documento, documento senza dominio, schema futuro, dimensione,
+  replay ed elenco vuoto assente dal documento.
+- `crates/totum-daemon/tests/m1_registry.rs`: 7 prove di M1 su stato `unknown`
+  e capacità assenti nel catalogo, nel documento del journal e nel replay,
+  evento che porta a `unknown`, sessione `unknown` che passa a `offline`,
+  sostituzione dell'elenco con una discovery successiva e documento scritto
+  prima di M1 che si rilegge. Il formato wire è fissato dalle 17 prove di
+  `crates/totum-contract/tests/m1_acceptance.rs`.
 - `crates/totum-daemon/tests/registry_journal.rs`: riapertura del journal e
   catalogo ricostruito; payload estraneo.
 - `crates/totum-reference-adapter/tests/lifecycle.rs`: discovery, evento,

@@ -87,6 +87,7 @@ fn discovery() -> DiscoveryResult {
                 execution_id: "exec.one".parse::<ExecutionId>().expect("esecuzione"),
             },
             declared_capabilities: vec!["readStatus".parse().expect("capability")],
+            unavailable_capabilities: Vec::new(),
         }],
     }
 }

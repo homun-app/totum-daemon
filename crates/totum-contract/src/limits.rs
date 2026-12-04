@@ -35,6 +35,7 @@ pub const MAX_SHORT_TEXT_CHARS: usize = 256;
 pub const MAX_REPLY_TEXT_CHARS: usize = 4096;
 
 /// Numero massimo di capability dichiarate in un handshake o in una sessione.
+/// È anche il limite delle capability dichiarate assenti in una sessione.
 pub const MAX_DECLARED_CAPABILITIES: usize = 64;
 
 /// Numero massimo di istanze runtime in un risultato di discovery.

@@ -1,0 +1,59 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-m1-unavailable-also-declared",
+  "type": "discoveryResult",
+  "discoveryId": "discovery-m1",
+  "runtimes": [
+    {
+      "runtimeId": "runtime-1",
+      "productId": "example-product",
+      "technicalSurfaceId": "example-surface",
+      "runtimeVersion": "3.2.1",
+      "state": "available",
+      "declaredCapabilities": [
+        "discoverSessions",
+        "readStatus",
+        "receiveApproval",
+        "decideApproval",
+        "reply"
+      ]
+    }
+  ],
+  "projects": [
+    {
+      "projectId": "project-alpha",
+      "label": "Alpha"
+    }
+  ],
+  "sessions": [
+    {
+      "sessionId": "session-observed",
+      "projectId": "project-alpha",
+      "runtimeId": "runtime-1",
+      "mode": "observed",
+      "state": "input",
+      "conversation": {
+        "conversationId": "conversation-1"
+      },
+      "execution": {
+        "executionId": "execution-1"
+      },
+      "declaredCapabilities": [
+        "readStatus",
+        "receiveApproval",
+        "decideApproval",
+        "reply"
+      ],
+      "unavailableCapabilities": [
+        {
+          "capability": "reply",
+          "reason": "sessionNotPrepared"
+        }
+      ]
+    }
+  ]
+}

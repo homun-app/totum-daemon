@@ -10,6 +10,10 @@
 //!   (`ConversationId`) ed esecuzione viva (`ExecutionId`);
 //! - capability dichiarata dall'adapter e capability riconosciuta dall'hub;
 //!   l'autorizzazione dell'hub non viaggia su questa superficie;
+//! - capability dichiarata per una sessione e capability dichiarata assente
+//!   con un motivo: il motivo spiega l'assenza e non concede mai la capability;
+//! - stato `unknown` e stato `offline`: il primo dice che l'adapter non può
+//!   stabilire lo stato, il secondo che la sessione non è più dichiarata;
 //! - accettazione di un'operazione (`operationAccepted`) e suo esito
 //!   (`operationResult`);
 //! - errore certo (`OperationOutcome::Failed`) ed esito incerto
@@ -71,8 +75,12 @@ pub enum SessionMode {
     Ended,
 }
 
-/// I sette stati visivi del riferimento di design. Lo stato è indipendente dal
-/// marchio dell'agente e non è codificato dal solo colore.
+/// Gli otto stati visivi di una sessione. Lo stato è indipendente dal marchio
+/// dell'agente e non è codificato dal solo colore.
+///
+/// `unknown` e `offline` sono distinti (AD-027): il primo dice che l'adapter
+/// non può stabilire lo stato e non lo inventa, il secondo è la riconciliazione
+/// del catalogo per una sessione che la discovery non dichiara più.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionState {
@@ -83,6 +91,8 @@ pub enum SessionState {
     Completed,
     Paused,
     Offline,
+    /// L'adapter non può stabilire lo stato e non sceglie uno degli altri.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +325,32 @@ pub struct ExecutionRef {
     pub execution_id: ExecutionId,
 }
 
+/// Motivo per cui una capability manca in una sessione. L'insieme è chiuso:
+/// un valore diverso è un errore di decodifica, così l'app può tradurlo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnavailableCapabilityReason {
+    /// La sessione non è nata tramite Totum: il runtime non permette la
+    /// capability su di essa.
+    SessionNotPrepared,
+    /// La versione installata del runtime non offre la funzione.
+    RuntimeVersionUnsupported,
+    /// La funzione esiste in anteprima ma non è attiva o non risponde.
+    PreviewNotEnabled,
+    /// L'adapter non implementa ancora la capability.
+    NotImplemented,
+}
+
+/// Capability assente in una sessione, con il motivo dell'assenza. Il motivo
+/// spiega l'assenza e non concede mai la capability: un'abilitazione non si
+/// deduce mai da questa voce.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnavailableCapability {
+    pub capability: CapabilityId,
+    pub reason: UnavailableCapabilityReason,
+}
+
 /// Sessione dichiarata nella discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -327,6 +363,13 @@ pub struct SessionDescriptor {
     pub conversation: ConversationRef,
     pub execution: ExecutionRef,
     pub declared_capabilities: Vec<CapabilityId>,
+    /// Capability che mancano in questa sessione, con il motivo. Assente o
+    /// vuota significa «nessun motivo dichiarato»; la lista vuota non viene
+    /// scritta. Una capability può essere sconosciuta a questa revisione: un
+    /// adapter più recente può spiegare l'assenza di una capability che
+    /// l'hub non conosce ancora.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_capabilities: Vec<UnavailableCapability>,
 }
 
 /// Risultato della discovery.
@@ -412,6 +455,10 @@ impl DiscoveryResult {
                 ));
             }
             validate_capabilities("declaredCapabilities", &session.declared_capabilities)?;
+            validate_unavailable_capabilities(
+                &session.declared_capabilities,
+                &session.unavailable_capabilities,
+            )?;
         }
         Ok(())
     }
@@ -811,6 +858,40 @@ fn validate_capabilities(
             return Err(ValidationError::invalid(
                 field,
                 "contains a duplicate capability",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Regole di `unavailableCapabilities`: al massimo
+/// [`limits::MAX_DECLARED_CAPABILITIES`] voci, una stessa capability compare
+/// una sola volta e non può essere insieme dichiarata e assente. Una
+/// capability non riconosciuta da questa revisione resta ammessa; il motivo
+/// non è un'abilitazione e la validazione non guarda a `KNOWN_CAPABILITIES`.
+fn validate_unavailable_capabilities(
+    declared: &[CapabilityId],
+    unavailable: &[UnavailableCapability],
+) -> Result<(), ValidationError> {
+    const FIELD: &str = "unavailableCapabilities";
+    limits::check_len(FIELD, unavailable.len(), limits::MAX_DECLARED_CAPABILITIES)?;
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    let declared: HashSet<&str> = declared.iter().map(CapabilityId::as_str).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for entry in unavailable {
+        let capability = entry.capability.as_str();
+        if !seen.insert(capability) {
+            return Err(ValidationError::invalid(
+                FIELD,
+                "contains a duplicate capability",
+            ));
+        }
+        if declared.contains(capability) {
+            return Err(ValidationError::invalid(
+                FIELD,
+                "contains a capability that the session also declares",
             ));
         }
     }

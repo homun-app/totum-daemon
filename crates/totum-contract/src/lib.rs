@@ -55,8 +55,8 @@ pub use surface_c::{
     ErrorMessage, ExecutionRef, Health, HealthState, HubHello, KNOWN_CAPABILITIES, Operation,
     OperationAccepted, OperationBody, OperationOutcome, OperationRejected, OperationResult, Ping,
     Pong, ProjectDescriptor, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
-    SessionEventKind, SessionMode, SessionState, Shutdown, ShutdownReason, UnknownOutcomeReason,
-    negotiate_adapter_handshake,
+    SessionEventKind, SessionMode, SessionState, Shutdown, ShutdownReason, UnavailableCapability,
+    UnavailableCapabilityReason, UnknownOutcomeReason, negotiate_adapter_handshake,
 };
 pub use version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SUPPORTED_RANGE, ADMIN_SURFACE_VERSION,
