@@ -1,0 +1,68 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-stream-snapshot",
+  "type": "streamSnapshot",
+  "correlationId": "fixture-stream-open",
+  "events": [
+    {
+      "surface": "controller",
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "id": "fixture-session-update",
+      "type": "sessionUpdate",
+      "session": {
+        "sessionId": "totum.session.1",
+        "productId": "reference",
+        "projectId": "proj.alpha",
+        "revision": 2,
+        "mode": "observed",
+        "state": "approval",
+        "capabilities": [
+          "readStatus",
+          "receiveApproval",
+          "decideApproval"
+        ],
+        "unavailableCapabilities": [
+          {
+            "capability": "reply",
+            "reason": "notImplemented"
+          }
+        ]
+      }
+    },
+    {
+      "surface": "controller",
+      "version": {
+        "major": 1,
+        "minor": 0
+      },
+      "id": "fixture-request-update",
+      "type": "requestUpdate",
+      "request": {
+        "requestId": "request-1",
+        "sessionId": "session-1",
+        "sessionRevision": 3,
+        "kind": "approval",
+        "action": {
+          "description": "Run the project test suite",
+          "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "explanation": "The runtime needs permission to execute the test command",
+        "expiresAtUnixMs": 1893456000000,
+        "risk": "high",
+        "riskBasis": "policy",
+        "reportedRisk": "medium"
+      },
+      "state": "pending",
+      "revision": 1
+    }
+  ],
+  "final": true,
+  "cursor": "c1.0123456789abcdef"
+}

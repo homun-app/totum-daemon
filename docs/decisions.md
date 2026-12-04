@@ -1139,3 +1139,28 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Limiti.** Le prove sono eseguite su macOS; Linux e Windows sono compilati per i target incrociati e non eseguiti in locale. Una prova con due adapter non è possibile con il riferimento, che dichiara un'istanza fissa: la prosecuzione di `pump` con gli altri adapter dopo una perdita è provata dal codice e da una sola adapter. Le richieste aperte di un adapter perso restano pendenti fino alla scadenza. La supervisione non scrive record diagnostici di D10: perdita e riavvio si osservano soltanto con `totum status`. L'hub non legge `policy.json`: la policy locale di D10 non alimenta ancora la classificazione, che nessun controller può sfruttare prima di M3. Il thread dell'hub fa un sondaggio ogni 50 ms, senza attesa attiva ma anche senza una notifica dall'host. La politica di supervisione non è configurabile e i suoi valori non sono misurati. Dalla seconda tornata di M2.3 la discovery periodica si journala soltanto quando cambia il catalogo: il journal cresce ormai con gli eventi di sessione, le viste pubblicate e le perdite, ma il budget resta la soglia provvisoria di 8 MiB di AD-025 e nessuna retention è pianificata né esposta da un comando. La durabilità alla perdita di alimentazione non è provata.
 
 **Revisione.** Con M3, quando i comandi dei controller raggiungeranno il thread dell'hub; con il primo adapter di prodotto, che potrà dichiarare istanze diverse per processo e che `configured_adapters` dovrà essere autorizzata ad avviare; quando la policy locale dovrà alimentare l'hub e la supervisione dovrà lasciare record diagnostici; e per la capacità del journal, con una decisione su Q23 e sulla retention.
+
+## AD-031 — Grant gerarchici (M3)
+
+**Data:** 4 dicembre 2026. **Stato:** accettata dal proprietario, si attua con M3.1. **Ambito:** `streaming`, `authz`, `hub`; sostituisce la regola di D9 (AD-020) secondo cui un controller vede «esattamente le destinazioni elencate nei propri grant, senza implicazioni gerarchiche».
+
+**Problema.** Gli eventi di M2.2 hanno destinazione `session:<id Totum>`, e gli identificativi nascono con la discovery. Un controller con grant fissi non può elencarli in anticipo: con `hub` non vede nulla, perché nessun evento ha destinazione `hub`. Il controller `local-test` di M3 e ogni controller futuro hanno bisogno di grant che restino validi mentre nascono sessioni.
+
+**Decisione.**
+
+- **Copertura gerarchica.** `hub` ⊇ `project:<p>` ⊇ `session:<s>`. Un grant copre una sessione se contiene `hub`, il progetto della sessione o la sessione stessa. La stessa copertura vale per la visibilità negli stream e per l'autorizzazione delle decisioni.
+- **Ambito completo nell'evento.** Un evento di sessione porta anche il progetto della sessione (`project`, facoltativo nel journal), così il filtro non consulta il catalogo e la visibilità di un evento passato non cambia se il catalogo cambia.
+- **Compatibilità.** Un evento senza `project`, scritto prima di M3.1, è coperto soltanto da `hub` e dalla sua sessione. Nessuna migrazione e nessun `SCHEMA_VERSION` nuovo.
+- **Cursori e revisione dei grant invariati** (AD-020): un cambio dei grant chiude gli stream con `grantsChanged`.
+
+**Alternative scartate.**
+
+- **Pubblicare ogni evento su tre destinazioni:** triplica journal e consegne e lascia la deduplicazione al client.
+- **Aggiornare i grant a ogni sessione nuova:** ogni sessione cambierebbe la revisione dei grant e chiuderebbe gli stream (D9), quindi è inutilizzabile.
+- **Risolvere il progetto dal catalogo al momento del filtro:** la visibilità di un evento passato dipenderebbe dallo stato corrente del catalogo, e lo snapshot dopo la riapertura non sarebbe più riproducibile.
+
+**Conseguenze.** Il modello di permessi diventa a ambiti, quello standard. Il controller `local-test` ha il grant `hub` e vede tutto ciò che l'hub pubblica.
+
+**Limiti.** Il progetto è l'identificativo dichiarato dall'adapter, quello che la vista `sessionUpdate` pubblica già. Due adapter che dichiarano lo stesso `projectId` sono coperti dallo stesso grant di progetto finché non esisteranno identificativi Totum per i progetti. In M3 nessun controller usa grant di progetto.
+
+**Revisione.** Quando esisteranno identificativi Totum per i progetti, o il primo controller con grant di progetto.

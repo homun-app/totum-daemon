@@ -1,0 +1,11 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-resync-required",
+  "type": "resyncRequired",
+  "correlationId": "fixture-stream-open",
+  "reason": "invalidCursor"
+}

@@ -1,0 +1,10 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-stream-open",
+  "type": "streamOpen",
+  "cursor": "c1.0123456789abcdef"
+}

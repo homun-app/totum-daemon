@@ -1,0 +1,39 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-stream-delivery",
+  "type": "streamDelivery",
+  "seq": 3,
+  "cursor": "c1.0123456789abcdef",
+  "message": {
+    "surface": "controller",
+    "version": {
+      "major": 1,
+      "minor": 0
+    },
+    "id": "fixture-session-update",
+    "type": "sessionUpdate",
+    "session": {
+      "sessionId": "totum.session.1",
+      "productId": "reference",
+      "projectId": "proj.alpha",
+      "revision": 2,
+      "mode": "observed",
+      "state": "approval",
+      "capabilities": [
+        "readStatus",
+        "receiveApproval",
+        "decideApproval"
+      ],
+      "unavailableCapabilities": [
+        {
+          "capability": "reply",
+          "reason": "notImplemented"
+        }
+      ]
+    }
+  }
+}
