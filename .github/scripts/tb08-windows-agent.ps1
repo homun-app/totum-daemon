@@ -147,9 +147,24 @@ switch ($Action) {
     'manifest' {
         $lines = [System.Collections.Generic.List[string]]::new()
         foreach ($item in Get-ChildItem -LiteralPath $Target -Force -File | Sort-Object Name) {
+            # Il daemon tiene state.lock e journal.redb aperti senza
+            # condivisione: per questi restano nome, dimensione e data. Solo
+            # la violazione di condivisione e' ammessa; ogni altro errore
+            # interrompe il manifest.
             $hash = ''
             if ($item.Name -ne 'state.lock') {
-                $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+                try {
+                    $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+                }
+                catch {
+                    $inner = $_.Exception
+                    while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+                    # 0x80070020, ERROR_SHARING_VIOLATION.
+                    $sharing = ($inner.HResult -eq -2147024864) -or
+                        (($inner -is [System.IO.IOException]) -and ($inner.Message -match 'used by another process'))
+                    if (-not $sharing) { throw }
+                    $hash = 'in-uso-esclusivo'
+                }
             }
             $lines.Add("$($item.Name) $($item.Length) $($item.LastWriteTimeUtc.Ticks) $hash")
         }
