@@ -969,7 +969,7 @@ impl ErrorMessage {
     }
 }
 
-fn validate_capabilities(
+pub(crate) fn validate_capabilities(
     field: &str,
     capabilities: &[CapabilityId],
 ) -> Result<(), ValidationError> {
@@ -991,7 +991,11 @@ fn validate_capabilities(
 /// una sola volta e non può essere insieme dichiarata e assente. Una
 /// capability non riconosciuta da questa revisione resta ammessa; il motivo
 /// non è un'abilitazione e la validazione non guarda a `KNOWN_CAPABILITIES`.
-fn validate_unavailable_capabilities(
+///
+/// È la regola unica di AD-027: la riusa la sessione dichiarata nella
+/// discovery e la vista della sessione sulla superficie B, così un elenco
+/// accettato in un messaggio è accettato anche nell'altro.
+pub(crate) fn validate_unavailable_capabilities(
     declared: &[CapabilityId],
     unavailable: &[UnavailableCapability],
 ) -> Result<(), ValidationError> {

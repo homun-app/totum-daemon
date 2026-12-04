@@ -9,7 +9,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
 | **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
-| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | Scritte all'avvio della fase |
+| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (12), `m2_2_hub.rs` (14), più 12 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
 | **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
 
 Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive si scrivono quando la fase inizia, perché dipendono dalle API che la fase precedente fissa.
@@ -95,30 +95,215 @@ Le modalità sono parametri di prova dell'adapter sintetico, come quelle di D6. 
 
 `crates/totum-contract/src/` (envelope, message, surface_c, eventuali re-export), `crates/totum-reference-adapter/src/main.rs`, `docs/protocol.md` (tabella dei messaggi C, nuova sezione «Richieste del runtime», elenco delle fixture), questo file (riga «Eseguito»).
 
-## M2.2 — Nucleo dell'hub (anticipazione, da dettagliare all'avvio)
+## M2.2 — Nucleo dell'hub
 
-- Nuovo modulo `hub`, **proprietario unico** di `Journal`, `Registry`, `Requests`, `Authorizer`, `Commands` e `HubStream`, più un `AdapterLifecycle` per ogni adapter configurato. Non ci sono lock nel nucleo: chi lo usa lo possiede in modo esclusivo (AD-029).
-- `Hub::open` riapre lo stato con il replay dei tre domini del journal, poi esegue `Commands::reconcile`. Nessuno stato è inventato al riavvio.
-- `requests::RuntimeResolution` del daemon viene sostituito dal tipo del contratto `RequestResolution`, con gli stessi valori wire e quindi senza cambiare il journal: un solo tipo, nessuna conversione (rilievo della revisione di M2.1).
-- L'host consegna anche `requestRaised` e `requestResolved`. L'hub ammette la richiesta con la provenienza verificata se:
-  - la sessione appartiene all'adapter che la invia;
+**Implementata il 4 dicembre 2026** sul ramo `fabio/m2-2-hub-core`.
+
+**Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (12) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (14).
+
+M2.2 è una libreria: nessun thread, nessun canale, nessuna modifica a `main.rs` del daemon o alla superficie A. Il processo residente arriva in M2.3.
+
+### `sessionUpdate` (superficie B, hub → controller)
+
+La vista della sessione per il controller. Esiste **solo sulla superficie `controller`**; con `"surface": "adapter"` è `UnknownMessageType`.
+
+```json
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-update",
+  "type": "sessionUpdate",
+  "session": {
+    "sessionId": "totum.session.1",
+    "productId": "reference",
+    "projectId": "proj.alpha",
+    "revision": 2,
+    "mode": "observed",
+    "state": "approval",
+    "capabilities": ["readStatus", "receiveApproval", "decideApproval"],
+    "unavailableCapabilities": [{ "capability": "reply", "reason": "notImplemented" }]
+  }
+}
+```
+
+| Campo di `session` | Regola |
+| --- | --- |
+| `sessionId` | obbligatorio: l'identificatore **Totum** della sessione (`totum.session.N`), mai quello del runtime |
+| `productId`, `projectId` | obbligatori; servono al controller per l'identità dell'agente e per il raggruppamento |
+| `revision` | obbligatorio, intero non negativo: la revisione Totum del catalogo. `0` è lo stato che la discovery ha appena creato, prima di ogni evento della sessione: una sessione scoperta e ferma deve comunque essere visibile al controller |
+| `mode`, `state` | obbligatori, gli stessi `SessionMode` e `SessionState` della superficie C, compreso `unknown` |
+| `capabilities` | obbligatorio, anche vuoto: le capability **effettive** del catalogo |
+| `unavailableCapabilities` | facoltativo, con le stesse regole di AD-027: nessun duplicato, nessuna voce anche in `capabilities` (errore sul campo `unavailableCapabilities`), motivi chiusi. La lista vuota non si scrive |
+| `ended` | facoltativo: il `CompletionReason` di una sessione conclusa |
+
+### `requestUpdate` porta la revisione della richiesta
+
+`requestUpdate` riceve il campo obbligatorio `revision`, accanto a `state`: la revisione corrente del record in `Requests`, maggiore di zero (errore sul campo `revision`). È il valore che il controller rimanda in `requestRevision`: senza, dopo una consegna fallita che porta la richiesta a una revisione nuova, il controller non saprebbe con quale revisione ritentare. Il messaggio non è ancora stato distribuito, quindi si corregge sulla 1.0 come in AD-027; la fixture `valid/request-update.json` è aggiornata.
+
+Un campo sconosciuto di `state`, `mode` o del motivo è un errore di decodifica (sul campo `session` o sul campo interno). Nessun campo del runtime (id del provider, conversazione, esecuzione) entra nel messaggio. La versione resta 1.0, per la stessa ragione di AD-027.
+
+### Modulo `hub`
+
+`totum_daemon::hub` possiede in modo esclusivo `Journal`, `Registry`, `Requests`, `Authorizer`, `Commands`, `HubStream`, la tabella dei controller e un `AdapterLifecycle` (o l'host equivalente) per ogni adapter configurato. Nessun lock, nessun `Rc<RefCell>` condiviso: chi possiede `Hub` lo usa in modo esclusivo (AD-029).
+
+API pubblica minima, che le prove usano:
+
+```rust
+pub struct HubAdapter { pub name: String, pub host: HostConfig }
+
+#[derive(Default)]
+pub struct HubOptions { pub policy: Policy } // default: Policy::conservative()
+
+impl Hub {
+    pub fn open(journal: Journal, adapters: Vec<HubAdapter>, options: HubOptions) -> Result<Hub, HubError>;
+    pub fn start_adapter(&mut self, name: &str) -> Result<usize, HubError>; // sessioni collegate
+    pub fn pump(&mut self, budget: Duration) -> Result<usize, HubError>;  // messaggi applicati
+    pub fn close(self) -> Result<Journal, HubError>;
+
+    pub fn adapter_state(&self, name: &str) -> Option<HostState>;
+    pub fn suspension(&self, adapter_instance_id: &str) -> Option<Suspension>;
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionRecord>;
+    pub fn session_for_provider(&self, adapter_instance_id: &str, provider_session_id: &str) -> Option<&SessionRecord>;
+    pub fn request(&self, session: &SessionId, request: &RequestId) -> Option<&RequestRecord>;
+    pub fn requests(&self) -> impl Iterator<Item = (&RequestKey, &RequestRecord)>;
+    pub fn lookup(&self, command: &CommandId) -> CommandLookupResult;
+
+    pub fn register_controller(&mut self, id: &str, grants: ControllerGrants) -> Result<(), HubError>;
+    pub fn snapshot(&mut self, controller: &str) -> Result<Snapshot, HubError>;
+    pub fn resume(&mut self, controller: &str, cursor: &Cursor) -> Result<Resume, HubError>;
+    pub fn poll(&mut self, stream: StreamId, limit: usize) -> Result<Poll, HubError>;
+    pub fn submit(&mut self, controller: &str, command: CommandSubmit) -> Result<CommandReceipt, HubError>;
+}
+```
+
+`HubError` ha almeno le varianti `UnknownAdapter`, `UnknownController`, `DuplicateController` e `Denied(AuthzError)`, più quelle che incapsulano gli errori dei moduli sottostanti. Gli altri nomi interni sono liberi.
+
+### Apertura e chiusura
+
+- `open` esegue il replay dei domini del catalogo, `requests`, `commands`, poi `Commands::reconcile` e journala gli eventi della riconciliazione. **Non avvia adapter e non pubblica eventi negli stream**: lo snapshot dopo la riapertura contiene esattamente gli eventi di prima.
+- Gli adapter configurati partono in `Stopped`. `start_adapter` avvia il processo, completa l'handshake, esegue una discovery e collega (`attach`) tutte le sessioni non concluse dell'adapter; restituisce quante ne ha collegate. Un nome non configurato è `UnknownAdapter`.
+- `close` ferma gli adapter e restituisce il `Journal`, così che lo si possa riaprire nello stesso processo.
+- I cursori vivono solo nell'istanza che li ha emessi: dopo `open` un cursore precedente riceve `ResyncRequired { InvalidCursor }` (AD-020, AD-029).
+
+### Host: consegna delle richieste del runtime
+
+L'host consegna, nell'ordine di arrivo e senza perderli, `sessionEvent`, `requestRaised` e `requestResolved`, anche quando arrivano mentre l'host attende la risposta a un'operazione. Il comportamento di `AdapterHost::next_event` e delle prove D6 esistenti non cambia; il modo (un metodo nuovo, un tipo `AdapterEvent`) è libero.
+
+### Pump
+
+`pump(budget)` legge i messaggi disponibili da tutti gli adapter in esecuzione finché non ce ne sono più o finché il budget non è esaurito, e per ciascuno:
+
+- **`sessionEvent`**: lo applica al catalogo come oggi (un duplicato non produce nulla); se il catalogo cambia, journala l'evento e pubblica un `sessionUpdate`;
+- **`requestRaised`**: verifica la provenienza. È verificata soltanto se:
+  - la sessione del runtime esiste nel catalogo **per lo stesso adapter**;
   - la sessione è collegata;
-  - la capability `receiveApproval` o `receiveInput` è effettiva.
+  - la capability `receiveApproval` (per `approval`) o `receiveInput` (per `input`) è fra le capability effettive della sessione.
 
-  Altrimenti la provenienza è violata e l'adapter viene sospeso (AD-019). Una richiesta ammessa apre il record in `Requests`.
-- Gli stream pubblicano messaggi della superficie B:
-  - `requestUpdate`, che esiste già;
-  - un nuovo `sessionUpdate` con la vista della sessione per il controller: stato, modo, revisione, capability effettive e capability assenti.
+  Altrimenti `Authorizer::admit` riceve `Provenance::Unverified` e l'adapter viene sospeso (AD-019): la richiesta non si apre, non si journala e non si pubblica, e l'adapter **non** viene fermato. La chiave della sospensione è l'`adapterInstanceId`.
 
-  Destinazione: la sessione.
-- Prove previste, tutte in libreria con l'adapter di riferimento:
-  - richiesta ammessa e visibile nello snapshot;
-  - decisione autorizzata, consegnata e chiusa con l'esito;
-  - `local-decision` che vince sulla decisione remota;
-  - provenienza violata che sospende;
-  - ripresa dal cursore nello stesso processo;
-  - `resyncRequired` con `invalidCursor` dopo la riapertura;
-  - catalogo, richieste e comandi identici dopo la riapertura.
+  Con provenienza verificata, la richiesta si apre in `Requests` con l'**id Totum** della sessione, si journala e si pubblica. Una richiesta con chiave già nota non si riapre: se è ancora decidibile e l'hub non ne ha l'ammissione in memoria (caso della riapertura), viene ammessa di nuovo, senza eventi nuovi nel journal; altrimenti si ignora;
+- **`requestResolved`**: con le stesse verifiche di provenienza, chiude la richiesta con `resolve_by_runtime`, journala e pubblica;
+- scaduti i messaggi, chiama `Requests::expire` con l'ora corrente e journala e pubblica le scadenze.
+
+`requests::RuntimeResolution` del daemon viene sostituito dal tipo del contratto `RequestResolution`, con gli stessi valori wire e quindi senza cambiare il journal (rilievo della revisione di M2.1).
+
+### Stream
+
+Ogni transizione del catalogo o di una richiesta pubblica **un** evento con `streaming::publish`:
+
+- `payload`: il documento JSON completo di un messaggio della superficie B, `sessionUpdate` oppure `requestUpdate`, che `totum_contract::decode` accetta;
+- `destination`: `Destination::Session` con l'id Totum;
+- `event_id`: unico per transizione e stabile (per esempio derivato da sessione, richiesta, stato e revisione); l'id del documento B coincide con l'`event_id`.
+
+Gli id del runtime non compaiono in alcun payload. `start_adapter` pubblica un `sessionUpdate` per ogni sessione che la discovery crea o modifica, **anche a revisione 0**; un evento successivo pubblica la vista nuova.
+
+### Controller e decisioni
+
+`register_controller` registra il controller con un `ControllerGrants` e ne ricava sia i grant degli stream (le destinazioni) sia il `Grant` di autorizzazione (sessioni delle destinazioni, tipi, classe massima). `submit` procede in quest'ordine:
+
+1. controller sconosciuto: `UnknownController`;
+2. **il grant si verifica prima di ogni altra informazione sulla richiesta o sul comando**: una sessione fuori dal grant è `Denied(SessionNotGranted)`, anche se la richiesta non esiste;
+3. comando già registrato con lo stesso id: la sua ricevuta, senza una seconda consegna (idempotenza di D8);
+4. richiesta assente, oppure presente senza ammissione in memoria (dopo una riapertura, finché l'adapter non la conferma): ricevuta `rejected` con `targetUnavailable`, `retryable: true`. Non si journala nulla;
+5. richiesta non più decidibile (applicata, scaduta, risolta dal runtime): ricevuta `rejected` con `alreadyResolved` (oppure `requestExpired` se scaduta), `retryable: false`. Non si journala nulla;
+6. revisione o digest diversi da quelli della richiesta: ricevuta `rejected` con `staleRevision`;
+7. `Authorizer::authorize`: un rifiuto è `Denied(…)` (classe sopra il grant, conferma mancante, adapter sospeso). Niente si journala;
+8. decisione: `Requests::decide`, journal, pubblicazione dello stato `decided`; poi la consegna come `command_dispatch::dispatch`, ma verso l'**id del runtime** della sessione (per esempio una variante che riceve la sessione del runtime come parametro; `dispatch` resta e le prove D8 non cambiano);
+9. esito: `succeeded` porta la richiesta in `applied`; `rejected` o `failed` in `deliveryFailed`; un esito incerto in `outcomeUnknown`. Ogni transizione si journala e si pubblica.
+
+Una decisione arrivata dopo la decisione locale del runtime riceve quindi `alreadyResolved` e non raggiunge mai l'adapter.
+
+### Adapter di riferimento: modalità `stray-request`
+
+Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, invia un `requestRaised` per la sessione `sess.ghost`, che non esiste nella discovery, invece di `req.approval.one`. Serve alla prova della provenienza violata. Le altre modalità non cambiano, salvo le due dichiarazioni della discovery aggiunte alle modalità con richieste e annotate nell'«Esito dell'implementazione» più sotto.
+
+### Prove
+
+| Prova | Che cosa fissa |
+| --- | --- |
+| `m2_2_c01`–`c09` | formato wire di `sessionUpdate`, superficie, validazione, revisione 0 ammessa |
+| `m2_2_c10`–`c12` | `revision` obbligatoria e positiva in `requestUpdate` |
+| `m2_2_h01` | collegamento delle sessioni e `sessionUpdate` con gli id Totum, senza id del runtime |
+| `m2_2_h02` | richiesta ammessa con la classificazione dell'hub (`high` per la policy prudente) |
+| `m2_2_h03` | decisione confermata consegnata, `pending → decided → applied`, idempotenza |
+| `m2_2_h04` | `high` senza conferma negata, richiesta ancora decidibile, nessun comando registrato |
+| `m2_2_h05` | risposta a una richiesta di input |
+| `m2_2_h06` | il grant limita sia la visibilità sia le decisioni |
+| `m2_2_h07` | la decisione locale vince: `alreadyResolved`, nessuna consegna |
+| `m2_2_h08` | provenienza violata: sospensione, adapter ancora pronto, decisioni negate |
+| `m2_2_h09` | ripresa dal cursore nello stesso processo |
+| `m2_2_h10` | riapertura: catalogo, richieste e comandi identici, cursore non valido, nessun evento nuovo |
+| `m2_2_h11` | dopo la riapertura la richiesta aspetta la conferma dell'adapter, poi è decidibile |
+| `m2_2_h12` | adapter e controller sconosciuti, controller duplicato, nessuna visibilità senza grant |
+| `m2_2_h13` | l'host attende per intero un timeout più lungo della fetta di lettura |
+| `m2_2_h14` | un grant non può nominare una sessione che il catalogo non ha |
+
+### File che M2.2 tocca
+
+`crates/totum-contract/src/` (`surface_b`, `message`, `envelope` e re-export per `sessionUpdate`), `crates/totum-daemon/src/` (nuovo `hub.rs`, `lib.rs`, `adapter_host.rs`, `lifecycle.rs`, `requests.rs`, `command_dispatch.rs`), `crates/totum-reference-adapter/src/main.rs` (modalità `stray-request`), `docs/protocol.md` (`sessionUpdate`, nuova modalità), questo file (riga «Implementata»).
+
+### Revisione della prima tornata (4 dicembre 2026)
+
+Tre rilievi dell'implementatore erano difetti della specifica o delle prove, corretti prima della seconda tornata:
+
+- le prove dell'hub creano ora la radice di stato in una sottocartella che la piattaforma crea con i permessi che esige, indipendentemente dall'umask;
+- `sessionUpdate` ammette la revisione 0 e `start_adapter` pubblica anche le sessioni a revisione 0: non si aspetta il primo evento;
+- `requestUpdate` porta la revisione corrente della richiesta e le prove la usano nei comandi, invece di un `1` fisso.
+
+Le due dichiarazioni aggiunte alla discovery delle modalità con richieste sono accettate.
+
+### Revisione della seconda tornata (4 dicembre 2026)
+
+Revisione indipendente del diff di libreria, verificata dal revisore. Da correggere nella terza tornata:
+
+- **Alta — attesa dell'host.** `next_adapter_event`, e con esso `next_event`, propagava il timeout della singola fetta di lettura (50 ms): un'attesa di 5 secondi finiva dopo 50 ms con un `Timeout` che riportava 5 secondi. È una regressione di D6, non coperta dalle prove perché l'adapter di riferimento risponde subito. Nuova prova `m2_2_h13`.
+- **Media — idempotenza fra controller.** Un comando registrato appartiene al controller che l'ha inviato: lo stesso `commandId` da un altro controller non restituisce mai la ricevuta altrui, ma un conflitto. Il controller entra nella `Submission` journalata come campo facoltativo, così i journal esistenti si rileggono. `Hub::lookup` resta senza controller in M2.2; l'endpoint B di M3 la restringerà al chiamante.
+- **Media — grant su sessioni future.** `register_controller` rifiuta con `UnknownDestination` una destinazione `session` che il catalogo non ha: gli id Totum sono sequenziali e un grant su un id futuro coprirebbe una sessione mai vista. Nuova prova `m2_2_h14`.
+- **Bassa.** `requestResolved` verifica la capability di ricezione del tipo della richiesta che chiude, non una qualunque; `register_controller` rifiuta le mutazioni dopo `Faulted`; gli errori di identificatore in `publish` passano per lo stesso blocco degli altri errori di pubblicazione; il ramo non verificato di `requestRaised` non costruisce chiavi con l'id del runtime.
+- **Documentato, non cambiato.** Un comando scaduto all'arrivo si registra `expired` solo dopo i controlli e l'autorizzazione, come in D8: un comando non autorizzato non lascia record.
+
+### Esito dell'implementazione (4 dicembre 2026)
+
+Prima tornata: le 21 prove di accettazione di allora passano, insieme alle prove esistenti di D6–D10 e M2.1. Seconda tornata: le 24 prove di accettazione passano con l'umask predefinito, insieme alle prove esistenti di D6–D10 e M2.1. Dieci prove supplementari in `crates/totum-reference-adapter/tests/m2_2_hub_rules.rs` coprono l'ordine di consegna dell'host, il sondaggio a attesa zero, i rifiuti di `submit` che precedono ogni consegna, il comando scaduto all'arrivo, la lettura dello stream dopo lo snapshot, la vista di una sessione scoperta e mai cambiata e la revisione nuova che `requestUpdate` porta dopo una consegna fallita; le ultime due usano le modalità di prova `no-attach-event` e `failed-delivery` dell'adapter di riferimento. Scelte e scostamenti rispetto al testo sopra, che resta la specifica:
+
+- **Le dodici prove dell'hub dipendevano dall'umask (superato).** Nella prima tornata `Scratch::new` creava la radice con `std::fs::create_dir`, che con l'umask 022 produce la modalità 0755, e `platform::prepare_root` rifiuta una radice preesistente che non sia 0700 (`WrongMode`): con l'umask 022 le prove fallivano prima di raggiungere l'hub. Risolto nelle prove: la radice di stato è la sottocartella `state`, che la piattaforma crea con i permessi che esige, come fanno `lifecycle.rs` e `dispatch.rs`, e le dodici prove passano con l'umask predefinito.
+- **Due dichiarazioni della discovery nelle modalità con richieste.** Con la discovery di M2.1 le prove dalla `h03` alla `h06` e dalla `h08` alla `h11` non possono passare: le capability effettive sono l'intersezione dei tre livelli (D7) e `rt.beta` non dichiara `receiveInput`, quindi la richiesta di input di `sess.two` non aveva provenienza verificata e l'hub sospendeva l'adapter; inoltre l'host D6 consegna un'operazione `approve` soltanto a una sessione che dichiara `decideApproval`, che a `sess.one` mancava. Nelle modalità `requests`, `local-decision` e `stray-request` la discovery dichiara ora `receiveInput` su `rt.beta` e `decideApproval` su `sess.one`. La modalità `normal` non cambia e la prova D8 della capability mancante continua a valere.
+- **Sessione a revisione zero (superato).** Nella prima tornata il contratto esigeva `revision` maggiore di zero e l'hub pubblicava la vista di una sessione soltanto quando la sua revisione era positiva: una sessione appena scoperta, a revisione zero finché non riceve un evento, restava invisibile fino alla sua prima transizione. Ora il contratto ammette la revisione zero e `start_adapter` pubblica la vista di ogni sessione che la discovery o il collegamento hanno creato o modificato, anche a revisione zero; un evento successivo pubblica la vista nuova. Una prova supplementare avvia l'adapter in `no-attach-event`, dove nessun collegamento produce eventi, e legge le tre viste a revisione zero.
+- **Revisione della richiesta.** `requestUpdate.revision` è la revisione corrente del record in `Requests`: parte dalla `sessionRevision` della richiesta e cresce di uno a ogni consegna fallita. Una prova supplementare avvia l'adapter in `failed-delivery`, dove il runtime rifiuta la prima decisione di ogni sessione, e percorre `deliveryFailed` con revisione 2, il rifiuto `staleRevision` della revisione vecchia e il nuovo tentativo con quella pubblicata.
+- **Barriera di `start_adapter`.** Dopo i collegamenti l'host invia un ping e attende il pong: un adapter che risponde in ordine ha già scritto ciò che i collegamenti hanno prodotto. L'hub applica quei messaggi prima di pubblicare le viste, senza un'attesa fissa.
+- **Identificatori degli eventi.** `totum.event.<n>`, con `n` che riparte oltre l'ultima sequenza del journal all'apertura: ogni evento pubblicato occupa almeno un record, quindi un identificatore non si ripete fra una vita dell'hub e la seguente. L'identificatore del documento B coincide con quello dell'evento.
+- **Riammissione dopo la riapertura.** Una richiesta ripresentata dall'adapter dopo la riapertura non passa più da `admit`: `Authorizer::readmit` ricostituisce l'ammissione dalla descrizione journalata. La classificazione resta quella che il controller ha visto e la stessa richiesta non conta due volte nella finestra delle discrepanze di classe. `requestResolved` con provenienza non verificata sospende l'adapter con `Authorizer::suspend_for_provenance`, perché non ha una richiesta da passare ad `admit`.
+- **Rifiuti prima della consegna.** Le ricevute dei punti 4, 5 e 6 di `submit` non sono registrate. `stop` riceve `unsupportedCapability`; una decisione di tipo diverso da quello della richiesta riceve `invalidPayload`; una sessione senza la capability effettiva per ricevere la decisione riceve `unsupportedCapability`, così la richiesta non resta decisa senza possibile consegna; una richiesta la cui scadenza è passata ma che il giro di `pump` non ha ancora chiuso riceve `requestExpired`. Un comando già scaduto all'arrivo viene registrato `expired` come in D8, senza toccare la richiesta.
+- **Hub bloccato.** Se il journal rifiuta una scrittura o una vista non si codifica, lo stato in memoria può essere già avanti rispetto al journal: l'hub risponde con `HubError::Faulted` a ogni mutazione successiva, finché non viene riaperto. Un errore dell'host non lo blocca.
+- **File toccati oltre l'elenco.** `authz.rs` (`allows_session`, `readmit`, `suspend_for_provenance`), `registry.rs` (`session_by_id`), `surface_c.rs` (le due validazioni di AD-027 diventano `pub(crate)` per essere riusate senza copie) e le fixture elencate in `fixtures.rs`.
+- **Resta aperto per M2.3.** Un adapter che riparte ripresenta revisioni di sessione che il catalogo può giudicare regressive; una richiesta rimasta `decided`, per un errore dell'host o per un arresto fra la decisione e la registrazione del comando, non viene riaperta: la riconciliazione chiude soltanto i comandi; la sospensione di un adapter non è journalata e si perde alla riapertura.
+
+Terza tornata: le 26 prove di accettazione passano con l'umask predefinito, insieme alle prove esistenti di D6–D10 e M2.1; `m2_2_hub_rules.rs` passa da 10 a 12 prove, più quattro prove unitarie dell'host, due del dispatch e due dell'hub. Correzioni della revisione della seconda tornata:
+
+- **Attesa dell'host.** `next_adapter_event` attende fino alla scadenza richiesta: una fetta di lettura che scade senza messaggi non interrompe l'attesa e `Timeout`, con il limite richiesto, arriva solo alla scadenza complessiva. Con attesa zero resta un sondaggio: legge soltanto ciò che è già in coda, senza bloccare, e consegna al massimo un evento. Handshake, discovery, operazione, esito e ping passano già dall'unico ciclo `receive`, che attende fino alla scadenza: ora una prova unitaria lo fissa.
+- **Idempotenza fra controller.** `Submission` porta il campo facoltativo `controllerId`, letto da `Authorization::controller_id()`: lo stesso `commandId` da un altro controller è `IdempotencyConflict`, mai la ricevuta altrui. I documenti scritti senza il campo si rileggono; un comando riletto senza proprietario non restituisce la ricevuta a nessuno. `lookup` resta senza chiamante.
+- **Grant su sessioni future.** `register_controller` rifiuta con `UnknownDestination` una destinazione di sessione che il catalogo non ha, verificando ogni destinazione prima di qualunque mutazione. Le destinazioni `hub` e di progetto non vengono verificate, perché l'hub non pubblica verso di esse.
+- **Bassa.** `requestResolved` richiede la capability di ricezione del tipo della richiesta che chiude, con l'helper `receive_capability` condiviso con `requestRaised`; per una richiesta ignota o già chiusa resta una capability di ricezione qualunque. `register_controller` è rifiutata dopo `Faulted`. Gli errori di identificatore in `publish` bloccano l'hub come gli altri errori di pubblicazione e, per la stessa ragione, anche quelli di `publish_session_view`. Il ramo non verificato di `requestRaised` sospende l'adapter senza costruire chiavi con l'id del runtime.
 
 ## M2.3 — Daemon residente (anticipazione, da dettagliare all'avvio)
 
@@ -147,6 +332,18 @@ nice -n 19 cargo fmt --check
 nice -n 19 env CARGO_BUILD_JOBS=2 cargo clippy --locked --workspace --all-targets -- -D warnings
 nice -n 19 env CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked --workspace
 ```
+
+## Checklist della revisione (M2.2)
+
+- [ ] Le 26 prove M2.2 passano; nessuna prova esistente è indebolita.
+- [ ] `git diff <base> -- .github Cargo.lock rust-toolchain.toml AGENTS.md crates/totum-daemon/tests/dependency_perimeter.rs` è vuoto.
+- [ ] Nessun lock, `Mutex`, `Rc<RefCell>` o thread nel modulo `hub`.
+- [ ] Il grant si verifica prima di rivelare lo stato di una richiesta.
+- [ ] Nessun id del runtime nei payload degli stream.
+- [ ] Una richiesta senza provenienza verificata non si apre, non si journala, non si pubblica.
+- [ ] `RuntimeResolution` sostituito dal tipo del contratto senza cambiare il journal.
+- [ ] Le prove D6–D9 esistenti passano invariate.
+- [ ] CI verde sui 14 job.
 
 ## Checklist della revisione (M2.1)
 

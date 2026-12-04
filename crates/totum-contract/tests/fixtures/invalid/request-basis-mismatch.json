@@ -16,5 +16,6 @@
     "riskBasis": "reported",
     "reportedRisk": "medium"
   },
-  "state": "pending"
+  "state": "pending",
+  "revision": 1
 }

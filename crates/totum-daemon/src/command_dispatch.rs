@@ -7,10 +7,12 @@
 //!
 //! Regole dell'incremento:
 //!
-//! - ogni comando è deduplicato per identificativo: lo stesso comando
-//!   ripresentato dopo una riconnessione produce la ricevuta corrente senza
-//!   una seconda dispatch, un identificativo già noto con un payload diverso è
-//!   un [`DispatchError::IdempotencyConflict`];
+//! - ogni comando è deduplicato per identificativo e appartiene al controller
+//!   che l'ha registrato: lo stesso comando ripresentato dallo stesso
+//!   controller dopo una riconnessione produce la ricevuta corrente senza una
+//!   seconda dispatch, mentre un identificativo già noto con un payload diverso
+//!   o presentato da un altro controller è un
+//!   [`DispatchError::IdempotencyConflict`], mai la ricevuta altrui;
 //! - `accepted` dice che l'hub ha autorizzato e registrato il comando, non che
 //!   l'adapter l'abbia eseguito; `dispatched` segue l'accettazione
 //!   dell'operazione; `succeeded`, `failed` e `outcomeUnknown` portano l'esito
@@ -21,7 +23,11 @@
 //!   `cancelled` e `dispatched` senza esito a `outcomeUnknown`: nessun esito
 //!   viene inventato;
 //! - ogni transizione è un evento versionato persistito nel journal condiviso
-//!   con il dominio `commands`, e [`replay`] ricostruisce lo stesso stato.
+//!   con il dominio `commands`, e [`replay`] ricostruisce lo stesso stato;
+//! - [`dispatch_to`] è la variante che consegna l'operazione a una sessione
+//!   scelta dal chiamante: l'hub di M2.2 la usa per raggiungere, con
+//!   l'identificativo del runtime, la sessione che il comando indica con
+//!   l'identificativo Totum.
 //!
 //! Il comando `stop` non ha un percorso di autorizzazione in questo
 //! incremento: non esiste una richiesta su cui `authz` produca un token, e il
@@ -62,6 +68,14 @@ pub struct Submission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
     pub command: CommandBody,
+    /// Controller che ha registrato il comando: alla ripresentazione dello
+    /// stesso identificativo restituisce la ricevuta soltanto a lui, a ogni
+    /// altro controller un conflitto di idempotenza. Il campo manca nei
+    /// documenti scritti prima che esistesse: si rileggono, ma un comando
+    /// riletto senza proprietario non appartiene a nessuno e non restituisce
+    /// la ricevuta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_id: Option<String>,
 }
 
 impl Submission {
@@ -70,7 +84,15 @@ impl Submission {
             session_id: submit.session_id,
             expires_at_unix_ms: submit.expires_at_unix_ms,
             command: submit.command,
+            controller_id: None,
         }
+    }
+
+    /// La stessa sottomissione a nome del controller indicato: è quella che il
+    /// dispatcher journala e che confronta alla ripresentazione.
+    fn of(mut self, controller_id: &str) -> Self {
+        self.controller_id = Some(controller_id.to_owned());
+        self
     }
 
     /// Vero se il token dell'authorizer corrisponde al comando: la decisione
@@ -187,7 +209,8 @@ pub enum DispatchError {
     UnknownCommand,
     /// Il comando è già registrato in modo incoerente nel journal.
     DuplicateCommand,
-    /// Lo stesso identificativo è già noto con un payload diverso.
+    /// Lo stesso identificativo è già noto con un payload diverso, oppure è
+    /// stato registrato da un altro controller.
     IdempotencyConflict,
     /// Il comando `stop` non ha un percorso di autorizzazione in questo
     /// incremento.
@@ -221,9 +244,8 @@ impl std::fmt::Display for DispatchError {
         match self {
             Self::UnknownCommand => formatter.write_str("comando sconosciuto"),
             Self::DuplicateCommand => formatter.write_str("comando già registrato"),
-            Self::IdempotencyConflict => {
-                formatter.write_str("lo stesso identificativo ha un payload diverso")
-            }
+            Self::IdempotencyConflict => formatter
+                .write_str("lo stesso identificativo ha un payload o un controller diversi"),
             Self::UnsupportedStop => {
                 formatter.write_str("il comando `stop` non è autorizzabile in questo incremento")
             }
@@ -379,10 +401,34 @@ impl Commands {
         }
     }
 
+    /// Cerca un comando già registrato con lo stesso identificativo, dallo
+    /// stesso controller e con lo stesso payload, senza autorizzare nulla: ne
+    /// restituisce la ricevuta, perché una ripetizione non produce una seconda
+    /// dispatch. Lo stesso identificativo con un payload diverso, oppure
+    /// presentato da un altro controller, è un conflitto di idempotenza: la
+    /// ricevuta di un comando non si mostra mai a chi non l'ha registrato.
+    /// `None` se l'identificativo non è noto.
+    pub fn registered(
+        &self,
+        submit: &CommandSubmit,
+        controller: &str,
+    ) -> Result<Option<CommandReceipt>, DispatchError> {
+        match self.records.get(&submit.command_id) {
+            None => Ok(None),
+            Some(record)
+                if record.submission == Submission::from_submit(submit.clone()).of(controller) =>
+            {
+                Ok(Some(record.receipt(&submit.command_id)))
+            }
+            Some(_) => Err(DispatchError::IdempotencyConflict),
+        }
+    }
+
     /// Registra un comando autorizzato. Lo stesso comando ripresentato con lo
-    /// stesso payload restituisce la ricevuta corrente senza una transizione;
-    /// un payload diverso è un conflitto. Un comando scaduto all'arrivo chiude
-    /// subito con `expired` e `requestExpired`.
+    /// stesso payload dallo stesso controller restituisce la ricevuta corrente
+    /// senza una transizione; un payload diverso o un altro controller è un
+    /// conflitto. Un comando scaduto all'arrivo chiude subito con `expired` e
+    /// `requestExpired`.
     pub fn receive(
         &mut self,
         authorization: &Authorization,
@@ -390,7 +436,7 @@ impl Commands {
         now_unix_ms: u64,
     ) -> Result<ReceiveOutcome, DispatchError> {
         let command_id = submit.command_id.clone();
-        let submission = Submission::from_submit(submit);
+        let submission = Submission::from_submit(submit).of(authorization.controller_id());
 
         if let Some(record) = self.records.get(&command_id) {
             if record.submission != submission {
@@ -775,6 +821,32 @@ pub fn dispatch(
     submit: CommandSubmit,
     now_unix_ms: u64,
 ) -> Result<CommandReceipt, DispatchError> {
+    let session = submit.session_id.clone();
+    dispatch_to(
+        commands,
+        journal,
+        host,
+        authorization,
+        submit,
+        now_unix_ms,
+        &session,
+    )
+}
+
+/// Come [`dispatch`], ma l'operazione raggiunge la sessione indicata invece di
+/// quella del comando. L'hub di M2.2 lo usa quando il comando parla di una
+/// sessione Totum: l'adapter conosce soltanto l'identificativo del runtime, che
+/// il catalogo associa alla sessione Totum. Registrazione, deduplicazione,
+/// scadenza ed esiti seguono [`dispatch`].
+pub fn dispatch_to(
+    commands: &mut Commands,
+    journal: &mut Journal,
+    host: &mut AdapterHost,
+    authorization: &Authorization,
+    submit: CommandSubmit,
+    now_unix_ms: u64,
+    runtime_session: &SessionId,
+) -> Result<CommandReceipt, DispatchError> {
     let outcome = commands.receive(authorization, submit, now_unix_ms)?;
     for event in &outcome.events {
         append(journal, event)?;
@@ -785,7 +857,6 @@ pub fn dispatch(
     }
 
     let record = commands.get(&command_id).expect("comando appena accettato");
-    let session = record.submission.session_id.clone();
     let operation =
         operation_body(&record.submission.command).ok_or(DispatchError::UnsupportedStop)?;
     let operation_id = OperationId::new(format!("totum.op.{command_id}")).map_err(|_| {
@@ -794,7 +865,7 @@ pub fn dispatch(
         }
     })?;
 
-    match host.operation(&session, operation_id.clone(), operation)? {
+    match host.operation(runtime_session, operation_id.clone(), operation)? {
         OperationResolution::Rejected(error) => {
             let event = commands.mark_rejected(&command_id, error)?;
             append(journal, &event)?;
@@ -886,6 +957,11 @@ mod tests {
     }
 
     fn authorization() -> Authorization {
+        authorization_of("controller-1")
+    }
+
+    /// Token di autorizzazione ottenuto con il grant del controller indicato.
+    fn authorization_of(controller: &str) -> Authorization {
         let mut authz = Authorizer::new(
             Policy::conservative().with_minimum(RequestKind::Approval, RiskClass::Low),
         );
@@ -909,7 +985,7 @@ mod tests {
                 Instant::now(),
             )
             .expect("richiesta ammessa");
-        let grant = Grant::new("controller-1", RiskClass::High)
+        let grant = Grant::new(controller, RiskClass::High)
             .with_session(session())
             .with_kind(RequestKind::Approval);
         authz
@@ -998,6 +1074,149 @@ mod tests {
             commands.receive(&authorization(), other, 2_000),
             Err(DispatchError::IdempotencyConflict)
         ));
+    }
+
+    #[test]
+    fn a_registered_command_is_found_by_identifier_and_payload_without_a_token() {
+        let mut commands = Commands::new();
+        assert_eq!(
+            commands
+                .registered(&submit("cmd.one", None), "controller-1")
+                .expect("non registrato"),
+            None
+        );
+        let receipt = accepted(&mut commands, "cmd.one");
+        commands
+            .mark_dispatched(
+                &command_id("cmd.one"),
+                "totum.op.cmd.one".parse().expect("operazione"),
+            )
+            .expect("consegnato");
+        commands
+            .mark_succeeded(&command_id("cmd.one"), None)
+            .expect("esito");
+        let current = commands
+            .registered(&submit("cmd.one", None), "controller-1")
+            .expect("già registrato")
+            .expect("ricevuta corrente");
+        assert_eq!(current.state, CommandState::Succeeded);
+        assert_ne!(
+            current, receipt,
+            "la ricevuta è quella corrente, non quella dell'accettazione"
+        );
+
+        let mut other = submit("cmd.one", None);
+        other.expires_at_unix_ms = Some(5);
+        assert!(matches!(
+            commands.registered(&other, "controller-1"),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+    }
+
+    #[test]
+    fn a_registered_command_belongs_to_the_controller_that_submitted_it() {
+        let mut commands = Commands::new();
+        let receipt = accepted(&mut commands, "cmd.one");
+        assert_eq!(receipt.state, CommandState::Accepted);
+
+        // Il titolare ritrova la ricevuta, anche senza un token.
+        assert_eq!(
+            commands
+                .registered(&submit("cmd.one", None), "controller-1")
+                .expect("già registrato")
+                .expect("ricevuta del titolare"),
+            receipt
+        );
+        // Un altro controller, con lo stesso identificativo e lo stesso
+        // payload, riceve un conflitto: mai la ricevuta altrui.
+        assert!(matches!(
+            commands.registered(&submit("cmd.one", None), "controller-2"),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        // Lo stesso nel percorso col token: nessuna seconda registrazione.
+        assert!(matches!(
+            commands.receive(
+                &authorization_of("controller-2"),
+                submit("cmd.one", None),
+                2_000
+            ),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        assert_eq!(commands.len(), 1);
+        match commands.lookup(&command_id("cmd.one")).result {
+            CommandLookupOutcome::Found { receipt: found } => assert_eq!(found, receipt),
+            CommandLookupOutcome::NotFound => panic!("il comando del titolare resta registrato"),
+        }
+        // La ripetizione del titolare resta idempotente.
+        let repeated = commands
+            .receive(&authorization(), submit("cmd.one", None), 2_000)
+            .expect("ripetizione ammessa");
+        assert!(repeated.idempotent);
+        assert!(repeated.events.is_empty());
+    }
+
+    #[test]
+    fn a_document_written_before_the_controller_was_recorded_is_read_and_belongs_to_nobody() {
+        // Documento così come lo scriveva la seconda tornata di M2.2: la
+        // sottomissione non porta il controller.
+        let legacy = br#"{"domain":"commands","schemaVersion":1,"event":{"kind":"accepted","commandId":"cmd.one","submission":{"sessionId":"session-1","command":{"kind":"approve","requestId":"request-1","requestRevision":1,"actionDigest":"0123456789abcdef0123456789abcdef","confirmed":true}}}}"#;
+        let Decoded::Event(CommandEvent::Accepted {
+            command_id: id,
+            submission,
+        }) = decode(legacy).expect("documento leggibile all'indietro")
+        else {
+            panic!("atteso un evento di accettazione");
+        };
+        assert_eq!(id, command_id("cmd.one"));
+        assert_eq!(submission.controller_id, None);
+        // Riscritto senza controller, il campo continua a non scriversi: il
+        // documento resta byte per byte quello di prima.
+        let event = CommandEvent::Accepted {
+            command_id: id.clone(),
+            submission: submission.clone(),
+        };
+        assert_eq!(
+            encode(&event).expect("codifica").as_slice(),
+            legacy.as_slice()
+        );
+
+        // Il controller si scrive soltanto quando c'è, come `controllerId`, e
+        // torna letto alla decodifica.
+        let current = CommandEvent::Accepted {
+            command_id: id.clone(),
+            submission: submission.of("controller-1"),
+        };
+        let encoded = encode(&current).expect("codifica");
+        let document = String::from_utf8(encoded.clone()).expect("documento UTF-8");
+        assert!(
+            document.contains(r#""controllerId":"controller-1""#),
+            "{document}"
+        );
+        assert_eq!(
+            decode(&encoded).expect("decodifica"),
+            Decoded::Event(current)
+        );
+
+        // Un comando riletto dal documento di prima non ha proprietario: la
+        // ricevuta non va a nessuno, nemmeno a chi la ripresenta identica.
+        let mut commands = Commands::new();
+        commands
+            .apply(&event)
+            .expect("replay del documento di prima");
+        for controller in ["controller-1", "controller-2"] {
+            assert!(
+                matches!(
+                    commands.registered(&submit("cmd.one", None), controller),
+                    Err(DispatchError::IdempotencyConflict)
+                ),
+                "un comando senza proprietario non risponde a {controller}"
+            );
+        }
+        assert!(matches!(
+            commands.receive(&authorization(), submit("cmd.one", None), 2_000),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        assert_eq!(commands.len(), 1);
     }
 
     #[test]

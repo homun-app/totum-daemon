@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use totum_contract::ids::CapabilityId;
+use totum_contract::ids::{CapabilityId, SessionId};
 use totum_contract::surface_c::{
     CompletionReason, DiscoveryResult, RuntimeState, SessionEvent, SessionEventKind, SessionMode,
     SessionState, UnavailableCapability,
@@ -561,6 +561,11 @@ impl Registry {
 
     pub fn session(&self, id: &TotumSessionId) -> Option<&SessionRecord> {
         self.sessions.get(id)
+    }
+
+    /// Sessione per identificatore Totum, letto con il tipo del contratto.
+    pub fn session_by_id(&self, id: &SessionId) -> Option<&SessionRecord> {
+        self.sessions.get(&TotumSessionId(id.as_str().to_owned()))
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &SessionRecord> {

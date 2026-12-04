@@ -72,6 +72,7 @@ pub enum MessageType {
     Pong,
     Shutdown,
     Error,
+    SessionUpdate,
     RequestUpdate,
     CommandSubmit,
     CommandReceipt,
@@ -105,6 +106,7 @@ impl MessageType {
             Self::Pong => "pong",
             Self::Shutdown => "shutdown",
             Self::Error => "error",
+            Self::SessionUpdate => "sessionUpdate",
             Self::RequestUpdate => "requestUpdate",
             Self::CommandSubmit => "commandSubmit",
             Self::CommandReceipt => "commandReceipt",
@@ -120,7 +122,8 @@ impl MessageType {
             | Self::StatusReport
             | Self::GetHubIdentity
             | Self::HubIdentityReport => ApiSurface::Admin,
-            Self::RequestUpdate
+            Self::SessionUpdate
+            | Self::RequestUpdate
             | Self::CommandSubmit
             | Self::CommandReceipt
             | Self::CommandLookup
@@ -155,6 +158,7 @@ impl MessageType {
             "pong" => Self::Pong,
             "shutdown" => Self::Shutdown,
             "error" => Self::Error,
+            "sessionUpdate" => Self::SessionUpdate,
             "requestUpdate" => Self::RequestUpdate,
             "commandSubmit" => Self::CommandSubmit,
             "commandReceipt" => Self::CommandReceipt,

@@ -1,0 +1,27 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-session-update-missing-product",
+  "type": "sessionUpdate",
+  "session": {
+    "sessionId": "totum.session.1",
+    "projectId": "proj.alpha",
+    "revision": 2,
+    "mode": "observed",
+    "state": "approval",
+    "capabilities": [
+      "readStatus",
+      "receiveApproval",
+      "decideApproval"
+    ],
+    "unavailableCapabilities": [
+      {
+        "capability": "reply",
+        "reason": "notImplemented"
+      }
+    ]
+  }
+}

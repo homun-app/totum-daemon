@@ -11,7 +11,9 @@
 //! Il journal è condiviso con gli eventi del registry D7: ogni documento porta
 //! il proprio dominio e il replay applica soltanto quelli del dominio
 //! `requests`, ignorando gli altri. Il binario residente non espone queste
-//! operazioni e il modulo non parla il protocollo.
+//! operazioni e il modulo non parla il protocollo. Dal M2.2 è l'hub
+//! ([`crate::hub`]) a guidare le transizioni a partire dai messaggi
+//! dell'adapter; l'esito comunicato dal runtime è il tipo del contratto.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use totum_contract::ids::{RequestId, SessionId};
 use totum_contract::surface_b::{ActionDigest, RequestDescriptor, RequestKind, RequestState};
+use totum_contract::surface_c::RequestResolution;
 
 use crate::journal::{Journal, JournalError, Position};
 
@@ -90,15 +93,6 @@ impl Decision {
     }
 }
 
-/// Esito comunicato dal runtime per una richiesta. È distinto da un errore:
-/// `outcomeUnknown` dichiara che il runtime non può stabilire l'esito.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RuntimeResolution {
-    Applied,
-    OutcomeUnknown,
-}
-
 /// Evento persistito nel journal. Ogni transizione ha il proprio evento e il
 /// replay applica gli eventi nell'ordine di sequenza.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +127,9 @@ pub enum RequestEvent {
     ResolvedByRuntime {
         session_id: SessionId,
         request_id: RequestId,
-        resolution: RuntimeResolution,
+        /// Esito comunicato dal runtime: il tipo del contratto, con gli stessi
+        /// valori wire che D8 scriveva nel journal.
+        resolution: RequestResolution,
     },
     Expired {
         session_id: SessionId,
@@ -142,7 +138,8 @@ pub enum RequestEvent {
 }
 
 impl RequestEvent {
-    fn key(&self) -> RequestKey {
+    /// Chiave della richiesta a cui la transizione si riferisce.
+    pub fn key(&self) -> RequestKey {
         let (session_id, request_id) = match self {
             Self::Opened { descriptor } => {
                 (descriptor.session_id.clone(), descriptor.request_id.clone())
@@ -221,7 +218,9 @@ impl RequestRecord {
         self.decision.as_ref()
     }
 
-    fn is_decidable(&self) -> bool {
+    /// Vero se la richiesta attende ancora una decisione: è l'unico caso in
+    /// cui una decisione remota può essere registrata.
+    pub fn is_decidable(&self) -> bool {
         matches!(
             self.state,
             RequestState::Pending | RequestState::DeliveryFailed
@@ -532,7 +531,7 @@ impl Requests {
     pub fn resolve_by_runtime(
         &mut self,
         key: &RequestKey,
-        resolution: RuntimeResolution,
+        resolution: RequestResolution,
     ) -> Result<RequestEvent, RequestError> {
         let event = RequestEvent::ResolvedByRuntime {
             session_id: key.session_id.clone(),
@@ -694,8 +693,8 @@ impl Requests {
                     });
                 }
                 record.state = match resolution {
-                    RuntimeResolution::Applied => RequestState::Applied,
-                    RuntimeResolution::OutcomeUnknown => RequestState::OutcomeUnknown,
+                    RequestResolution::Applied => RequestState::Applied,
+                    RequestResolution::OutcomeUnknown => RequestState::OutcomeUnknown,
                 };
                 Ok(())
             }
@@ -932,14 +931,14 @@ mod tests {
             .open(descriptor(RequestKind::Approval, 1, None))
             .expect("apertura");
         requests
-            .resolve_by_runtime(&key(), RuntimeResolution::Applied)
+            .resolve_by_runtime(&key(), RequestResolution::Applied)
             .expect("esito del runtime");
         assert_eq!(
             requests.get(&key()).expect("richiesta nota").state(),
             RequestState::Applied
         );
         assert!(matches!(
-            requests.resolve_by_runtime(&key(), RuntimeResolution::Applied),
+            requests.resolve_by_runtime(&key(), RequestResolution::Applied),
             Err(RequestError::AlreadyResolved {
                 state: RequestState::Applied
             })
@@ -998,6 +997,30 @@ mod tests {
             decode(legacy).expect("documento senza dominio"),
             Decoded::Foreign
         );
+    }
+
+    #[test]
+    fn a_runtime_resolution_keeps_the_wire_values_written_by_d8() {
+        // Il tipo del contratto (M2.1) sostituisce quello del daemon senza
+        // cambiare il journal: un documento scritto da D8 si rilegge tale e
+        // quale e uno nuovo si scrive con gli stessi nomi.
+        let written_by_d8 = br#"{"domain":"requests","schemaVersion":1,"event":{"kind":"resolvedByRuntime","sessionId":"session-1","requestId":"request-1","resolution":"outcomeUnknown"}}"#;
+        let expected = RequestEvent::ResolvedByRuntime {
+            session_id: "session-1".parse().expect("sessione"),
+            request_id: "request-1".parse().expect("richiesta"),
+            resolution: RequestResolution::OutcomeUnknown,
+        };
+        assert_eq!(
+            decode(written_by_d8).expect("documento di D8"),
+            Decoded::Event(expected.clone())
+        );
+        let encoded = encode(&expected).expect("codifica");
+        let document: serde_json::Value = serde_json::from_slice(&encoded).expect("JSON");
+        assert_eq!(
+            document["event"]["resolution"],
+            serde_json::json!("outcomeUnknown")
+        );
+        assert_eq!(document["schemaVersion"], serde_json::json!(1));
     }
 
     #[test]

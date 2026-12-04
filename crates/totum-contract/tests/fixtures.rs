@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 
 use totum_contract::{
     ADAPTER_SUPPORTED_RANGE, ActionDigest, AdapterMessage, AdminMessage, ApiSurface, Body,
-    CommandBody, CommandLookupOutcome, CommandState, ControllerMessage, CorrelationId, DecodeError,
-    EncodeError, ErrorCode, Fingerprint, IdentityState, MAX_MESSAGE_BYTES, Message, MessageId,
-    MessageType, OperationBody, OperationOutcome, ProtocolRange, RequestId, RequestKind,
-    RequestState, RiskBasis, RiskClass, SessionEventKind, SessionMode, SessionState,
-    UnknownOutcomeReason, ValidationError, Version, decode, encode,
+    CommandBody, CommandLookupOutcome, CommandState, CompletionReason, ControllerMessage,
+    CorrelationId, DecodeError, EncodeError, ErrorCode, Fingerprint, IdentityState,
+    MAX_MESSAGE_BYTES, Message, MessageId, MessageType, OperationBody, OperationOutcome,
+    ProtocolRange, RequestId, RequestKind, RequestState, RiskBasis, RiskClass, SessionEventKind,
+    SessionMode, SessionState, UnknownOutcomeReason, ValidationError, Version, decode, encode,
 };
 
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const VALID_FIXTURES: [&str; 26] = [
+const VALID_FIXTURES: [&str; 28] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
@@ -39,6 +39,8 @@ const VALID_FIXTURES: [&str; 26] = [
     "valid/pong.json",
     "valid/shutdown.json",
     "valid/error.json",
+    "valid/session-update.json",
+    "valid/session-update-ended.json",
     "valid/request-update.json",
     "valid/command-submit.json",
     "valid/command-receipt.json",
@@ -386,6 +388,7 @@ fn controller_fixtures_decode_with_expected_values() {
             assert_eq!(request.risk_basis, RiskBasis::Policy);
             assert_eq!(request.reported_risk, Some(RiskClass::Medium));
             assert_eq!(update.state, RequestState::Pending);
+            assert_eq!(update.revision, 1);
         }
         other => panic!("expected a request update, found {other:?}"),
     }
@@ -455,8 +458,49 @@ fn controller_fixtures_decode_with_expected_values() {
 }
 
 #[test]
+fn session_update_fixtures_decode_with_expected_values() {
+    let message = decode_fixture("valid/session-update.json");
+    assert_eq!(message.envelope.surface, ApiSurface::Controller);
+    assert_eq!(message.envelope.message_type, MessageType::SessionUpdate);
+    match controller(&message) {
+        ControllerMessage::SessionUpdate(update) => {
+            let session = &update.session;
+            assert_eq!(session.session_id.as_str(), "totum.session.1");
+            assert_eq!(session.product_id.as_str(), "reference");
+            assert_eq!(session.project_id.as_str(), "proj.alpha");
+            assert_eq!(session.revision, 2);
+            assert_eq!(session.mode, SessionMode::Observed);
+            assert_eq!(session.state, SessionState::Approval);
+            assert_eq!(session.capabilities.len(), 3);
+            assert_eq!(session.capabilities[2].as_str(), "decideApproval");
+            assert_eq!(session.unavailable_capabilities.len(), 1);
+            assert_eq!(
+                session.unavailable_capabilities[0].capability.as_str(),
+                "reply"
+            );
+            assert_eq!(session.ended, None);
+        }
+        other => panic!("expected a session update, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/session-update-ended.json");
+    match controller(&message) {
+        ControllerMessage::SessionUpdate(update) => {
+            let session = &update.session;
+            assert_eq!(session.revision, 5);
+            assert_eq!(session.mode, SessionMode::Ended);
+            assert_eq!(session.state, SessionState::Completed);
+            assert!(session.capabilities.is_empty());
+            assert!(session.unavailable_capabilities.is_empty());
+            assert_eq!(session.ended, Some(CompletionReason::Completed));
+        }
+        other => panic!("expected a session update, found {other:?}"),
+    }
+}
+
+#[test]
 fn an_absent_risk_class_is_always_high() {
-    let absent = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-absent-risk","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"input","action":{"description":"Answer the runtime question","digest":"0123456789abcdef"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    let absent = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-absent-risk","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"input","action":{"description":"Answer the runtime question","digest":"0123456789abcdef"},"risk":"high","riskBasis":"absent"},"state":"pending","revision":1}"#;
     let decoded = decode(absent.as_bytes()).expect("an absent class is accepted as high");
     match controller(&decoded) {
         ControllerMessage::RequestUpdate(update) => {
@@ -496,7 +540,7 @@ fn action_digests_follow_the_working_format() {
     assert!(ActionDigest::new("0123456789abcdeg").is_err());
     assert!(ActionDigest::new("0".repeat(130)).is_err());
 
-    let bad = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-bad-digest","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"approval","action":{"description":"Run the tests","digest":"not-a-digest"},"risk":"high","riskBasis":"absent"},"state":"pending"}"#;
+    let bad = r#"{"surface":"controller","version":{"major":1,"minor":0},"id":"fixture-bad-digest","type":"requestUpdate","request":{"requestId":"request-9","sessionId":"session-1","sessionRevision":1,"kind":"approval","action":{"description":"Run the tests","digest":"not-a-digest"},"risk":"high","riskBasis":"absent"},"state":"pending","revision":1}"#;
     assert!(matches!(
         decode(bad.as_bytes()),
         Err(DecodeError::InvalidField { field, .. }) if field == "request"
@@ -756,4 +800,31 @@ fn a_runtime_without_declared_capabilities_stays_compatible() {
         value["runtimes"][0].get("declaredCapabilities").is_none(),
         "an empty runtime level stays absent from the wire"
     );
+}
+
+#[test]
+fn invalid_session_update_fixtures_name_the_refused_field() {
+    // Una revisione negativa non è un intero senza segno: è un errore di
+    // decodifica dell'intera vista, come il prodotto mancante. La revisione
+    // zero, invece, è lo stato appena scoperto dalla discovery ed è ammessa.
+    for (fixture, field) in [
+        ("invalid/session-update-negative-revision.json", "session"),
+        (
+            "invalid/session-update-also-declared.json",
+            "unavailableCapabilities",
+        ),
+    ] {
+        match decode_error(fixture) {
+            DecodeError::InvalidField { field: found, .. }
+            | DecodeError::LimitExceeded { field: found, .. } => {
+                assert_eq!(found, field, "{fixture}")
+            }
+            other => panic!("{fixture}: expected a field error, found {other:?}"),
+        }
+    }
+    // Il prodotto mancante è un errore di decodifica dell'intera vista.
+    match decode_error("invalid/session-update-missing-product.json") {
+        DecodeError::InvalidField { field, .. } => assert_eq!(field, "session"),
+        other => panic!("expected a field error, found {other:?}"),
+    }
 }

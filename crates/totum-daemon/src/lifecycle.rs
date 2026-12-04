@@ -4,6 +4,8 @@
 //! modulo collega le sue operazioni al catalogo: avvio, discovery, eventi,
 //! salute e arresto, con ogni transizione persistita nel journal tramite il
 //! normalizzatore. Non invia comandi, non applica policy e non conosce grant.
+//! Dal M2.2 l'hub ([`crate::hub`]) riusa questo coordinatore per ogni adapter
+//! configurato.
 
 use std::time::Duration;
 
@@ -56,11 +58,16 @@ impl From<NormalizerError> for LifecycleError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryOutcome {
     pub runtimes: usize,
     pub projects: usize,
     pub sessions: usize,
+    /// Sessioni dichiarate nello snapshot, con l'identificativo del runtime e
+    /// nell'ordine dell'adapter. Sono le sole che l'adapter può collegare:
+    /// una sessione assente dallo snapshot è `offline` nel catalogo e l'host
+    /// la rifiuterebbe.
+    pub session_ids: Vec<SessionId>,
     /// Posizione del record di discovery nel journal.
     pub journal_sequence: u64,
 }
@@ -126,6 +133,11 @@ impl AdapterLifecycle {
         let discovery_id = DiscoveryId::new(format!("totum.discovery.{}", self.next_discovery))
             .map_err(|_| LifecycleError::InvalidDiscoveryId)?;
         let result = self.host.discover(discovery_id)?;
+        let session_ids: Vec<SessionId> = result
+            .sessions
+            .iter()
+            .map(|session| session.session_id.clone())
+            .collect();
         let event = registry.apply_discovery(identity, self.capabilities.clone(), result);
         let journal_sequence = event_normalizer::append(journal, &event)?;
         let (runtimes, projects, sessions) = match &event {
@@ -141,6 +153,7 @@ impl AdapterLifecycle {
             runtimes,
             projects,
             sessions,
+            session_ids,
             journal_sequence,
         })
     }
@@ -177,6 +190,20 @@ impl AdapterLifecycle {
     pub fn attach(&mut self, session: &SessionId) -> Result<(), LifecycleError> {
         self.host.attach(session)?;
         Ok(())
+    }
+
+    /// Accesso in mutazione all'host, per le operazioni che il ciclo di vita
+    /// non incapsula: la consegna dei comandi di D8 e la lettura delle
+    /// richieste del runtime di M2.2. L'host resta l'unico proprietario del
+    /// processo e del canale; identità e catalogo non vengono aggiornati da
+    /// queste chiamate.
+    pub fn host_mut(&mut self) -> &mut AdapterHost {
+        &mut self.host
+    }
+
+    /// Vero se la sessione è collegata nella generazione corrente.
+    pub fn is_attached(&self, session: &SessionId) -> bool {
+        self.host.is_attached(session)
     }
 
     pub fn stop(&mut self) -> Result<(), LifecycleError> {

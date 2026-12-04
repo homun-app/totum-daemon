@@ -21,6 +21,16 @@
 //! - un'operazione distingue accettazione e esito; se il canale cade dopo
 //!   l'accettazione l'esito è [`HostError::OutcomeUnknown`] e non viene
 //!   ritentato;
+//! - i messaggi che l'adapter produce da sé — `sessionEvent`, `requestRaised` e
+//!   `requestResolved` — sono consegnati da [`AdapterHost::next_adapter_event`]
+//!   nell'ordine di arrivo e senza perderli, anche quando arrivano mentre
+//!   l'host attende la risposta a una discovery, a un'operazione o a un ping
+//!   (M2.2). L'host non interpreta le richieste: la provenienza e le decisioni
+//!   appartengono all'hub;
+//! - l'attesa di una risposta o di un evento dura fino al limite richiesto: la
+//!   fetta di lettura serve a ricontrollare standard error e scadenza, non a
+//!   interrompere l'attesa, e [`HostError::Timeout`] porta il limite richiesto;
+//!   un'attesa zero è un sondaggio della coda, che non blocca mai;
 //! - i limiti di prova, il backoff e la quarantena sono costanti di questo
 //!   incremento, non default di prodotto.
 //!
@@ -38,7 +48,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError, channel,
+    sync_channel,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,7 +63,8 @@ use totum_contract::ids::{
 use totum_contract::message::{AdapterMessage, Body, Message};
 use totum_contract::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryResult, Health, Operation, OperationBody,
-    OperationOutcome, Ping, Pong, SessionEvent, Shutdown, ShutdownReason,
+    OperationOutcome, Ping, Pong, RequestRaised, RequestResolved, SessionEvent, Shutdown,
+    ShutdownReason,
 };
 use totum_contract::version::ADAPTER_SURFACE_VERSION;
 
@@ -77,6 +89,12 @@ pub const TEST_BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1600];
 /// Tentativi massimi della campagna di prova prima della quarantena.
 pub const MAX_RESTARTS: usize = 5;
 
+/// Fetta massima di attesa sulla coda in arrivo, così lo standard error e la
+/// scadenza vengono ricontrollati senza attendere il limite intero. Una fetta
+/// che scade senza messaggi non è un timeout: l'attesa continua fino alla
+/// scadenza complessiva.
+const RECEIVE_SLICE: Duration = Duration::from_millis(50);
+
 /// Stato interno dell'host, distinto dallo stato di sessione.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostState {
@@ -94,6 +112,17 @@ pub enum HostState {
 pub enum OperationResolution {
     Accepted,
     Rejected(ProtocolError),
+}
+
+/// Messaggio che l'adapter produce da sé e l'host consegna nell'ordine di
+/// arrivo (M2.2): un evento di sessione, oppure la richiesta del runtime che
+/// si apre o si chiude. Gli ultimi due non sono interpretati dall'host: la
+/// provenienza si verifica nell'hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdapterEvent {
+    Session(SessionEvent),
+    RequestRaised(RequestRaised),
+    RequestResolved(RequestResolved),
 }
 
 /// Configurazione dell'host.
@@ -327,7 +356,10 @@ pub struct AdapterHost {
     session_capabilities: HashMap<String, HashSet<String>>,
     attached: HashSet<String>,
     revisions: HashMap<String, u64>,
-    pending_events: VecDeque<SessionEvent>,
+    /// Messaggi dell'adapter già letti e non ancora consegnati, nell'ordine di
+    /// arrivo: riempita anche mentre l'host attende la risposta a una
+    /// discovery, a un'operazione o a un ping.
+    pending: VecDeque<AdapterEvent>,
     pending_operations: HashSet<String>,
     last_health: Option<Health>,
     consecutive_failures: usize,
@@ -355,7 +387,7 @@ impl AdapterHost {
             session_capabilities: HashMap::new(),
             attached: HashSet::new(),
             revisions: HashMap::new(),
-            pending_events: VecDeque::new(),
+            pending: VecDeque::new(),
             pending_operations: HashSet::new(),
             last_health: None,
             consecutive_failures: 0,
@@ -469,14 +501,7 @@ impl AdapterHost {
             let message = self.receive(deadline, "discovery", RESPONSE_TIMEOUT)?;
             match message {
                 AdapterMessage::DiscoveryResult(result) => break result,
-                AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
-                AdapterMessage::Health(health) => self.last_health = Some(health),
-                other => {
-                    return Err(HostError::UnexpectedMessage {
-                        expected: "discoveryResult",
-                        found: format!("{other:?}"),
-                    });
-                }
+                other => self.park(other, "discoveryResult")?,
             }
         };
         if result.discovery_id != discovery_id {
@@ -533,6 +558,11 @@ impl AdapterHost {
         Ok(())
     }
 
+    /// Vero se la sessione è collegata nella generazione corrente.
+    pub fn is_attached(&self, session_id: &SessionId) -> bool {
+        self.attached.contains(session_id.as_str())
+    }
+
     /// Scollega una sessione attaccata.
     pub fn detach(&mut self, session_id: &SessionId) -> Result<(), HostError> {
         self.require_ready()?;
@@ -544,36 +574,109 @@ impl AdapterHost {
         }))
     }
 
-    /// Legge il prossimo evento delle sessioni attaccate.
+    /// Legge il prossimo evento delle sessioni attaccate, attendendo al più
+    /// `timeout`.
+    ///
+    /// Il comportamento è quello di D6: `requestRaised` e `requestResolved`
+    /// restano per questo metodo un messaggio inatteso e mettono la generazione
+    /// in quarantena. Chi legge anche le richieste del runtime usa
+    /// [`Self::next_adapter_event`], di cui condivide l'attesa.
     pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, HostError> {
-        self.require_ready()?;
-        if let Some(event) = self.pending_events.pop_front() {
-            return Ok(event);
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let message = self.receive(deadline, "event", timeout)?;
-            match message {
-                AdapterMessage::SessionEvent(event) => {
-                    self.record_session_event(event)?;
-                    return Ok(self
-                        .pending_events
-                        .pop_front()
-                        .expect("l'evento appena registrato è in coda"));
-                }
-                AdapterMessage::Health(health) => self.last_health = Some(health),
-                other => {
-                    self.quarantine();
-                    return Err(HostError::UnexpectedMessage {
-                        expected: "sessionEvent",
-                        found: format!("{other:?}"),
-                    });
-                }
+        match self.next_adapter_event(timeout)? {
+            AdapterEvent::Session(event) => Ok(event),
+            other => {
+                self.quarantine();
+                Err(HostError::UnexpectedMessage {
+                    expected: "sessionEvent",
+                    found: format!("{other:?}"),
+                })
             }
         }
     }
 
-    fn record_session_event(&mut self, event: SessionEvent) -> Result<(), HostError> {
+    /// Consegna il prossimo messaggio che l'adapter ha prodotto da sé, in
+    /// ordine di arrivo e senza perderne nessuno (M2.2).
+    ///
+    /// I messaggi arrivati mentre l'host attendeva una discovery, un'operazione
+    /// o un ping vengono esauriti per prima dalla coda interna. Gli eventi di
+    /// sessione passano dalla validazione contestuale di D6: una sessione non
+    /// collegata o una revisione regressiva mettono la generazione in
+    /// quarantena. Le richieste del runtime non sono interpretate. Un
+    /// aggiornamento di salute non è un evento: aggiorna l'ultimo stato ricevuto
+    /// e la lettura continua.
+    ///
+    /// L'attesa dura fino a `timeout`: una fetta di lettura che scade senza
+    /// messaggi non la interrompe, e solo alla scadenza complessiva l'esito è
+    /// [`HostError::Timeout`] con il limite richiesto. Con attesa zero la
+    /// chiamata è un sondaggio: legge soltanto ciò che è già in coda, senza
+    /// bloccare mai, e consegna al massimo un evento.
+    pub fn next_adapter_event(&mut self, timeout: Duration) -> Result<AdapterEvent, HostError> {
+        self.require_ready()?;
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(event);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let message = if timeout.is_zero() {
+                self.receive_slice(Duration::ZERO, "event", timeout)?
+            } else {
+                self.receive(deadline, "event", timeout)?
+            };
+            match self.interpret(message, "sessionEvent") {
+                Ok(Some(event)) => return Ok(event),
+                Ok(None) => {}
+                Err(error @ HostError::UnexpectedMessage { .. }) => {
+                    self.quarantine();
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Interpreta un messaggio dell'adapter letto mentre l'host attendeva
+    /// altro. Eventi di sessione e richieste del runtime diventano il prossimo
+    /// evento da consegnare, nell'ordine di arrivo; la salute aggiorna l'ultimo
+    /// stato ricevuto e non è un evento; ogni altro tipo è inatteso e viene
+    /// nominato da `expected`. Un tipo inatteso non mette qui la generazione in
+    /// quarantena: lo decide chi ha chiesto la lettura.
+    fn interpret(
+        &mut self,
+        message: AdapterMessage,
+        expected: &'static str,
+    ) -> Result<Option<AdapterEvent>, HostError> {
+        let event = match message {
+            AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
+            AdapterMessage::RequestRaised(raised) => AdapterEvent::RequestRaised(raised),
+            AdapterMessage::RequestResolved(resolved) => AdapterEvent::RequestResolved(resolved),
+            AdapterMessage::Health(health) => {
+                self.last_health = Some(health);
+                return Ok(None);
+            }
+            other => {
+                return Err(HostError::UnexpectedMessage {
+                    expected,
+                    found: format!("{other:?}"),
+                });
+            }
+        };
+        Ok(Some(event))
+    }
+
+    /// Messaggio arrivato mentre l'host attende una risposta: resta in coda
+    /// per il prossimo giro di eventi, oppure è inatteso.
+    fn park(&mut self, message: AdapterMessage, expected: &'static str) -> Result<(), HostError> {
+        if let Some(event) = self.interpret(message, expected)? {
+            self.pending.push_back(event);
+        }
+        Ok(())
+    }
+
+    /// Valuta un evento di sessione nel contesto della generazione e ne
+    /// registra la revisione. Un evento per una sessione non collegata o con
+    /// revisione non successiva alla precedente mette la generazione in
+    /// quarantena.
+    fn record_session_event(&mut self, event: SessionEvent) -> Result<AdapterEvent, HostError> {
         if !self.attached.contains(event.session_id.as_str()) {
             self.quarantine();
             return Err(HostError::EventForUnattachedSession {
@@ -595,8 +698,7 @@ impl AdapterHost {
         }
         self.revisions
             .insert(event.session_id.as_str().to_owned(), event.revision);
-        self.pending_events.push_back(event);
-        Ok(())
+        Ok(AdapterEvent::Session(event))
     }
 
     /// Invia un'operazione sintetica e attende accettazione o rifiuto.
@@ -648,14 +750,7 @@ impl AdapterHost {
                         operation_id: result.operation_id.to_string(),
                     });
                 }
-                AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
-                AdapterMessage::Health(health) => self.last_health = Some(health),
-                other => {
-                    return Err(HostError::UnexpectedMessage {
-                        expected: "operationAccepted o operationRejected",
-                        found: format!("{other:?}"),
-                    });
-                }
+                other => self.park(other, "operationAccepted o operationRejected")?,
             }
         }
     }
@@ -697,14 +792,7 @@ impl AdapterHost {
                         operation_id: result.operation_id.to_string(),
                     });
                 }
-                AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
-                AdapterMessage::Health(health) => self.last_health = Some(health),
-                other => {
-                    return Err(HostError::UnexpectedMessage {
-                        expected: "operationResult",
-                        found: format!("{other:?}"),
-                    });
-                }
+                other => self.park(other, "operationResult")?,
             }
         }
     }
@@ -726,14 +814,7 @@ impl AdapterHost {
                         found: received.to_string(),
                     });
                 }
-                AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
-                AdapterMessage::Health(health) => self.last_health = Some(health),
-                other => {
-                    return Err(HostError::UnexpectedMessage {
-                        expected: "pong",
-                        found: format!("{other:?}"),
-                    });
-                }
+                other => self.park(other, "pong")?,
             }
         }
     }
@@ -880,7 +961,7 @@ impl AdapterHost {
         self.session_capabilities.clear();
         self.attached.clear();
         self.revisions.clear();
-        self.pending_events.clear();
+        self.pending.clear();
         self.pending_operations.clear();
         self.last_health = None;
         Ok(())
@@ -961,6 +1042,11 @@ impl AdapterHost {
         }
     }
 
+    /// Attende un messaggio sulla coda in arrivo fino alla scadenza, una fetta
+    /// alla volta: lo standard error e la scadenza vengono ricontrollati senza
+    /// attendere il limite intero. È l'unico ciclo di attesa di handshake,
+    /// discovery, operazione, esito, ping ed eventi: una fetta che scade senza
+    /// messaggi non interrompe l'attesa e il timeout arriva solo alla scadenza.
     fn receive(
         &self,
         deadline: Instant,
@@ -977,14 +1063,50 @@ impl AdapterHost {
             if now >= deadline {
                 return Err(HostError::Timeout { phase, limit });
             }
-            let slice = (deadline - now).min(Duration::from_millis(50));
-            let receiver = self.inbound.as_ref().ok_or(HostError::NotRunning)?;
-            match receiver.recv_timeout(slice) {
-                Ok(Inbound::Message(message)) => return Ok(message),
-                Ok(Inbound::Fault(fault)) => return Err(fault.into_host_error()),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(HostError::ChannelClosed),
+            let slice = (deadline - now).min(RECEIVE_SLICE);
+            match self.read_inbound(slice, phase, limit) {
+                Err(HostError::Timeout { .. }) => {}
+                other => return other,
             }
+        }
+    }
+
+    /// Una sola lettura della coda in arrivo, al massimo per `slice`. Con
+    /// attesa zero non blocca: è il sondaggio che legge ciò che è già in coda.
+    fn receive_slice(
+        &self,
+        slice: Duration,
+        phase: &'static str,
+        limit: Duration,
+    ) -> Result<AdapterMessage, HostError> {
+        if self.stderr_truncated.load(Ordering::Relaxed) {
+            return Err(HostError::StderrOverflow {
+                limit: MAX_STDERR_BYTES,
+            });
+        }
+        self.read_inbound(slice, phase, limit)
+    }
+
+    fn read_inbound(
+        &self,
+        slice: Duration,
+        phase: &'static str,
+        limit: Duration,
+    ) -> Result<AdapterMessage, HostError> {
+        let receiver = self.inbound.as_ref().ok_or(HostError::NotRunning)?;
+        let received = if slice.is_zero() {
+            receiver.try_recv().map_err(|error| match error {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            })
+        } else {
+            receiver.recv_timeout(slice)
+        };
+        match received {
+            Ok(Inbound::Message(message)) => Ok(message),
+            Ok(Inbound::Fault(fault)) => Err(fault.into_host_error()),
+            Err(RecvTimeoutError::Timeout) => Err(HostError::Timeout { phase, limit }),
+            Err(RecvTimeoutError::Disconnected) => Err(HostError::ChannelClosed),
         }
     }
 
@@ -1037,7 +1159,7 @@ impl AdapterHost {
         self.session_capabilities.clear();
         self.attached.clear();
         self.revisions.clear();
-        self.pending_events.clear();
+        self.pending.clear();
         self.pending_operations.clear();
         self.last_health = None;
     }
@@ -1072,5 +1194,155 @@ fn capability_for(operation: &OperationBody) -> Option<&'static str> {
         OperationBody::Approve { .. } | OperationBody::Reject { .. } => Some("decideApproval"),
         OperationBody::Reply { .. } => Some("reply"),
         OperationBody::Stop => Some("stop"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totum_contract::surface_c::{HealthState, SessionEventKind, SessionState};
+
+    /// Host pronto la cui coda in arrivo è alimentata direttamente dalla prova:
+    /// nessun processo, così un'attesa che scade è osservabile senza dipendere
+    /// dai tempi di risposta dell'adapter di riferimento, che risponde subito.
+    fn queued_host() -> (AdapterHost, Sender<Inbound>) {
+        let config = HostConfig::new(
+            std::env::temp_dir().join("nessun-adapter"),
+            ProductId::new("reference").expect("prodotto sintetico"),
+            TechnicalSurfaceId::new("synthetic").expect("superficie sintetica"),
+        )
+        .expect("percorso assoluto");
+        let (sender, receiver) = channel();
+        let mut host = AdapterHost::new(config);
+        host.state = HostState::Ready;
+        host.inbound = Some(receiver);
+        (host, sender)
+    }
+
+    fn session_event(revision: u64) -> AdapterMessage {
+        AdapterMessage::SessionEvent(SessionEvent {
+            session_id: "sess.one".parse().expect("sessione"),
+            revision,
+            event: SessionEventKind::Updated {
+                state: SessionState::Working,
+                mode: None,
+            },
+        })
+    }
+
+    fn health() -> AdapterMessage {
+        AdapterMessage::Health(Health {
+            state: HealthState::Healthy,
+            detail: None,
+        })
+    }
+
+    /// Attesa più lunga di una fetta, con margine perché la scadenza cada fra
+    /// due fette e non sul bordo di una.
+    fn longer_than_a_slice() -> Duration {
+        RECEIVE_SLICE * 3 + Duration::from_millis(40)
+    }
+
+    #[test]
+    fn the_wait_loop_reaches_its_deadline_instead_of_the_first_slice() {
+        // `receive` è l'unico ciclo di attesa di handshake, discovery,
+        // operazione, esito e ping: nessuno di quei cicli può finire con la
+        // prima fetta.
+        let (host, _sender) = queued_host();
+        let wait = longer_than_a_slice();
+        let started = Instant::now();
+        let error = host
+            .receive(started + wait, "prova", wait)
+            .expect_err("coda vuota");
+        assert!(
+            matches!(error, HostError::Timeout { phase: "prova", limit } if limit == wait),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() >= wait,
+            "the wait ended after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_event_that_arrives_after_the_first_slice_is_still_delivered() {
+        let (mut host, sender) = queued_host();
+        host.attached.insert("sess.one".to_owned());
+        // L'evento arriva quando la prima fetta è già scaduta.
+        let late = thread::spawn(move || {
+            thread::sleep(RECEIVE_SLICE * 3);
+            // Se la prova è già terminata la coda è chiusa: non c'è più nessuno
+            // a cui consegnare.
+            let _ = sender.send(Inbound::Message(session_event(1)));
+        });
+        let event = host
+            .next_adapter_event(RECEIVE_SLICE * 10)
+            .expect("evento consegnato dopo la prima fetta");
+        late.join().expect("mittente terminato");
+        assert!(
+            matches!(&event, AdapterEvent::Session(event) if event.revision == 1),
+            "{event:?}"
+        );
+        assert_eq!(host.revisions.get("sess.one"), Some(&1));
+    }
+
+    #[test]
+    fn a_health_update_does_not_end_the_wait() {
+        let (mut host, sender) = queued_host();
+        sender
+            .send(Inbound::Message(health()))
+            .expect("coda aperta");
+        let wait = longer_than_a_slice();
+        let started = Instant::now();
+        let error = host
+            .next_adapter_event(wait)
+            .expect_err("nessun evento in coda");
+        assert!(
+            matches!(error, HostError::Timeout { limit, .. } if limit == wait),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() >= wait,
+            "the wait ended after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(host.state(), HostState::Ready, "un timeout non è un guasto");
+    }
+
+    #[test]
+    fn a_zero_timeout_probe_reads_what_is_queued_without_waiting() {
+        let (mut host, sender) = queued_host();
+        host.attached.insert("sess.one".to_owned());
+        // L'aggiornamento di salute viene prima dell'evento: il sondaggio non
+        // lo consegna come evento e non lo lascia davanti all'evento.
+        sender
+            .send(Inbound::Message(health()))
+            .expect("coda aperta");
+        sender
+            .send(Inbound::Message(session_event(1)))
+            .expect("coda aperta");
+
+        let started = Instant::now();
+        let event = host
+            .next_adapter_event(Duration::ZERO)
+            .expect("evento già in coda");
+        assert!(
+            matches!(&event, AdapterEvent::Session(event) if event.revision == 1),
+            "{event:?}"
+        );
+        assert_eq!(
+            host.last_health().map(|health| health.state),
+            Some(HealthState::Healthy)
+        );
+        assert!(matches!(
+            host.next_adapter_event(Duration::ZERO),
+            Err(HostError::Timeout { limit, .. }) if limit == Duration::ZERO
+        ));
+        assert!(
+            started.elapsed() < RECEIVE_SLICE,
+            "un sondaggio non attende: {:?}",
+            started.elapsed()
+        );
     }
 }

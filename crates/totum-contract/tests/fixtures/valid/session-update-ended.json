@@ -1,0 +1,16 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-update-ended",
+  "type": "sessionUpdate",
+  "session": {
+    "sessionId": "totum.session.3",
+    "productId": "reference",
+    "projectId": "proj.alpha",
+    "revision": 5,
+    "mode": "ended",
+    "state": "completed",
+    "capabilities": [],
+    "ended": "completed"
+  }
+}

@@ -9,6 +9,9 @@
 //! Distinzioni rappresentate:
 //!
 //! - richiesta (`RequestId`) e revisione della sessione che l'ha prodotta;
+//! - revisione corrente della richiesta (`requestUpdate.revision`), che il
+//!   controller rimanda in `requestRevision`: cresce quando una consegna
+//!   fallisce, così un nuovo tentativo non presenta una revisione vecchia;
 //! - classe effettiva e base della classificazione, così la UI non presenta
 //!   come dichiarato dal runtime un rischio dedotto dalla policy dell'hub;
 //! - decisione legata all'azione: il digest lega la decisione alla specifica
@@ -24,9 +27,14 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{DecodeError, ProtocolError, ValidationError};
-use crate::ids::{CommandId, InvalidValue, RequestId, SessionId};
+use crate::ids::{
+    CapabilityId, CommandId, InvalidValue, ProductId, ProjectId, RequestId, SessionId,
+};
 use crate::limits;
-use crate::surface_c::OperationOutcome;
+use crate::surface_c::{
+    CompletionReason, OperationOutcome, SessionMode, SessionState, UnavailableCapability,
+    validate_capabilities, validate_unavailable_capabilities,
+};
 use crate::wire::PayloadReader;
 
 /// Classe di rischio effettiva secondo AD-019. L'ordine delle classi è
@@ -51,6 +59,62 @@ pub enum RiskBasis {
     /// Nessuna classe utilizzabile è stata riportata: vale `high` con
     /// conferma esplicita, presentata come rischio non verificato.
     Absent,
+}
+
+/// Vista di una sessione del catalogo destinata al controller (M2.2).
+///
+/// Porta soltanto identificatori Totum: l'identificatore del runtime, la
+/// conversazione e l'esecuzione non lasciano l'hub. `revision` è la revisione
+/// Totum del catalogo, `capabilities` sono le capability effettive e
+/// `unavailableCapabilities` seguono le stesse regole della sessione dichiarata
+/// nella discovery (AD-027): nessun duplicato, nessuna voce anche efficace,
+/// motivi chiusi e lista vuota non scritta. `ended` compare soltanto per una
+/// sessione conclusa.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub session_id: SessionId,
+    pub product_id: ProductId,
+    pub project_id: ProjectId,
+    /// Revisione Totum del catalogo. `0` è lo stato che la discovery ha
+    /// appena creato, prima di ogni evento della sessione: una sessione
+    /// scoperta e ferma è comunque visibile al controller.
+    pub revision: u64,
+    pub mode: SessionMode,
+    pub state: SessionState,
+    /// Capability effettive del catalogo, anche nessuna.
+    pub capabilities: Vec<CapabilityId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_capabilities: Vec<UnavailableCapability>,
+    /// Motivo di conclusione di una sessione conclusa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<CompletionReason>,
+}
+
+impl SessionView {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        validate_capabilities("capabilities", &self.capabilities)?;
+        validate_unavailable_capabilities(&self.capabilities, &self.unavailable_capabilities)
+    }
+}
+
+/// Vista della sessione verso il controller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUpdate {
+    pub session: SessionView,
+}
+
+impl SessionUpdate {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            session: reader.take("session")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        self.session.validate()
+    }
 }
 
 /// Impronta dell'azione strutturata richiesta dal runtime.
@@ -242,6 +306,11 @@ impl RequestDescriptor {
 pub struct RequestUpdate {
     pub request: RequestDescriptor,
     pub state: RequestState,
+    /// Revisione corrente della richiesta nel ciclo di vita dell'hub: è il
+    /// valore che il controller rimanda in `requestRevision` del comando.
+    /// Parte dalla `sessionRevision` del descrittore e cresce di uno a ogni
+    /// consegna fallita; non è mai zero.
+    pub revision: u64,
 }
 
 impl RequestUpdate {
@@ -249,10 +318,17 @@ impl RequestUpdate {
         Ok(Self {
             request: reader.take("request")?,
             state: reader.take("state")?,
+            revision: reader.take("revision")?,
         })
     }
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if self.revision == 0 {
+            return Err(ValidationError::invalid(
+                "revision",
+                "must be greater than zero",
+            ));
+        }
         self.request.validate()
     }
 }

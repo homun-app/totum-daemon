@@ -7,7 +7,7 @@ use crate::envelope::{ApiSurface, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{GetHubIdentity, GetStatus, HubIdentityReport, StatusReport};
 use crate::surface_b::{
-    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, RequestUpdate,
+    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, RequestUpdate, SessionUpdate,
 };
 use crate::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryResult, ErrorMessage, Health, HubHello,
@@ -223,6 +223,7 @@ impl AdapterMessage {
 /// Corpo tipizzato di un messaggio della superficie B.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControllerMessage {
+    SessionUpdate(SessionUpdate),
     RequestUpdate(RequestUpdate),
     CommandSubmit(CommandSubmit),
     CommandReceipt(CommandReceipt),
@@ -234,6 +235,7 @@ impl ControllerMessage {
     /// Tipo di messaggio corrispondente al corpo.
     pub fn message_type(&self) -> MessageType {
         match self {
+            Self::SessionUpdate(_) => MessageType::SessionUpdate,
             Self::RequestUpdate(_) => MessageType::RequestUpdate,
             Self::CommandSubmit(_) => MessageType::CommandSubmit,
             Self::CommandReceipt(_) => MessageType::CommandReceipt,
@@ -247,6 +249,9 @@ impl ControllerMessage {
         reader: &mut PayloadReader,
     ) -> Result<Self, DecodeError> {
         match message_type {
+            MessageType::SessionUpdate => {
+                Ok(Self::SessionUpdate(SessionUpdate::from_payload(reader)?))
+            }
             MessageType::RequestUpdate => {
                 Ok(Self::RequestUpdate(RequestUpdate::from_payload(reader)?))
             }
@@ -272,6 +277,7 @@ impl ControllerMessage {
     /// Applica le regole di contenuto del corpo.
     pub fn validate(&self) -> Result<(), ValidationError> {
         match self {
+            Self::SessionUpdate(body) => body.validate(),
             Self::RequestUpdate(body) => body.validate(),
             Self::CommandSubmit(body) => body.validate(),
             Self::CommandReceipt(body) => body.validate(),
@@ -282,6 +288,7 @@ impl ControllerMessage {
 
     fn payload_value(&self) -> Result<Value, EncodeError> {
         match self {
+            Self::SessionUpdate(body) => to_value(body),
             Self::RequestUpdate(body) => to_value(body),
             Self::CommandSubmit(body) => to_value(body),
             Self::CommandReceipt(body) => to_value(body),

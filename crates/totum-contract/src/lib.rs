@@ -12,8 +12,10 @@
 //!
 //! I tipi della superficie B non sono un canale: in questa revisione sono
 //! documenti di lavoro per i gestori del daemon e per il controller simulato
-//! dei test. La classe di rischio effettiva delle richieste è decisa dall'hub
-//! secondo AD-019 e viaggia con la richiesta insieme alla sua base.
+//! dei test. Dal M2.2 l'hub li pubblica come contenuto degli eventi del flusso
+//! (`sessionUpdate` e `requestUpdate`); il trasporto arriva con M3. La classe
+//! di rischio effettiva delle richieste è decisa dall'hub secondo AD-019 e
+//! viaggia con la richiesta insieme alla sua base.
 //!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
@@ -48,7 +50,7 @@ pub use surface_a::{
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,
     CommandReceipt, CommandState, CommandSubmit, RequestDescriptor, RequestKind, RequestState,
-    RequestUpdate, RiskBasis, RiskClass, StructuredAction,
+    RequestUpdate, RiskBasis, RiskClass, SessionUpdate, SessionView, StructuredAction,
 };
 pub use surface_c::{
     AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryResult,

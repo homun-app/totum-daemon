@@ -272,6 +272,12 @@ impl Grant {
     pub fn max_class(&self) -> RiskClass {
         self.max_class
     }
+
+    /// Vero se il grant copre la sessione indicata. L'hub lo verifica prima di
+    /// ogni altra informazione su richiesta o comando (M2.2).
+    pub fn allows_session(&self, session_id: &SessionId) -> bool {
+        self.sessions.contains(session_id)
+    }
 }
 
 /// Autorizzazione di una decisione. Si ottiene soltanto da
@@ -440,6 +446,35 @@ impl Authorizer {
             }
             _ => false,
         }
+    }
+
+    /// Ricostituisce l'ammissione di una richiesta già aperta e journalata,
+    /// quando l'hub non ha più l'ammissione in memoria (M2.2: dopo la
+    /// riapertura, finché l'adapter non ripresenta la richiesta). La
+    /// classificazione è quella conservata nella descrizione: non si ricalcola
+    /// con la policy corrente e una discrepanza già registrata all'apertura non
+    /// viene contata una seconda volta.
+    pub fn readmit(&self, adapter: &str, request: RequestDescriptor) -> Admission {
+        let classification = Classification {
+            risk: request.risk,
+            basis: request.risk_basis,
+            reported: request.reported_risk,
+            discrepancy: false,
+        };
+        Admission {
+            adapter: adapter.to_owned(),
+            request,
+            classification,
+        }
+    }
+
+    /// Sospende subito le decisioni remote di un adapter per una violazione
+    /// di provenienza che non passa da [`Self::admit`], perché non apre una
+    /// richiesta: per esempio una chiusura dichiarata dall'adapter per una
+    /// sessione che non gli appartiene (AD-019). Come per [`Self::admit`], le
+    /// sessioni restano osservabili e la riattivazione è soltanto locale.
+    pub fn suspend_for_provenance(&mut self, adapter: &str, now: Instant) {
+        self.suspend(adapter, SuspensionReason::ProvenanceViolation, now);
     }
 
     /// Ammette una richiesta riportata dall'adapter. Una provenienza non
@@ -827,6 +862,68 @@ mod tests {
             .expect("richiesta ammessa");
         assert!(!admission.classification().has_discrepancy());
         assert!(authz.suspension("ref.adapter").is_none());
+    }
+
+    #[test]
+    fn readmitting_a_persisted_request_keeps_its_class_and_counts_no_discrepancy() {
+        let mut authz = discrepant_authorizer();
+        let opened = authz
+            .admit(
+                "ref.adapter",
+                Provenance::Verified,
+                discrepant_draft(),
+                Instant::now(),
+            )
+            .expect("richiesta ammessa");
+        assert_eq!(opened.classification().basis(), RiskBasis::Policy);
+
+        // Una policy cambiata nel frattempo non riclassifica la richiesta
+        // aperta, e ripresentarla non avvicina la soglia delle discrepanze.
+        let changed = Authorizer::new(
+            Policy::conservative()
+                .with_action_class(&digest(), RiskClass::Low)
+                .with_minimum(RequestKind::Approval, RiskClass::Low),
+        );
+        for _ in 0..DISCREPANCY_THRESHOLD {
+            let restored = changed.readmit("ref.adapter", opened.request().clone());
+            assert_eq!(restored.request(), opened.request());
+            assert_eq!(restored.classification().risk(), RiskClass::High);
+            assert_eq!(restored.classification().basis(), RiskBasis::Policy);
+            assert!(!restored.classification().has_discrepancy());
+        }
+        assert!(changed.suspension("ref.adapter").is_none());
+    }
+
+    #[test]
+    fn a_provenance_violation_without_a_request_suspends_decisions() {
+        let mut authz = authorizer();
+        let admission = authz
+            .admit("ref.adapter", Provenance::Verified, draft(), Instant::now())
+            .expect("richiesta ammessa");
+        assert!(authz.suspension("ref.adapter").is_none());
+
+        authz.suspend_for_provenance("ref.adapter", Instant::now());
+        let suspension = authz
+            .suspension("ref.adapter")
+            .expect("sospensione immediata");
+        assert_eq!(suspension.reason(), SuspensionReason::ProvenanceViolation);
+        assert_eq!(
+            authz.authorize(&admission, &grant(RiskClass::High), true),
+            Err(AuthzError::Suspended {
+                reason: SuspensionReason::ProvenanceViolation
+            })
+        );
+        assert!(authz.reactivate_locally("ref.adapter"));
+        authz
+            .authorize(&admission, &grant(RiskClass::High), true)
+            .expect("la riattivazione locale sblocca");
+    }
+
+    #[test]
+    fn a_grant_states_whether_it_covers_a_session() {
+        let grant = grant(RiskClass::High);
+        assert!(grant.allows_session(&"session-1".parse().expect("sessione")));
+        assert!(!grant.allows_session(&"session-2".parse().expect("sessione")));
     }
 
     #[test]
