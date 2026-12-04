@@ -9,7 +9,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
 | **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
-| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (12), `m2_2_hub.rs` (12), più 10 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
+| **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | `m2_2_acceptance.rs` (12), `m2_2_hub.rs` (14), più 10 prove di `m2_2_hub_rules.rs` aggiunte dall'implementatore |
 | **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
 
 Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive si scrivono quando la fase inizia, perché dipendono dalle API che la fase precedente fissa.
@@ -99,7 +99,7 @@ Le modalità sono parametri di prova dell'adapter sintetico, come quelle di D6. 
 
 **Implementata il 4 dicembre 2026** sul ramo `fabio/m2-2-hub-core`.
 
-**Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (12) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (12).
+**Specifica del 4 dicembre 2026**, sul ramo `fabio/m2-2-hub-core`. Prove: `crates/totum-contract/tests/m2_2_acceptance.rs` (12) e `crates/totum-reference-adapter/tests/m2_2_hub.rs` (14).
 
 M2.2 è una libreria: nessun thread, nessun canale, nessuna modifica a `main.rs` del daemon o alla superficie A. Il processo residente arriva in M2.3.
 
@@ -255,6 +255,8 @@ Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, in
 | `m2_2_h10` | riapertura: catalogo, richieste e comandi identici, cursore non valido, nessun evento nuovo |
 | `m2_2_h11` | dopo la riapertura la richiesta aspetta la conferma dell'adapter, poi è decidibile |
 | `m2_2_h12` | adapter e controller sconosciuti, controller duplicato, nessuna visibilità senza grant |
+| `m2_2_h13` | l'host attende per intero un timeout più lungo della fetta di lettura |
+| `m2_2_h14` | un grant non può nominare una sessione che il catalogo non ha |
 
 ### File che M2.2 tocca
 
@@ -269,6 +271,16 @@ Tre rilievi dell'implementatore erano difetti della specifica o delle prove, cor
 - `requestUpdate` porta la revisione corrente della richiesta e le prove la usano nei comandi, invece di un `1` fisso.
 
 Le due dichiarazioni aggiunte alla discovery delle modalità con richieste sono accettate.
+
+### Revisione della seconda tornata (4 dicembre 2026)
+
+Revisione indipendente del diff di libreria, verificata dal revisore. Da correggere nella terza tornata:
+
+- **Alta — attesa dell'host.** `next_adapter_event`, e con esso `next_event`, propagava il timeout della singola fetta di lettura (50 ms): un'attesa di 5 secondi finiva dopo 50 ms con un `Timeout` che riportava 5 secondi. È una regressione di D6, non coperta dalle prove perché l'adapter di riferimento risponde subito. Nuova prova `m2_2_h13`.
+- **Media — idempotenza fra controller.** Un comando registrato appartiene al controller che l'ha inviato: lo stesso `commandId` da un altro controller non restituisce mai la ricevuta altrui, ma un conflitto. Il controller entra nella `Submission` journalata come campo facoltativo, così i journal esistenti si rileggono. `Hub::lookup` resta senza controller in M2.2; l'endpoint B di M3 la restringerà al chiamante.
+- **Media — grant su sessioni future.** `register_controller` rifiuta con `UnknownDestination` una destinazione `session` che il catalogo non ha: gli id Totum sono sequenziali e un grant su un id futuro coprirebbe una sessione mai vista. Nuova prova `m2_2_h14`.
+- **Bassa.** `requestResolved` verifica la capability di ricezione del tipo della richiesta che chiude, non una qualunque; `register_controller` rifiuta le mutazioni dopo `Faulted`; gli errori di identificatore in `publish` passano per lo stesso blocco degli altri errori di pubblicazione; il ramo non verificato di `requestRaised` non costruisce chiavi con l'id del runtime.
+- **Documentato, non cambiato.** Un comando scaduto all'arrivo si registra `expired` solo dopo i controlli e l'autorizzazione, come in D8: un comando non autorizzato non lascia record.
 
 ### Esito dell'implementazione (4 dicembre 2026)
 
@@ -316,7 +328,7 @@ nice -n 19 env CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked --work
 
 ## Checklist della revisione (M2.2)
 
-- [ ] Le 24 prove M2.2 passano; nessuna prova esistente è indebolita.
+- [ ] Le 26 prove M2.2 passano; nessuna prova esistente è indebolita.
 - [ ] `git diff <base> -- .github Cargo.lock rust-toolchain.toml AGENTS.md crates/totum-daemon/tests/dependency_perimeter.rs` è vuoto.
 - [ ] Nessun lock, `Mutex`, `Rc<RefCell>` o thread nel modulo `hub`.
 - [ ] Il grant si verifica prima di rivelare lo stato di una richiesta.

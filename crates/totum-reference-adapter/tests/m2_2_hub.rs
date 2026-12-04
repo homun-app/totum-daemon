@@ -17,7 +17,7 @@ use totum_contract::surface_b::{
     CommandBody, CommandLookupOutcome, CommandState, CommandSubmit, RequestState, RiskClass,
 };
 use totum_contract::{Body, decode};
-use totum_daemon::adapter_host::{HostConfig, HostState};
+use totum_daemon::adapter_host::{AdapterHost, HostConfig, HostError, HostState};
 use totum_daemon::authz::{AuthzError, SuspensionReason};
 use totum_daemon::controller_registry::ControllerGrants;
 use totum_daemon::hub::{Hub, HubAdapter, HubError, HubOptions};
@@ -738,5 +738,60 @@ fn m2_2_h12_an_unknown_controller_or_adapter_is_an_error() {
             .events
             .is_empty(),
         "nothing is visible without grants"
+    );
+}
+
+#[test]
+fn m2_2_h13_the_host_waits_for_the_whole_timeout() {
+    // Regressione segnalata dalla revisione: un timeout più lungo della fetta
+    // interna di lettura deve essere atteso per intero, sia dalla lettura di
+    // D6 sia da quella che consegna anche le richieste del runtime.
+    let mut host = AdapterHost::new(adapter("normal").host);
+    host.start().expect("adapter avviato");
+    let wait = Duration::from_millis(400);
+
+    let started = Instant::now();
+    let error = host.next_event(wait).expect_err("nothing is attached");
+    assert!(
+        started.elapsed() >= wait - Duration::from_millis(20),
+        "next_event returned after {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(error, HostError::Timeout { .. }), "{error:?}");
+
+    let started = Instant::now();
+    let error = host
+        .next_adapter_event(wait)
+        .expect_err("nothing is attached");
+    assert!(
+        started.elapsed() >= wait - Duration::from_millis(20),
+        "next_adapter_event returned after {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(error, HostError::Timeout { .. }), "{error:?}");
+    assert_eq!(host.state(), HostState::Ready, "a timeout is not a fault");
+    host.stop().expect("adapter fermato");
+}
+
+#[test]
+fn m2_2_h14_a_grant_cannot_name_a_session_that_does_not_exist_yet() {
+    // Gli id Totum sono sequenziali: un grant su un id futuro coprirebbe una
+    // sessione che nessuno ha ancora visto (rilievo della revisione).
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut hub = open_hub(open_journal(&scratch.0), "normal");
+    let future: SessionId = "totum.session.99".parse().expect("identificatore");
+    let error = hub
+        .register_controller(
+            CONTROLLER,
+            ControllerGrants::with_destinations(RiskClass::High, [Destination::session(future)]),
+        )
+        .expect_err("the session is not in the catalog");
+    assert!(matches!(error, HubError::UnknownDestination), "{error:?}");
+    assert!(
+        matches!(hub.snapshot(CONTROLLER), Err(HubError::UnknownController)),
+        "a refused registration leaves nothing behind"
     );
 }
