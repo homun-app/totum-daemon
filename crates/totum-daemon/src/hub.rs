@@ -24,7 +24,12 @@
 //!   della sessione, con l'identificatore Totum e mai con quello del runtime;
 //! - `submit` verifica il grant del controller sulla sessione prima di ogni
 //!   altra informazione su richiesta o comando, poi segue l'ordine di M2.2 fino
-//!   alla consegna verso l'identificativo del runtime;
+//!   alla consegna verso l'identificativo del runtime; un comando registrato
+//!   appartiene al controller che l'ha inviato, e lo stesso identificativo da
+//!   un altro controller è un conflitto di idempotenza, mai la ricevuta altrui;
+//! - `register_controller` rifiuta una destinazione di sessione che il catalogo
+//!   non ha: gli id Totum sono sequenziali, e un grant su un id futuro
+//!   coprirebbe una sessione mai vista;
 //! - una scrittura rifiutata dal journal, o una vista che il contratto non
 //!   accetta, blocca l'hub fino alla riapertura: lo stato in memoria potrebbe
 //!   essere già avanti rispetto al journal e non si scrive più sopra.
@@ -81,6 +86,17 @@ const DECIDE_APPROVAL: &str = "decideApproval";
 /// richiesta di input.
 const REPLY: &str = "reply";
 
+/// Capability effettiva con cui una sessione può far aprire una richiesta del
+/// tipo indicato, e dichiararne chiusa quella stessa richiesta: la provenienza
+/// si verifica con la stessa regola su `requestRaised` e `requestResolved`
+/// (AD-019).
+fn receive_capability(kind: RequestKind) -> &'static str {
+    match kind {
+        RequestKind::Approval => RECEIVE_APPROVAL,
+        RequestKind::Input => RECEIVE_INPUT,
+    }
+}
+
 /// Adapter configurato nell'hub: il nome con cui l'hub lo indica e la
 /// configurazione del suo host. Il processo non parte finché l'hub non riceve
 /// [`Hub::start_adapter`].
@@ -110,6 +126,8 @@ pub enum HubError {
     UnknownController,
     /// Il controller è già registrato.
     DuplicateController,
+    /// Una destinazione di sessione dei grant non è nel catalogo.
+    UnknownDestination,
     /// L'autorizzazione ha rifiutato la decisione.
     Denied(AuthzError),
     /// Una scrittura precedente è fallita e l'hub si è bloccato: lo stato in
@@ -145,6 +163,9 @@ impl fmt::Display for HubError {
             Self::DuplicateAdapter { name } => write!(formatter, "adapter duplicato: {name}"),
             Self::UnknownController => formatter.write_str("controller sconosciuto"),
             Self::DuplicateController => formatter.write_str("controller già registrato"),
+            Self::UnknownDestination => {
+                formatter.write_str("destinazione di sessione assente dal catalogo")
+            }
             Self::Denied(error) => write!(formatter, "decisione negata: {error}"),
             Self::Faulted { detail } => {
                 write!(formatter, "hub bloccato da una scrittura fallita: {detail}")
@@ -204,8 +225,9 @@ impl From<command_dispatch::DispatchError> for HubError {
 }
 
 /// Vero se l'errore nasce da una scrittura che il journal non ha accettato o
-/// da un documento che il contratto non ha codificato: in entrambi i casi lo
-/// stato in memoria è già mutato e non coincide più con il journal.
+/// da un documento che il contratto non ha codificato, o di cui non accetta
+/// l'identificatore: in tutti questi casi lo stato in memoria è già mutato e
+/// non coincide più con il journal.
 fn involves_a_write(error: &HubError) -> bool {
     matches!(
         error,
@@ -213,6 +235,7 @@ fn involves_a_write(error: &HubError) -> bool {
             | HubError::Normalizer(_)
             | HubError::Stream(_)
             | HubError::Encode(_)
+            | HubError::InvalidIdentifier(_)
             | HubError::Inconsistent { .. }
             | HubError::Lifecycle(LifecycleError::Normalizer(_))
             | HubError::Requests(
@@ -497,6 +520,11 @@ impl Hub {
 
     /// Stato corrente di un comando, dopo una disconnessione avvenuta fra
     /// invio e ack.
+    ///
+    /// In M2.2 la consultazione non conosce il chiamante. Il comando registrato
+    /// conserva il controller che l'ha inviato, ma solo `submit` lo verifica:
+    /// restringere anche la consultazione al chiamante spetta all'endpoint della
+    /// superficie B (M3).
     pub fn lookup(&self, command: &CommandId) -> CommandLookupResult {
         self.commands.lookup(command)
     }
@@ -504,13 +532,28 @@ impl Hub {
     /// Registra un controller con i suoi grant. Dai grant ricava le
     /// destinazioni visibili negli stream e il grant di autorizzazione: le
     /// sessioni delle destinazioni, i tipi di richiesta e la classe massima.
+    ///
+    /// Una destinazione di sessione che il catalogo non ha è
+    /// [`HubError::UnknownDestination`]: gli id Totum sono sequenziali, e un
+    /// grant su un id futuro coprirebbe una sessione che nessuno ha ancora
+    /// visto. Ogni destinazione è verificata prima di qualunque mutazione,
+    /// quindi una registrazione rifiutata non lascia traccia. Come ogni
+    /// mutazione, la registrazione è rifiutata dopo [`HubError::Faulted`].
     pub fn register_controller(
         &mut self,
         id: &str,
         grants: ControllerGrants,
     ) -> Result<(), HubError> {
+        self.require_healthy()?;
         if self.grants.contains_key(id) {
             return Err(HubError::DuplicateController);
+        }
+        for destination in &grants.destinations {
+            if let Destination::Session(session_id) = destination
+                && self.registry.session_by_id(session_id).is_none()
+            {
+                return Err(HubError::UnknownDestination);
+            }
         }
         let mut grant = Grant::new(id, grants.max_class);
         for destination in &grants.destinations {
@@ -558,9 +601,10 @@ impl Hub {
     /// 1. controller sconosciuto: [`HubError::UnknownController`];
     /// 2. il grant si verifica prima di ogni altra informazione su richiesta e
     ///    comando: una sessione fuori dal grant è `SessionNotGranted`;
-    /// 3. un comando già registrato con lo stesso identificativo restituisce
-    ///    la sua ricevuta, senza una seconda consegna; un payload diverso è un
-    ///    conflitto di idempotenza;
+    /// 3. un comando già registrato dallo stesso controller con lo stesso
+    ///    identificativo restituisce la sua ricevuta, senza una seconda
+    ///    consegna; un payload diverso, oppure lo stesso identificativo da un
+    ///    altro controller, è un conflitto di idempotenza;
     /// 4. richiesta assente, o presente senza ammissione in memoria (dopo una
     ///    riapertura, finché l'adapter non la ripresenta): ricevuta `rejected`
     ///    con `targetUnavailable`, riprovabile;
@@ -594,7 +638,7 @@ impl Hub {
             return Err(HubError::Denied(AuthzError::SessionNotGranted));
         }
 
-        if let Some(receipt) = self.commands.registered(&submit)? {
+        if let Some(receipt) = self.commands.registered(&submit, controller)? {
             return Ok(receipt);
         }
 
@@ -939,31 +983,36 @@ impl Hub {
 
     /// Apre una richiesta del runtime. La provenienza si verifica prima: senza,
     /// l'adapter viene sospeso e la richiesta non si apre, non si journala e
-    /// non si pubblica. Con provenienza verificata, una chiave nuova si apre;
-    /// una chiave già nota non si riapre e, se è ancora decidibile e l'hub non
-    /// ha l'ammissione in memoria, viene ammessa di nuovo senza eventi nuovi.
+    /// non si pubblica; nessuna chiave viene costruita con l'identificativo del
+    /// runtime, perché solo il catalogo decide a quale sessione Totum
+    /// appartiene una richiesta. Con provenienza verificata, una chiave nuova
+    /// si apre; una chiave già nota non si riapre e, se è ancora decidibile e
+    /// l'hub non ha l'ammissione in memoria, viene ammessa di nuovo senza eventi
+    /// nuovi.
     fn raise_request(&mut self, instance: &str, raised: RequestRaised) -> Result<(), HubError> {
-        let capability = match raised.kind {
-            RequestKind::Approval => RECEIVE_APPROVAL,
-            RequestKind::Input => RECEIVE_INPUT,
-        };
-        let provenance = self.provenance(instance, &raised.session_id, &[capability]);
-        // Senza sessione nel catalogo il messaggio serve soltanto a sospendere
-        // l'adapter: la chiave usa allora l'identificatore dichiarato.
-        let session_id = self
+        let provenance = self.provenance(
+            instance,
+            &raised.session_id,
+            &[receive_capability(raised.kind)],
+        );
+        let now = Instant::now();
+        if !provenance.is_verified() {
+            self.authz.suspend_for_provenance(instance, now);
+            return Ok(());
+        }
+        let Some(record) = self
             .registry
             .session_for_provider(instance, raised.session_id.as_str())
-            .map(|record| SessionId::new(record.id.as_str()))
-            .transpose()
-            .map_err(HubError::InvalidIdentifier)?
-            .unwrap_or_else(|| raised.session_id.clone());
+        else {
+            return Err(self.blocked(HubError::Inconsistent {
+                detail: "provenienza verificata per una sessione che il catalogo non ha",
+            }));
+        };
+        let session_id = SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)?;
         let key = RequestKey::new(session_id.clone(), raised.request_id.clone());
-        let now = Instant::now();
 
         if let Some(record) = self.requests.get(&key) {
-            if !provenance.is_verified() {
-                self.authz.suspend_for_provenance(instance, now);
-            } else if record.is_decidable() && !self.admissions.contains_key(&key) {
+            if record.is_decidable() && !self.admissions.contains_key(&key) {
                 let descriptor = record.descriptor().clone();
                 self.admissions
                     .insert(key, self.authz.readmit(instance, descriptor));
@@ -981,46 +1030,59 @@ impl Hub {
             expires_at_unix_ms: raised.expires_at_unix_ms,
             reported_risk: raised.reported_risk,
         };
-        match self.authz.admit(instance, provenance, draft, now) {
-            Ok(admission) => {
-                let descriptor = admission.request().clone();
-                let event = self.requests.open(descriptor).map_err(HubError::Requests)?;
-                self.commit_request(&event)?;
-                self.admissions.insert(key, admission);
-                Ok(())
-            }
-            Err(AuthzError::UnverifiedProvenance(_)) => Ok(()),
-            Err(error) => Err(HubError::Denied(error)),
-        }
+        // La provenienza è verificata: `admit` classifica e al più sospende per
+        // le discrepanze di classe, ma non rifiuta l'ammissione.
+        let admission = self
+            .authz
+            .admit(instance, provenance, draft, now)
+            .map_err(HubError::Denied)?;
+        let descriptor = admission.request().clone();
+        let event = self.requests.open(descriptor).map_err(HubError::Requests)?;
+        self.commit_request(&event)?;
+        self.admissions.insert(key, admission);
+        Ok(())
     }
 
     /// Chiude una richiesta con l'esito comunicato dal runtime, con le stesse
-    /// verifiche di provenienza dell'apertura. Una richiesta ignota o già
-    /// chiusa non ha nulla da chiudere.
+    /// verifiche di provenienza dell'apertura: la sessione dichiarata deve
+    /// essere nel catalogo per lo stesso adapter, collegata e avere la
+    /// capability di ricezione del tipo della richiesta che chiude. Una
+    /// richiesta ignota o già chiusa non ha nulla da chiudere.
     fn resolve_request(
         &mut self,
         instance: &str,
         resolved: RequestResolved,
     ) -> Result<(), HubError> {
-        let provenance = self.provenance(
-            instance,
-            &resolved.session_id,
-            &[RECEIVE_APPROVAL, RECEIVE_INPUT],
-        );
-        if !provenance.is_verified() {
-            self.authz.suspend_for_provenance(instance, Instant::now());
-            return Ok(());
-        }
         let Some(record) = self
             .registry
             .session_for_provider(instance, resolved.session_id.as_str())
         else {
-            return Err(self.blocked(HubError::Inconsistent {
-                detail: "provenienza verificata per una sessione che il catalogo non ha",
-            }));
+            // La sessione dichiarata non è nel catalogo per questo adapter.
+            self.authz.suspend_for_provenance(instance, Instant::now());
+            return Ok(());
         };
         let session_id = SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)?;
         let key = RequestKey::new(session_id, resolved.request_id);
+        // La capability richiesta è quella del tipo della richiesta che si
+        // chiude. Di una richiesta ignota o già chiusa il tipo non è noto, e
+        // nulla viene chiuso: la provenienza richiede allora una qualunque
+        // capability di ricezione, cioè la verifica che si faceva già.
+        let provenance = match self.requests.get(&key) {
+            Some(request) => self.provenance(
+                instance,
+                &resolved.session_id,
+                &[receive_capability(request.descriptor().kind)],
+            ),
+            None => self.provenance(
+                instance,
+                &resolved.session_id,
+                &[RECEIVE_APPROVAL, RECEIVE_INPUT],
+            ),
+        };
+        if !provenance.is_verified() {
+            self.authz.suspend_for_provenance(instance, Instant::now());
+            return Ok(());
+        }
         match self.requests.resolve_by_runtime(&key, resolved.resolution) {
             Ok(event) => self.commit_request(&event),
             Err(RequestError::UnknownRequest) | Err(RequestError::AlreadyResolved { .. }) => Ok(()),
@@ -1142,24 +1204,31 @@ impl Hub {
 
     /// Pubblica la vista di una sessione del catalogo come `sessionUpdate`.
     /// Porta soltanto identificatori Totum: il prodotto è quello del runtime
-    /// che possiede la sessione.
+    /// che possiede la sessione. Come ogni fallimento di una pubblicazione, che
+    /// arriva dopo l'evento di catalogo già journalato, un identificatore che
+    /// il contratto non accetta blocca l'hub.
     fn publish_session_view(&mut self, record: &SessionRecord) -> Result<(), HubError> {
         let record = record.clone();
-        let Some(runtime) = self.registry.runtimes().find(|runtime| {
-            runtime.adapter_instance_id == record.adapter_instance_id
-                && runtime.runtime_id == record.runtime_id
-        }) else {
+        let Some(product_id) = self
+            .registry
+            .runtimes()
+            .find(|runtime| {
+                runtime.adapter_instance_id == record.adapter_instance_id
+                    && runtime.runtime_id == record.runtime_id
+            })
+            .map(|runtime| runtime.product_id.clone())
+        else {
             return Err(self.blocked(HubError::Inconsistent {
                 detail: "la sessione del catalogo non ha un runtime",
             }));
         };
-        let session_id = session_id_of(&record)?;
         let view = SessionView {
-            session_id: session_id.clone(),
-            product_id: ProductId::new(runtime.product_id.as_str())
-                .map_err(HubError::InvalidIdentifier)?,
+            session_id: SessionId::new(record.id.as_str())
+                .map_err(|error| self.unpublished_identifier(error))?,
+            product_id: ProductId::new(product_id.as_str())
+                .map_err(|error| self.unpublished_identifier(error))?,
             project_id: ProjectId::new(record.project_id.as_str())
-                .map_err(HubError::InvalidIdentifier)?,
+                .map_err(|error| self.unpublished_identifier(error))?,
             revision: record.revision,
             mode: record.mode,
             state: record.state,
@@ -1167,17 +1236,28 @@ impl Hub {
             unavailable_capabilities: record.unavailable_capabilities.clone(),
             ended: record.ended,
         };
+        let destination = Destination::session(view.session_id.clone());
         self.publish(
             MessageType::SessionUpdate,
             ControllerMessage::SessionUpdate(SessionUpdate { session: view }),
-            Destination::session(session_id),
+            destination,
         )
+    }
+
+    /// Errore di identificatore nella costruzione di un documento da
+    /// pubblicare: passa dallo stesso blocco degli altri errori di
+    /// pubblicazione, perché l'evento di dominio che doveva annunciare è già
+    /// nel journal.
+    fn unpublished_identifier(&mut self, error: InvalidValue) -> HubError {
+        self.blocked(HubError::InvalidIdentifier(error))
     }
 
     /// Pubblica un documento della superficie B nello stream di una
     /// destinazione. L'identificatore del documento coincide con quello
     /// dell'evento: unico per ogni pubblicazione e stabile, perché il journal
-    /// lo conserva con l'evento.
+    /// lo conserva con l'evento. Ogni errore, di identificatore come di
+    /// codifica o di journal, blocca l'hub: la transizione che il documento
+    /// annunciava è già stata journalata.
     fn publish(
         &mut self,
         message_type: MessageType,
@@ -1191,7 +1271,7 @@ impl Hub {
             envelope: Envelope::new(
                 ApiSurface::Controller,
                 ADMIN_SURFACE_VERSION,
-                MessageId::new(id.clone()).map_err(HubError::InvalidIdentifier)?,
+                MessageId::new(id.clone()).map_err(|error| self.unpublished_identifier(error))?,
                 message_type,
             ),
             body: Body::Controller(body),
@@ -1199,18 +1279,14 @@ impl Hub {
         let payload = totum_contract::encode(&message)
             .map_err(|error| self.blocked(HubError::Encode(error)))?;
         let event = StreamEvent {
-            event_id: StreamEventId::new(id)?,
+            event_id: StreamEventId::new(id)
+                .map_err(|error| self.blocked(HubError::Stream(error)))?,
             destination,
             payload,
         };
         let published = streaming::publish(&mut self.journal, &event);
         self.committed(published.map(|_| ()))
     }
-}
-
-/// Identificatore Totum di una sessione del catalogo, col tipo del contratto.
-fn session_id_of(record: &SessionRecord) -> Result<SessionId, HubError> {
-    SessionId::new(record.id.as_str()).map_err(HubError::InvalidIdentifier)
 }
 
 /// Ricevuta di un rifiuto che l'hub decide prima di registrare il comando.
@@ -1226,6 +1302,48 @@ fn rejection(command_id: &CommandId, error: ProtocolError) -> CommandReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Radice di prova temporanea sotto `target`, come le prove del journal.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("radice del workspace")
+                .join("target/hub-unit-tests");
+            std::fs::create_dir_all(&base).expect("directory di prova");
+            let path = base.join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("directory di prova");
+            Self(path)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.0.join("state")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Hub aperto su un journal reale, senza adapter.
+    fn hub_on_a_journal(root: &Path) -> Hub {
+        let verified = crate::platform::prepare_root(root).expect("radice verificata");
+        let locked = crate::platform::lock(verified).expect("lock della radice");
+        let (journal, _) = Journal::open(locked.share()).expect("journal aperto");
+        Hub::open(journal, Vec::new(), HubOptions::default()).expect("hub aperto")
+    }
 
     #[test]
     fn only_a_failed_write_blocks_the_hub() {
@@ -1249,6 +1367,49 @@ mod tests {
         assert!(first.contains("richieste: journal"), "{first}");
         failed(&mut fault, HubError::Journal(JournalError::InvalidPage));
         assert_eq!(fault.as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn an_identifier_the_contract_refuses_in_a_publication_blocks_the_hub() {
+        // Come una codifica rifiutata: l'evento che il documento annunciava è
+        // già nel journal e non si pubblica più niente sopra.
+        let mut fault = None;
+        failed(
+            &mut fault,
+            HubError::InvalidIdentifier(InvalidValue {
+                field: "MessageId",
+                reason: "must not be empty",
+            }),
+        );
+        let detail = fault.as_deref().expect("l'hub si è bloccato");
+        assert!(detail.contains("identificatore non valido"), "{detail}");
+        assert!(detail.contains("MessageId"), "{detail}");
+    }
+
+    #[test]
+    fn a_blocked_hub_refuses_to_register_a_controller_and_leaves_nothing_behind() {
+        let scratch = Scratch::new();
+        let mut hub = hub_on_a_journal(&scratch.root());
+        hub.register_controller("first", ControllerGrants::none())
+            .expect("controller registrato");
+
+        // Una scrittura rifiutata blocca l'hub: anche la registrazione, che è
+        // una mutazione, viene rifiutata.
+        assert!(matches!(
+            hub.blocked(HubError::Journal(JournalError::InvalidBatch)),
+            HubError::Journal(_)
+        ));
+        assert!(matches!(
+            hub.register_controller("second", ControllerGrants::none()),
+            Err(HubError::Faulted { .. })
+        ));
+        assert!(
+            matches!(hub.snapshot("second"), Err(HubError::UnknownController)),
+            "la registrazione rifiutata non lascia traccia"
+        );
+        // Le letture non sono mutazioni e restano possibili.
+        hub.snapshot("first").expect("le letture restano ammesse");
+        drop(hub);
     }
 
     #[test]

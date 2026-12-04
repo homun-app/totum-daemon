@@ -3,7 +3,9 @@
 //! dell'host per le richieste del runtime, il sondaggio a attesa zero, i
 //! rifiuti di `submit` che precedono ogni consegna, la lettura dello stream,
 //! la vista di una sessione scoperta e mai cambiata e la revisione nuova che
-//! `requestUpdate` porta dopo una consegna fallita.
+//! `requestUpdate` porta dopo una consegna fallita. La terza tornata aggiunge
+//! il comando registrato che appartiene al suo controller e la registrazione
+//! rifiutata per intero quando nomina una sessione ignota.
 //!
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
@@ -838,4 +840,166 @@ fn a_failed_delivery_publishes_the_new_revision_and_the_retry_carries_it() {
             (json!("applied"), json!(2)),
         ]
     );
+}
+
+// --- terza tornata ----------------------------------------------------------
+
+#[test]
+fn a_registered_command_belongs_to_the_controller_that_submitted_it() {
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut hub = started_hub(&scratch.state(), "requests");
+    let one = totum(&hub, "sess.one");
+    let destinations = [Destination::session(one.clone())];
+    hub.register_controller(
+        CONTROLLER,
+        ControllerGrants::with_destinations(RiskClass::High, destinations.clone()),
+    )
+    .expect("primo controller registrato");
+    const OTHER: &str = "controller-2";
+    hub.register_controller(
+        OTHER,
+        ControllerGrants::with_destinations(RiskClass::High, destinations),
+    )
+    .expect("secondo controller registrato, con lo stesso grant");
+
+    let seen = seen_update(&mut hub, &one, "req.approval.one");
+    let submit = approve(
+        "cmd.shared",
+        &one,
+        "req.approval.one",
+        seen["revision"].as_u64().expect("revisione"),
+        seen["request"]["action"]["digest"]
+            .as_str()
+            .expect("impronta"),
+        true,
+        None,
+    );
+    let receipt = hub.submit(CONTROLLER, submit.clone()).expect("submit");
+    assert_eq!(receipt.state, CommandState::Succeeded, "{receipt:?}");
+
+    // Stesso identificativo e stesso payload, da un altro controller che ha
+    // il grant sulla sessione: mai la ricevuta altrui.
+    assert!(matches!(
+        hub.submit(OTHER, submit.clone()),
+        Err(HubError::Dispatch(DispatchError::IdempotencyConflict))
+    ));
+    // Con un payload diverso è comunque un conflitto.
+    assert!(matches!(
+        hub.submit(
+            OTHER,
+            approve(
+                "cmd.shared",
+                &one,
+                "req.approval.one",
+                1,
+                OTHER_DIGEST,
+                false,
+                None
+            )
+        ),
+        Err(HubError::Dispatch(DispatchError::IdempotencyConflict))
+    ));
+    // Un controller senza grant sulla sessione non apprende nemmeno che quel
+    // comando esiste: il grant si verifica prima di ogni altra informazione.
+    hub.register_controller("outsider", ControllerGrants::none())
+        .expect("controller registrato");
+    assert!(matches!(
+        hub.submit("outsider", submit.clone()),
+        Err(HubError::Denied(AuthzError::SessionNotGranted))
+    ));
+    // Il titolare ritrova la sua ricevuta e la registrazione resta una sola.
+    assert_eq!(
+        hub.submit(CONTROLLER, submit.clone())
+            .expect("ripetizione ammessa"),
+        receipt
+    );
+    match hub
+        .lookup(&"cmd.shared".parse::<CommandId>().expect("comando"))
+        .result
+    {
+        CommandLookupOutcome::Found { receipt: found } => assert_eq!(found, receipt),
+        CommandLookupOutcome::NotFound => panic!("il comando deve restare registrato"),
+    }
+
+    // Dopo la riapertura il proprietario è quello letto dal journal.
+    let journal = hub.close().expect("hub chiuso");
+    let mut hub =
+        Hub::open(journal, vec![adapter("requests")], HubOptions::default()).expect("hub riaperto");
+    hub.register_controller(
+        OTHER,
+        ControllerGrants::with_destinations(RiskClass::High, [Destination::session(one.clone())]),
+    )
+    .expect("secondo controller registrato");
+    assert!(matches!(
+        hub.submit(OTHER, submit.clone()),
+        Err(HubError::Dispatch(DispatchError::IdempotencyConflict))
+    ));
+    hub.register_controller(
+        CONTROLLER,
+        ControllerGrants::with_destinations(RiskClass::High, [Destination::session(one)]),
+    )
+    .expect("primo controller registrato");
+    assert_eq!(
+        hub.submit(CONTROLLER, submit)
+            .expect("ripetizione ammessa dopo la riapertura"),
+        receipt
+    );
+}
+
+#[test]
+fn a_registration_naming_an_unknown_session_is_refused_as_a_whole() {
+    if skip_if_elevated() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let mut hub = started_hub(&scratch.state(), "normal");
+    let one = totum(&hub, "sess.one");
+    let future: SessionId = "totum.session.99".parse().expect("identificatore");
+
+    // Una destinazione valida accanto a una che il catalogo non ha: la
+    // registrazione è rifiutata per intero, prima di qualunque mutazione.
+    let error = hub
+        .register_controller(
+            CONTROLLER,
+            ControllerGrants::with_destinations(
+                RiskClass::High,
+                [
+                    Destination::session(one.clone()),
+                    Destination::session(future),
+                ],
+            ),
+        )
+        .expect_err("la sessione non è nel catalogo");
+    assert!(matches!(error, HubError::UnknownDestination), "{error:?}");
+    assert!(
+        matches!(hub.snapshot(CONTROLLER), Err(HubError::UnknownController)),
+        "nessuna destinazione è diventata visibile"
+    );
+    let stop = CommandSubmit {
+        command_id: "cmd.stop".parse().expect("comando"),
+        session_id: one.clone(),
+        expires_at_unix_ms: None,
+        command: CommandBody::Stop,
+    };
+    assert!(
+        matches!(
+            hub.submit(CONTROLLER, stop),
+            Err(HubError::UnknownController)
+        ),
+        "nessun grant di autorizzazione è rimasto"
+    );
+
+    // Con le sole destinazioni note, e con lo stesso identificativo, la
+    // registrazione riesce.
+    hub.register_controller(
+        CONTROLLER,
+        ControllerGrants::with_destinations(
+            RiskClass::High,
+            [Destination::hub(), Destination::session(one)],
+        ),
+    )
+    .expect("controller registrato");
 }

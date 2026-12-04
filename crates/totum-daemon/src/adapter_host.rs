@@ -27,6 +27,10 @@
 //!   l'host attende la risposta a una discovery, a un'operazione o a un ping
 //!   (M2.2). L'host non interpreta le richieste: la provenienza e le decisioni
 //!   appartengono all'hub;
+//! - l'attesa di una risposta o di un evento dura fino al limite richiesto: la
+//!   fetta di lettura serve a ricontrollare standard error e scadenza, non a
+//!   interrompere l'attesa, e [`HostError::Timeout`] porta il limite richiesto;
+//!   un'attesa zero è un sondaggio della coda, che non blocca mai;
 //! - i limiti di prova, il backoff e la quarantena sono costanti di questo
 //!   incremento, non default di prodotto.
 //!
@@ -86,7 +90,9 @@ pub const TEST_BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1600];
 pub const MAX_RESTARTS: usize = 5;
 
 /// Fetta massima di attesa sulla coda in arrivo, così lo standard error e la
-/// scadenza vengono ricontrollati senza attendere il limite intero.
+/// scadenza vengono ricontrollati senza attendere il limite intero. Una fetta
+/// che scade senza messaggi non è un timeout: l'attesa continua fino alla
+/// scadenza complessiva.
 const RECEIVE_SLICE: Duration = Duration::from_millis(50);
 
 /// Stato interno dell'host, distinto dallo stato di sessione.
@@ -568,12 +574,13 @@ impl AdapterHost {
         }))
     }
 
-    /// Legge il prossimo evento delle sessioni attaccate.
+    /// Legge il prossimo evento delle sessioni attaccate, attendendo al più
+    /// `timeout`.
     ///
     /// Il comportamento è quello di D6: `requestRaised` e `requestResolved`
     /// restano per questo metodo un messaggio inatteso e mettono la generazione
     /// in quarantena. Chi legge anche le richieste del runtime usa
-    /// [`Self::next_adapter_event`].
+    /// [`Self::next_adapter_event`], di cui condivide l'attesa.
     pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, HostError> {
         match self.next_adapter_event(timeout)? {
             AdapterEvent::Session(event) => Ok(event),
@@ -596,8 +603,13 @@ impl AdapterHost {
     /// collegata o una revisione regressiva mettono la generazione in
     /// quarantena. Le richieste del runtime non sono interpretate. Un
     /// aggiornamento di salute non è un evento: aggiorna l'ultimo stato ricevuto
-    /// e la lettura continua. Con attesa zero la chiamata è un sondaggio: una
-    /// sola lettura, senza bloccare.
+    /// e la lettura continua.
+    ///
+    /// L'attesa dura fino a `timeout`: una fetta di lettura che scade senza
+    /// messaggi non la interrompe, e solo alla scadenza complessiva l'esito è
+    /// [`HostError::Timeout`] con il limite richiesto. Con attesa zero la
+    /// chiamata è un sondaggio: legge soltanto ciò che è già in coda, senza
+    /// bloccare mai, e consegna al massimo un evento.
     pub fn next_adapter_event(&mut self, timeout: Duration) -> Result<AdapterEvent, HostError> {
         self.require_ready()?;
         if let Some(event) = self.pending.pop_front() {
@@ -605,8 +617,11 @@ impl AdapterHost {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let message = self.receive_slice(remaining.min(RECEIVE_SLICE), "event", timeout)?;
+            let message = if timeout.is_zero() {
+                self.receive_slice(Duration::ZERO, "event", timeout)?
+            } else {
+                self.receive(deadline, "event", timeout)?
+            };
             match self.interpret(message, "sessionEvent") {
                 Ok(Some(event)) => return Ok(event),
                 Ok(None) => {}
@@ -615,12 +630,6 @@ impl AdapterHost {
                     return Err(error);
                 }
                 Err(error) => return Err(error),
-            }
-            if remaining.is_zero() {
-                return Err(HostError::Timeout {
-                    phase: "event",
-                    limit: timeout,
-                });
             }
         }
     }
@@ -1033,6 +1042,11 @@ impl AdapterHost {
         }
     }
 
+    /// Attende un messaggio sulla coda in arrivo fino alla scadenza, una fetta
+    /// alla volta: lo standard error e la scadenza vengono ricontrollati senza
+    /// attendere il limite intero. È l'unico ciclo di attesa di handshake,
+    /// discovery, operazione, esito, ping ed eventi: una fetta che scade senza
+    /// messaggi non interrompe l'attesa e il timeout arriva solo alla scadenza.
     fn receive(
         &self,
         deadline: Instant,
@@ -1058,7 +1072,7 @@ impl AdapterHost {
     }
 
     /// Una sola lettura della coda in arrivo, al massimo per `slice`. Con
-    /// attesa zero non blocca: è il sondaggio che svuota ciò che è già in coda.
+    /// attesa zero non blocca: è il sondaggio che legge ciò che è già in coda.
     fn receive_slice(
         &self,
         slice: Duration,
@@ -1180,5 +1194,155 @@ fn capability_for(operation: &OperationBody) -> Option<&'static str> {
         OperationBody::Approve { .. } | OperationBody::Reject { .. } => Some("decideApproval"),
         OperationBody::Reply { .. } => Some("reply"),
         OperationBody::Stop => Some("stop"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totum_contract::surface_c::{HealthState, SessionEventKind, SessionState};
+
+    /// Host pronto la cui coda in arrivo è alimentata direttamente dalla prova:
+    /// nessun processo, così un'attesa che scade è osservabile senza dipendere
+    /// dai tempi di risposta dell'adapter di riferimento, che risponde subito.
+    fn queued_host() -> (AdapterHost, Sender<Inbound>) {
+        let config = HostConfig::new(
+            std::env::temp_dir().join("nessun-adapter"),
+            ProductId::new("reference").expect("prodotto sintetico"),
+            TechnicalSurfaceId::new("synthetic").expect("superficie sintetica"),
+        )
+        .expect("percorso assoluto");
+        let (sender, receiver) = channel();
+        let mut host = AdapterHost::new(config);
+        host.state = HostState::Ready;
+        host.inbound = Some(receiver);
+        (host, sender)
+    }
+
+    fn session_event(revision: u64) -> AdapterMessage {
+        AdapterMessage::SessionEvent(SessionEvent {
+            session_id: "sess.one".parse().expect("sessione"),
+            revision,
+            event: SessionEventKind::Updated {
+                state: SessionState::Working,
+                mode: None,
+            },
+        })
+    }
+
+    fn health() -> AdapterMessage {
+        AdapterMessage::Health(Health {
+            state: HealthState::Healthy,
+            detail: None,
+        })
+    }
+
+    /// Attesa più lunga di una fetta, con margine perché la scadenza cada fra
+    /// due fette e non sul bordo di una.
+    fn longer_than_a_slice() -> Duration {
+        RECEIVE_SLICE * 3 + Duration::from_millis(40)
+    }
+
+    #[test]
+    fn the_wait_loop_reaches_its_deadline_instead_of_the_first_slice() {
+        // `receive` è l'unico ciclo di attesa di handshake, discovery,
+        // operazione, esito e ping: nessuno di quei cicli può finire con la
+        // prima fetta.
+        let (host, _sender) = queued_host();
+        let wait = longer_than_a_slice();
+        let started = Instant::now();
+        let error = host
+            .receive(started + wait, "prova", wait)
+            .expect_err("coda vuota");
+        assert!(
+            matches!(error, HostError::Timeout { phase: "prova", limit } if limit == wait),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() >= wait,
+            "the wait ended after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_event_that_arrives_after_the_first_slice_is_still_delivered() {
+        let (mut host, sender) = queued_host();
+        host.attached.insert("sess.one".to_owned());
+        // L'evento arriva quando la prima fetta è già scaduta.
+        let late = thread::spawn(move || {
+            thread::sleep(RECEIVE_SLICE * 3);
+            // Se la prova è già terminata la coda è chiusa: non c'è più nessuno
+            // a cui consegnare.
+            let _ = sender.send(Inbound::Message(session_event(1)));
+        });
+        let event = host
+            .next_adapter_event(RECEIVE_SLICE * 10)
+            .expect("evento consegnato dopo la prima fetta");
+        late.join().expect("mittente terminato");
+        assert!(
+            matches!(&event, AdapterEvent::Session(event) if event.revision == 1),
+            "{event:?}"
+        );
+        assert_eq!(host.revisions.get("sess.one"), Some(&1));
+    }
+
+    #[test]
+    fn a_health_update_does_not_end_the_wait() {
+        let (mut host, sender) = queued_host();
+        sender
+            .send(Inbound::Message(health()))
+            .expect("coda aperta");
+        let wait = longer_than_a_slice();
+        let started = Instant::now();
+        let error = host
+            .next_adapter_event(wait)
+            .expect_err("nessun evento in coda");
+        assert!(
+            matches!(error, HostError::Timeout { limit, .. } if limit == wait),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() >= wait,
+            "the wait ended after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(host.state(), HostState::Ready, "un timeout non è un guasto");
+    }
+
+    #[test]
+    fn a_zero_timeout_probe_reads_what_is_queued_without_waiting() {
+        let (mut host, sender) = queued_host();
+        host.attached.insert("sess.one".to_owned());
+        // L'aggiornamento di salute viene prima dell'evento: il sondaggio non
+        // lo consegna come evento e non lo lascia davanti all'evento.
+        sender
+            .send(Inbound::Message(health()))
+            .expect("coda aperta");
+        sender
+            .send(Inbound::Message(session_event(1)))
+            .expect("coda aperta");
+
+        let started = Instant::now();
+        let event = host
+            .next_adapter_event(Duration::ZERO)
+            .expect("evento già in coda");
+        assert!(
+            matches!(&event, AdapterEvent::Session(event) if event.revision == 1),
+            "{event:?}"
+        );
+        assert_eq!(
+            host.last_health().map(|health| health.state),
+            Some(HealthState::Healthy)
+        );
+        assert!(matches!(
+            host.next_adapter_event(Duration::ZERO),
+            Err(HostError::Timeout { limit, .. }) if limit == Duration::ZERO
+        ));
+        assert!(
+            started.elapsed() < RECEIVE_SLICE,
+            "un sondaggio non attende: {:?}",
+            started.elapsed()
+        );
     }
 }
