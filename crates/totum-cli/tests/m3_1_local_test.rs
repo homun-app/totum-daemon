@@ -130,16 +130,23 @@ fn journal_events(state: &Path) -> Vec<String> {
     let verified = platform::prepare_root(state).expect("radice verificata");
     let locked = platform::lock(verified).expect("lock della radice");
     let (journal, _) = Journal::open(locked.share()).expect("journal");
-    journal
-        .read_after(0, 64)
-        .expect("lettura del journal")
-        .iter()
-        .filter_map(|event| match streaming::decode(&event.payload) {
-            Ok(Decoded::Event(event)) => Some(event.payload),
-            Ok(Decoded::Foreign) => None,
-            Err(error) => panic!("evento del flusso non valido: {error}"),
-        })
-        .collect()
+    // Il journal restituisce pagine da 1 a 16 record: si scorre fino in fondo.
+    let mut payloads = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = journal.read_after(after, 16).expect("lettura del journal");
+        let Some(last) = page.last() else { break };
+        after = last.sequence;
+        payloads.extend(
+            page.iter()
+                .filter_map(|event| match streaming::decode(&event.payload) {
+                    Ok(Decoded::Event(event)) => Some(event.payload),
+                    Ok(Decoded::Foreign) => None,
+                    Err(error) => panic!("evento del flusso non valido: {error}"),
+                }),
+        );
+    }
+    payloads
 }
 
 fn controller_changes(state: &Path, change: &str) -> usize {
