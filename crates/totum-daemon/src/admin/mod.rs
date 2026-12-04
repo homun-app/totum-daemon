@@ -11,7 +11,10 @@
 //! Regole:
 //!
 //! - solo `getStatus` della superficie A è servito, con la versione di lavoro
-//!   del contratto e la correlazione con l'identificatore della richiesta;
+//!   del contratto e la correlazione con l'identificatore della richiesta; dal
+//!   M2.3 il rapporto porta il riepilogo dell'hub residente (AD-030), letto da
+//!   una cella che il thread dell'hub aggiorna e che qui si copia senza mai
+//!   attendere l'hub;
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
@@ -56,6 +59,10 @@ pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
+pub use totum_contract::surface_a::{
+    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, SessionCounts,
+    SessionStateCount,
+};
 pub use totum_contract::{IdentityState, StatusReport};
 #[cfg(windows)]
 pub use windows::Listener;

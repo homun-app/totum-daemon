@@ -9,12 +9,15 @@ D4. Sono moduli di libreria del crate `totum-daemon`:
   journal e replay;
 - `totum_daemon::lifecycle` — il coordinatore fra host, catalogo e journal.
 
-Nessuno dei tre è collegato al percorso di avvio del binario residente, non
-esiste un comando che li esponga e il daemon continua a non avviare adapter.
-L'unica istanza usata dalle prove è `totum-reference-adapter`.
+Nessuno dei tre parla il protocollo del binario: sono la libreria che l'hub
+usa. Dal M2.3 il daemon residente apre l'hub all'avvio, avvia gli adapter
+elencati in `adapters.json` — oggi il solo riferimento sintetico — e lo
+supervisiona sul thread dell'hub ([AD-030](decisions.md#ad-030--revisione-totum-perdita-delladapter-e-supervisione-dellhub-residente-m23)).
 
 Dal 4 dicembre 2026 il catalogo conserva anche lo stato `unknown` e le
 capacità assenti con il motivo dichiarati dall'adapter (M1, [AD-027](decisions.md#ad-027--stato-unknown-e-capability-assenti-con-motivo-m1)).
+Dal M2.3 una sessione porta due revisioni e il catalogo conosce la perdita
+dell'adapter.
 
 ## Modello
 
@@ -23,7 +26,7 @@ capacità assenti con il motivo dichiarati dall'adapter (M1, [AD-027](decisions.
 | Adapter | `adapterInstanceId` dell'hello | prodotto, superficie tecnica, versione, capacità dichiarate |
 | Runtime | adapter + `runtimeId` | stato, versione, capacità del runtime (o quelle dell'adapter se assenti) |
 | Progetto | adapter + `projectId` | etichetta facoltativa |
-| Sessione | adapter + runtime + `sessionId` + `executionId` | stato, modalità, conversazione, esecuzione, revisione, capacità efficaci, capacità assenti con motivo |
+| Sessione | adapter + runtime + `sessionId` + `executionId` | stato, modalità, conversazione, esecuzione, revisione Totum, revisione d'origine, capacità efficaci, capacità assenti con motivo |
 
 Una conversazione può avere più esecuzioni: `conversationId` condivide la
 conversazione, `executionId` distingue le sessioni. Il catalogo conserva una
@@ -47,30 +50,49 @@ motivi sono descritti in [protocol.md](protocol.md).
 
 ## Revisioni e riconciliazione
 
-Ogni evento di sessione porta una revisione. La prima sessione creata da una
-discovery ha revisione 0.
+Ogni evento di sessione porta la revisione dell'adapter. Una sessione creata
+dalla discovery nasce con entrambe le revisioni a zero. Dal M2.3 (AD-030) una
+sessione porta **due contatori distinti**:
 
-- Revisione uguale a quella corrente: duplicato, nessuna transizione e nessun
-  nuovo record nel journal.
-- Revisione inferiore: `RegressiveRevision`, senza modifiche.
+- `revision` è la **revisione Totum**: avanza di uno a ogni cambio applicato
+  alla sessione, qualunque ne sia l'origine — un evento dell'adapter, la
+  discovery, la perdita dell'adapter — ed è il numero che `sessionUpdate`
+  pubblica e che il controller vede crescere sempre, anche fra generazioni;
+- `source_revision` (`sourceRevision`) è la **revisione dell'adapter nella
+  generazione corrente**: serve soltanto a scartare i duplicati e rifiutare le
+  regressioni. Un evento con revisione uguale è un duplicato: nessuna
+  transizione e nessun nuovo record nel journal. Minore è `RegressiveRevision`,
+  senza modifiche. Maggiore è applicato: `source_revision` prende la revisione
+  dell'evento e la revisione Totum avanza di uno.
+
+`source_revision` torna a zero soltanto con la perdita dell'adapter. Un
+adapter che riparte ricomincia dalle proprie revisioni — il riferimento riparte
+da 1 — e il catalogo non le giudica regressive. `sessionRevision` delle
+richieste del runtime resta la revisione dell'adapter e non si confronta con la
+revisione Totum.
+
 - Sessione del fornitore sconosciuta o ambigua fra runtime dello stesso
   adapter: errore contestuale, senza dedurre una sessione.
 
 Lo stato `unknown` è dichiarato dall'adapter, con la discovery o con un evento
-`updated`, e il catalogo lo conserva come gli altri stati: un evento può
-portare una sessione a `unknown` senza cambiarne la modalità. Il catalogo non
-lo deduce mai. È distinto da `offline`: `unknown` dice che l'adapter non sa in
-che stato è la sessione, `offline` che il catalogo non la vede più.
+`updated`, e il catalogo lo conserva come gli altri stati. Il catalogo non lo
+deduce mai dagli eventi. È distinto da `offline`: `unknown` dice che l'adapter
+non sa in che stato è la sessione, `offline` che il catalogo non la vede più.
+Dal M2.3 è anche lo stato in cui il catalogo mette una sessione il cui adapter
+è stato perso, come descritto sotto.
 
 Una discovery è uno snapshot riconciliato:
 
-- le sessioni già note mantengono l'identificativo Totum e la revisione; lo
-  stato viene preso dalla discovery solo alla revisione 0, così un evento già
-  applicato non viene sovrascritto da uno snapshot meno recente;
+- le sessioni già note mantengono l'identificativo Totum; lo stato dichiarato
+  si applica soltanto se `source_revision` è zero, cioè se la generazione
+  corrente non ha ancora prodotto eventi per la sessione, così un evento già
+  applicato non viene sovrascritto da uno snapshot meno recente. Quando lo
+  stato cambia è un cambio della sessione e la revisione Totum avanza di uno;
 - le sessioni note all'adapter ma assenti dallo snapshot passano a `offline`
-  con revisione incrementata, salvo quelle già concluse o già offline; anche
-  una sessione in stato `unknown` segue questa regola, perché `offline` non
-  dipende dallo stato precedente; non viene inventato alcun esito;
+  con revisione Totum incrementata, salvo quelle già concluse o già offline;
+  anche una sessione in stato `unknown` segue questa regola, perché `offline`
+  non dipende dallo stato precedente; non viene inventato alcun esito. La
+  revisione d'origine non cambia;
 - una sessione dichiarata porta anche le sue capacità assenti: l'elenco
   sostituisce quello della discovery precedente e non vi si unisce. Una
   sessione assente dallo snapshot conserva invece le capacità efficaci e le
@@ -78,16 +100,42 @@ Una discovery è uno snapshot riconciliato:
 - una sessione conclusa conserva il proprio esito anche se una discovery
   successiva non la riporta.
 
+## Perdita dell'adapter
+
+Quando l'hub perde un adapter — il processo termina, il canale si chiude, un
+frame è ostile o un messaggio è inatteso, oppure il catalogo rifiuta un suo
+messaggio con `UnknownSession`, `AmbiguousSession` o `RegressiveRevision` —
+applica al catalogo l'evento `AdapterLost { adapterInstanceId }`:
+
+- ogni sessione non conclusa dell'istanza che non sia già `unknown` con
+  `source_revision` zero passa a `unknown`: la revisione Totum avanza di uno e
+  la revisione d'origine torna a zero, così la generazione che riparte ricomincia
+  dalle proprie revisioni; modalità, capacità ed esito non cambiano;
+- se nessuna sessione cambia, il catalogo non produce l'evento e nulla si
+  journala.
+
+La stessa perdita si applica all'avvio del daemon: `Hub::mark_detached_unknown`
+journala `AdapterLost` per ogni istanza che ha sessioni non concluse e nessun
+adapter pronto a sostenerle, perché lo stato journalato di una vita precedente
+non è attuale finché l'adapter non lo ridichiara.
+
 Il catalogo vive in memoria e viene ricostruito dal journal: non esistono
 scritture del catalogo fuori dai record descritti sotto.
 
 ## Journal e replay
 
-Gli eventi di dominio sono `RegistryEvent::Discovery` e
-`RegistryEvent::Session`, con campi in camelCase. Il normalizzatore li avvolge
-in un documento `{"schemaVersion":1,"event":…}`, rifiuta documenti oltre
-64 KiB, schemi futuri e JSON non valido. La discovery viene journalata sempre;
-un evento di sessione solo quando produce una transizione.
+Gli eventi di dominio sono `RegistryEvent::Discovery`,
+`RegistryEvent::Session` e, dal M2.3, `RegistryEvent::AdapterLost`, con campi in
+camelCase (`{"kind":"adapterLost","adapterInstanceId":"…"}`). Il normalizzatore
+li avvolge in un documento `{"schemaVersion":1,"event":…}`, rifiuta documenti
+oltre 64 KiB, schemi futuri e JSON non valido. La discovery viene journalata
+sempre; un evento di sessione solo quando produce una transizione; la perdita
+solo quando cambia almeno una sessione.
+
+La `revision` di `RegistryEvent::Session` resta la revisione dell'adapter: il
+journal non cambia forma per gli eventi esistenti e il replay ricalcola entrambi
+i contatori. Nessuna migrazione e nessun `SCHEMA_VERSION` nuovo: un journal
+scritto prima del M2.3 si rilegge.
 
 Lo snapshot di una sessione porta anche `unavailableCapabilities`. Lo schema
 resta 1: i documenti scritti prima di M1 non hanno il campo e il replay li
@@ -117,23 +165,29 @@ aperta.
 - `check_health` invia un ping e restituisce l'ultimo stato di salute ricevuto,
   se l'adapter ne ha inviato uno;
 - `attach` inoltra all'host il riferimento della sessione, che deve comparire
-  nella discovery; `stop` chiude il processo in modo cooperativo.
+  nella discovery; `stop` chiude il processo in modo cooperativo;
+- `generation` è la generazione dell'host, che avanza a ogni avvio anche
+  fallito.
 
 Il coordinatore non invia operazioni, non applica policy, non conosce grant e
-non registra l'esito di un comando.
+non registra l'esito di un comando. Non conosce nemmeno la perdita
+dell'adapter: quando un'operazione fallisce è l'hub a fermare il processo e a
+journalare `AdapterLost`.
 
 ## Limiti
 
 - L'host e il riferimento restano attrezzatura di prova: il daemon residente
-  non li avvia e non esiste un comando per abilitarli.
+  avvia soltanto l'adapter di riferimento che `totum agents --enable-adapter`
+  ha elencato in `adapters.json`, e nessun adapter di prodotto è pubblico.
 - Il catalogo è in memoria; la persistenza è il journal e il replay dal floor.
 - Lo stato `offline` è una riconciliazione, non una prova che l'esecuzione sia
   terminata.
-- Lo stato `unknown` e le capacità assenti sono soltanto ciò che l'adapter ha
-  dichiarato: il catalogo non li deduce e non ha motivi propri.
-- Il coordinatore non copre ancora la ripresa dopo un arresto del daemon con
-  adapter ancora in esecuzione: quella riconciliazione richiede il percorso
-  operativo e resta aperta.
+- Lo stato `unknown` dopo una perdita dice soltanto che l'adapter non sostiene
+  più la sessione: il catalogo non sa se l'esecuzione sia terminata, e le
+  capability efficaci restano quelle dell'ultimo stato noto.
+- Dopo un arresto del daemon con adapter ancora in esecuzione, le sessioni non
+  concluse passano a `unknown` al riavvio e tornano allo stato dichiarato solo
+  con la discovery dell'adapter che riparte.
 - Il processo adapter non è una sandbox dello stesso account; valgono i limiti
   di [adapter-host.md](adapter-host.md).
 - La prova di ciclo di vita con journal viene saltata quando il processo è
@@ -143,13 +197,17 @@ non registra l'esito di un comando.
 
 ## Prove
 
-- `crates/totum-daemon/src/registry.rs`: 8 prove di unità su esecuzioni
+- `crates/totum-daemon/src/registry.rs`: 12 prove di unità su esecuzioni
   distinte, duplicati, revisioni regressive, istanze distinte, intersezione
   delle capacità, sessione assente, capacità conservate da una sessione passata
-  a `offline` e replay.
-- `crates/totum-daemon/src/event_normalizer.rs`: 7 prove su round trip,
+  a `offline` e replay; dal M2.3 la perdita che tocca solo le sessioni non
+  concluse dell'istanza, il replay della perdita, lo stato dichiarato che si
+  applica solo prima del primo evento della generazione e la sessione conclusa
+  che la perdita non cambia.
+- `crates/totum-daemon/src/event_normalizer.rs`: 8 prove su round trip,
   dominio del documento, documento senza dominio, schema futuro, dimensione,
-  replay ed elenco vuoto assente dal documento.
+  replay, elenco vuoto assente dal documento e perdita dell'adapter nello
+  stesso documento del dominio.
 - `crates/totum-daemon/tests/m1_registry.rs`: 7 prove di M1 su stato `unknown`
   e capacità assenti nel catalogo, nel documento del journal e nel replay,
   evento che porta a `unknown`, sessione `unknown` che passa a `offline`,
@@ -160,3 +218,14 @@ non registra l'esito di un comando.
   catalogo ricostruito; payload estraneo.
 - `crates/totum-reference-adapter/tests/lifecycle.rs`: discovery, evento,
   riavvio con identificativi stabili e replay con il riferimento sintetico.
+- Dal M2.3, `crates/totum-reference-adapter/tests/m2_3_hub.rs` (8 prove di
+  accettazione) copre sull'hub in libreria l'attesa crescente, la perdita con
+  stato `unknown` e revisione nuova, la vista `unknown` nello stream, il
+  riavvio con gli stessi identificativi e senza regressioni, le sessioni
+  scollegate dopo la riapertura, la perdita riletta dal replay e l'host senza
+  quarantena; `m2_3_supervisor.rs` (3 prove dell'implementatore) copre il
+  supervisore con un istante iniettato: primo tentativo dovuto subito e
+  raddoppio dell'attesa a ogni fallimento, perdita e riavvio con revisione
+  Totum crescente fino all'azzeramento dopo la stabilità, e una scrittura
+  rifiutata dal journal che blocca il supervisore, ferma l'adapter e pubblica
+  `faulted`.

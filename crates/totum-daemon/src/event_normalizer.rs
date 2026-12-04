@@ -12,6 +12,11 @@
 //! `unavailableCapabilities`, senza cambiare `SCHEMA_VERSION`: è un'aggiunta
 //! retrocompatibile in lettura. Un documento scritto prima di M1 non ha il
 //! campo e si legge con una lista vuota; la lista vuota non viene scritta.
+//!
+//! La perdita di un adapter (M2.3) è il terzo evento del dominio,
+//! `RegistryEvent::AdapterLost`, nello stesso documento e con lo stesso
+//! schema: il replay la riapplica e un journal scritto prima di M2.3 si rilegge
+//! senza migrazione.
 
 use serde::{Deserialize, Serialize};
 
@@ -277,6 +282,28 @@ mod tests {
             decode(&payload),
             Err(NormalizerError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn a_loss_round_trips_in_the_same_registry_document() {
+        // La perdita di un adapter (M2.3) è un evento del dominio `registry`
+        // con lo stesso schema: nessuna migrazione e nessun `SCHEMA_VERSION`
+        // nuovo, e il replay la riapplica allo stesso modo.
+        let event = RegistryEvent::AdapterLost {
+            adapter_instance_id: "ref.adapter".to_owned(),
+        };
+        let encoded = encode(&event).expect("codifica");
+        let document: serde_json::Value = serde_json::from_slice(&encoded).expect("documento JSON");
+        assert_eq!(document["domain"], serde_json::json!("registry"));
+        assert_eq!(document["schemaVersion"], serde_json::json!(SCHEMA_VERSION));
+        assert_eq!(
+            document["event"],
+            serde_json::json!({
+                "kind": "adapterLost",
+                "adapterInstanceId": "ref.adapter"
+            })
+        );
+        assert_eq!(decode(&encoded).expect("decodifica"), Decoded::Event(event));
     }
 
     #[test]

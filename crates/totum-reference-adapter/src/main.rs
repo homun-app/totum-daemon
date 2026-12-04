@@ -4,10 +4,11 @@
 //! la stessa cornice bounded del canale amministrativo: quattro byte
 //! big-endian di lunghezza, poi un documento JSON del contratto.
 //!
-//! Non contatta alcun agente, non legge credenziali, non apre socket o file e
-//! non usa l'ambiente ereditato. Gli identificatori, i runtime, i progetti e le
-//! sessioni sono fixture deterministiche: due esecuzioni della stessa
-//! conversazione restano due sessioni distinte.
+//! Non contatta alcun agente, non legge credenziali, non apre socket e non usa
+//! l'ambiente ereditato. L'unico file che tocca è il marcatore della modalità
+//! `exit-once`. Gli identificatori, i runtime, i progetti e le sessioni sono
+//! fixture deterministiche: due esecuzioni della stessa conversazione restano
+//! due sessioni distinte.
 //!
 //! Le modalità di guasto servono soltanto alle prove di D6 e non sono opzioni
 //! del daemon di produzione. La modalità predefinita è `normal`. Le modalità
@@ -20,13 +21,19 @@
 //! collegamento non produce alcun evento, così le sessioni restano alla
 //! revisione zero della discovery; `failed-delivery` è identica a `requests`,
 //! ma il runtime rifiuta con `operationRejected` la prima decisione consegnata
-//! a ogni sessione e applica le successive. Anche queste non sono opzioni del
-//! daemon di produzione.
+//! a ogni sessione e applica le successive. La modalità `exit-once <marcatore>`
+//! serve alle prove di M2.3 sulla perdita dell'adapter: se il file marcatore
+//! non esiste lo crea, si comporta come `normal` e termina con codice zero
+//! 300 ms dopo aver risposto al primo ping; se il marcatore esiste si comporta
+//! come `normal`. Con lo stesso programma la prima generazione si perde e la
+//! seconda resta in esecuzione. Anche queste non sono opzioni del daemon di
+//! produzione.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::{self, StdinLock, StdoutLock, Write};
 use std::process;
+use std::time::Duration;
 
 use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
 use totum_contract::error::{ErrorCode, ProtocolError};
@@ -66,11 +73,19 @@ const REQUEST_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4
 
 type Failure = Box<dyn Error>;
 
+/// Attesa fra la risposta al primo ping e l'uscita in `exit-once`: lascia
+/// all'host il tempo di completare avvio e collegamenti prima della perdita.
+const EXIT_ONCE_DELAY: Duration = Duration::from_millis(300);
+
 fn main() {
-    let mode = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "normal".to_owned());
-    match run(&mode) {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().unwrap_or_else(|| "normal".to_owned());
+    let marker = if mode == "exit-once" {
+        args.next()
+    } else {
+        None
+    };
+    match run(&mode, marker.as_deref()) {
         Ok(()) => {}
         Err(error) => {
             eprintln!("reference adapter: {error}");
@@ -79,7 +94,7 @@ fn main() {
     }
 }
 
-fn run(mode: &str) -> Result<(), Failure> {
+fn run(mode: &str, marker: Option<&str>) -> Result<(), Failure> {
     match mode {
         "normal"
         | "crash-after-ack"
@@ -96,7 +111,11 @@ fn run(mode: &str) -> Result<(), Failure> {
         | "local-decision"
         | "stray-request"
         | "no-attach-event"
-        | "failed-delivery" => serve(mode),
+        | "failed-delivery" => serve(mode, false),
+        "exit-once" => {
+            let marker = marker.ok_or("exit-once richiede il percorso del marcatore")?;
+            serve("normal", create_marker(marker)?)
+        }
         "incompatible-major" | "foreign-product" => hello_then_wait(mode),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
@@ -105,6 +124,21 @@ fn run(mode: &str) -> Result<(), Failure> {
             eprintln!("reference adapter: unknown mode `{other}`");
             process::exit(2);
         }
+    }
+}
+
+/// Crea il marcatore di `exit-once` se manca. Vero se lo ha creato: in quel
+/// caso l'esecuzione deve terminare dopo il primo ping. Un marcatore già
+/// esistente non viene toccato e l'esecuzione si comporta come `normal`.
+fn create_marker(marker: &str) -> Result<bool, Failure> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -263,7 +297,10 @@ fn emit_hostile_frame(mode: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn serve(mode: &str) -> Result<(), Failure> {
+/// `exit_after_first_ping` è la modalità `exit-once` (M2.3): dopo aver
+/// risposto al primo ping l'adapter attende e termina con codice zero, così
+/// l'hub registra la perdita e riavvia la generazione seguente.
+fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
     if mode == "silent" {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -337,6 +374,10 @@ fn serve(mode: &str) -> Result<(), Failure> {
             }
             AdapterMessage::Ping(ping) => {
                 peer.send(AdapterMessage::Pong(Pong { nonce: ping.nonce }))?;
+                if exit_after_first_ping {
+                    std::thread::sleep(EXIT_ONCE_DELAY);
+                    process::exit(0);
+                }
             }
             AdapterMessage::Shutdown(_) if mode != "ignore-shutdown" => return Ok(()),
             AdapterMessage::Shutdown(_) => {}

@@ -47,6 +47,9 @@ pub const MAX_DISCOVERED_PROJECTS: usize = 256;
 /// Numero massimo di sessioni in un risultato di discovery.
 pub const MAX_DISCOVERED_SESSIONS: usize = 512;
 
+/// Numero massimo di adapter nel riepilogo dell'hub di uno `statusReport`.
+pub const MAX_SUMMARY_ADAPTERS: usize = 16;
+
 /// Valore massimo di una componente di versione.
 pub const MAX_VERSION_COMPONENT: u16 = 999;
 
@@ -86,6 +89,26 @@ pub(crate) fn validate_short_text(field: &str, value: &str) -> Result<(), Valida
         return Err(ValidationError::invalid(field, "must not be empty"));
     }
     validate_chars(field, value, MAX_SHORT_TEXT_CHARS, false)
+}
+
+/// Regola di lavoro degli identificatori, applicata a un nome che viaggia
+/// come testo e non come tipo dedicato: non vuoto, entro
+/// [`MAX_ID_BYTES`] e con i soli caratteri ammessi.
+pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() {
+        return Err(ValidationError::invalid(field, "must not be empty"));
+    }
+    check_len(field, value.len(), MAX_ID_BYTES)?;
+    let valid = value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
+    if !valid {
+        return Err(ValidationError::invalid(
+            field,
+            "contains characters outside [A-Za-z0-9._:-]",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_reply_text(field: &str, value: &str) -> Result<(), ValidationError> {

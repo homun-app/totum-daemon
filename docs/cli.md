@@ -1,15 +1,15 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026.** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows — poi resta residente. Hub operativo, rete, adapter, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
 
 ## Invocazioni
 
 | Invocazione | Effetto | Codice |
 | --- | --- | --- |
 | `totum-daemon --version` | stampa `totum-daemon` e la versione del pacchetto; nessun accesso allo stato | 0 |
-| `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS e Linux, l'endpoint amministrativo, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
+| `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS e Linux, l'endpoint amministrativo, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
-| `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione e stato dell'identità; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
+| `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione, stato dell'identità e riepilogo dell'hub; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
 | `totum controllers [list|rename|grants|revoke]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
@@ -32,9 +32,15 @@ Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toc
 7. apertura di `config::Store` con la coerenza aggiornata: prima esecuzione a revisione 0, caricamento normale, recupero dal backup o migrazione in avanti;
 8. apertura del journal `journal.redb`, con prima esecuzione, recupero del bootstrap interrotto, ripristino del motore o migrazione dello schema;
 9. su macOS e Linux, creazione e protezione di `admin.sock` nella stessa radice, con recupero del solo residuo proprio; l'evidenza `admin.sock.evidence` viene scritta subito dopo il `bind` e rimossa insieme al socket;
-10. verifica finale dello stato e prontezza.
+10. lettura di `adapters.json` con il lettore di D10, una sola volta: un file assente non configura alcun adapter, un file illeggibile, malformato o con un adapter non ammesso ferma l'avvio con codice 1 e un messaggio che nomina il file;
+11. apertura dell'hub sul journal, passaggio a `unknown` delle sessioni non concluse di una vita precedente, primo riepilogo pubblicato e avvio del thread dell'hub, che supervisiona gli adapter: un adapter che non parte non impedisce la prontezza;
+12. prontezza, senza attendere gli adapter.
 
-Nessun documento viene letto o scritto prima dei controlli di percorso, elevazione, ancoraggio e lock. Un rifiuto non è mai seguito dalle scritture dei passi successivi e non produce la prontezza. Lo `Store`, il journal, la radice bloccata e l'eventuale endpoint restano vivi per tutta la durata del processo.
+Nessun documento viene letto o scritto prima dei controlli di percorso, elevazione, ancoraggio e lock. Un rifiuto non è mai seguito dalle scritture dei passi successivi e non produce la prontezza. Lo `Store`, la radice bloccata e l'eventuale endpoint restano vivi per tutta la durata del processo; il journal appartiene all'hub residente, che lo trattiene sul thread dell'hub.
+
+### Supervisione degli adapter
+
+Gli adapter avviati dal daemon sono quelli elencati in `adapters.json`; oggi il solo ammesso è `reference`, l'adapter sintetico di D6. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
 
 ## Output
 
@@ -111,7 +117,11 @@ Il file è pubblicato: l'operazione non è fallita e non esiste un nuovo tentati
 totum-daemon: avvio non riuscito: schema 2 successivo a 1 in /Users/esempio/Library/Application Support/Totum/config.json: nessuna reinterpretazione
 ```
 
-Il messaggio nomina il controllo fallito e, quando disponibile, il percorso e la causa di sistema. `totum-daemon` termina con codice 1 e non stampa la prontezza. La seconda istanza produce un messaggio che nomina `state.lock` e non modifica lo stato.
+Il messaggio nomina il controllo fallito e, quando disponibile, il percorso e la causa di sistema. `totum-daemon` termina con codice 1 e non stampa la prontezza. La seconda istanza produce un messaggio che nomina `state.lock` e non modifica lo stato. Un `adapters.json` non leggibile o non valido, o un hub che non si apre, fermano l'avvio allo stesso modo:
+
+```text
+totum-daemon: avvio non riuscito: lettura di adapters.json fallita: adapter non validi: <dettaglio del documento non valido>
+```
 
 ### Versione e uso non valido
 
@@ -133,9 +143,13 @@ totum 0.1.0
 Daemon: raggiungibile
 Versione del daemon: 0.1.0
 Identità: non inizializzata
+Hub: attivo
+Adapter reference: pronto, generazione 1, fallimenti consecutivi 0
+Sessioni: 3, concluse 0
+Sessioni input: 3
 ```
 
-La versione è quella del processo, non della CLI. Un'identità presente stamperebbe `Identità: presente, impronta <impronta>`. Con il daemon fermo l'uscita è 1 e lo standard error contiene, per esempio:
+La versione è quella del processo, non della CLI. Un'identità presente stamperebbe `Identità: presente, impronta <impronta>`. Le righe da `Hub:` in poi compaiono dal M2.3 soltanto se il rapporto porta il riepilogo dell'hub: `Hub: bloccato` quando una scrittura ha fermato l'hub, una riga per adapter con stato `in avvio`, `pronto` o `in attesa di riavvio`, il conteggio delle sessioni e una riga per ogni stato rappresentato. Un daemon senza adapter configurati stampa `Hub: attivo` e `Sessioni: 0, concluse 0`; un rapporto senza riepilogo non aggiunge righe. Con il daemon fermo l'uscita è 1 e lo standard error contiene, per esempio:
 
 ```text
 totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (/Users/esempio/Library/Application Support/Totum/admin.sock): il daemon non è in esecuzione
@@ -258,6 +272,7 @@ descrizione completa dei formati, delle conferme e degli eventi è in
 
 - Su Unix la terminazione predefinita dei segnali (per esempio `SIGTERM` o `SIGINT`) chiude il processo; il sistema operativo rilascia il lock e `state.lock` non viene cancellato né riscritto. Su macOS e Linux il file `admin.sock` resta nel filesystem e viene recuperato dal riavvio soltanto se la voce è riconosciuta come propria e senza listener.
 - Su Windows la chiusura della console o del processo ha lo stesso effetto; non esiste un percorso di arresto ordinato diverso.
+- Gli adapter avviati dal daemon non ricevono un arresto ordinato: alla morte del daemon vedono chiudersi il proprio canale. Al riavvio le loro sessioni non concluse passano a `unknown` finché l'adapter non ne ridichiara lo stato.
 - Un risveglio non richiesto dell'attesa non termina il processo: l'attesa riprende.
 
 ## Codici di uscita
@@ -265,7 +280,7 @@ descrizione completa dei formati, delle conferme e degli eventi è in
 | Codice | Significato |
 | --- | --- |
 | 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida oppure un comando D10 applicato o invariato. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal o endpoint), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 
 Una terminazione per segnale non produce un codice di uscita del processo: è il segnale a essere riportato dal sistema.
@@ -276,7 +291,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 
 ## Ciò che questi comandi non fanno
 
-- `totum-daemon` non apre porte TCP, non avvia processi e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice; su Windows soltanto la named pipe locale derivata dal SID.
+- `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice; su Windows soltanto la named pipe locale derivata dal SID. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
 - `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller, non abilitano adapter di prodotto e non aprono canali. Le modifiche richiedono che il daemon sia fermo.

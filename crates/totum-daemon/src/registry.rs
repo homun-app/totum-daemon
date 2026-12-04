@@ -8,6 +8,16 @@
 //! efficaci. Gli eventi restituiti sono documenti serializzabili destinati al
 //! journal; il replay ricostruisce lo stesso catalogo nello stesso ordine.
 //!
+//! Dal M2.3 (AD-030) una sessione porta due contatori distinti: la revisione
+//! Totum, che avanza di uno a ogni cambio applicato qualunque ne sia l'origine
+//! ed è quella che il controller vede crescere, e la revisione d'origine, che è
+//! la revisione dell'adapter nella generazione corrente e serve soltanto a
+//! scartare i duplicati e rifiutare le regressioni. La perdita di un adapter
+//! (`RegistryEvent::AdapterLost`) porta le sue sessioni non concluse a
+//! `unknown` con una revisione Totum nuova e azzera la revisione d'origine:
+//! la generazione che riparte ricomincia dalle proprie revisioni senza che il
+//! catalogo le giudichi regressive.
+//!
 //! Non invia comandi, non legge file e non conosce policy o grant.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,8 +92,17 @@ pub struct SessionRecord {
     pub mode: SessionMode,
     pub state: SessionState,
     pub ended: Option<CompletionReason>,
-    /// Revisione della sessione: avanza una sola volta per evento applicato.
+    /// Revisione Totum della sessione: avanza di uno a ogni cambio applicato,
+    /// qualunque ne sia l'origine (evento dell'adapter, discovery, perdita
+    /// dell'adapter). È quella che la vista per il controller pubblica.
     pub revision: u64,
+    /// Revisione d'origine: la revisione dell'adapter nella generazione
+    /// corrente. Serve soltanto a scartare i duplicati e rifiutare le
+    /// regressioni, e torna a zero soltanto con la perdita dell'adapter
+    /// (M2.3, AD-030). Una sessione nuova nasce con entrambi i contatori a
+    /// zero. Nel JSON il campo è `sourceRevision`.
+    #[serde(default)]
+    pub source_revision: u64,
     /// Intersezione di adapter, runtime e sessione.
     pub capabilities: Vec<CapabilityId>,
     /// Capability assenti con il motivo, come le ha dichiarate l'ultima
@@ -141,7 +160,8 @@ pub struct SessionSnapshot {
 
 /// Evento di dominio destinato al journal. Il replay applica la stessa
 /// transizione: la discovery è uno snapshot riconciliato, l'evento di sessione
-/// una differenza con revisione.
+/// una differenza con revisione, la perdita dell'adapter il passaggio a
+/// `unknown` delle sessioni non concluse dell'istanza (M2.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -162,6 +182,9 @@ pub enum RegistryEvent {
         revision: u64,
         change: SessionChange,
     },
+    /// L'adapter è stato perso: le sue sessioni non concluse passano a
+    /// `unknown` e la loro revisione d'origine si azzera.
+    AdapterLost { adapter_instance_id: String },
 }
 
 /// Differenza di sessione normalizzata e serializzabile.
@@ -372,12 +395,16 @@ impl Registry {
 
             if let Some(totum_id) = self.by_provider.get(&key).cloned() {
                 if let Some(record) = self.sessions.get_mut(&totum_id) {
+                    // Lo stato dichiarato si applica soltanto finché la
+                    // generazione corrente non ha prodotto eventi per la
+                    // sessione: un evento già applicato non viene sovrascritto
+                    // da uno snapshot meno recente. Quando cambia, è un cambio
+                    // della sessione e la revisione Totum avanza.
+                    if record.source_revision == 0 && record.state != session.state {
+                        record.state = session.state;
+                        record.revision = record.revision.saturating_add(1);
+                    }
                     record.mode = session.mode;
-                    record.state = if record.revision == 0 {
-                        session.state
-                    } else {
-                        record.state
-                    };
                     record.capabilities = capabilities;
                     record.unavailable_capabilities = session.unavailable_capabilities.clone();
                 }
@@ -399,6 +426,7 @@ impl Registry {
                         state: session.state,
                         ended: None,
                         revision: 0,
+                        source_revision: 0,
                         capabilities,
                         unavailable_capabilities: session.unavailable_capabilities.clone(),
                     },
@@ -417,18 +445,19 @@ impl Registry {
                 execution_id: record.execution_id.clone(),
             };
             // Una sessione assente dallo snapshot cambia soltanto stato e
-            // revisione: capability efficaci e capability assenti restano
-            // quelle dell'ultima discovery che l'ha dichiarata.
+            // revisione Totum: capability efficaci e capability assenti restano
+            // quelle dell'ultima discovery che l'ha dichiarata, e la revisione
+            // d'origine non cambia.
             if !seen.contains(&key) && !record.is_ended() && record.state != SessionState::Offline {
                 record.state = SessionState::Offline;
-                record.revision += 1;
+                record.revision = record.revision.saturating_add(1);
             }
         }
     }
 
-    /// Applica un evento di sessione. Una revisione uguale a quella corrente è
-    /// un duplicato e non produce un nuovo evento; una revisione inferiore è un
-    /// errore contestuale.
+    /// Applica un evento di sessione. Una revisione uguale a quella d'origine
+    /// corrente è un duplicato e non produce un nuovo evento; una revisione
+    /// inferiore è un errore contestuale.
     pub fn apply_session_event(
         &mut self,
         adapter_instance_id: &str,
@@ -493,16 +522,19 @@ impl Registry {
             .sessions
             .get_mut(&totum_id)
             .expect("the provider map points at an existing session");
-        if revision < record.revision {
+        // Duplicati e regressioni si giudicano sulla revisione dell'adapter
+        // nella generazione corrente, non sulla revisione Totum.
+        if revision < record.source_revision {
             return Err(RegistryError::RegressiveRevision {
-                expected: record.revision,
+                expected: record.source_revision,
                 found: revision,
             });
         }
-        if revision == record.revision {
+        if revision == record.source_revision {
             return Ok(false);
         }
-        record.revision = revision;
+        record.source_revision = revision;
+        record.revision = record.revision.saturating_add(1);
         match change {
             SessionChange::Updated { state, mode } => {
                 record.state = state;
@@ -516,6 +548,43 @@ impl Registry {
             }
         }
         Ok(true)
+    }
+
+    /// Segna la perdita di un adapter (M2.3, AD-030): ogni sessione non
+    /// conclusa dell'istanza che non sia già `unknown` con revisione d'origine
+    /// zero passa a `unknown`, la revisione Totum avanza di uno e la revisione
+    /// d'origine torna a zero, così la generazione che riparte ricomincia dalle
+    /// proprie revisioni senza essere giudicata regressiva. Modalità, capability
+    /// ed esito non cambiano.
+    ///
+    /// Restituisce l'evento da journalare, oppure `None` quando nessuna
+    /// sessione cambia: in quel caso nulla si journala e il replay, che non
+    /// trova l'evento, ricostruisce lo stesso catalogo.
+    pub fn adapter_lost(&mut self, adapter_instance_id: &str) -> Option<RegistryEvent> {
+        if !self.apply_loss(adapter_instance_id) {
+            return None;
+        }
+        Some(RegistryEvent::AdapterLost {
+            adapter_instance_id: adapter_instance_id.to_owned(),
+        })
+    }
+
+    /// Applica la perdita di un adapter; vero se almeno una sessione è cambiata.
+    fn apply_loss(&mut self, adapter_instance_id: &str) -> bool {
+        let mut changed = false;
+        for record in self.sessions.values_mut() {
+            if record.adapter_instance_id != adapter_instance_id || record.is_ended() {
+                continue;
+            }
+            if record.state == SessionState::Unknown && record.source_revision == 0 {
+                continue;
+            }
+            record.state = SessionState::Unknown;
+            record.revision = record.revision.saturating_add(1);
+            record.source_revision = 0;
+            changed = true;
+        }
+        changed
     }
 
     /// Applica un evento di dominio già normalizzato.
@@ -543,6 +612,11 @@ impl Registry {
                 change,
             } => {
                 self.apply_change(&adapter_instance_id, &provider_session_id, revision, change)?;
+            }
+            RegistryEvent::AdapterLost {
+                adapter_instance_id,
+            } => {
+                self.apply_loss(&adapter_instance_id);
             }
         }
         Ok(())
@@ -882,5 +956,178 @@ mod tests {
             .expect("replay coerente");
         let replayed: Vec<SessionRecord> = rebuilt.sessions().cloned().collect();
         assert_eq!(replayed, original);
+    }
+
+    fn discovery_in_state(state: SessionState) -> DiscoveryResult {
+        let mut result = discovery("ref.adapter");
+        result.sessions[0].state = state;
+        result
+    }
+
+    fn record(registry: &Registry) -> SessionRecord {
+        registry
+            .session_for_provider("ref.adapter", "sess.one")
+            .expect("sessione")
+            .clone()
+    }
+
+    #[test]
+    fn a_lost_adapter_changes_only_the_open_sessions_of_its_instance() {
+        let mut registry = Registry::new();
+        registry.apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"));
+        let mut other = adapter();
+        other.adapter_instance_id = "ref.adapter.two".to_owned();
+        registry.apply_discovery(other, adapter_capabilities(), discovery("ref.adapter.two"));
+        assert_eq!(record(&registry).revision, 0);
+
+        // La perdita tocca soltanto le sessioni non concluse dell'istanza persa.
+        let lost = registry
+            .adapter_lost("ref.adapter")
+            .expect("una sessione non conclusa cambia");
+        assert_eq!(
+            lost,
+            RegistryEvent::AdapterLost {
+                adapter_instance_id: "ref.adapter".to_owned()
+            }
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Unknown);
+        assert_eq!((session.revision, session.source_revision), (1, 0));
+        assert_eq!(
+            registry
+                .session_for_provider("ref.adapter.two", "sess.one")
+                .expect("sessione dell'altra istanza")
+                .state,
+            SessionState::Working,
+            "la perdita di un adapter non tocca le sessioni degli altri"
+        );
+        assert!(
+            registry.adapter_lost("ref.adapter").is_none(),
+            "una sessione già unknown con revisione d'origine zero non cambia"
+        );
+        assert!(
+            registry.adapter_lost("ref.adapter.unknown").is_none(),
+            "un'istanza senza sessioni non produce eventi"
+        );
+
+        // La generazione nuova ricomincia dalle proprie revisioni: la stessa
+        // revisione 1 già vista non è una regressione, e la sua ripetizione è
+        // un duplicato.
+        registry
+            .apply_session_event("ref.adapter", event(1, SessionState::Input))
+            .expect("nessuna regressione")
+            .expect("evento nuovo");
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Input);
+        assert_eq!((session.revision, session.source_revision), (2, 1));
+        assert!(
+            registry
+                .apply_session_event("ref.adapter", event(1, SessionState::Working))
+                .expect("duplicato")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_loss_replays_to_the_same_catalog() {
+        let mut live = Registry::new();
+        let discovery =
+            live.apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"));
+        let first = live
+            .apply_session_event("ref.adapter", event(3, SessionState::Input))
+            .expect("evento")
+            .expect("nuovo");
+        let lost = live.adapter_lost("ref.adapter").expect("sessioni cambiate");
+
+        let mut replayed = Registry::new();
+        replayed
+            .replay(vec![discovery, first, lost])
+            .expect("replay coerente");
+        let live: Vec<SessionRecord> = live.sessions().cloned().collect();
+        let from_journal: Vec<SessionRecord> = replayed.sessions().cloned().collect();
+        assert_eq!(from_journal, live);
+        assert_eq!(live[0].state, SessionState::Unknown);
+        assert_eq!((live[0].revision, live[0].source_revision), (2, 0));
+    }
+
+    #[test]
+    fn a_discovery_changes_the_state_only_before_the_first_event_of_the_generation() {
+        let mut registry = Registry::new();
+        registry.apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery_in_state(SessionState::Working),
+        );
+        // Nessun evento ancora: lo stato dichiarato si applica ed è un cambio.
+        registry.apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery_in_state(SessionState::Input),
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Input);
+        assert_eq!((session.revision, session.source_revision), (1, 0));
+
+        registry
+            .apply_session_event("ref.adapter", event(1, SessionState::Paused))
+            .expect("evento")
+            .expect("nuovo");
+        // Con un evento della generazione, lo snapshot non sovrascrive lo stato.
+        registry.apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery_in_state(SessionState::Working),
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Paused);
+        assert_eq!((session.revision, session.source_revision), (2, 1));
+
+        // Dopo la perdita la revisione d'origine è zero: la generazione nuova
+        // ridichiara lo stato e la revisione Totum cresce di nuovo.
+        registry
+            .adapter_lost("ref.adapter")
+            .expect("sessioni cambiate");
+        registry.apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery_in_state(SessionState::Working),
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Working);
+        assert_eq!((session.revision, session.source_revision), (4, 0));
+        // Uno snapshot che ridichiara lo stesso stato non fa avanzare nulla.
+        registry.apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery_in_state(SessionState::Working),
+        );
+        assert_eq!(record(&registry).revision, 4);
+    }
+
+    #[test]
+    fn an_ended_session_is_untouched_by_the_loss() {
+        let mut registry = Registry::new();
+        registry.apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"));
+        registry
+            .apply_session_event(
+                "ref.adapter",
+                SessionEvent {
+                    session_id: "sess.one".parse().expect("sessione"),
+                    revision: 1,
+                    event: SessionEventKind::Ended {
+                        completion: CompletionReason::Completed,
+                    },
+                },
+            )
+            .expect("fine")
+            .expect("evento nuovo");
+        assert!(
+            registry.adapter_lost("ref.adapter").is_none(),
+            "una sessione conclusa non passa a unknown"
+        );
+        let session = record(&registry);
+        assert_eq!(session.state, SessionState::Working);
+        assert!(session.is_ended());
+        assert_eq!((session.revision, session.source_revision), (1, 1));
     }
 }

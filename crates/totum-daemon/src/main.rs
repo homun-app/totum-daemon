@@ -7,6 +7,9 @@ use totum_daemon::journal::{self, Publication};
 use totum_daemon::platform;
 use totum_daemon::startup::{self, Startup};
 
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use totum_daemon::resident;
+
 const USAGE: &str = "Uso: totum-daemon [--version]";
 
 fn main() -> ExitCode {
@@ -32,14 +35,38 @@ fn run_daemon() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    report(&startup);
-    announce(&startup);
-    serve(startup)
+
+    // L'hub residente riceve il journal dello Startup e supervisiona gli
+    // adapter elencati in adapters.json sul proprio thread (M2.3). La prontezza
+    // non attende gli adapter: dipende soltanto dal fatto che l'hub si sia
+    // aperto.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let mut startup = startup;
+        let resident = match resident::start(&mut startup) {
+            Ok(resident) => resident,
+            Err(error) => {
+                eprintln!("totum-daemon: avvio non riuscito: {error}");
+                return ExitCode::from(1);
+            }
+        };
+        report(&startup);
+        announce(&startup);
+        serve(startup, resident)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        report(&startup);
+        announce(&startup);
+        serve(startup)
+    }
 }
 
-/// Dichiara la prontezza soltanto dopo che configurazione, journal e, su macOS,
-/// endpoint amministrativo sono aperti. La riga contiene `" pronto:"`, marker
-/// usato dalle prove e dall'harness del ciclo di vita.
+/// Dichiara la prontezza soltanto dopo che configurazione, journal, hub
+/// residente e, su macOS, endpoint amministrativo sono aperti. Non attende gli
+/// adapter. La riga contiene `" pronto:"`, marker usato dalle prove e
+/// dall'harness del ciclo di vita.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn announce(startup: &Startup) {
     let admin = startup.admin();
@@ -62,9 +89,12 @@ fn announce(startup: &Startup) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn serve(startup: Startup) -> ExitCode {
-    // Lo Startup trattiene store, journal, radice, lock ed endpoint per tutta
-    // la vita del processo. Il ciclo di accettazione non termina con successo.
+fn serve(startup: Startup, resident: resident::Resident) -> ExitCode {
+    // Lo Startup trattiene store, radice, lock ed endpoint per tutta la vita
+    // del processo; l'hub residente trattiene il thread che supervisiona
+    // l'hub, il journal e la cella del riepilogo. Il ciclo di accettazione non
+    // termina con successo.
+    let _resident = resident;
     match startup.admin().serve() {
         Ok(never) => match never {},
         Err(error) => {

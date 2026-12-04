@@ -5,7 +5,9 @@
 //! salute e arresto, con ogni transizione persistita nel journal tramite il
 //! normalizzatore. Non invia comandi, non applica policy e non conosce grant.
 //! Dal M2.2 l'hub ([`crate::hub`]) riusa questo coordinatore per ogni adapter
-//! configurato.
+//! configurato. Il coordinatore non conosce la perdita dell'adapter (M2.3):
+//! quando un'operazione fallisce è l'hub a fermare il processo e a journalare
+//! `AdapterLost` nel catalogo.
 
 use std::time::Duration;
 
@@ -122,6 +124,11 @@ impl AdapterLifecycle {
         self.host.state()
     }
 
+    /// Generazione dell'host: avanza a ogni avvio, zero prima del primo.
+    pub fn generation(&self) -> u64 {
+        self.host.generation()
+    }
+
     /// Esegue una discovery, riconcilia il catalogo e journala lo snapshot.
     pub fn discover(
         &mut self,
@@ -140,6 +147,8 @@ impl AdapterLifecycle {
             .collect();
         let event = registry.apply_discovery(identity, self.capabilities.clone(), result);
         let journal_sequence = event_normalizer::append(journal, &event)?;
+        // Una discovery produce sempre un evento di scoperta: gli altri rami
+        // servono soltanto a esaurire il tipo.
         let (runtimes, projects, sessions) = match &event {
             crate::registry::RegistryEvent::Discovery {
                 runtimes,
@@ -147,7 +156,8 @@ impl AdapterLifecycle {
                 sessions,
                 ..
             } => (runtimes.len(), projects.len(), sessions.len()),
-            crate::registry::RegistryEvent::Session { .. } => (0, 0, 0),
+            crate::registry::RegistryEvent::Session { .. }
+            | crate::registry::RegistryEvent::AdapterLost { .. } => (0, 0, 0),
         };
         Ok(DiscoveryOutcome {
             runtimes,

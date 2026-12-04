@@ -1,0 +1,930 @@
+//! Daemon residente: supervisione dell'hub e riepilogo (M2.3, AD-030).
+//!
+//! L'hub ([`Hub`]) resta senza lock e senza thread. Questo modulo è il suo
+//! unico proprietario nel processo residente: un [`Supervisor`] lo possiede in
+//! modo esclusivo, un giro ([`Supervisor::tick`]) dopo l'altro sul thread
+//! dell'hub, e ne pubblica il riepilogo in una [`SummaryCell`].
+//!
+//! Regole dell'incremento:
+//!
+//! - ogni giro legge gli adapter entro [`PUMP_BUDGET`], avvia gli adapter non
+//!   pronti il cui tentativo è dovuto, azzera i fallimenti consecutivi di chi
+//!   resta pronto da [`STABLE_AFTER`], rifà la discovery di chi è pronto ogni
+//!   [`DISCOVERY_INTERVAL`] e pubblica il riepilogo se qualcosa è cambiato;
+//! - il primo avvio di ogni adapter è dovuto subito; dopo un fallimento, o
+//!   dopo una perdita osservata dal giro, il tentativo successivo è dovuto
+//!   dopo [`backoff_delay`], che cresce fino a 60 secondi e non scende mai
+//!   sotto il secondo;
+//! - se una chiamata all'hub fallisce, il supervisore pubblica il riepilogo
+//!   con stato `faulted`, ferma gli adapter e il ciclo termina: il daemon resta
+//!   in esecuzione e continua a rispondere a `getStatus`, che legge la cella.
+//!   Lo stesso accade se il ciclo va in panico, così nessun adapter resta in
+//!   esecuzione senza supervisione;
+//! - un giro senza lavoro è seguito da un'attesa di al più [`IDLE_WAIT`]: il
+//!   thread dell'hub non fa mai attesa attiva.
+//!
+//! Le costanti sono pubbliche per le prove e non sono configurabili in questo
+//! incremento. Il modulo non apre canali e non espone comandi.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use totum_contract::ids::{ProductId, TechnicalSurfaceId};
+use totum_contract::surface_a::{
+    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, SessionCounts,
+    SessionStateCount,
+};
+use totum_contract::surface_c::SessionState;
+
+use crate::adapter_host::{HostConfig, HostState};
+use crate::administration::{self, AdapterEntry};
+use crate::hub::{Hub, HubAdapter, HubError, HubOptions};
+use crate::platform::VerifiedRoot;
+
+/// Budget di lettura degli adapter in ogni giro.
+pub const PUMP_BUDGET: Duration = Duration::from_millis(100);
+
+/// Attesa massima del thread fra due giri senza lavoro.
+pub const IDLE_WAIT: Duration = Duration::from_millis(50);
+
+/// Tempo per cui un adapter deve restare pronto prima che i suoi fallimenti
+/// consecutivi tornino a zero.
+pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// Intervallo fra due discovery di un adapter pronto.
+pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Attesa più lunga fra due tentativi.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Prodotto e superficie tecnica dell'adapter di riferimento, l'unico che
+/// `adapters.json` può elencare in D10: sono quelli che dichiara nell'hello.
+const REFERENCE_PRODUCT: &str = "reference";
+const REFERENCE_SURFACE: &str = "synthetic";
+
+/// Attesa prima del tentativo successivo, in base ai fallimenti consecutivi:
+/// zero con nessun fallimento, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da
+/// sette fallimenti in poi. Non va mai in overflow.
+pub fn backoff_delay(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        1..=6 => Duration::from_secs(1_u64 << (consecutive_failures - 1)),
+        _ => MAX_BACKOFF,
+    }
+}
+
+/// Adapter che l'hub residente deve avviare: le voci di `adapters.json`, lette
+/// con il lettore di D10 dalla radice verificata. Un file assente non configura
+/// nulla; un documento illeggibile, malformato o con un adapter non ammesso è
+/// un errore che nomina il file.
+///
+/// In D10 l'unico nome ammesso è `reference`, l'adapter sintetico di D6:
+/// prodotto e superficie attesi sono quelli che dichiara nell'hello, senza
+/// argomenti. L'host non entra mai in quarantena, perché la politica di
+/// riavvio appartiene al [`Supervisor`] e non all'host.
+pub fn configured_adapters(root: &VerifiedRoot) -> Result<Vec<HubAdapter>, ResidentError> {
+    let adapters = administration::load_adapters(root).map_err(ResidentError::Adapters)?;
+    adapters.entries().iter().map(resident_adapter).collect()
+}
+
+fn resident_adapter(entry: &AdapterEntry) -> Result<HubAdapter, ResidentError> {
+    let mut host = HostConfig::new(
+        entry.program.clone(),
+        ProductId::new(REFERENCE_PRODUCT).map_err(ResidentError::InvalidIdentifier)?,
+        TechnicalSurfaceId::new(REFERENCE_SURFACE).map_err(ResidentError::InvalidIdentifier)?,
+    )
+    .map_err(ResidentError::Host)?;
+    host.quarantine = false;
+    Ok(HubAdapter {
+        name: entry.name.clone(),
+        host,
+    })
+}
+
+/// Guasto dell'avvio dell'hub residente, prima della prontezza.
+#[derive(Debug)]
+pub enum ResidentError {
+    /// `adapters.json` non è leggibile o non è valido.
+    Adapters(administration::AdminError),
+    /// L'hub non si è aperto, oppure lo scollegamento delle sessioni di una
+    /// vita precedente non è stato journalato.
+    Hub(HubError),
+    /// Configurazione dell'host non ammessa: percorso non assoluto, che il
+    /// lettore di D10 già rifiuta.
+    Host(crate::adapter_host::HostError),
+    /// Un identificatore della configurazione non ha il formato del contratto.
+    InvalidIdentifier(totum_contract::ids::InvalidValue),
+    /// Il journal è già stato ceduto a un hub residente.
+    AlreadyStarted,
+    /// Il thread dell'hub non è stato creato.
+    Thread {
+        /// Errore di sistema.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ResidentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Adapters(error) => write!(
+                formatter,
+                "lettura di {} fallita: {error}",
+                administration::ADAPTERS_FILE
+            ),
+            Self::Hub(error) => write!(formatter, "apertura dell'hub fallita: {error}"),
+            Self::Host(error) => write!(formatter, "configurazione dell'adapter: {error}"),
+            Self::InvalidIdentifier(error) => {
+                write!(formatter, "identificatore non valido: {error}")
+            }
+            Self::AlreadyStarted => {
+                formatter.write_str("l'hub residente è già stato avviato su questo stato")
+            }
+            Self::Thread { detail } => {
+                write!(formatter, "thread dell'hub non creato: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResidentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Adapters(error) => Some(error),
+            Self::Hub(error) => Some(error),
+            Self::Host(error) => Some(error),
+            Self::InvalidIdentifier(error) => Some(error),
+            Self::AlreadyStarted | Self::Thread { .. } => None,
+        }
+    }
+}
+
+/// Cella del riepilogo dell'hub: l'unica memoria condivisa fra il thread
+/// dell'hub e il canale amministrativo (AD-029).
+///
+/// Lo scrittore è uno solo, il thread dell'hub, che vi sostituisce il valore
+/// alla fine di un giro in cui qualcosa è cambiato. Il canale amministrativo
+/// la copia per rispondere a `getStatus` e non attende mai l'hub: il lock resta
+/// tenuto solo per il tempo di una copia o di una sostituzione, mai durante
+/// un'operazione di I/O. Non contiene stato di dominio: soltanto nomi, stati e
+/// conteggi.
+#[derive(Clone, Debug, Default)]
+pub struct SummaryCell(Arc<Mutex<Option<HubSummary>>>);
+
+impl SummaryCell {
+    /// Cella vuota: il rapporto che la legge non porta il riepilogo.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sostituisce il riepilogo corrente.
+    pub fn publish(&self, summary: HubSummary) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(summary);
+    }
+
+    /// Copia del riepilogo corrente, `None` finché non è stato pubblicato.
+    pub fn current(&self) -> Option<HubSummary> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Esito di un giro di supervisione.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    /// Il giro ha letto messaggi, avviato o perso un adapter o rifatto una
+    /// discovery: il giro seguente parte subito.
+    Busy,
+    /// Nulla da fare: il thread può attendere prima del giro seguente.
+    Idle,
+}
+
+/// Supervisione di un adapter.
+#[derive(Debug, Default)]
+struct Supervision {
+    /// Fallimenti consecutivi: crescono a ogni tentativo fallito o perdita e
+    /// tornano a zero dopo [`STABLE_AFTER`] di adapter pronto.
+    consecutive_failures: u32,
+    /// Istante del prossimo tentativo. `None` quando nessun tentativo è in
+    /// attesa: prima del primo, che è dovuto subito, e dopo un avvio riuscito.
+    next_attempt: Option<Instant>,
+    /// Da quando l'adapter è pronto; `None` quando non lo è.
+    ready_since: Option<Instant>,
+    /// Istante dell'ultima discovery, all'avvio o a intervallo di discovery.
+    last_discovery: Option<Instant>,
+}
+
+impl Supervision {
+    /// Un fallimento o una perdita: conta e fissa il tentativo successivo.
+    fn failed(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_attempt = now
+            .checked_add(backoff_delay(self.consecutive_failures))
+            .or(Some(now));
+        self.ready_since = None;
+    }
+
+    /// Un avvio riuscito: azzera il prossimo tentativo e riparte da qui sia
+    /// la stabilità sia l'intervallo di discovery.
+    fn became_ready(&mut self, now: Instant) {
+        self.ready_since = Some(now);
+        self.next_attempt = None;
+        self.last_discovery = Some(now);
+    }
+}
+
+/// Supervisore dell'hub residente: ne è l'unico proprietario e tiene, per
+/// ogni adapter configurato, fallimenti consecutivi, istante del prossimo
+/// tentativo e istante dell'ultima volta in cui è diventato pronto.
+pub struct Supervisor {
+    hub: Hub,
+    supervision: BTreeMap<String, Supervision>,
+    /// Prima chiamata fallita, finché il supervisore vive.
+    fault: Option<String>,
+    summary: SummaryCell,
+}
+
+impl fmt::Debug for Supervisor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Supervisor")
+            .field("supervision", &self.supervision)
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Supervisor {
+    /// Supervisore di un hub aperto. Ogni adapter configurato parte con il
+    /// primo tentativo dovuto subito; nessun adapter viene avviato qui.
+    pub fn new(hub: Hub, summary: SummaryCell) -> Self {
+        let supervision = hub
+            .adapter_names()
+            .map(|name| (name.to_owned(), Supervision::default()))
+            .collect();
+        Self {
+            hub,
+            supervision,
+            fault: None,
+            summary,
+        }
+    }
+
+    /// Hub supervisionato, in sola lettura.
+    pub fn hub(&self) -> &Hub {
+        &self.hub
+    }
+
+    /// Riepilogo corrente dell'hub, nello stato in cui si trova: è ciò che
+    /// viene pubblicato nella cella.
+    pub fn summary(&self) -> HubSummary {
+        build_summary(&self.hub, &self.supervision, self.fault.is_some())
+    }
+
+    /// Pubblica il riepilogo corrente nella cella.
+    pub fn publish(&self) {
+        self.summary.publish(self.summary());
+    }
+
+    /// Un giro di supervisione, all'istante dato:
+    ///
+    /// 1. `pump` con budget [`PUMP_BUDGET`];
+    /// 2. per ogni adapter non pronto il cui tentativo è dovuto, `start_adapter`;
+    ///    una perdita osservata dal giro conta come un fallimento;
+    /// 3. i fallimenti consecutivi tornano a zero quando l'adapter è pronto da
+    ///    [`STABLE_AFTER`];
+    /// 4. `rediscover` per ogni adapter pronto ogni [`DISCOVERY_INTERVAL`];
+    /// 5. se qualcosa è cambiato, pubblicazione del riepilogo.
+    ///
+    /// Un errore di qualunque chiamata all'hub — lo stato `faulted` o una
+    /// scrittura rifiutata — blocca il supervisore: pubblica il riepilogo con
+    /// stato `faulted`, ferma gli adapter e restituisce l'errore. I giri
+    /// successivi restituiscono lo stesso `faulted` e non toccano più nulla.
+    pub fn tick(&mut self, now: Instant) -> Result<Round, HubError> {
+        let Self {
+            hub,
+            supervision,
+            fault,
+            summary,
+        } = self;
+        if let Some(detail) = fault {
+            return Err(HubError::Faulted {
+                detail: detail.clone(),
+            });
+        }
+        let mut busy = false;
+        let round = hub.pump(PUMP_BUDGET).and_then(|applied| {
+            busy |= applied > 0;
+            for (name, supervision) in supervision.iter_mut() {
+                busy |= settle(hub, name, supervision, now)?;
+            }
+            Ok(())
+        });
+        match round {
+            Ok(()) => {
+                if busy {
+                    summary.publish(build_summary(hub, supervision, false));
+                }
+                Ok(if busy { Round::Busy } else { Round::Idle })
+            }
+            Err(error) => Err(halt(hub, supervision, fault, summary, error)),
+        }
+    }
+
+    /// Blocca la supervisione come dopo una scrittura fallita: ferma gli
+    /// adapter, conserva la causa se è la prima e pubblica il riepilogo con
+    /// stato `faulted`. È ciò che il thread fa quando il ciclo è terminato per
+    /// un panico; dopo, [`Supervisor::tick`] non fa più nulla.
+    fn halt(&mut self, detail: &str) {
+        let Self {
+            hub,
+            supervision,
+            fault,
+            summary,
+        } = self;
+        halt(
+            hub,
+            supervision,
+            fault,
+            summary,
+            HubError::Faulted {
+                detail: detail.to_owned(),
+            },
+        );
+    }
+}
+
+/// Un giro di supervisione di un adapter. Restituisce `true` se ha fatto
+/// qualcosa che può cambiare il riepilogo.
+fn settle(
+    hub: &mut Hub,
+    name: &str,
+    supervision: &mut Supervision,
+    now: Instant,
+) -> Result<bool, HubError> {
+    let ready = hub.adapter_state(name) == Some(HostState::Ready);
+
+    // Perdita osservata dal giro: era pronto e non lo è più. Conta come un
+    // fallimento, così il riavvio segue la stessa attesa crescente.
+    if !ready && supervision.ready_since.take().is_some() {
+        supervision.failed(now);
+        return Ok(true);
+    }
+    if ready {
+        return settle_ready(hub, name, supervision, now);
+    }
+    if supervision
+        .next_attempt
+        .is_none_or(|attempt| attempt <= now)
+    {
+        hub.start_adapter(name)?;
+        if hub.adapter_state(name) == Some(HostState::Ready) {
+            supervision.became_ready(now);
+        } else {
+            supervision.failed(now);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Il giro di un adapter pronto: la discovery a intervalli e l'azzeramento
+/// dei fallimenti dopo [`STABLE_AFTER`].
+fn settle_ready(
+    hub: &mut Hub,
+    name: &str,
+    supervision: &mut Supervision,
+    now: Instant,
+) -> Result<bool, HubError> {
+    let since = *supervision.ready_since.get_or_insert(now);
+    let stable = now.saturating_duration_since(since) >= STABLE_AFTER;
+    let due = supervision
+        .last_discovery
+        .is_none_or(|last| now.saturating_duration_since(last) >= DISCOVERY_INTERVAL);
+    if !due {
+        return Ok(settle_stable(supervision, stable));
+    }
+    hub.rediscover(name)?;
+    supervision.last_discovery = Some(now);
+    if hub.adapter_state(name) != Some(HostState::Ready) {
+        // La discovery ha perso l'adapter: è un fallimento di questo giro.
+        supervision.failed(now);
+        return Ok(true);
+    }
+    settle_stable(supervision, stable);
+    Ok(true)
+}
+
+/// Azzera i fallimenti di un adapter pronto da abbastanza; `true` se li ha
+/// azzerati.
+fn settle_stable(supervision: &mut Supervision, stable: bool) -> bool {
+    if stable && supervision.consecutive_failures != 0 {
+        supervision.consecutive_failures = 0;
+        return true;
+    }
+    false
+}
+
+/// Blocca il supervisore: ferma gli adapter, conserva la prima causa e
+/// pubblica il riepilogo con stato `faulted`.
+fn halt(
+    hub: &mut Hub,
+    supervision: &BTreeMap<String, Supervision>,
+    fault: &mut Option<String>,
+    summary: &SummaryCell,
+    error: HubError,
+) -> HubError {
+    hub.stop_adapters();
+    if fault.is_none() {
+        *fault = Some(error.to_string());
+    }
+    summary.publish(build_summary(hub, supervision, true));
+    error
+}
+
+/// Stato di sessione che nel riepilogo si ordina per nome wire e non per
+/// dichiarazione.
+#[derive(Clone, Copy, Debug)]
+struct ByWireName(SessionState);
+
+impl PartialEq for ByWireName {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.wire_name() == other.0.wire_name()
+    }
+}
+
+impl Eq for ByWireName {}
+
+impl PartialOrd for ByWireName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByWireName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.wire_name().cmp(other.0.wire_name())
+    }
+}
+
+/// Riepilogo dell'hub: adapter in ordine di nome con lo stato che la
+/// supervisione attribuisce loro, e sessioni del catalogo divise fra concluse
+/// e in corso per stato, in ordine di nome dello stato.
+fn build_summary(
+    hub: &Hub,
+    supervision: &BTreeMap<String, Supervision>,
+    faulted: bool,
+) -> HubSummary {
+    let mut by_state: BTreeMap<ByWireName, u64> = BTreeMap::new();
+    let mut total = 0u64;
+    let mut ended = 0u64;
+    for record in hub.sessions() {
+        total = total.saturating_add(1);
+        if record.is_ended() {
+            ended = ended.saturating_add(1);
+        } else {
+            let count = by_state.entry(ByWireName(record.state)).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+    let adapters = supervision
+        .iter()
+        .map(|(name, supervision)| AdapterSummary {
+            name: name.clone(),
+            state: adapter_summary_state(hub, name, supervision),
+            generation: hub.adapter_generation(name).unwrap_or(0),
+            consecutive_failures: u64::from(supervision.consecutive_failures),
+        })
+        .collect();
+    HubSummary {
+        state: if faulted {
+            HubSummaryState::Faulted
+        } else {
+            HubSummaryState::Running
+        },
+        adapters,
+        sessions: SessionCounts {
+            total,
+            ended,
+            by_state: by_state
+                .into_iter()
+                .map(|(state, count)| SessionStateCount {
+                    state: state.0,
+                    count,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// Stato con cui la supervisione riporta un adapter: `ready` se l'host è
+/// pronto, `starting` se nessun tentativo è ancora concluso, `backoff` negli
+/// altri casi, perché un tentativo concluso senza successo attende il
+/// successivo. Anche nell'hub bloccato, dove gli adapter sono fermi e nessun
+/// tentativo seguirà, un adapter già avviato resta `backoff`: lo stato
+/// `faulted` dell'hub dice che non ripartirà.
+fn adapter_summary_state(hub: &Hub, name: &str, supervision: &Supervision) -> AdapterSummaryState {
+    if hub.adapter_state(name) == Some(HostState::Ready) {
+        AdapterSummaryState::Ready
+    } else if supervision.consecutive_failures > 0
+        || hub
+            .adapter_generation(name)
+            .is_some_and(|generation| generation > 0)
+    {
+        AdapterSummaryState::Backoff
+    } else {
+        AdapterSummaryState::Starting
+    }
+}
+
+/// Ciclo del thread dell'hub: un giro dopo l'altro finché una chiamata non
+/// blocca l'hub. Un giro senza lavoro è seguito da un'attesa di al più
+/// [`IDLE_WAIT`], così il thread non fa mai attesa attiva. Il ciclo è
+/// protetto da [`guarded`].
+fn supervise(supervisor: &mut Supervisor) {
+    guarded(supervisor, |supervisor| {
+        loop {
+            match supervisor.tick(Instant::now()) {
+                Ok(Round::Busy) => {}
+                Ok(Round::Idle) => thread::sleep(IDLE_WAIT),
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Esegue `body` sul supervisore e, se va in panico, applica lo stesso esito
+/// di una scrittura fallita: riepilogo `faulted` e adapter fermati, così
+/// nessun adapter resta in esecuzione senza nessuno che lo supervisioni. Il
+/// panico resta segnalato dal sistema sul canale di errore.
+fn guarded(supervisor: &mut Supervisor, body: impl FnOnce(&mut Supervisor)) {
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(supervisor))).is_err();
+    if panicked {
+        supervisor.halt(PANIC_DETAIL);
+    }
+}
+
+/// Causa registrata quando il thread dell'hub è terminato per un panico.
+const PANIC_DETAIL: &str = "il thread dell'hub è terminato per un panico";
+
+/// Hub residente avviato: il thread che lo supervisiona e la cella del
+/// riepilogo che il canale amministrativo legge.
+#[derive(Debug)]
+pub struct Resident {
+    summary: SummaryCell,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Resident {
+    /// Cella del riepilogo: la stessa che il canale amministrativo legge.
+    pub fn summary(&self) -> SummaryCell {
+        self.summary.clone()
+    }
+
+    /// Vero finché il thread dell'hub sta girando: diventa falso quando una
+    /// scrittura fallita, o un panico, ha bloccato l'hub.
+    pub fn is_running(&self) -> bool {
+        !self.thread.is_finished()
+    }
+}
+
+/// Avvio dell'hub residente sullo stato che [`Startup`](crate::startup::Startup)
+/// ha già aperto (M2.3), nell'ordine fissato dalla specifica: `adapters.json`
+/// viene letto una sola volta, l'hub si apre sul journal dello `Startup` — che
+/// da qui gli appartiene —, le sessioni di una vita precedente passano a
+/// `unknown` ([`Hub::mark_detached_unknown`]), il primo riepilogo è pubblicato
+/// con gli adapter ancora `starting` a generazione zero e infine parte il
+/// thread dell'hub. La prontezza del daemon non attende gli adapter.
+///
+/// L'hub usa la policy prudente di AD-019: in questo incremento non legge
+/// `policy.json`, perché nessun controller può ancora decidere.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
+    let adapters = configured_adapters(startup.verified_root())?;
+    let journal = startup
+        .take_journal()
+        .ok_or(ResidentError::AlreadyStarted)?;
+    let mut hub =
+        Hub::open(journal, adapters, HubOptions::default()).map_err(ResidentError::Hub)?;
+    hub.mark_detached_unknown().map_err(ResidentError::Hub)?;
+    let summary = startup.hub_summary();
+    let mut supervisor = Supervisor::new(hub, summary.clone());
+    supervisor.publish();
+    let thread = thread::Builder::new()
+        .name("totum-hub".to_owned())
+        .spawn(move || supervise(&mut supervisor))
+        .map_err(|error| ResidentError::Thread {
+            detail: error.to_string(),
+        })?;
+    Ok(Resident { summary, thread })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_normalizer;
+    use crate::journal::Journal;
+    use crate::platform;
+    use crate::registry::{AdapterIdentity, Registry};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use totum_contract::surface_a::HubSummaryState;
+    use totum_contract::surface_c::{
+        CompletionReason, ConversationRef, DiscoveryResult, ExecutionRef, ProjectDescriptor,
+        RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent, SessionEventKind,
+        SessionMode,
+    };
+
+    /// Radice di prova temporanea sotto `target`, come le prove dell'hub.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("radice del workspace")
+                .join("target/resident-unit-tests");
+            std::fs::create_dir_all(&base).expect("directory di prova");
+            let path = base.join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("directory di prova");
+            Self(path)
+        }
+
+        fn root(&self) -> PathBuf {
+            self.0.join("state")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_journal(root: &Path) -> Journal {
+        let verified = platform::prepare_root(root).expect("radice verificata");
+        let locked = platform::lock(verified).expect("lock della radice");
+        Journal::open(locked.share()).expect("journal aperto").0
+    }
+
+    /// Journal con un catalogo di due sessioni, una delle quali conclusa.
+    fn journal_with_a_catalog(root: &Path) {
+        let mut journal = open_journal(root);
+        let mut registry = Registry::new();
+        let adapter = AdapterIdentity {
+            adapter_instance_id: "ref.adapter".to_owned(),
+            product_id: "reference".to_owned(),
+            technical_surface_id: "synthetic".to_owned(),
+            adapter_version: "0.1.0".to_owned(),
+        };
+        let descriptor = |session: &str, execution: &str, state: SessionState| SessionDescriptor {
+            session_id: session.parse().expect("sessione"),
+            project_id: "proj.one".parse().expect("progetto"),
+            runtime_id: "rt.alpha".parse().expect("runtime"),
+            mode: SessionMode::Observed,
+            state,
+            conversation: ConversationRef {
+                conversation_id: "conv.shared".parse().expect("conversazione"),
+            },
+            execution: ExecutionRef {
+                execution_id: execution.parse().expect("esecuzione"),
+            },
+            declared_capabilities: vec!["readStatus".parse().expect("capability")],
+            unavailable_capabilities: Vec::new(),
+        };
+        let discovery = DiscoveryResult {
+            discovery_id: "disc.one".parse().expect("discovery"),
+            runtimes: vec![RuntimeInstance {
+                runtime_id: "rt.alpha".parse().expect("runtime"),
+                product_id: "reference".parse().expect("prodotto"),
+                technical_surface_id: "synthetic".parse().expect("superficie"),
+                runtime_version: "0.1.0".to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: Vec::new(),
+            }],
+            projects: vec![ProjectDescriptor {
+                project_id: "proj.one".parse().expect("progetto"),
+                label: None,
+            }],
+            sessions: vec![
+                descriptor("sess.one", "exec.one", SessionState::Working),
+                descriptor("sess.two", "exec.two", SessionState::Input),
+            ],
+        };
+        let snapshot = registry.apply_discovery(
+            adapter,
+            vec!["readStatus".parse().expect("capability")],
+            discovery,
+        );
+        event_normalizer::append(&mut journal, &snapshot).expect("snapshot nel journal");
+        let ended = registry
+            .apply_session_event(
+                "ref.adapter",
+                SessionEvent {
+                    session_id: "sess.two".parse().expect("sessione"),
+                    revision: 1,
+                    event: SessionEventKind::Ended {
+                        completion: CompletionReason::Completed,
+                    },
+                },
+            )
+            .expect("fine")
+            .expect("evento nuovo");
+        event_normalizer::append(&mut journal, &ended).expect("evento nel journal");
+    }
+
+    fn counts(hub: &HubSummary) -> (u64, u64, Vec<(&'static str, u64)>) {
+        (
+            hub.sessions.total,
+            hub.sessions.ended,
+            hub.sessions
+                .by_state
+                .iter()
+                .map(|entry| (entry.state.wire_name(), entry.count))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_backoff_grows_from_one_second_to_a_sixty_second_ceiling() {
+        let seconds = [0, 1, 2, 4, 8, 16, 32, 60, 60];
+        for (failures, expected) in seconds.iter().enumerate() {
+            assert_eq!(
+                backoff_delay(u32::try_from(failures).expect("piccolo")),
+                Duration::from_secs(*expected),
+                "{failures} fallimenti consecutivi"
+            );
+        }
+        assert_eq!(backoff_delay(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_summary_cell_keeps_the_last_published_value() {
+        let cell = SummaryCell::new();
+        assert_eq!(cell.current(), None, "una cella nuova è vuota");
+        let summary = HubSummary {
+            state: HubSummaryState::Running,
+            adapters: Vec::new(),
+            sessions: SessionCounts {
+                total: 0,
+                ended: 0,
+                by_state: Vec::new(),
+            },
+        };
+        cell.publish(summary.clone());
+        // La copia è indipendente dalla cella: sostituire il valore non la cambia.
+        let copy = cell.current().expect("riepilogo pubblicato");
+        cell.publish(HubSummary {
+            state: HubSummaryState::Faulted,
+            ..summary
+        });
+        assert_eq!(copy.state, HubSummaryState::Running);
+        assert_eq!(
+            cell.current().map(|hub| hub.state),
+            Some(HubSummaryState::Faulted)
+        );
+    }
+
+    #[test]
+    fn a_supervisor_without_adapters_is_idle_and_reports_an_empty_hub() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let cell = SummaryCell::new();
+        let hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub aperto");
+        let mut supervisor = Supervisor::new(hub, cell.clone());
+        assert_eq!(supervisor.summary().state, HubSummaryState::Running);
+        assert_eq!(counts(&supervisor.summary()), (0, 0, Vec::new()));
+        assert_eq!(
+            cell.current(),
+            None,
+            "nessun riepilogo prima della pubblicazione"
+        );
+
+        // Niente da fare: il giro è vuoto e non pubblica nulla.
+        let now = Instant::now();
+        assert_eq!(supervisor.tick(now).expect("giro"), Round::Idle);
+        assert_eq!(cell.current(), None, "un giro senza lavoro non pubblica");
+        supervisor.publish();
+        let summary = cell.current().expect("riepilogo pubblicato");
+        assert_eq!(summary.state, HubSummaryState::Running);
+        assert!(summary.adapters.is_empty());
+        assert_eq!(counts(&summary), (0, 0, Vec::new()));
+    }
+
+    #[test]
+    fn the_summary_counts_the_catalog_and_the_detached_sessions_become_unknown() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        journal_with_a_catalog(&scratch.root());
+        let cell = SummaryCell::new();
+        let hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub aperto");
+        let supervisor = Supervisor::new(hub, cell.clone());
+        supervisor.publish();
+        let summary = cell.current().expect("riepilogo pubblicato");
+        assert_eq!(counts(&summary), (2, 1, vec![("working", 1)]));
+        assert!(
+            summary.adapters.is_empty(),
+            "il riepilogo elenca soltanto gli adapter configurati: {:?}",
+            summary.adapters
+        );
+        drop(supervisor);
+
+        // Senza un adapter pronto che le sostenga, la sessione non conclusa di
+        // una vita precedente passa a `unknown`: è ciò che il daemon fa
+        // all'avvio, prima del primo riepilogo.
+        let mut hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub riaperto");
+        assert_eq!(hub.mark_detached_unknown().expect("scollegamento"), 1);
+        let supervisor = Supervisor::new(hub, cell.clone());
+        supervisor.publish();
+        let summary = cell.current().expect("riepilogo pubblicato");
+        assert_eq!(counts(&summary), (2, 1, vec![("unknown", 1)]));
+    }
+
+    #[test]
+    fn a_panic_in_the_hub_cycle_faults_the_supervisor_and_it_never_ticks_again() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let cell = SummaryCell::new();
+        let hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub aperto");
+        let mut supervisor = Supervisor::new(hub, cell.clone());
+        supervisor.publish();
+        assert_eq!(
+            cell.current().map(|summary| summary.state),
+            Some(HubSummaryState::Running)
+        );
+
+        // Il corpo va in panico: la protezione lo intercetta e il supervisore
+        // finisce nello stesso stato di una scrittura fallita.
+        guarded(&mut supervisor, |_| {
+            panic!("panico di prova nel ciclo dell'hub")
+        });
+        let summary = cell.current().expect("riepilogo pubblicato");
+        assert_eq!(summary.state, HubSummaryState::Faulted, "{summary:?}");
+        assert_eq!(counts(&summary), (0, 0, Vec::new()));
+        // La causa conservata è quella del panico, resa come la rende l'errore
+        // dell'hub bloccato.
+        assert!(matches!(
+            supervisor.tick(Instant::now()),
+            Err(HubError::Faulted { detail }) if detail.contains(PANIC_DETAIL)
+        ));
+        drop(supervisor);
+
+        // Un corpo che termina normalmente non blocca nulla.
+        let hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub riaperto");
+        let mut supervisor = Supervisor::new(hub, cell.clone());
+        supervisor.publish();
+        guarded(&mut supervisor, |supervisor| {
+            assert_eq!(supervisor.tick(Instant::now()).expect("giro"), Round::Idle);
+        });
+        assert_eq!(
+            cell.current().map(|summary| summary.state),
+            Some(HubSummaryState::Running)
+        );
+        assert_eq!(supervisor.tick(Instant::now()).expect("giro"), Round::Idle);
+    }
+}

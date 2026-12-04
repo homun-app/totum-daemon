@@ -115,6 +115,7 @@ fn respond(pipe: Pipe) {
         body: Body::Admin(AdminMessage::StatusReport(StatusReport {
             hub_version: "test".to_owned(),
             identity: IdentityState::NotInitialized,
+            hub: None,
         })),
     };
     let text = encode(&response).expect("risposta codificabile");

@@ -17,6 +17,10 @@
 //! di rischio effettiva delle richieste è decisa dall'hub secondo AD-019 e
 //! viaggia con la richiesta insieme alla sua base.
 //!
+//! Dal M2.3 (AD-030) lo `statusReport` della superficie A porta il riepilogo
+//! facoltativo dell'hub residente (`HubSummary`): stato, adapter supervisionati
+//! e conteggio delle sessioni, senza contenuto di dominio.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -45,7 +49,8 @@ pub use ids::{
 pub use limits::MAX_MESSAGE_BYTES;
 pub use message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 pub use surface_a::{
-    Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, IdentityState, StatusReport,
+    AdapterSummary, AdapterSummaryState, Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport,
+    HubSummary, HubSummaryState, IdentityState, SessionCounts, SessionStateCount, StatusReport,
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,

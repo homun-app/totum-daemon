@@ -17,7 +17,9 @@
 //!   prima di qualsiasi discovery o operazione;
 //! - discovery, attach ed eventi sono validati anche nel contesto: sessioni
 //!   note, attaccate e con revisioni monotone; un contenuto incoerente mette in
-//!   quarantena la generazione;
+//!   quarantena la generazione, a meno che [`HostConfig::quarantine`] sia falso:
+//!   allora il processo viene terminato e l'host resta `Stopped`, perché la
+//!   politica di riavvio appartiene a chi lo supervisiona (M2.3);
 //! - un'operazione distingue accettazione e esito; se il canale cade dopo
 //!   l'accettazione l'esito è [`HostError::OutcomeUnknown`] e non viene
 //!   ritentato;
@@ -34,9 +36,10 @@
 //! - i limiti di prova, il backoff e la quarantena sono costanti di questo
 //!   incremento, non default di prodotto.
 //!
-//! L'host non è collegato al binario residente, non apre listener e non è una
-//! sandbox: un processo dello stesso account resta in grado di leggere i file
-//! dell'utente, come dichiarato in ADR-012.
+//! L'host non apre listener e non è una sandbox: un processo dello stesso
+//! account resta in grado di leggere i file dell'utente, come dichiarato in
+//! ADR-012. Dal M2.3 il daemon residente lo usa per l'adapter di riferimento
+//! abilitato in `adapters.json`, senza quarantena.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -132,10 +135,19 @@ pub struct HostConfig {
     pub arguments: Vec<OsString>,
     pub product_id: ProductId,
     pub technical_surface_id: TechnicalSurfaceId,
+    /// Vero con [`HostConfig::new`], come nelle prove di D6: dopo
+    /// [`MAX_RESTARTS`] fallimenti consecutivi, o davanti a un evento per una
+    /// sessione non collegata o con revisione regressiva, la generazione
+    /// entra in `Quarantined` e l'host non riparte più. Con `false` l'host non
+    /// entra mai in `Quarantined`: un avvio fallito o un contenuto incoerente
+    /// terminano il processo e lasciano l'host `Stopped`, così chi lo
+    /// supervisiona decide se e quando riprovare (M2.3).
+    pub quarantine: bool,
 }
 
 impl HostConfig {
-    /// Costruisce la configurazione rifiutando un percorso non assoluto.
+    /// Costruisce la configurazione rifiutando un percorso non assoluto. La
+    /// quarantena è attiva, come nelle prove di D6.
     pub fn new(
         executable: impl Into<PathBuf>,
         product_id: ProductId,
@@ -150,6 +162,7 @@ impl HostConfig {
             arguments: Vec::new(),
             product_id,
             technical_surface_id,
+            quarantine: true,
         })
     }
 }
@@ -457,7 +470,9 @@ impl AdapterHost {
 
     /// Ferma la generazione corrente e ne avvia una nuova dopo il backoff.
     pub fn restart(&mut self) -> Result<(), HostError> {
-        if self.state == HostState::Quarantined || self.consecutive_failures >= MAX_RESTARTS {
+        if self.state == HostState::Quarantined
+            || (self.config.quarantine && self.consecutive_failures >= MAX_RESTARTS)
+        {
             self.state = HostState::Quarantined;
             return Err(HostError::Quarantined);
         }
@@ -1164,14 +1179,21 @@ impl AdapterHost {
         self.last_health = None;
     }
 
+    /// Termina il processo della generazione. Con la quarantena attiva la
+    /// generazione diventa `Quarantined` e l'host non riparte più; senza, come
+    /// nel daemon residente, l'host resta `Stopped` e un nuovo avvio è ammesso.
     fn quarantine(&mut self) {
-        self.state = HostState::Quarantined;
         self.terminate_process();
+        self.state = if self.config.quarantine {
+            HostState::Quarantined
+        } else {
+            HostState::Stopped
+        };
     }
 
     fn note_failure(&mut self) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= MAX_RESTARTS {
+        if self.config.quarantine && self.consecutive_failures >= MAX_RESTARTS {
             self.state = HostState::Quarantined;
         } else {
             self.state = HostState::Stopped;

@@ -39,7 +39,11 @@
 //! nessun collegamento al binario residente. M2.2 aggiunge [`hub`]: il nucleo
 //! dell'hub in libreria, un solo proprietario di catalogo, journal, richieste,
 //! autorizzazione, comandi, stream e adapter (AD-029), senza thread e senza
-//! collegamento al binario residente.
+//! collegamento al binario residente. M2.3 aggiunge [`resident`]: il
+//! supervisore che possiede l'hub sul thread dell'hub, con riavvio a attesa
+//! crescente e il riepilogo pubblicato nella cella letta dal canale
+//! amministrativo, ed è collegato all'avvio del binario `totum-daemon`, che
+//! avvia gli adapter elencati in `adapters.json` (AD-030).
 
 pub mod adapter_host;
 pub mod administration;
@@ -58,6 +62,7 @@ pub mod lifecycle;
 pub mod platform;
 pub mod registry;
 pub mod requests;
+pub mod resident;
 pub mod startup;
 pub mod streaming;
 
