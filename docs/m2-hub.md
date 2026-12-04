@@ -8,7 +8,7 @@ Il piano chiedeva un solo incremento. Studiando il codice sono emersi tre lavori
 
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
-| **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **scritte** |
+| **M2.1** | Contratto: la superficie C non ha alcun messaggio con cui l'adapter segnali una richiesta di approvazione o di input. Si aggiungono `requestRaised` e `requestResolved`; l'adapter di riferimento li emette in due modalità nuove | `m2_1_acceptance.rs` (16), `m2_1_requests.rs` (6) — **verdi**, più 16 prove di `m2_1_wire.rs` aggiunte dall'implementatore |
 | **M2.2** | Nucleo dell'hub in libreria: un solo proprietario di catalogo, journal, richieste, autorizzazione, comandi e stream; replay all'avvio; eventi degli stream pubblicati come messaggi della superficie B | Scritte all'avvio della fase |
 | **M2.3** | Daemon residente: adapter letti da `adapters.json`, thread dell'hub, supervisione con riavvio, riepilogo in `totum status`; prove di processo sul binario | Scritte all'avvio della fase |
 
@@ -50,7 +50,7 @@ L'adapter segnala che il runtime chiede una decisione o un input. I campi corris
 | `action` | obbligatorio: lo stesso `StructuredAction` della superficie B. Un digest non valido è un errore sul campo `action`; una descrizione oltre 256 caratteri è un errore sul campo `action.description` |
 | `explanation` | facoltativo, testo breve (256); errore sul campo `explanation` |
 | `expiresAtUnixMs` | facoltativo, maggiore di zero |
-| `reportedRisk` | facoltativo: `low`, `medium`, `high`. **Una stringa diversa si decodifica come assente**, non come errore: un adapter più recente può riportare una classe sconosciuta, e l'hub la tratta come assente, cioè `high` con conferma (AD-019). Un valore che non è una stringa resta un errore sul campo `reportedRisk` |
+| `reportedRisk` | facoltativo: `low`, `medium`, `high`. `null` equivale ad assente, come per ogni campo facoltativo del contratto. **Una stringa diversa si decodifica come assente**, non come errore: un adapter più recente può riportare una classe sconosciuta, e l'hub la tratta come assente, cioè `high` con conferma (AD-019). Un valore che non è una stringa resta un errore sul campo `reportedRisk` |
 
 I campi facoltativi assenti non si scrivono.
 
@@ -99,6 +99,7 @@ Le modalità sono parametri di prova dell'adapter sintetico, come quelle di D6. 
 
 - Nuovo modulo `hub`, **proprietario unico** di `Journal`, `Registry`, `Requests`, `Authorizer`, `Commands` e `HubStream`, più un `AdapterLifecycle` per ogni adapter configurato. Non ci sono lock nel nucleo: chi lo usa lo possiede in modo esclusivo (AD-029).
 - `Hub::open` riapre lo stato con il replay dei tre domini del journal, poi esegue `Commands::reconcile`. Nessuno stato è inventato al riavvio.
+- `requests::RuntimeResolution` del daemon viene sostituito dal tipo del contratto `RequestResolution`, con gli stessi valori wire e quindi senza cambiare il journal: un solo tipo, nessuna conversione (rilievo della revisione di M2.1).
 - L'host consegna anche `requestRaised` e `requestResolved`. L'hub ammette la richiesta con la provenienza verificata se:
   - la sessione appartiene all'adapter che la invia;
   - la sessione è collegata;

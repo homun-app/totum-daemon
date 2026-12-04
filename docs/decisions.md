@@ -1056,7 +1056,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-028 — Richieste del runtime sulla superficie C (M2.1)
 
-**Data:** 4 dicembre 2026. **Stato:** accettata; M2 autorizzato dal proprietario il 4 dicembre 2026, implementazione di M2.1 in corso. **Ambito:** `totum-contract` (superficie C), adapter di riferimento. Specifica: [M2](m2-hub.md).
+**Data:** 4 dicembre 2026. **Stato:** accettata e attuata con M2.1 nella [PR #12](https://github.com/homun-app/totum-daemon/pull/12); M2 autorizzato dal proprietario il 4 dicembre 2026. **Ambito:** `totum-contract` (superficie C), adapter di riferimento. Specifica: [M2](m2-hub.md).
 
 **Contesto.** D8 ha costruito richieste, autorizzazione e comandi, provati con richieste costruite nelle prove. La superficie C non ha però un messaggio con cui un adapter segnali che il runtime chiede una decisione o un input, né uno con cui dica che il runtime l'ha chiusa da solo. Senza questi messaggi l'hub residente di M2 non può aprire richieste reali.
 
