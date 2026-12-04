@@ -77,7 +77,14 @@ abilitato:
   attraverso l'evento pubblicato; un percorso identico non la richiede.
 - `totum agents` distingue `detected` (il percorso è un file regolare) e
   `configured` (l'adapter è elencato). `linked` e `controllable` restano falsi:
-  D10 non collega controller e non gestisce sessioni.
+  i comandi di D10 non collegano controller e non gestiscono sessioni.
+- Dal M2.3 (AD-030) il daemon residente legge il file una sola volta
+  all'avvio, con lo stesso lettore di questo modulo, e avvia l'adapter
+  elencato: un file assente non configura nulla, mentre un file illeggibile,
+  malformato o con un adapter non ammesso ferma l'avvio con codice 1 e un
+  messaggio che nomina `adapters.json`. Una modifica al file ha effetto al
+  riavvio del daemon; nel frattempo lo stato dell'adapter si osserva con
+  `totum status`.
 
 ## Conferme
 
@@ -168,6 +175,8 @@ con 0.
   perimetro; il registro può essere letto e modificato, non popolato.
 - Nessun comando elimina i log: valgono la retention di AD-021 e la rimozione
   manuale documentata; la cancellazione legata all'identità arriva con D11.
-- Nessun comando abilita adapter di prodotto, avvia agenti o gestisce sessioni.
+- Nessun comando abilita adapter di prodotto o gestisce sessioni. L'avvio
+  dell'adapter di riferimento, una volta abilitato, appartiene al daemon
+  residente (M2.3), non a un comando.
 - L'amministrazione non apre canali, non parla il protocollo e non esegue
   comandi remoti; le modifiche richiedono che il daemon sia fermo.

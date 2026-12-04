@@ -101,6 +101,49 @@ pub enum SessionState {
     Unknown,
 }
 
+impl SessionState {
+    /// Nome con cui lo stato viaggia sul filo: è anche l'ordine con cui il
+    /// riepilogo dell'hub elenca gli stati (M2.3).
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Error => "error",
+            Self::Input => "input",
+            Self::Working => "working",
+            Self::Completed => "completed",
+            Self::Paused => "paused",
+            Self::Offline => "offline",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_state_tests {
+    use super::SessionState;
+
+    #[test]
+    fn the_wire_names_are_the_serialized_ones() {
+        // I nomi sono scritti a mano per ordinare il riepilogo dell'hub senza
+        // serializzare: devono coincidere con quelli della decodifica.
+        for state in [
+            SessionState::Approval,
+            SessionState::Error,
+            SessionState::Input,
+            SessionState::Working,
+            SessionState::Completed,
+            SessionState::Paused,
+            SessionState::Offline,
+            SessionState::Unknown,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("stato serializzabile"),
+                serde_json::json!(state.wire_name())
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CompletionReason {

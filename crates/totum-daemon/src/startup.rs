@@ -1,5 +1,5 @@
 //! Inizializzazione operativa del daemon (D3, passo P8; journal in D4;
-//! endpoint amministrativo in D5.1).
+//! endpoint amministrativo in D5.1; hub residente in M2.3).
 //!
 //! Collega i moduli nell'ordine del piano: la radice verificata e il lock
 //! esclusivo arrivano dal chiamante; il modulo completa i soli file iniziali
@@ -17,6 +17,10 @@
 //! nella stessa radice. La prontezza dichiarata dal binario segue questa
 //! apertura: prima del socket non esiste un canale amministrativo.
 //!
+//! Dal M2.3 lo [`Startup`] cede il journal all'hub residente
+//! ([`crate::resident`]), che da quel momento ne è il solo proprietario, e gli
+//! offre la cella del riepilogo che l'endpoint amministrativo legge.
+//!
 //! Non esistono qui classificatori, regole di persistenza o controlli di
 //! sicurezza propri: ogni decisione, scrittura, recupero, migrazione e rifiuto
 //! appartiene a `identity`, `config`, `journal` e `admin`. Il modulo non apre
@@ -29,21 +33,28 @@ use std::path::PathBuf;
 use crate::config::{ConfigError, Store};
 use crate::identity::{IdentityError, InitError};
 use crate::journal::{Journal, JournalError};
-use crate::platform::LockedRoot;
+use crate::platform::{LockedRoot, SharedRoot};
 use crate::{config, identity, journal};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::admin::{AdminError, Listener};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::resident::SummaryCell;
 
 /// Esito dell'inizializzazione operativa.
 #[derive(Debug)]
 pub struct Startup {
     store: Store,
-    journal: Journal,
+    /// Journal aperto prima della prontezza. Da [`Startup::take_journal`] in
+    /// poi appartiene all'hub residente e qui resta `None`.
+    journal: Option<Journal>,
     identity: identity::Startup,
     config: config::Startup,
     journal_startup: journal::Startup,
     root: PathBuf,
+    /// Accesso condiviso alla radice bloccata: trattiene il lock e consente
+    /// di leggere i documenti di stato con le primitive verificate.
+    shared: SharedRoot,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     admin: Listener,
 }
@@ -55,8 +66,28 @@ impl Startup {
     }
 
     /// Journal aperto prima della prontezza, che trattiene radice e lock.
-    pub fn journal(&self) -> &Journal {
-        &self.journal
+    /// È `None` dopo [`Startup::take_journal`], quando l'hub residente ne è
+    /// il solo proprietario.
+    pub fn journal(&self) -> Option<&Journal> {
+        self.journal.as_ref()
+    }
+
+    /// Cede il journal all'hub residente (M2.3): lo restituisce e da qui in
+    /// poi lo [`Startup`] non lo trattiene più. `None` se è già stato ceduto.
+    pub fn take_journal(&mut self) -> Option<Journal> {
+        self.journal.take()
+    }
+
+    /// Radice verificata su cui sono aperti i documenti di stato.
+    pub(crate) fn verified_root(&self) -> &crate::platform::VerifiedRoot {
+        self.shared.verified_root()
+    }
+
+    /// Cella del riepilogo dell'hub, la stessa che l'endpoint amministrativo
+    /// riporta in `getStatus` (M2.3).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn hub_summary(&self) -> SummaryCell {
+        self.admin.summary()
     }
 
     /// Esito della prima inizializzazione di identità e registro.
@@ -169,6 +200,10 @@ impl Error for StartupError {
 ///    radice, recuperando soltanto un residuo verificato. Anche questo errore
 ///    precede la prontezza.
 ///
+/// Dopo questo passo il binario cede il journal all'hub residente
+/// ([`crate::resident`]), che lo possiede da solo, e solo allora dichiara la
+/// prontezza.
+///
 /// Un errore prima del punto di commit di una singola operazione garantisce che
 /// quella generazione è intatta; gli esiti di commit già avvenuti sono riportati
 /// da [`identity::Startup`], [`config::Startup`] e [`journal::Startup`], non da
@@ -196,11 +231,12 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
 
     Ok(Startup {
         store,
-        journal,
+        journal: Some(journal),
         identity: identity_startup,
         config: config_startup,
         journal_startup,
         root,
+        shared,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         admin,
     })

@@ -107,11 +107,13 @@ fn the_journal_rebuilds_the_same_catalog_after_a_reopen() {
     let mut registry = Registry::new();
     {
         let mut journal = open_journal(&root);
-        let snapshot = registry.apply_discovery(
-            adapter(),
-            vec!["readStatus".parse().expect("capability")],
-            discovery(),
-        );
+        let snapshot = registry
+            .apply_discovery(
+                adapter(),
+                vec!["readStatus".parse().expect("capability")],
+                discovery(),
+            )
+            .expect("the first discovery creates the catalog");
         event_normalizer::append(&mut journal, &snapshot).expect("snapshot nel journal");
         let change = registry
             .apply_session_event("ref.adapter", session_event(1, SessionState::Input))

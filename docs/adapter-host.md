@@ -1,20 +1,22 @@
 # Host degli adapter e adapter di riferimento (D6)
 
-**Stato: implementazione D6 con P10 aperto, 2 dicembre 2026.** Autorizzazione in [AD-017](decisions.md). L'host è una libreria del crate `totum-daemon`; l'adapter di riferimento è il binario `totum-reference-adapter`. Nessuno dei due è collegato al percorso di avvio del daemon: il riferimento non viene abilitato nel daemon residente e nessun agente reale è contattato.
+**Stato: implementazione D6 con P10 aperto, 2 dicembre 2026; dal 4 dicembre 2026 l'host è usato dal daemon residente per l'adapter di riferimento (M2.3, AD-030).** Autorizzazione in [AD-017](decisions.md). L'host è una libreria del crate `totum-daemon`; l'adapter di riferimento è il binario `totum-reference-adapter`. Dal M2.3 il daemon avvia il riferimento se `adapters.json` lo elenca; nessun adapter di prodotto è pubblico e nessun agente reale è contattato.
 
 ## Perimetro
 
 - `totum_contract::frame` contiene l'unica cornice condivisa: quattro byte big-endian di lunghezza, documento JSON della superficie C, corpo massimo 64 KiB, zero rifiutato prima di allocare. Il canale amministrativo macOS usa la stessa cornice.
 - `totum_daemon::adapter_host` avvia un processo figlio con percorso assoluto e argomenti strutturati, senza shell, con `env_clear` e la sola `SystemRoot` su Windows. Gli handle di lock, stato e segreti non vengono ereditati.
-- `totum-reference-adapter` è un membro del workspace con dipendenza normale da `totum-contract` e di sviluppo da `totum-daemon`. Produce fixture deterministiche: due runtime, due progetti, tre sessioni, con due esecuzioni distinte della stessa conversazione. Non legge file, credenziali o rete.
+- `totum-reference-adapter` è un membro del workspace con dipendenza normale da `totum-contract` e di sviluppo da `totum-daemon`. Produce fixture deterministiche: due runtime, due progetti, tre sessioni, con due esecuzioni distinte della stessa conversazione. Non legge file, credenziali o rete; l'unico file che tocca è il marcatore della modalità di prova `exit-once`.
 
 Il processo separato è un confine contro guasti e accessi accidentali dal contratto; non è una sandbox contro codice dello stesso account. L'adapter resta codice fidato dell'utente: nessun confine del contratto dimostra un isolamento del filesystem.
 
 ## Ciclo dell'host
 
-Stati interni: `Stopped → Starting → Negotiating → Ready → Stopping → Stopped`, con `Backoff` e `Quarantined` per i guasti. Ogni avvio crea una generazione a cui appartengono process handle, canali, sessioni attaccate e operazioni pendenti; un messaggio di una generazione precedente viene rifiutato. Il numero di generazione non entra nell'envelope pubblico.
+Stati interni: `Stopped → Starting → Negotiating → Ready → Stopping → Stopped`, con `Backoff` e `Quarantined` per i guasti. Ogni avvio crea una generazione a cui appartengono process handle, canali, sessioni attaccate e operazioni pendenti; un messaggio di una generazione precedente viene rifiutato. Il numero di generazione non entra nell'envelope pubblico, ma dal M2.3 il riepilogo dell'hub lo riporta in `getStatus`.
 
 Limiti di prova, non default di prodotto: hello 2 s, risposta 2 s (discovery, operazioni, ping), arresto cooperativo 2 s più 2 s di attesa della terminazione, coda di invio 16 frame, stderr drenato e limitato a 64 KiB, backoff 100/200/400/800/1600 ms e al massimo cinque tentativi prima della quarantena. La coda di invio conferma ogni frame scritto, così la pressione non blocca il ricevente; un overflow o un troncamento di stderr mettono il peer in errore e non vengono registrati come diagnostica pubblica.
+
+**Quarantena.** La bandiera `HostConfig::quarantine` è vera con `HostConfig::new`, come nelle prove di D6: dopo cinque fallimenti consecutivi, o davanti a un evento per una sessione non collegata o con revisione regressiva, la generazione entra in `Quarantined` e l'host non riparte più. Con la bandiera falsa l'host non entra mai in `Quarantined`: un avvio fallito o un contenuto incoerente terminano il processo e lasciano l'host `Stopped`. Il daemon residente la pone a falsa, perché la politica di riavvio — attesa crescente fino a 60 secondi, discovery periodica, stato `unknown` dopo la perdita — appartiene al supervisore di [`resident`](m2-hub.md) e non all'host.
 
 ## Validazione contestuale
 

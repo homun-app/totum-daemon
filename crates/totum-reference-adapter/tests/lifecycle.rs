@@ -93,7 +93,7 @@ fn d7_lifecycle_keeps_totum_identifiers_and_replays_the_same_catalog() {
         (outcome.runtimes, outcome.projects, outcome.sessions),
         (2, 2, 3)
     );
-    assert_eq!(outcome.journal_sequence, 1);
+    assert_eq!(outcome.journal_sequence, Some(1));
 
     let identifiers: Vec<String> = registry.sessions().map(|s| s.id.to_string()).collect();
     assert_eq!(identifiers.len(), 3);
@@ -129,7 +129,17 @@ fn d7_lifecycle_keeps_totum_identifiers_and_replays_the_same_catalog() {
     let second = lifecycle
         .discover(&mut registry, &mut journal)
         .expect("discovery dopo il riavvio");
-    assert_eq!(second.journal_sequence, 3);
+    // La discovery dopo il riavvio ridichiara lo stesso snapshot e il catalogo
+    // non cambia: dal M2.3 (AD-030) una discovery che non cambia il catalogo
+    // non si journala, e l'esito lo dichiara senza posizione del record.
+    assert_eq!(
+        second.journal_sequence, None,
+        "una discovery identica non si journala: {second:?}"
+    );
+    assert!(
+        !second.is_journaled(),
+        "nessun record di discovery per uno snapshot identico: {second:?}"
+    );
 
     let after: Vec<String> = registry.sessions().map(|s| s.id.to_string()).collect();
     assert_eq!(

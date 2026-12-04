@@ -34,8 +34,26 @@
 //!   accetta, blocca l'hub fino alla riapertura: lo stato in memoria potrebbe
 //!   essere già avanti rispetto al journal e non si scrive più sopra.
 //!
-//! Il modulo non apre canali, non parla il protocollo dei controller e non è
-//! collegato al binario residente.
+//! Regole della perdita di un adapter (M2.3, AD-030):
+//!
+//! - se la lettura di un adapter in `pump` o durante l'avvio fallisce con un
+//!   errore dell'host, o se il catalogo rifiuta uno dei suoi messaggi con un
+//!   errore contestuale, l'hub lo perde: ne ferma il processo, journala
+//!   `AdapterLost` per la sua istanza e pubblica la vista di ogni sessione
+//!   cambiata, che passa a `unknown`; `pump` prosegue con gli altri adapter e
+//!   restituisce `Ok`, e un avvio fallito non è un errore dell'hub;
+//! - ogni passaggio dallo stato `Ready` a uno stato diverso passa di qui: la
+//!   perdita si applica dove l'hub vede l'host cambiare stato — anche quando è
+//!   una consegna a lasciarlo non pronto — e [`Hub::mark_lost`] la applica a
+//!   richiesta, in modo idempotente, a un adapter che non è più pronto;
+//! - `mark_detached_unknown` applica la stessa perdita, all'avvio, alle istanze
+//!   il cui stato journalato non è più attuale;
+//! - `rediscover` ripete discovery e collegamenti di un adapter `Ready`, così
+//!   una sessione nata fuori da Totum viene vista senza riavviarlo; una
+//!   discovery che non cambia il catalogo non si journala e non pubblica viste;
+//!
+//! Il modulo non apre canali e non parla il protocollo dei controller; il
+//! thread che lo usa in modo esclusivo è nel modulo `resident`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -259,6 +277,33 @@ fn failed(fault: &mut Option<String>, error: HubError) -> HubError {
     error
 }
 
+/// Vero se l'errore descrive una perdita dell'adapter (M2.3): un guasto del
+/// suo host — processo terminato, canale chiuso, frame ostile, messaggio
+/// inatteso — oppure un rifiuto contestuale del catalogo, che nella lettura è
+/// una sessione sconosciuta o ambigua o una revisione regressiva. In entrambi
+/// i casi l'adapter non è più affidabile e l'hub lo perde, senza che l'errore
+/// esca da `pump` o da un avvio come errore dell'hub.
+fn is_adapter_fault(error: &HubError) -> bool {
+    matches!(
+        error,
+        HubError::Host(_) | HubError::Lifecycle(LifecycleError::Host(_)) | HubError::Registry(_)
+    )
+}
+
+/// Vero se l'errore rimprovera il chiamante e non l'adapter: un nome non
+/// configurato oppure un adapter già in esecuzione, in quarantena o non
+/// avviato. L'adapter non viene toccato e l'errore resta al chiamante.
+fn is_caller_fault(error: &HubError) -> bool {
+    matches!(
+        error,
+        HubError::UnknownAdapter
+            | HubError::Lifecycle(LifecycleError::NotStarted)
+            | HubError::Lifecycle(LifecycleError::Host(
+                HostError::AlreadyRunning | HostError::Quarantined | HostError::NotRunning
+            ))
+    )
+}
+
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -314,9 +359,11 @@ pub struct Hub {
 /// Esito di una lettura degli adapter.
 #[derive(Default)]
 struct Drained {
-    /// Messaggi letti e applicati.
+    /// Messaggi letti e applicati. Un messaggio che il catalogo rifiuta e che
+    /// fa perdere l'adapter non è stato applicato e non conta.
     applied: usize,
-    /// Sessioni di cui la lettura ha pubblicato la vista.
+    /// Sessioni di cui la lettura, o una perdita avvenuta durante la lettura,
+    /// ha pubblicato la vista.
     views: BTreeSet<TotumSessionId>,
 }
 
@@ -398,62 +445,105 @@ impl Hub {
     /// discovery ha appena creato e che al collegamento non ha prodotto alcun
     /// evento è visibile al controller senza aspettare la sua prima
     /// transizione, che pubblicherà la vista nuova.
+    ///
+    /// Un adapter che non parte, o che si perde durante l'avvio, non è un errore
+    /// dell'hub (M2.3): l'hub lo perde e restituisce `Ok(0)`; la supervisione
+    /// legge lo stato dell'host per sapere che il tentativo è fallito. Restano
+    /// errori le precondizioni del chiamante — adapter sconosciuto o già in
+    /// esecuzione — e le scritture fallite, che bloccano l'hub.
     pub fn start_adapter(&mut self, name: &str) -> Result<usize, HubError> {
         self.require_healthy()?;
-        let instance = self.start(name)?;
-        let before: BTreeMap<TotumSessionId, SessionRecord> =
-            adapter_sessions(&self.registry, &instance)
-                .map(|record| (record.id.clone(), record.clone()))
-                .collect();
-        let outcome = self.discover(name)?;
-
-        let mut attached = 0usize;
-        for session_id in &outcome.session_ids {
-            let ended = self
-                .registry
-                .session_for_provider(&instance, session_id.as_str())
-                .is_some_and(SessionRecord::is_ended);
-            if ended {
-                continue;
-            }
-            self.lifecycle_mut(name)?
-                .attach(session_id)
-                .map_err(HubError::Lifecycle)?;
-            attached += 1;
+        match self.start(name).and_then(|()| self.reconnect(name)) {
+            Ok(attached) => Ok(attached),
+            Err(error) => self.after_failure(name, error),
         }
+    }
 
-        // Barriera: l'adapter risponde al ping soltanto dopo aver scritto
-        // ciò che i collegamenti hanno prodotto, così la lettura che segue
-        // trova già in coda gli eventi di ogni sessione collegata.
-        self.next_ping = self.next_ping.wrapping_add(1);
-        let nonce = self.next_ping;
-        self.lifecycle_mut(name)?
-            .check_health(nonce)
-            .map_err(HubError::Lifecycle)?;
-
-        // La lettura ha un tetto: un adapter che continua a scrivere non
-        // blocca l'avvio, e il resto arriva con i giri successivi di `pump`.
-        let only = [name.to_owned()];
-        let limit = Instant::now().checked_add(RESPONSE_TIMEOUT);
-        let drained = self.drain(&only, limit)?;
-        for record in adapter_sessions(&self.registry, &instance)
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            let unchanged = before.get(&record.id) == Some(&record);
-            if drained.views.contains(&record.id) || unchanged {
-                continue;
-            }
-            self.publish_session_view(&record)?;
+    /// Nuova discovery di un adapter `Ready`: la seconda metà di
+    /// [`Hub::start_adapter`], che la riusa. Dichiara di nuovo le sessioni,
+    /// collega quelle non concluse che non erano ancora collegate, attende con
+    /// un ping ciò che i collegamenti hanno prodotto e pubblica le viste
+    /// cambiate. Restituisce quante sessioni ha collegato. Una discovery che
+    /// l'adapter non serve è una perdita, come un avvio fallito.
+    pub fn rediscover(&mut self, name: &str) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        match self.reconnect(name) {
+            Ok(attached) => Ok(attached),
+            Err(error) => self.after_failure(name, error),
         }
-        Ok(attached)
+    }
+
+    /// Sessioni di una vita precedente che nessun adapter `Ready` sostiene
+    /// (M2.3): journala `AdapterLost` per ogni istanza che ha sessioni non
+    /// concluse e nessun adapter pronto con quell'identità in questo hub,
+    /// pubblica le viste e restituisce quante sessioni sono cambiate.
+    ///
+    /// Lo stato journalato di una vita precedente non è attuale finché
+    /// l'adapter non lo ridichiara: il daemon la chiama una volta subito dopo
+    /// [`Hub::open`]. [`Hub::open`] non la chiama da sé, così la riapertura
+    /// di M2.2 continua a non pubblicare nulla. Ripeterla è innocuo: una
+    /// sessione già `unknown` con revisione d'origine zero non cambia più.
+    pub fn mark_detached_unknown(&mut self) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        let sustained: BTreeSet<String> = self
+            .adapters
+            .values()
+            .filter(|lifecycle| lifecycle.state() == HostState::Ready)
+            .filter_map(|lifecycle| {
+                lifecycle
+                    .identity()
+                    .map(|identity| identity.adapter_instance_id.clone())
+            })
+            .collect();
+        let detached: BTreeSet<String> = self
+            .registry
+            .sessions()
+            .filter(|record| !record.is_ended())
+            .map(|record| record.adapter_instance_id.clone())
+            .filter(|instance| !sustained.contains(instance.as_str()))
+            .collect();
+        let mut views = BTreeSet::new();
+        let mut changed = 0usize;
+        for instance in &detached {
+            changed += self.apply_loss(instance, &mut views)?;
+        }
+        Ok(changed)
+    }
+
+    /// Applica al catalogo la perdita di un adapter configurato che non è più
+    /// pronto (M2.3): journala `AdapterLost` per la sua istanza, pubblica la
+    /// vista di ogni sessione cambiata e restituisce quante sessioni sono
+    /// cambiate. È l'operazione idempotente con cui chi supervisiona l'hub fa
+    /// arrivare al catalogo ogni passaggio da `Ready` a uno stato diverso:
+    /// l'hub applica già la perdita dove vede l'host cambiare stato, quindi
+    /// ripeterla trova sessioni già `unknown` e non scrive nulla.
+    ///
+    /// Un adapter ancora pronto, o che non ha mai completato l'handshake in
+    /// questo hub e non ha un'istanza da perdere, non cambia nulla.
+    pub fn mark_lost(&mut self, name: &str) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        if self.adapter_state(name) == Some(HostState::Ready) {
+            return Ok(0);
+        }
+        self.lose(name, &mut BTreeSet::new())
+    }
+
+    /// Generazione dell'host di un adapter configurato: avanza a ogni avvio,
+    /// anche fallito, ed è zero prima del primo.
+    pub fn adapter_generation(&self, name: &str) -> Option<u64> {
+        self.adapters.get(name).map(AdapterLifecycle::generation)
     }
 
     /// Legge e applica i messaggi disponibili degli adapter in esecuzione,
     /// finché non ce ne sono più o finché il budget non è esaurito. Almeno un
     /// giro di sondaggio viene sempre fatto. Scaduti i messaggi, chiude le
     /// richieste la cui scadenza è passata. Restituisce quanti messaggi ha
-    /// applicato.
+    /// applicato: un messaggio che il catalogo rifiuta e che fa perdere
+    /// l'adapter non conta.
+    ///
+    /// Un adapter la cui lettura fallisce, o che il catalogo rifiuta, viene
+    /// perso durante il giro: la lettura prosegue con gli altri adapter e
+    /// l'esito resta `Ok`. Solo una scrittura fallita la interrompe.
     pub fn pump(&mut self, budget: Duration) -> Result<usize, HubError> {
         self.require_healthy()?;
         let running: Vec<String> = self
@@ -477,9 +567,23 @@ impl Hub {
         Ok(self.journal)
     }
 
+    /// Ferma gli adapter senza restituire il journal. È ciò che fa chi
+    /// supervisiona l'hub quando una scrittura lo ha bloccato: gli esiti degli
+    /// arresti non cambiano più nulla, perché l'hub non riprenderà.
+    pub(crate) fn stop_adapters(&mut self) {
+        for name in self.adapters.keys().cloned().collect::<Vec<_>>() {
+            self.stop_adapter(&name);
+        }
+    }
+
     /// Stato dell'host di un adapter configurato.
     pub fn adapter_state(&self, name: &str) -> Option<HostState> {
         self.adapters.get(name).map(AdapterLifecycle::state)
+    }
+
+    /// Nomi degli adapter configurati, in ordine di nome.
+    pub fn adapter_names(&self) -> impl Iterator<Item = &str> {
+        self.adapters.keys().map(String::as_str)
     }
 
     /// Sospensione attiva delle decisioni remote di un adapter, per istanza.
@@ -851,22 +955,170 @@ impl Hub {
         result.map_err(|error| self.blocked(HubError::from(error)))
     }
 
-    /// Avvia il processo di un adapter e restituisce l'identificativo
-    /// dell'istanza dichiarato nell'handshake.
-    fn start(&mut self, name: &str) -> Result<String, HubError> {
+    /// Avvia il processo di un adapter `Stopped` e completa l'handshake.
+    /// L'identità dichiarata nell'hello resta al ciclo di vita.
+    fn start(&mut self, name: &str) -> Result<(), HubError> {
         let lifecycle = self
             .adapters
             .get_mut(name)
             .ok_or(HubError::UnknownAdapter)?;
-        lifecycle.start().map_err(HubError::Lifecycle)?;
-        let identity = lifecycle
-            .identity()
-            .ok_or(LifecycleError::NotStarted)
-            .map_err(HubError::Lifecycle)?;
-        Ok(identity.adapter_instance_id.clone())
+        lifecycle.start().map_err(HubError::Lifecycle)
     }
 
-    /// Esegue una discovery e journala lo snapshot nel catalogo.
+    /// Discovery, collegamenti, barriera e prima lettura di un adapter pronto:
+    /// la seconda metà di [`Hub::start_adapter`] e tutto [`Hub::rediscover`].
+    /// Restituisce quante sessioni ha collegato.
+    ///
+    /// Collega le sessioni non concluse che la discovery dichiara e che non
+    /// erano già collegate. Poi attende, con un ping, che l'adapter abbia
+    /// scritto tutto ciò che i collegamenti hanno prodotto, e applica quei
+    /// messaggi: se l'adapter si perde in questa lettura, la perdita è già
+    /// stata applicata e registrata dalla lettura stessa. Pubblica infine la
+    /// vista di ogni sessione che la discovery, il collegamento o la perdita
+    /// hanno cambiato e di cui non è già stata pubblicata la vista.
+    fn reconnect(&mut self, name: &str) -> Result<usize, HubError> {
+        let instance = self
+            .lifecycle_mut(name)?
+            .identity()
+            .map(|identity| identity.adapter_instance_id.clone())
+            .ok_or(HubError::Lifecycle(LifecycleError::NotStarted))?;
+        let before: BTreeMap<TotumSessionId, SessionRecord> =
+            adapter_sessions(&self.registry, &instance)
+                .map(|record| (record.id.clone(), record.clone()))
+                .collect();
+        let outcome = self.discover(name)?;
+
+        let mut attached = 0usize;
+        for session_id in &outcome.session_ids {
+            let ended = self
+                .registry
+                .session_for_provider(&instance, session_id.as_str())
+                .is_some_and(SessionRecord::is_ended);
+            let linked = self.lifecycle_mut(name)?.is_attached(session_id);
+            if ended || linked {
+                continue;
+            }
+            self.lifecycle_mut(name)?
+                .attach(session_id)
+                .map_err(HubError::Lifecycle)?;
+            attached += 1;
+        }
+
+        // Barriera: l'adapter risponde al ping soltanto dopo aver scritto
+        // ciò che i collegamenti hanno prodotto, così la lettura che segue
+        // trova già in coda gli eventi di ogni sessione collegata.
+        self.next_ping = self.next_ping.wrapping_add(1);
+        let nonce = self.next_ping;
+        self.lifecycle_mut(name)?
+            .check_health(nonce)
+            .map_err(HubError::Lifecycle)?;
+
+        // La lettura ha un tetto: un adapter che continua a scrivere non
+        // blocca l'avvio, e il resto arriva con i giri successivi di `pump`.
+        let only = [name.to_owned()];
+        let limit = Instant::now().checked_add(RESPONSE_TIMEOUT);
+        let drained = self.drain(&only, limit)?;
+        for record in adapter_sessions(&self.registry, &instance)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let unchanged = before.get(&record.id) == Some(&record);
+            if drained.views.contains(&record.id) || unchanged {
+                continue;
+            }
+            self.publish_session_view(&record)?;
+        }
+        Ok(attached)
+    }
+
+    /// Esito di un avvio o di una discovery falliti. Le precondizioni del
+    /// chiamante restano errori e non toccano l'adapter. Una scrittura che il
+    /// journal non ha accettato blocca l'hub, come ogni mutazione: il processo
+    /// viene fermato e l'errore resta al chiamante. Qualunque altro guasto
+    /// dell'adapter è una perdita: l'hub lo perde e restituisce `Ok(0)`,
+    /// perché non ha collegato nulla e la supervisione legge dallo stato
+    /// dell'host se e quando riprovare.
+    fn after_failure(&mut self, name: &str, error: HubError) -> Result<usize, HubError> {
+        if is_caller_fault(&error) {
+            return Err(error);
+        }
+        if involves_a_write(&error) {
+            self.stop_adapter(name);
+            return Err(self.blocked(error));
+        }
+        self.lose(name, &mut BTreeSet::new())?;
+        Ok(0)
+    }
+
+    /// Chiede l'arresto di un adapter senza curarsi dell'esito: la decisione
+    /// che lo riguarda è già presa (una perdita o un hub bloccato) e un errore
+    /// dell'arresto non la cambierebbe.
+    fn stop_adapter(&mut self, name: &str) {
+        if let Some(lifecycle) = self.adapters.get_mut(name) {
+            let _ = lifecycle.stop();
+        }
+    }
+
+    /// Perde un adapter (M2.3): ne ferma il processo, journala `AdapterLost`
+    /// per la sua istanza e pubblica la vista di ogni sessione cambiata. Una
+    /// perdita senza istanza dichiarata — l'handshake non è stato completato —
+    /// o che non cambia alcuna sessione non journala nulla. Restituisce quante
+    /// sessioni sono cambiate.
+    fn lose(
+        &mut self,
+        name: &str,
+        views: &mut BTreeSet<TotumSessionId>,
+    ) -> Result<usize, HubError> {
+        // L'istanza si legge prima dell'arresto: l'arresto cooperativo entro
+        // la grazia di D6 chiude il processo, ma l'identità che ha dichiarato
+        // resta quella a cui appartengono le sessioni da segnare.
+        let instance = self
+            .adapters
+            .get_mut(name)
+            .ok_or(HubError::UnknownAdapter)?
+            .identity()
+            .map(|identity| identity.adapter_instance_id.clone());
+        self.stop_adapter(name);
+        let Some(instance) = instance else {
+            return Ok(0);
+        };
+        self.apply_loss(&instance, views)
+    }
+
+    /// Applica al catalogo la perdita di un'istanza e la journala, se cambia
+    /// qualcosa; pubblica la vista di ogni sessione cambiata.
+    fn apply_loss(
+        &mut self,
+        instance: &str,
+        views: &mut BTreeSet<TotumSessionId>,
+    ) -> Result<usize, HubError> {
+        let before: BTreeMap<TotumSessionId, SessionRecord> =
+            adapter_sessions(&self.registry, instance)
+                .map(|record| (record.id.clone(), record.clone()))
+                .collect();
+        let Some(event) = self.registry.adapter_lost(instance) else {
+            return Ok(0);
+        };
+        let written = event_normalizer::append(&mut self.journal, &event);
+        self.committed(written)?;
+        let mut changed = 0usize;
+        for record in adapter_sessions(&self.registry, instance)
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if before.get(&record.id) == Some(&record) {
+                continue;
+            }
+            self.publish_session_view(&record)?;
+            views.insert(record.id.clone());
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    /// Esegue una discovery. Lo snapshot si journala soltanto se cambia il
+    /// catalogo (M2.3, AD-030): una discovery identica alla precedente non
+    /// scrive nulla.
     fn discover(&mut self, name: &str) -> Result<DiscoveryOutcome, HubError> {
         let Self {
             journal,
@@ -922,27 +1174,39 @@ impl Hub {
     /// messaggio per adapter a ogni giro. Senza scadenza continua finché non
     /// resta nulla; con una scadenza fa sempre almeno un giro e poi si ferma
     /// quando la scadenza è passata.
+    ///
+    /// Un adapter la cui lettura fallisce, o il cui messaggio è rifiutato dal
+    /// catalogo con un errore contestuale, viene perso durante il giro: gli
+    /// altri adapter continuano a essere letti e la lettura resta `Ok`. Le
+    /// viste pubblicate dalla perdita si sommano a quelle della lettura.
     fn drain(&mut self, names: &[String], deadline: Option<Instant>) -> Result<Drained, HubError> {
         let mut drained = Drained::default();
+        let mut active: Vec<&str> = names.iter().map(String::as_str).collect();
         loop {
             let mut read = false;
-            for name in names {
-                let Some((event, instance)) = self.next_event_of(name)? else {
-                    continue;
-                };
-                read = true;
-                drained.applied += 1;
-                match event {
-                    AdapterEvent::Session(event) => {
-                        if let Some(view) = self.apply_session_event(&instance, event)? {
-                            drained.views.insert(view);
+            let mut lost: Vec<&str> = Vec::new();
+            for name in &active {
+                let mut fault = false;
+                match self.next_event_of(name) {
+                    Ok(Some((event, instance))) => {
+                        read = true;
+                        match self.apply_event(&instance, event, &mut drained.views) {
+                            Ok(()) => drained.applied += 1,
+                            Err(error) if is_adapter_fault(&error) => fault = true,
+                            Err(error) => return Err(error),
                         }
                     }
-                    AdapterEvent::RequestRaised(raised) => self.raise_request(&instance, raised)?,
-                    AdapterEvent::RequestResolved(resolved) => {
-                        self.resolve_request(&instance, resolved)?;
-                    }
+                    Ok(None) => {}
+                    Err(error) if is_adapter_fault(&error) => fault = true,
+                    Err(error) => return Err(error),
                 }
+                if fault {
+                    lost.push(*name);
+                }
+            }
+            for name in lost {
+                self.lose(name, &mut drained.views)?;
+                active.retain(|active| *active != name);
             }
             let expired = deadline.is_some_and(|limit| Instant::now() >= limit);
             if !read || expired {
@@ -950,6 +1214,25 @@ impl Hub {
             }
         }
         Ok(drained)
+    }
+
+    /// Applica all'hub un messaggio letto da un adapter.
+    fn apply_event(
+        &mut self,
+        instance: &str,
+        event: AdapterEvent,
+        views: &mut BTreeSet<TotumSessionId>,
+    ) -> Result<(), HubError> {
+        match event {
+            AdapterEvent::Session(event) => {
+                if let Some(view) = self.apply_session_event(instance, event)? {
+                    views.insert(view);
+                }
+            }
+            AdapterEvent::RequestRaised(raised) => self.raise_request(instance, raised)?,
+            AdapterEvent::RequestResolved(resolved) => self.resolve_request(instance, resolved)?,
+        }
+        Ok(())
     }
 
     /// Applica un evento di sessione al catalogo come in D7: un duplicato non
@@ -1147,6 +1430,12 @@ impl Hub {
 
     /// Consegna un comando autorizzato all'adapter che possiede la sessione,
     /// verso l'identificativo del runtime.
+    ///
+    /// Se la consegna fallisce lasciando l'host non più pronto — per esempio
+    /// un evento incoerente arrivato mentre l'host attendeva l'operazione mette
+    /// fine alla generazione — l'adapter è perso qui, nel punto in cui l'hub
+    /// vede lo stato cambiato (M2.3): la perdita arriva al catalogo senza
+    /// aspettare la lettura successiva. L'errore della consegna resta quello.
     fn deliver(
         &mut self,
         authorization: &Authorization,
@@ -1155,31 +1444,43 @@ impl Hub {
         runtime_session: &SessionId,
         now_unix_ms: u64,
     ) -> Result<CommandReceipt, HubError> {
-        let Self {
-            journal,
-            commands,
-            adapters,
-            fault,
-            ..
-        } = self;
-        let lifecycle = adapters
-            .values_mut()
-            .find(|lifecycle| {
-                lifecycle
-                    .identity()
-                    .is_some_and(|identity| identity.adapter_instance_id == adapter_instance)
-            })
-            .ok_or_else(|| HubError::Lifecycle(LifecycleError::NotStarted))?;
-        command_dispatch::dispatch_to(
-            commands,
-            journal,
-            lifecycle.host_mut(),
-            authorization,
-            submit,
-            now_unix_ms,
-            runtime_session,
-        )
-        .map_err(|error| failed(fault, HubError::Dispatch(error)))
+        let (name, delivered) = {
+            let Self {
+                journal,
+                commands,
+                adapters,
+                ..
+            } = self;
+            let (name, lifecycle) = adapters
+                .iter_mut()
+                .find(|(_, lifecycle)| {
+                    lifecycle
+                        .identity()
+                        .is_some_and(|identity| identity.adapter_instance_id == adapter_instance)
+                })
+                .ok_or_else(|| HubError::Lifecycle(LifecycleError::NotStarted))?;
+            let delivered = command_dispatch::dispatch_to(
+                commands,
+                journal,
+                lifecycle.host_mut(),
+                authorization,
+                submit,
+                now_unix_ms,
+                runtime_session,
+            );
+            (name.clone(), delivered)
+        };
+        let error = match delivered {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) => self.blocked(HubError::Dispatch(error)),
+        };
+        // Una scrittura rifiutata ha già bloccato l'hub, che non scrive più:
+        // l'adapter lo ferma chi lo supervisiona. Per ogni altro errore, un
+        // host che non è più pronto è una perdita, applicata come in `pump`.
+        if !involves_a_write(&error) && self.adapter_state(&name) != Some(HostState::Ready) {
+            self.mark_lost(&name)?;
+        }
+        Err(error)
     }
 
     /// Pubblica lo stato corrente di una richiesta come `requestUpdate`, con

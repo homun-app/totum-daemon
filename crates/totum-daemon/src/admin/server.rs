@@ -28,6 +28,7 @@ use super::endpoint::Bound;
 use super::error::AdminError;
 use super::status::Status;
 use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS};
+use crate::resident::SummaryCell;
 
 /// Endpoint in ascolto con il conteggio delle connessioni servite.
 #[derive(Debug)]
@@ -58,6 +59,11 @@ impl Listener {
     /// Stato riportato ai client.
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// Cella del riepilogo dell'hub residente, che lo stato riporta (M2.3).
+    pub fn summary(&self) -> SummaryCell {
+        self.status.summary()
     }
 
     /// Limite effettivo di connessioni servite contemporaneamente.

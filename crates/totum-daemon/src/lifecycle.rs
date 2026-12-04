@@ -3,9 +3,13 @@
 //! L'host D6 resta l'unico proprietario del processo e del canale. Questo
 //! modulo collega le sue operazioni al catalogo: avvio, discovery, eventi,
 //! salute e arresto, con ogni transizione persistita nel journal tramite il
-//! normalizzatore. Non invia comandi, non applica policy e non conosce grant.
-//! Dal M2.2 l'hub ([`crate::hub`]) riusa questo coordinatore per ogni adapter
-//! configurato.
+//! normalizzatore. Una discovery è journalata soltanto se cambia il catalogo
+//! (M2.3, AD-030): il daemon residente la ripete a intervalli, e una snapshot
+//! identico al precedente non lascia record nel journal. Non invia comandi, non
+//! applica policy e non conosce grant. Dal M2.2 l'hub ([`crate::hub`]) riusa
+//! questo coordinatore per ogni adapter configurato. Il coordinatore non
+//! conosce la perdita dell'adapter (M2.3): quando un'operazione fallisce è
+//! l'hub a fermare il processo e a journalare `AdapterLost` nel catalogo.
 
 use std::time::Duration;
 
@@ -68,8 +72,19 @@ pub struct DiscoveryOutcome {
     /// una sessione assente dallo snapshot è `offline` nel catalogo e l'host
     /// la rifiuterebbe.
     pub session_ids: Vec<SessionId>,
-    /// Posizione del record di discovery nel journal.
-    pub journal_sequence: u64,
+    /// Posizione del record di discovery nel journal, oppure `None` quando la
+    /// discovery non ha cambiato il catalogo e nulla è stato scritto (M2.3,
+    /// AD-030). [`DiscoveryOutcome::is_journaled`] dice quale dei due casi è
+    /// avvenuto.
+    pub journal_sequence: Option<u64>,
+}
+
+impl DiscoveryOutcome {
+    /// Vero se la discovery ha cambiato il catalogo e il suo evento è stato
+    /// scritto nel journal.
+    pub fn is_journaled(&self) -> bool {
+        self.journal_sequence.is_some()
+    }
 }
 
 /// Coordinatore fra host, catalogo e journal per una singola istanza adapter.
@@ -122,7 +137,16 @@ impl AdapterLifecycle {
         self.host.state()
     }
 
-    /// Esegue una discovery, riconcilia il catalogo e journala lo snapshot.
+    /// Generazione dell'host: avanza a ogni avvio, zero prima del primo.
+    pub fn generation(&self) -> u64 {
+        self.host.generation()
+    }
+
+    /// Esegue una discovery e riconcilia il catalogo. Lo snapshot si journala
+    /// soltanto se cambia il catalogo (M2.3, AD-030): una discovery identica
+    /// alla precedente non lascia record nel journal e l'esito lo dichiara con
+    /// [`DiscoveryOutcome::journal_sequence`] a `None`. I conteggi e le
+    /// sessioni dichiarate sono quelli dello snapshot in entrambi i casi.
     pub fn discover(
         &mut self,
         registry: &mut Registry,
@@ -133,28 +157,25 @@ impl AdapterLifecycle {
         let discovery_id = DiscoveryId::new(format!("totum.discovery.{}", self.next_discovery))
             .map_err(|_| LifecycleError::InvalidDiscoveryId)?;
         let result = self.host.discover(discovery_id)?;
-        let session_ids: Vec<SessionId> = result
-            .sessions
-            .iter()
-            .map(|session| session.session_id.clone())
-            .collect();
-        let event = registry.apply_discovery(identity, self.capabilities.clone(), result);
-        let journal_sequence = event_normalizer::append(journal, &event)?;
-        let (runtimes, projects, sessions) = match &event {
-            crate::registry::RegistryEvent::Discovery {
-                runtimes,
-                projects,
-                sessions,
-                ..
-            } => (runtimes.len(), projects.len(), sessions.len()),
-            crate::registry::RegistryEvent::Session { .. } => (0, 0, 0),
+        let outcome = DiscoveryOutcome {
+            runtimes: result.runtimes.len(),
+            projects: result.projects.len(),
+            sessions: result.sessions.len(),
+            session_ids: result
+                .sessions
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect(),
+            journal_sequence: None,
         };
+        let Some(event) = registry.apply_discovery(identity, self.capabilities.clone(), result)
+        else {
+            return Ok(outcome);
+        };
+        let journal_sequence = event_normalizer::append(journal, &event)?;
         Ok(DiscoveryOutcome {
-            runtimes,
-            projects,
-            sessions,
-            session_ids,
-            journal_sequence,
+            journal_sequence: Some(journal_sequence),
+            ..outcome
         })
     }
 

@@ -12,6 +12,16 @@
 //! `unavailableCapabilities`, senza cambiare `SCHEMA_VERSION`: è un'aggiunta
 //! retrocompatibile in lettura. Un documento scritto prima di M1 non ha il
 //! campo e si legge con una lista vuota; la lista vuota non viene scritta.
+//!
+//! Dal M2.3 (AD-030) una discovery che non cambia il catalogo non viene
+//! scritta: il daemon residente la ripete a intervalli e il journal conserva
+//! soltanto gli snapshot che hanno cambiato qualcosa. Il replay non cambia,
+//! perché applicare uno snapshot che non ha cambiato nulla non cambiava nulla.
+//!
+//! La perdita di un adapter (M2.3) è il terzo evento del dominio,
+//! `RegistryEvent::AdapterLost`, nello stesso documento e con lo stesso
+//! schema: il replay la riapplica e un journal scritto prima di M2.3 si rilegge
+//! senza migrazione.
 
 use serde::{Deserialize, Serialize};
 
@@ -280,6 +290,28 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_round_trips_in_the_same_registry_document() {
+        // La perdita di un adapter (M2.3) è un evento del dominio `registry`
+        // con lo stesso schema: nessuna migrazione e nessun `SCHEMA_VERSION`
+        // nuovo, e il replay la riapplica allo stesso modo.
+        let event = RegistryEvent::AdapterLost {
+            adapter_instance_id: "ref.adapter".to_owned(),
+        };
+        let encoded = encode(&event).expect("codifica");
+        let document: serde_json::Value = serde_json::from_slice(&encoded).expect("documento JSON");
+        assert_eq!(document["domain"], serde_json::json!("registry"));
+        assert_eq!(document["schemaVersion"], serde_json::json!(SCHEMA_VERSION));
+        assert_eq!(
+            document["event"],
+            serde_json::json!({
+                "kind": "adapterLost",
+                "adapterInstanceId": "ref.adapter"
+            })
+        );
+        assert_eq!(decode(&encoded).expect("decodifica"), Decoded::Event(event));
+    }
+
+    #[test]
     fn a_discovery_and_a_change_replay_to_the_same_catalog() {
         let mut live = Registry::new();
         let adapter = AdapterIdentity {
@@ -288,11 +320,13 @@ mod tests {
             technical_surface_id: "synthetic".to_owned(),
             adapter_version: "0.1.0".to_owned(),
         };
-        let first = live.apply_discovery(
-            adapter,
-            vec!["readStatus".parse().expect("capability")],
-            discovery(),
-        );
+        let first = live
+            .apply_discovery(
+                adapter,
+                vec!["readStatus".parse().expect("capability")],
+                discovery(),
+            )
+            .expect("la prima discovery crea il catalogo");
         let second = live
             .apply_session_event(
                 "ref.adapter",
@@ -329,11 +363,13 @@ mod tests {
             technical_surface_id: "synthetic".to_owned(),
             adapter_version: "0.1.0".to_owned(),
         };
-        let event = registry.apply_discovery(
-            adapter,
-            vec!["readStatus".parse().expect("capability")],
-            discovery(),
-        );
+        let event = registry
+            .apply_discovery(
+                adapter,
+                vec!["readStatus".parse().expect("capability")],
+                discovery(),
+            )
+            .expect("la prima discovery crea il catalogo");
         let encoded = encode(&event).expect("codifica");
         let document: serde_json::Value = serde_json::from_slice(&encoded).expect("JSON");
         let session = &document["event"]["sessions"][0];

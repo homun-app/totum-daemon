@@ -88,6 +88,11 @@ impl Listener {
         &self.status
     }
 
+    /// Cella del riepilogo dell'hub residente, che lo stato riporta (M2.3).
+    pub fn summary(&self) -> crate::resident::SummaryCell {
+        self.status.summary()
+    }
+
     /// Limite effettivo di connessioni servite contemporaneamente.
     pub fn max_connections(&self) -> usize {
         MAX_CONNECTIONS

@@ -1,6 +1,6 @@
 # Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux, D5.3 su Windows)
 
-**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux; esteso a Windows con D5.3 (AD-024) e verificato dal job Windows a token non elevato.** Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti. Il dettaglio del backend Windows è in [windows-pipe.md](windows-pipe.md).
+**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux; esteso a Windows con D5.3 (AD-024) e verificato dal job Windows a token non elevato.** Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti. Il dettaglio del backend Windows è in [windows-pipe.md](windows-pipe.md). Dal 4 dicembre 2026 (M2.3, [AD-030](decisions.md#ad-030--revisione-totum-perdita-delladapter-e-supervisione-dellhub-residente-m23)) la risposta porta il riepilogo dell'hub residente, letto da una cella in memoria.
 
 ## Endpoint
 
@@ -55,7 +55,33 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 - la risposta è un `statusReport` con lo stesso identificatore della richiesta e `correlationId` uguale al `id` della richiesta;
 - `hubVersion` è la versione del pacchetto del **daemon**, mai quella della CLI;
 - `identity` è lo stato persistito reale: alla prima esecuzione `notInitialized`, reso dal client come stato leggibile, senza impronta inventata; una identità `present` riporta l'impronta del contratto;
+- dal M2.3 (AD-030) la risposta porta anche `hub`, il riepilogo dell'hub residente descritto sotto;
 - non esistono handshake, campi wire nuovi, `getHubIdentity` o altri messaggi. Una richiesta con superficie, tipo, corpo, versione o correlazione diversi non produce una risposta di successo.
+
+### Riepilogo dell'hub
+
+Il daemon ospita l'hub in un thread proprio, che ne è l'unico proprietario (AD-029). `getStatus` non legge il journal e non parla con quel thread: legge una **cella del riepilogo**, l'unica memoria condivisa fra i due thread, che il thread dell'hub aggiorna alla fine di un giro in cui qualcosa è cambiato. Il lock della cella è tenuto soltanto per copiare l'`Arc` del riepilogo o sostituire il valore — il riepilogo stesso è copiato fuori dal lock — e mai durante un'operazione di I/O: `getStatus` non attende mai il thread dell'hub, e viceversa.
+
+```json
+"hub": {
+  "state": "running",
+  "adapters": [
+    { "name": "reference", "state": "ready", "generation": 2, "consecutiveFailures": 1 }
+  ],
+  "sessions": {
+    "total": 4,
+    "ended": 1,
+    "byState": [ { "state": "input", "count": 2 }, { "state": "unknown", "count": 1 } ]
+  }
+}
+```
+
+- `state` è `running` oppure `faulted`: nel secondo caso una scrittura sul journal è fallita, gli adapter sono stati fermati e il thread dell'hub è terminato; il daemon resta in esecuzione e continua a rispondere.
+- `adapters` elenca gli adapter configurati in `adapters.json`, in ordine di nome e al più 16: `state` è `starting` (nessun tentativo ancora concluso), `ready` (l'host è pronto) oppure `backoff` (in attesa del prossimo tentativo, dopo un fallimento o una perdita); `generation` avanza a ogni avvio, anche fallito, ed è zero prima del primo; `consecutiveFailures` sono i fallimenti consecutivi della supervisione, che tornano a zero dopo 60 secondi di adapter pronto. Nell'hub bloccato un adapter già avviato resta `backoff`.
+- `sessions.total` sono le sessioni del catalogo, `sessions.ended` quante sono concluse e `byState` conta le non concluse per stato, in ordine di nome dello stato (`approval`, `completed`, `error`, `input`, `offline`, `paused`, `unknown`, `working`), con stati distinti e conteggi maggiori di zero. La somma dei `count` più `ended` è `total`: in un rapporto ricevuto un valore che non torna è rifiutato sul campo `hub`.
+- Il riepilogo contiene soltanto nomi, stati e conteggi: nessun identificativo di sessione, del runtime o del fornitore, e nessun contenuto. Un `statusReport` senza `hub` resta valido: è quello di un daemon precedente al M2.3 o di un server che non ospita l'hub.
+
+Il riepilogo è una fotografia al momento della lettura: la presenza di un adapter `ready` non dimostra che una sessione sia interrogabile, e uno stato `unknown` dice che l'adapter che la sosteneva è stato perso e non ha ancora ridichiarato lo stato ([registry.md](registry.md)).
 
 ## Verifica dell'account
 
@@ -122,7 +148,14 @@ Esito positivo, standard output:
 Daemon: raggiungibile
 Versione del daemon: 0.1.0
 Identità: non inizializzata
+Hub: attivo
+Adapter reference: pronto, generazione 2, fallimenti consecutivi 1
+Sessioni: 4, concluse 1
+Sessioni input: 2
+Sessioni unknown: 1
 ```
+
+Dal M2.3 le righe da `Hub:` in poi compaiono soltanto se il rapporto porta il riepilogo; con l'hub bloccato la prima è `Hub: bloccato`, uno stato dell'adapter è `in avvio`, `pronto` oppure `in attesa di riavvio`, e una riga `Sessioni <stato>: <n>` segue per ogni voce di `byState`, nell'ordine del rapporto. Un daemon senza adapter configurati stampa `Hub: attivo` e `Sessioni: 0, concluse 0`.
 
 Daemon non in esecuzione, standard error:
 
@@ -140,6 +173,7 @@ Su macOS (Apple Silicon) con la toolchain fissata 1.95.0 e radici temporanee sot
 - 13 prove d'integrazione in `crates/totum-daemon/tests/admin.rs` con il binario reale: versione del daemon e identità non inizializzata; richiesta frammentata; frame ostili (vuoto, oltre il limite, troncato, JSON non valido, superficie adapter, `getHubIdentity`, versione maggiore) che chiudono solo la propria connessione mentre una richiesta valida successiva riesce; client lento limitato che non blocca un client valido; `SIGKILL` seguito da riavvio che recupera il residuo, rimuove e riscrive l'evidenza e ricrea il socket, poi risponde; file regolare e collegamento simbolico preesistenti che fanno rifiutare l'avvio prima della prontezza lasciando la voce intatta; socket proprio a 0600 chiuso **senza evidenza**, con evidenza invalida e con identità discordante dall'evidenza, che restano intatti mentre l'avvio esce con 1 senza prontezza; evidenza orfana (senza socket) a 0600 con contenuto estraneo, che resta con la stessa identità e gli stessi byte mentre l'avvio esce con 1 senza prontezza; percorso oltre `sun_path` rifiutato con byte e limite e senza prontezza; seconda istanza rifiutata mentre la prima risponde; tre interrogazioni che non modificano lo stato persistito (confronto nome, inode, modalità e byte);
 - 5 prove in `crates/totum-cli/tests/status.rs`: output esatto con la versione del daemon e lo stato non inizializzato, poi uscita 1 a daemon fermo; `SIGKILL` seguito da un nuovo processo `totum status` che, dopo il riavvio del daemon, riceve versione e identità reali e il recupero dichiarato del residuo; riavvio con evidenza orfana valida (socket rimosso dalla prova) che consente al daemon di ripartire e a un nuovo processo `totum status` di ricevere versione e identità reali; correlazione o versione diverse rifiutate senza stampare uno stato raggiungibile; server che non risponde mai, con diagnosi del limite di 5 secondi e tempo trascorso misurato;
 - la suite `startup` (16 prove) attende ora anche `admin.sock` fra i nomi persistenti su macOS e Linux e ne verifica tipo socket e modalità 0600; le prove di percorso usano una base corta sotto `/tmp` per rispettare `sun_path`.
+- le 8 prove di [`m2_3_acceptance.rs`](../crates/totum-contract/tests/m2_3_acceptance.rs) fissano il formato wire del riepilogo `hub` — round-trip, riepilogo vuoto, rapporto senza `hub`, e i rifiuti di conteggi che non tornano, conteggio zero, stato o adapter ripetuti o fuori ordine, più di 16 adapter e stati sconosciuti —; le 7 di [`m2_3_resident.rs`](../crates/totum-daemon/tests/m2_3_resident.rs) interrogano il binario reale su macOS e Linux con l'adapter di riferimento abilitato: riepilogo con le sessioni dell'adapter, daemon senza adapter, riavvio con sessioni `unknown`, adapter che muore e torna in una generazione nuova, programma assente che non blocca la prontezza, `adapters.json` malformato che ferma l'avvio e le righe di `totum status`.
 - su Windows, con token non elevato: le prove di unità `admin::windows::tests` (nome, SID malformati, SDDL, prima istanza reale con DACL e proprietario interrogati, seconda prima istanza rifiutata, seconda istanza ammessa, server con eseguibile diverso respinto come `UnverifiedServer`, server corrispondente accettato) e l'integrazione `crates/totum-daemon/tests/admin_windows.rs` (binario reale accanto al test, prontezza con nome e limite, `totum-daemon` reale interrogato, frame ostili, client lento, seconda istanza rifiutata senza rimuovere la prima, endpoint assente dopo la terminazione); `tests/startup.rs` verifica la pipe nella prontezza e il riavvio; `crates/totum-cli/tests/status_windows.rs` esegue `totum status` reale due volte, con radice invariata e uscita 1 dopo la terminazione.
 
 Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linux) reindirizzata; nessun profilo o servizio reale è stato usato.
@@ -162,7 +196,7 @@ Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linu
 
 ## Cosa questo canale non fa
 
-- Non espone sessioni, adapter, comandi remoti, pairing, biometria o autorizzazione operativa.
+- Non espone sessioni, comandi remoti, pairing, biometria o autorizzazione operativa. Dal M2.3 il rapporto porta il riepilogo dell'hub — stati e conteggi, mai identificativi o contenuto di sessioni — letto da una cella in memoria.
 - Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
 - Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account e la named pipe solo dal namespace locale del sistema.
 - Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.

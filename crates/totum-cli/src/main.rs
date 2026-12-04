@@ -1,7 +1,9 @@
 //! CLI locale di Totum (D1, D5.1, D10).
 //!
-//! `status` interroga il canale amministrativo di macOS, Linux e Windows. `controllers`,
-//! `policy`, `agents`, `autostart` e `doctor` usano la libreria del daemon:
+//! `status` interroga il canale amministrativo di macOS, Linux e Windows e,
+//! quando il rapporto lo porta, stampa il riepilogo dell'hub residente (M2.3).
+//! `controllers`, `policy`, `agents`, `autostart` e `doctor` usano la libreria
+//! del daemon:
 //! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
 //! in esecuzione; le modifiche richiedono la radice libera e falliscono con
 //! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
@@ -21,6 +23,9 @@ use totum_daemon::doctor;
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
 use totum_daemon::platform;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use totum_daemon::admin::{AdapterSummaryState, HubSummary, HubSummaryState, IdentityState};
 
 const USAGE: &str = "Uso: totum <comando> [opzioni]
 
@@ -114,9 +119,13 @@ fn usage_error(message: impl std::fmt::Display) -> ExitCode {
 /// L'uscita è `0` soltanto dopo una risposta valida; la radice di stato viene
 /// solo verificata, mai creata, e il daemon non viene avviato né svegliato. La
 /// versione riportata è quella del daemon.
+///
+/// Se il rapporto porta il riepilogo dell'hub (M2.3), dopo le righe di sempre
+/// seguono lo stato dell'hub, una riga per adapter e il conteggio delle
+/// sessioni; un rapporto senza riepilogo non stampa nulla di nuovo.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn report_status() -> ExitCode {
-    use totum_daemon::admin::{IdentityState, query_status, status_endpoint};
+    use totum_daemon::admin::{query_status, status_endpoint};
 
     let endpoint = match status_endpoint() {
         Ok(endpoint) => endpoint,
@@ -132,9 +141,42 @@ fn report_status() -> ExitCode {
                     println!("Identità: presente, impronta {fingerprint}");
                 }
             }
+            if let Some(hub) = &report.hub {
+                print_hub_summary(hub);
+            }
             ExitCode::SUCCESS
         }
         Err(error) => fail(format!("stato non disponibile: {error}")),
+    }
+}
+
+/// Righe del riepilogo dell'hub: lo stato dell'hub, una riga per adapter e
+/// il conteggio delle sessioni, con una riga per ogni stato rappresentato,
+/// nell'ordine del rapporto.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn print_hub_summary(hub: &HubSummary) {
+    let state = match hub.state {
+        HubSummaryState::Running => "attivo",
+        HubSummaryState::Faulted => "bloccato",
+    };
+    println!("Hub: {state}");
+    for adapter in &hub.adapters {
+        let state = match adapter.state {
+            AdapterSummaryState::Starting => "in avvio",
+            AdapterSummaryState::Ready => "pronto",
+            AdapterSummaryState::Backoff => "in attesa di riavvio",
+        };
+        println!(
+            "Adapter {}: {}, generazione {}, fallimenti consecutivi {}",
+            adapter.name, state, adapter.generation, adapter.consecutive_failures
+        );
+    }
+    println!(
+        "Sessioni: {}, concluse {}",
+        hub.sessions.total, hub.sessions.ended
+    );
+    for entry in &hub.sessions.by_state {
+        println!("Sessioni {}: {}", entry.state.wire_name(), entry.count);
     }
 }
 

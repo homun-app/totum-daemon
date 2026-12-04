@@ -132,11 +132,13 @@ fn m1_r01_the_catalog_keeps_unknown_and_the_reason_of_absence() {
 #[test]
 fn m1_r02_the_journal_document_carries_the_reason_of_absence() {
     let mut registry = Registry::new();
-    let event = registry.apply_discovery(
-        adapter(),
-        adapter_capabilities(),
-        discovery(&unknown_discovery()),
-    );
+    let event = registry
+        .apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery(&unknown_discovery()),
+        )
+        .expect("the first discovery creates the catalog");
     let document: Value =
         serde_json::from_slice(&event_normalizer::encode(&event).expect("encode")).expect("JSON");
     let sessions = document["event"]["sessions"].as_array().expect("sessions");
@@ -154,11 +156,13 @@ fn m1_r02_the_journal_document_carries_the_reason_of_absence() {
 #[test]
 fn m1_r03_replay_rebuilds_the_same_catalog() {
     let mut live = Registry::new();
-    let snapshot = live.apply_discovery(
-        adapter(),
-        adapter_capabilities(),
-        discovery(&unknown_discovery()),
-    );
+    let snapshot = live
+        .apply_discovery(
+            adapter(),
+            adapter_capabilities(),
+            discovery(&unknown_discovery()),
+        )
+        .expect("the first discovery creates the catalog");
     let change = live
         .apply_session_event(
             ADAPTER,

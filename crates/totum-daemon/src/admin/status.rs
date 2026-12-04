@@ -2,6 +2,11 @@
 //!
 //! È indipendente dal trasporto: macOS e Linux lo servono sul socket, Windows
 //! sulla named pipe, con lo stesso documento e la stessa correlazione.
+//!
+//! Dal M2.3 lo stato include il riepilogo dell'hub residente, letto da una
+//! [`SummaryCell`] condivisa con il thread dell'hub (AD-030). La lettura è una
+//! copia dal lock tenuto per un istante: `getStatus` non attende mai il thread
+//! dell'hub e il lock non è mai tenuto durante un'operazione di I/O.
 
 use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, IdentityState, Message,
@@ -9,6 +14,7 @@ use totum_contract::{
 };
 
 use crate::identity;
+use crate::resident::SummaryCell;
 
 use super::error::AdminError;
 
@@ -17,10 +23,15 @@ use super::error::AdminError;
 pub struct Status {
     hub_version: &'static str,
     identity: IdentityState,
+    /// Riepilogo dell'hub residente: la sola memoria condivisa fra il thread
+    /// dell'hub e questo canale. L'istanza è clonata in ogni thread di servizio
+    /// e tutte leggono la stessa cella.
+    summary: SummaryCell,
 }
 
 impl Status {
-    /// Stato reale del processo, senza impronte inventate.
+    /// Stato reale del processo, senza impronte inventate e senza riepilogo
+    /// dell'hub finché il thread dell'hub non ne pubblica uno.
     pub fn new(identity: &identity::Identity) -> Self {
         let identity = match identity.state() {
             identity::State::NotInitialized => IdentityState::NotInitialized,
@@ -28,6 +39,7 @@ impl Status {
         Self {
             hub_version: env!("CARGO_PKG_VERSION"),
             identity,
+            summary: SummaryCell::new(),
         }
     }
 
@@ -36,8 +48,18 @@ impl Status {
         self.hub_version
     }
 
-    /// Risposta a `getStatus`, con la correlazione della richiesta.
+    /// Cella del riepilogo dell'hub: è quella che il thread dell'hub aggiorna
+    /// e che ogni `getStatus` legge.
+    pub fn summary(&self) -> SummaryCell {
+        self.summary.clone()
+    }
+
+    /// Risposta a `getStatus`, con la correlazione della richiesta. Il
+    /// riepilogo è copiato dalla cella prima di costruire il documento: il lock
+    /// della cella è rilasciato quando la copia è fatta e non si estende alla
+    /// codifica, che avviene nel chiamante.
     pub(super) fn report(&self, request: &Envelope) -> Result<Message, AdminError> {
+        let hub = self.summary.current();
         let correlation = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
             AdminError::UnexpectedResponse {
                 detail: error.to_string(),
@@ -55,6 +77,7 @@ impl Status {
             body: Body::Admin(AdminMessage::StatusReport(StatusReport {
                 hub_version: self.hub_version.to_owned(),
                 identity: self.identity.clone(),
+                hub,
             })),
         })
     }
