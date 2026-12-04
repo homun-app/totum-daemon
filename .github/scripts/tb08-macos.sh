@@ -125,6 +125,14 @@ account_exists() { id -u -- "$1" >/dev/null 2>&1; }
 
 group_exists() { dscl . -read "/Groups/$1" PrimaryGroupID >/dev/null 2>&1; }
 
+# Password effimera da un input finito. Il runner può far ereditare SIGPIPE
+# ignorato: in quel caso `tr </dev/urandom | head` non termina mai, perché tr
+# di BSD non si ferma sull'errore di scrittura. Il primo run di P10-B si è
+# bloccato proprio qui.
+new_password() {
+  head -c 48 /dev/urandom | base64 | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-24
+}
+
 # Crea un account standard effimero e lo registra soltanto se è stato creato
 # ora. Un account già presente è un ambiente inadeguato: non viene toccato.
 create_account() { # $1 nome, $2 home
@@ -135,12 +143,12 @@ create_account() { # $1 nome, $2 home
   fi
   # La password resta nel processo: non è stampata e l'account vive soltanto
   # nel runner effimero. Nessun login avviene con essa.
-  password=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24 || true)
+  password=$(new_password) || password=""
   if [[ ${#password} -lt 16 ]]; then
     printf 'generazione della password effimera fallita\n' >&2
     return 1
   fi
-  if ! sysadminctl -addUser "$name" -fullName "Totum TB-08 $name" -password "$password" \
+  if ! run_timeout 120 sysadminctl -addUser "$name" -fullName "Totum TB-08 $name" -password "$password" \
     -home "$home" -shell /bin/bash >/dev/null 2>&1; then
     printf "creazione dell'account %s fallita: nessun oggetto da registrare\n" "$name" >&2
     return 1
@@ -751,6 +759,18 @@ st_timeout() {
   st_pass "limite di tempo: 124 alla scadenza, uscita e segnale propagati"
 }
 
+st_password() {
+  local code out
+  set +e
+  out=$(trap '' PIPE; run_timeout 10 /bin/bash -c "$(declare -f new_password); new_password")
+  code=$?
+  set -e
+  [[ $code -eq 0 ]] || fail "self-test: generazione della password non terminata con SIGPIPE ignorato (uscita $code)"
+  [[ ${#out} -ge 16 ]] || fail "self-test: password effimera troppo corta (${#out} caratteri)"
+  [[ $out =~ ^[A-Za-z0-9]+$ ]] || fail "self-test: password effimera con caratteri inattesi"
+  st_pass "password effimera: termina anche con SIGPIPE ignorato"
+}
+
 st_cleanup() {
   local box log count
   box=$(mktemp -d "$WORK/clean.XXXXXX")
@@ -813,6 +833,7 @@ self_test() {
   st_env_refusal "esecuzione senza root" Darwin 1 true github-hosted
   st_verdicts
   st_timeout
+  st_password
   st_cleanup
   st_own_tree
   say "self-test superato: $ST_PASSED verifiche"

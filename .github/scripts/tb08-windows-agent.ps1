@@ -92,12 +92,15 @@ function Invoke-Operation {
             }
             'read_acl' { $null = Get-Acl -LiteralPath $Root -ErrorAction Stop }
             'write_acl' {
+                # In .NET moderno GetAccessControl e SetAccessControl sono
+                # estensioni statiche di FileSystemAclExtensions, non metodi
+                # di DirectoryInfo.
                 $info = [System.IO.DirectoryInfo]::new($Root)
-                $acl = $info.GetAccessControl()
+                $acl = [System.IO.FileSystemAclExtensions]::GetAccessControl($info)
                 $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
                 $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Read', 'Allow')
                 $acl.AddAccessRule($rule)
-                $info.SetAccessControl($acl)
+                [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $acl)
             }
             'rename_ancestor' { [System.IO.Directory]::Move($parent, "$parent.rinominato") }
             default { throw "operazione sconosciuta: $Op" }
