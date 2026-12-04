@@ -16,6 +16,8 @@ Ogni fase si apre dopo il merge della precedente. Le prove delle fasi successive
 
 ## M2.1 — Richieste del runtime sulla superficie C
 
+**Implementata il 4 dicembre 2026** sul ramo `fabio/m2-1-request-messages`.
+
 ### `requestRaised` (adapter → hub)
 
 L'adapter segnala che il runtime chiede una decisione o un input. I campi corrispondono esattamente a `authz::RequestDraft`:

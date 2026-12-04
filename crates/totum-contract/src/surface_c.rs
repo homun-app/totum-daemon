@@ -17,11 +17,16 @@
 //! - accettazione di un'operazione (`operationAccepted`) e suo esito
 //!   (`operationResult`);
 //! - errore certo (`OperationOutcome::Failed`) ed esito incerto
-//!   (`OperationOutcome::OutcomeUnknown`).
+//!   (`OperationOutcome::OutcomeUnknown`);
+//! - richiesta del runtime (`requestRaised`), la cui classe di rischio
+//!   riportata può essere assente o sconosciuta a questa revisione, e sua
+//!   chiusura decisa dal runtime (`requestResolved`): lo stato `approval` o
+//!   `input` di un evento non porta l'azione né la sua impronta.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{DecodeError, ProtocolError, ValidationError};
 use crate::ids::{
@@ -29,6 +34,7 @@ use crate::ids::{
     ProductId, ProjectId, RequestId, RuntimeInstanceId, SessionId, TechnicalSurfaceId,
 };
 use crate::limits;
+use crate::surface_b::{RequestKind, RiskClass, StructuredAction};
 use crate::version::{ProtocolRange, Version};
 use crate::wire::PayloadReader;
 
@@ -546,6 +552,122 @@ impl SessionEvent {
                 "must be greater than zero",
             ));
         }
+        Ok(())
+    }
+}
+
+/// Richiesta del runtime segnalata dall'adapter: il runtime chiede una
+/// decisione o un input mentre la sessione è collegata.
+///
+/// I campi sono quelli della richiesta che l'hub mostra al controller. La
+/// classe effettiva e la sua base non viaggiano su questa superficie: le
+/// decide la policy dell'hub (AD-019) e arrivano al controller con
+/// `requestUpdate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestRaised {
+    pub session_id: SessionId,
+    /// Revisione della sessione che ha prodotto la richiesta.
+    pub session_revision: u64,
+    pub request_id: RequestId,
+    pub kind: RequestKind,
+    pub action: StructuredAction,
+    /// Perché il runtime chiede: un testo breve e redatto, non un comando.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Classe riportata dall'adapter, quando ne riporta una che questa
+    /// revisione conosce. Una classe sconosciuta si decodifica come assente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_risk: Option<RiskClass>,
+}
+
+impl RequestRaised {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            session_id: reader.take("sessionId")?,
+            session_revision: reader.take("sessionRevision")?,
+            request_id: reader.take("requestId")?,
+            kind: reader.take("kind")?,
+            action: reader.take("action")?,
+            explanation: reader.take_optional("explanation")?,
+            expires_at_unix_ms: reader.take_optional("expiresAtUnixMs")?,
+            // Assente, `null` e classe sconosciuta coincidono: nessuna classe riportata.
+            reported_risk: reader
+                .take_optional_with("reportedRisk", decode_reported_risk)?
+                .flatten(),
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if self.session_revision == 0 {
+            return Err(ValidationError::invalid(
+                "sessionRevision",
+                "must be greater than zero",
+            ));
+        }
+        self.action.validate()?;
+        if let Some(explanation) = &self.explanation {
+            limits::validate_short_text("explanation", explanation)?;
+        }
+        if let Some(expires_at) = self.expires_at_unix_ms
+            && expires_at == 0
+        {
+            return Err(ValidationError::invalid(
+                "expiresAtUnixMs",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Legge la classe di rischio riportata dall'adapter, con i nomi wire di
+/// [`RiskClass`]. Una stringa che non nomina una classe di questa revisione
+/// si decodifica come assente: non è un errore e non diventa una classe
+/// inventata. Un adapter più recente può riportare una classe che l'hub non
+/// conosce ancora, e l'hub la tratta come assente, cioè `high` con conferma
+/// esplicita (AD-019, AD-028). Un valore che non è una stringa resta un
+/// errore sul campo.
+fn decode_reported_risk(value: Value) -> Result<Option<RiskClass>, String> {
+    match value {
+        Value::String(_) => Ok(serde_json::from_value(value).ok()),
+        _ => Err("must be a string naming a risk class".to_string()),
+    }
+}
+
+/// Esito con cui il runtime ha chiuso una richiesta da solo. `applied` dice
+/// che la decisione o l'input è stato applicato; `outcomeUnknown` dichiara
+/// che il runtime non può stabilirlo, non che la richiesta non è stata
+/// soddisfatta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestResolution {
+    Applied,
+    OutcomeUnknown,
+}
+
+/// Richiesta chiusa dal runtime, per esempio perché l'utente ha deciso nel
+/// terminale: non attende più una decisione remota.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestResolved {
+    pub session_id: SessionId,
+    pub request_id: RequestId,
+    pub resolution: RequestResolution,
+}
+
+impl RequestResolved {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            session_id: reader.take("sessionId")?,
+            request_id: reader.take("requestId")?,
+            resolution: reader.take("resolution")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         Ok(())
     }
 }

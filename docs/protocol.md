@@ -1,12 +1,12 @@
 # Contratti di lavoro delle superfici A, B e C
 
-**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1); stato `unknown` e capability assenti con motivo dal 4 dicembre 2026 (M1, AD-027).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La superficie B esiste soltanto come tipi del crate secondo AD-019: nessun canale, nessun controller reale e nessuna autorizzazione implementata. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
+**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1); stato `unknown` e capability assenti con motivo dal 4 dicembre 2026 (M1, AD-027); richieste del runtime sulla superficie C dal 4 dicembre 2026 (M2.1, AD-028).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora hub operativo, pairing, crittografia o adapter. La superficie B esiste soltanto come tipi del crate secondo AD-019: nessun canale, nessun controller reale e nessuna autorizzazione implementata. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
 
 ## Ambito
 
 - **Superficie A — amministrazione locale.** Solo richiesta e risposta di stato e identità dell'hub. Il canale locale serve soltanto `getStatus`; `getHubIdentity` resta definito nel crate ma non è servito.
 - **Superficie B — controllo operativo da controller associati.** Tipi di lavoro per richieste da approvare o rispondere, invio, ricevuta e consultazione di comandi. Non esiste un trasporto e l'hub non ne è ancora un server.
-- **Superficie C — comunicazione adapter–hub.** Handshake, capability dichiarate, discovery, collegamento alla sessione, eventi, operazioni e loro esiti, liveness.
+- **Superficie C — comunicazione adapter–hub.** Handshake, capability dichiarate, discovery, collegamento alla sessione, eventi, richieste del runtime e loro chiusura, operazioni e loro esiti, liveness.
 - **Fuori ambito.** Trasporti remoti, hub operativo, registry, journal, autorizzazione operativa, pairing, crittografia, identità dei controller, persistenza e qualunque implementazione dell'app mobile o del relay. Il framing locale (prefisso di lunghezza e credenziali del peer) non fa parte del documento e non aggiunge campi all'envelope.
 
 ## Envelope
@@ -56,6 +56,7 @@ La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianz
 - La negoziazione sceglie la **versione più alta in comune** fra i due intervalli. Se non esiste, o se le maggiori differiscono, il risultato è l'errore applicativo `protocolIncompatible`.
 - Questa revisione supporta `1.0` per le superfici A e B, che condividono la stessa versione, e `1.0` per la superficie C, con intervallo `1.0..=1.0`. Una differenza minore è additiva soltanto entro la stessa maggiore; un lettore precedente ignora i campi nuovi ma rifiuta i tipi di messaggio nuovi.
 - Lo stato `unknown` e il campo `unavailableCapabilities` (M1) sono entrati nel contratto di lavoro della superficie C senza una versione minore, secondo AD-027: il contratto non è ancora stabile e nessun adapter o hub è distribuito fuori da questo repository. Per le revisioni successive alla prima distribuzione vale invece la regola di AD-027: un valore nuovo di un insieme chiuso richiede una versione minore e non viene inviato a un interlocutore che ha negoziato la precedente, perché un lettore precedente lo rifiuterebbe invece di ignorarlo.
+- I tipi `requestRaised` e `requestResolved` (M2.1) sono entrati allo stesso modo e per le stesse ragioni (AD-028). Dopo la prima distribuzione varrà anche per loro la regola di AD-027, visto che un lettore precedente rifiuta un tipo di messaggio nuovo invece di ignorarlo.
 - La negoziazione non finge compatibilità: una versione sconosciuta produce un rifiuto, non una selezione arbitraria.
 
 ## Superficie A: amministrazione locale
@@ -230,6 +231,8 @@ Regole:
 | Tipo | Direzione | Payload |
 | --- | --- | --- |
 | `sessionEvent` | adapter → hub | `sessionId`, `revision`, `event` |
+| `requestRaised` | adapter → hub | `sessionId`, `requestId`, `sessionRevision`, `kind`, `action`, `explanation?`, `expiresAtUnixMs?`, `reportedRisk?` |
+| `requestResolved` | adapter → hub | `sessionId`, `requestId`, `resolution` |
 | `operation` | hub → adapter | `operationId`, `sessionId`, `expiresAtUnixMs?`, `operation` |
 | `operationAccepted` | adapter → hub | `operationId` |
 | `operationRejected` | adapter → hub | `operationId`, `error` |
@@ -289,6 +292,63 @@ Esempio di esito incerto ([fixture](../crates/totum-contract/tests/fixtures/vali
 }
 ```
 
+### Richieste del runtime
+
+Lo stato `approval` o `input` di un `sessionEvent` dice come appare la sessione, non che cosa chiede il runtime: non porta l'azione né la sua impronta, quindi da solo non lega una decisione all'azione approvata. L'adapter segnala la richiesta con due messaggi dedicati (M2.1, AD-028):
+
+- `requestRaised`: il runtime chiede una decisione (`approval`) oppure un input (`input`);
+- `requestResolved`: il runtime ha chiuso la richiesta da solo, per esempio perché l'utente ha deciso nel terminale.
+
+Esempio ([fixture](../crates/totum-contract/tests/fixtures/valid/request-raised.json)):
+
+```json
+{
+  "surface": "adapter",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-request-raised",
+  "type": "requestRaised",
+  "sessionId": "session-1",
+  "sessionRevision": 2,
+  "requestId": "request-1",
+  "kind": "approval",
+  "action": {
+    "description": "Run the project test suite",
+    "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "explanation": "The runtime needs permission to execute the test command",
+  "expiresAtUnixMs": 1893456000000,
+  "reportedRisk": "medium"
+}
+```
+
+`requestRaised` porta i dati con cui l'hub apre la richiesta; `requestUpdate` sulla superficie B li ripresenta al controller con la classificazione decisa dall'hub.
+
+| Campo | Regola |
+| --- | --- |
+| `sessionId`, `requestId` | obbligatori, con le stesse regole degli identificatori esistenti |
+| `sessionRevision` | obbligatoria, maggiore di zero: è la revisione della sessione che ha prodotto la richiesta |
+| `kind` | obbligatorio, `approval` oppure `input`: lo stesso tipo della superficie B |
+| `action` | obbligatoria, la stessa azione strutturata della superficie B. Un digest non valido è un errore sul campo `action`; una descrizione oltre 256 caratteri è un errore sul campo `action.description` |
+| `explanation` | facoltativa, testo breve: non vuoto, al massimo 256 caratteri e senza caratteri di controllo; l'errore è sul campo `explanation` |
+| `expiresAtUnixMs` | facoltativo, maggiore di zero |
+| `reportedRisk` | facoltativa, `low`, `medium` o `high`: la stessa classe della superficie B |
+
+I campi facoltativi assenti non si scrivono. Regole:
+
+- **Una classe riportata sconosciuta si decodifica come assente**, non come errore e mai come una classe inventata: un adapter più recente può riportare una classe che questa revisione non conosce, e l'hub la tratta come assente, cioè `high` con conferma esplicita (AD-019). Un valore che non è una stringa resta un errore sul campo `reportedRisk`.
+- La classe effettiva e la sua base non viaggiano su questa superficie: le decide la policy dell'hub e arrivano al controller con `requestUpdate`.
+- `explanation` è un testo breve, più restrittivo del dettaglio che la superficie B accetta per lo stesso campo: tutto ciò che un adapter può inviare può essere ripresentato al controller senza tagli.
+- `requestResolved` ha tre campi obbligatori. `resolution` è `applied` oppure `outcomeUnknown`, con lo stesso significato dell'esito di un'operazione: un esito incerto non afferma che la richiesta sia fallita. Un altro valore è un errore sul campo `resolution`. Una richiesta chiusa dal runtime non attende più una decisione remota.
+- I due tipi esistono **soltanto sulla superficie `adapter`**: lo stesso documento con `"surface": "controller"` ha un tipo sconosciuto. Non portano `correlationId`, come `sessionEvent`.
+- In questa revisione l'hub non li usa ancora: l'host li tratta come un messaggio inatteso, e li riceverà l'hub residente di M2.2.
+
+L'adapter di riferimento `totum-reference-adapter` li emette in due modalità di prova, che M2.1 aggiunge a quelle di guasto di D6 senza cambiare la modalità `normal` (nessuna richiesta, stesse capability dichiarate). Come le altre, sono parametri riservati alle prove e non opzioni del daemon di produzione:
+
+- `requests`: `adapterHello` dichiara anche `receiveInput` e, nella discovery, `sess.two` dichiara `receiveInput`. Al collegamento di `sess.one` l'adapter invia un `sessionEvent` `updated` con stato `approval` e revisione 1, poi un `requestRaised` con `requestId` `req.approval.one`, `kind` `approval`, `sessionRevision` 1 e `reportedRisk` `low`. Al collegamento di `sess.two` invia un `sessionEvent` con stato `input` e revisione 1, poi un `requestRaised` con `requestId` `req.input.two`, `kind` `input` e `sessionRevision` 1, senza classe riportata. `sess.three` emette soltanto l'evento della modalità `normal`; le operazioni si gestiscono come in `normal`. La descrizione dell'azione non è vuota e il digest è sempre lo stesso, di 64 caratteri esadecimali.
+- `local-decision`: identica a `requests`, ma subito dopo il `requestRaised` di `sess.one` l'adapter invia `requestResolved` con `resolution` `applied`. Simula la decisione presa nel terminale prima di quella remota.
+
+Le sei prove di [`m2_1_requests.rs`](../crates/totum-reference-adapter/tests/m2_1_requests.rs) parlano con il processo dell'adapter direttamente, con la cornice della superficie C.
+
 ## Errori
 
 Due livelli distinti:
@@ -327,11 +387,11 @@ Gli identificatori sono opachi: il contratto non impone un formato Totum o del f
 
 Le fixture sono in [`crates/totum-contract/tests/fixtures/`](../crates/totum-contract/tests/fixtures/README.md), con dati interamente sintetici:
 
-- `valid/` — un esempio per ogni messaggio supportato, inclusi i cinque della superficie B, più due documenti di M1: `discovery-result-unknown.json`, con una sessione in stato `unknown` e `reply` assente per `sessionNotPrepared`, e `session-event-unknown.json`, con un evento che porta una sessione a `unknown`;
-- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando; di M1, motivo di assenza sconosciuto (`unavailable-unknown-reason.json`), capability dichiarata e assente insieme (`unavailable-also-declared.json`), capability assente due volte (`unavailable-duplicate.json`), sessione senza `conversation` o senza `execution` (`session-missing-conversation.json`, `session-missing-execution.json`);
+- `valid/` — un esempio per ogni messaggio supportato, inclusi i cinque della superficie B, più due documenti di M1: `discovery-result-unknown.json`, con una sessione in stato `unknown` e `reply` assente per `sessionNotPrepared`, e `session-event-unknown.json`, con un evento che porta una sessione a `unknown`; più tre di M2.1: `request-raised.json`, con tutti i campi facoltativi, `request-raised-minimal.json`, senza, e `request-resolved.json`;
+- `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando; di M1, motivo di assenza sconosciuto (`unavailable-unknown-reason.json`), capability dichiarata e assente insieme (`unavailable-also-declared.json`), capability assente due volte (`unavailable-duplicate.json`), sessione senza `conversation` o senza `execution` (`session-missing-conversation.json`, `session-missing-execution.json`); di M2.1, revisione di sessione zero (`request-raised-zero-revision.json`), impronta dell'azione non valida (`request-raised-bad-digest.json`), azione mancante (`request-raised-missing-action.json`) e risoluzione sconosciuta (`request-resolved-unknown-resolution.json`);
 - `incompatible/` — handshake con maggiore 2.0, rifiutato come incompatibile.
 
-I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le 17 prove di [`m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) fissano il formato wire di M1: lo stato `unknown` distinto da `offline` e i sette stati precedenti invariati, il round-trip delle capability assenti, l'omissione della lista vuota, i quattro motivi, i rifiuti, il limite di 64 voci, la capability sconosciuta ammessa, i riferimenti a conversazione ed esecuzione ancora obbligatori, la versione che resta `1.0` e nessuna capability `observe`. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
+I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le 17 prove di [`m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) fissano il formato wire di M1: lo stato `unknown` distinto da `offline` e i sette stati precedenti invariati, il round-trip delle capability assenti, l'omissione della lista vuota, i quattro motivi, i rifiuti, il limite di 64 voci, la capability sconosciuta ammessa, i riferimenti a conversazione ed esecuzione ancora obbligatori, la versione che resta `1.0` e nessuna capability `observe`. Le 16 prove di [`m2_1_acceptance.rs`](../crates/totum-contract/tests/m2_1_acceptance.rs) fissano il formato wire di M2.1: il round-trip dei due messaggi, l'omissione dei campi facoltativi, i due tipi di richiesta, la classe riportata conosciuta conservata e quella sconosciuta resa assente, il valore non stringa rifiutato, i limiti dei testi, i campi obbligatori, i due tipi assenti sulle altre superfici e la versione che resta `1.0`. Le 16 prove di [`m2_1_wire.rs`](../crates/totum-contract/tests/m2_1_wire.rs) ne sono il complemento: i valori decodificati dei due messaggi, i valori non stringa di `reportedRisk`, il suo `null` esplicito, un nome di classe riconosciuto solo se esatto, il testo di `explanation`, la correlazione rifiutata, l'assenza sulla superficie A, l'omissione in codifica e l'assenza di panici sui documenti troncati o alterati. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
 
 ## Non obiettivi
 
