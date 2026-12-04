@@ -1020,7 +1020,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-026 — Isolamento fra account in CI su macOS e Windows e chiusura di D3 (P10-B)
 
-**Data:** 4 dicembre 2026. **Stato:** autorizzata dal proprietario il 4 dicembre 2026; D3 si chiude quando `tb08-macos` e `tb08-windows` sono verdi su `main`. **Ambito:** harness e CI (`.github/scripts/tb08-macos.sh`, `tb08-windows.ps1`, `tb08-windows-agent.ps1`, `.github/workflows/ci.yml`); nessuna modifica al codice del daemon.
+**Data:** 4 dicembre 2026. **Stato:** autorizzata dal proprietario il 4 dicembre 2026 e attuata con la PR #9 (`92e220e`); `tb08-macos` e `tb08-windows` sono verdi su `main` nel run 47312222820, quindi **D3 è chiuso**. **Ambito:** harness e CI (`.github/scripts/tb08-macos.sh`, `tb08-windows.ps1`, `tb08-windows-agent.ps1`, `.github/workflows/ci.yml`); nessuna modifica al codice del daemon.
 
 **Contesto.** P10 restava aperto per prove manuali su macchine dedicate mai disponibili: T3 e T20 (isolamento fra account) su macOS e Windows, T19 (ACL estese) e T15 (avvio reale al login). Le deroghe AD-016 e AD-017 hanno permesso di integrare D4–D10 con P10 aperto. Su Linux T3 e T20 erano già automatizzati in `tb08-linux`.
 
