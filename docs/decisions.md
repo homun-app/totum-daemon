@@ -1038,7 +1038,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-027 — Stato `unknown` e capability assenti con motivo (M1)
 
-**Data:** 4 dicembre 2026. **Stato:** accettata; M1 autorizzato dal proprietario il 4 dicembre 2026, implementazione in corso. **Ambito:** `totum-contract` (superficie C), `registry` ed `event_normalizer` del daemon. Specifica: [M1](m1-contract.md).
+**Data:** 4 dicembre 2026. **Stato:** accettata e attuata; M1 autorizzato dal proprietario il 4 dicembre 2026 e implementato nella [PR #11](https://github.com/homun-app/totum-daemon/pull/11), con le 24 prove di accettazione e i 14 job della CI verdi nel run 47332816051. **Ambito:** `totum-contract` (superficie C), `registry` ed `event_normalizer` del daemon. Specifica: [M1](m1-contract.md).
 
 **Contesto.** Il primo adapter di prodotto attraverserà questi contratti. Il 4 dicembre 2026 il proprietario ha deciso un nuovo stato `unknown`, distinto da `offline`. Un runtime può permettere di osservare e decidere una sessione avviata fuori da Totum, ma non di risponderle. Il contratto non sa dire né «stato ignoto» né «capability assente per questo motivo».
 

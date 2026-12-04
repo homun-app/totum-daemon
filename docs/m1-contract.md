@@ -1,6 +1,6 @@
 # M1 — Stato `unknown` e capability assenti con motivo
 
-**Implementato il 4 dicembre 2026** sul ramo `fabio/m1-contract-spec`.
+**Implementato il 4 dicembre 2026** nella [PR #11](https://github.com/homun-app/totum-daemon/pull/11), sul ramo `fabio/m1-contract-spec`.
 
 **Specifica del 4 dicembre 2026, per l'implementazione di M1.** Decisioni in [AD-027](decisions.md#ad-027--stato-unknown-e-capability-assenti-con-motivo-m1). Prove di accettazione già scritte: [`crates/totum-contract/tests/m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) (17 prove) e [`crates/totum-daemon/tests/m1_registry.rs`](../crates/totum-daemon/tests/m1_registry.rs) (7 prove), con le fixture `*-unknown.json`, `unavailable-*.json` e `session-missing-*.json` in `crates/totum-contract/tests/fixtures/`.
 
