@@ -134,8 +134,8 @@ pub const LEGACY_SCHEMA_VERSION: u64 = 1;
 /// (`io_failed`), impedisce anche il ripristino della crescita e rende il
 /// recupero inaffidabile. Le fasi che possono oltrepassare la soglia sono
 /// quindi il commit durabile, la riserva di manutenzione (per scelta) e il
-/// ripristino eseguito da redb alla riapertura; il tetto rigido resta un
-/// requisito aperto.
+/// ripristino eseguito da redb alla riapertura; il tetto rigido non è
+/// promesso, secondo il contratto registrato in AD-025.
 ///
 /// Totum non compatta né tronca il file: lo spazio riutilizzabile al suo
 /// interno non riduce necessariamente la lunghezza. redb 5.0.0 però riduce la

@@ -3,7 +3,7 @@
 Le sezioni registrano il contesto delle singole decisioni; per le evidenze di esecuzione correnti, inclusi i limiti superati dalle CI successive, vedere [ci-verification.md](ci-verification.md).
 
 
-Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4, per D5.1 e D5.2, per il progetto di D5.3 e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
+Registro pubblico delle decisioni che riguardano questo repository. Le decisioni valgono per gli incrementi D1 e D2, per i passi da P1 a P9 di D3, per P10-A, per D4, per D5.1 e D5.2, per D5.3 e per D6–D10 secondo la deroga AD-017; non fissano il futuro protocollo del prodotto.
 
 ## AD-001 — Codifica JSON UTF-8 per i contratti di lavoro A/C
 
@@ -435,8 +435,8 @@ Il grafo risolto aggiunge redb e riusa libc già presente.
 
 Questo primo modulo offre append atomico a batch e lettura paginata per
 sequenza. Il risultato di append conferma il commit redb. La durabilità
-della pubblicazione iniziale del file richiede ancora un contratto e prove
-specifiche. Un errore ritornato dal commit è classificato come esito
+della pubblicazione iniziale del file è regolata dal contratto registrato in
+AD-025. Un errore ritornato dal commit è classificato come esito
 sconosciuto e richiede riapertura, senza ritentare automaticamente.
 
 Restano da integrare epoch, snapshot e retention, aggiunti nel passo successivo descritto sotto. L'API del modulo è una base interna per questi passi.
@@ -733,8 +733,9 @@ oltre la soglia degli append e il ripristino eseguito da redb alla riapertura
 non è governato dal budget. Non è dimostrabile un tetto fisico: `redb =5.0.0`
 non espone un limite di dimensione, e rifiutare la crescita nel backend non è
 un'alternativa, perché una `set_len` fallita blocca il backend (`io_failed`),
-impedisce anche `rollback_growth` e rende il recupero inaffidabile. Il requisito
-del tetto rigido resta aperto. redb può inoltre ridurre la coda libera al
+impedisce anche `rollback_growth` e rende il recupero inaffidabile. Il tetto
+rigido non è promesso: AD-025 registra il contratto della soglia preventiva e
+le sue esclusioni. redb può inoltre ridurre la coda libera al
 commit, quindi una transazione rifiutata avrebbe potuto produrre un file più
 corto della soglia. Il journal non chiama `compact()` e non tronca il file: lo
 spazio riutilizzabile interno non riduce la lunghezza, e un file già oltre la
@@ -981,3 +982,38 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Prove.** Eseguite: unità su nome, SDDL, confronto del percorso e pipe reale con prima istanza e DACL interrogata; integrazione del binario reale con ostilità del framing, client lento, seconda istanza rifiutata e endpoint assente; prontezza e riavvio in `tests/startup.rs`; `totum status` reale in `crates/totum-cli/tests/status_windows.rs`. L'isolamento fra due account reali resta una prova manuale o da progettare come TB-08. Dettaglio in [windows-pipe.md](windows-pipe.md).
 
 **Revisione.** Dopo l'implementazione, con un secondo account reale nelle CI, con la verifica della firma dell'eseguibile e con la chiusura di P10.
+
+## AD-025 — Contratto di capacità e durabilità del journal (Q34)
+
+**Data:** 3 dicembre 2026. **Stato:** registrata come completamento di Q34, autorizzato dal proprietario il 3 dicembre 2026. **Ambito:** modulo `journal` di D4, `platform` (`DirectorySync`, `sync_directory`), `startup` e binario `totum-daemon`; soltanto contratto, testi e commenti, senza modifiche di comportamento.
+
+**Contesto.** Q34 ha scelto redb il 28 novembre 2026 (AD-014) e ha lasciato due contratti da dichiarare: la soglia fisica di crescita, al posto di un tetto rigido che redb 5.0.0 non può garantire, e l'esito esplicito della durabilità della pubblicazione iniziale del file. Il codice applica entrambi dal primo modulo journal e dall'integrazione con l'avvio; mancava la registrazione pubblica con le sue esclusioni.
+
+**Decisione — capacità fisica.**
+
+- La misura è la lunghezza effettiva di `journal.redb` aperto e verificato, letta dall'handle del backend: non i byte logici governati dalla retention e non lo spazio del filesystem.
+- `JournalBudget { max_file_bytes, maintenance_reserve }`; un limite nullo o una riserva nulla o non inferiore al limite sono rifiutati prima di qualunque accesso al file. L'apertura applica la fixture provvisoria di 8 MiB con 4 MiB di riserva; i valori di prodotto restano di Q23/Q34 e non sono fissati qui.
+- Il controllo avviene sulla lunghezza già raggiunta dalla transazione, prima del commit. Se il file supera `max_file_bytes`, Totum annulla esplicitamente la transazione e restituisce `JournalError::CapacityExhausted` soltanto se l'annullamento riesce: nessun evento, sequenza o metadato è visibile e l'istanza resta utilizzabile. Un annullamento fallito produce `JournalError::RollbackFailed` e impone la riapertura.
+- Il limite è inclusivo: raggiungerlo è ammesso, superarlo di un byte è rifiutato.
+- Una scrittura che riusa spazio già allocato non estende il file e resta ammessa anche quando la manutenzione ha portato il file sopra la soglia.
+- `maintenance_reserve` è la parte di limite non disponibile agli append: snapshot, retention, reset, migrazione e recupero possono usarla.
+- **La soglia è preventiva e non un tetto rigido.** redb 5.0.0 estende il file geometricamente dentro la transazione e non espone un limite di dimensione; il commit durabile può allocare pagine di sistema dopo la misura e il ripristino all'apertura non è governato dal budget. Rifiutare la crescita nel backend con `set_len` blocca permanentemente il motore (`io_failed`), impedisce `rollback_growth` e rende il recupero inaffidabile. Il contratto quindi non promette un tetto rigido né un troncamento: dichiara le fasi che possono superare la soglia, cioè il commit durabile, la riserva per scelta e il ripristino, e che un rifiuto avviene prima della pubblicazione degli eventi.
+- Totum non compatta e non tronca il file; lo spazio riutilizzabile dentro redb non riduce necessariamente la lunghezza. I rifiuti sono espliciti, senza ritentativi automatici e senza effetti esterni.
+
+**Decisione — durabilità della pubblicazione iniziale.**
+
+- `Publication::{Durable, NotDurable { detail }}` accompagna `StartupKind::FirstRun` e `StartupKind::InterruptedBootstrap`; la riapertura di un principale esistente (`Existing`) non produce una nuova pubblicazione.
+- `Durable` soltanto con `platform::DirectorySync::Synced`, cioè quando la sincronizzazione della voce di directory (`fsync` sulla directory ancorata) è confermata dopo la pubblicazione; il contenuto del file è sincronizzato da redb con `sync_data`, che su macOS usa `F_FULLFSYNC` e su Linux `fsync`.
+- Su Windows `sync_directory` restituisce `Unsupported`, quindi l'esito è sempre `NotDurable`; la durabilità della voce non viene dedotta da quella del file. Anche un errore di sincronizzazione produce `NotDurable`.
+- `NotDurable` non è un errore: il commit e la pubblicazione sono avvenuti, l'operazione non viene ritentata e il daemon lo riporta su standard error prima della prontezza. Un errore di commit redb resta invece un esito sconosciuto che richiede la riapertura.
+- Il punto di commit è il commit redb sul temporaneo, prima della pubblicazione; un principale pubblicato è già valido e le finestre di crash fra creazione, commit, pubblicazione e sincronizzazione sono coperte dalle prove già registrate in AD-014.
+
+**Conseguenze.**
+
+- Q34 è completo nella parte del contratto: il tetto rigido non è più un requisito aperto, è escluso dal contratto pubblicato e sostituito dalla soglia preventiva dichiarata. La durabilità dopo la perdita di alimentazione resta un limite delle prove, non una promessa del contratto.
+- Nessuna modifica di comportamento e nessuna nuova dipendenza: il codice già applica il contratto; la decisione lo rende pubblico e vincolante e aggiorna i testi che lo presentavano come aperto.
+- Restano aperti P10/D3, la durabilità alla perdita di alimentazione, l'isolamento fra account e i proprietari estranei di `state.lock` e `identity.json`; nessuna release è autorizzata da questa decisione.
+
+**Prove.** `journal::tests`: budget invalido rifiutato senza toccare il file; append oltre il budget rifiutato senza traccia; annullamento fallito con riapertura obbligatoria e stato committato intatto; soglia inclusiva e un byte sotto rifiutato con la stessa crescita; rifiuto che lascia spazio a snapshot, retention e append successivi; riuso di spazio senza crescita. Crash reali prima del temporaneo, prima del commit, dopo il commit e prima della pubblicazione, dopo la pubblicazione e prima della sincronizzazione. `tests/journal.rs` verifica che la pubblicazione sia `Durable` su Unix e `NotDurable` su Windows in prima esecuzione e dopo un bootstrap interrotto; le suite `journal` sono eseguite sui runner nativi macOS, Linux e Windows. La durabilità alla perdita di alimentazione non è provata.
+
+**Revisione.** Da rivedere quando redb offrirà un limite di dimensione, quando Windows offrirà una sincronizzazione ammessa della voce di directory, se un motore diverso permetterà un tetto rigido, e quando esisterà una prova di durabilità alla perdita di alimentazione.
