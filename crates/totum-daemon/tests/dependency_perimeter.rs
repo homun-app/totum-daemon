@@ -62,7 +62,7 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 7] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 8] = [
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
     ("totum-daemon", "redb", &["normal"]),
@@ -71,6 +71,9 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 7] = [
     ("totum-daemon", "serde_json", &["normal"]),
     // Il nome dell'edge è quello della dichiarazione Cargo, non del pacchetto.
     ("totum-daemon", "windows_sys", &["normal"]),
+    // Prove di processo dell'adapter di riferimento con documenti JSON scritti
+    // a mano (M2.1, AD-028): soltanto sviluppo, crate già approvato.
+    ("totum-reference-adapter", "serde_json", &["dev"]),
 ];
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra

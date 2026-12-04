@@ -49,6 +49,29 @@ impl PayloadReader {
             Some(value) => convert_field(field, value).map(Some),
         }
     }
+
+    /// Come [`Self::take_optional`], ma il valore lo interpreta la funzione
+    /// data, che ne restituisce il motivo del rifiuto. Serve a un campo la cui
+    /// regola non coincide con il formato del suo tipo, per esempio una
+    /// classe di rischio sconosciuta che si decodifica come assente anziché
+    /// come errore. Il campo del rifiuto è sempre quello letto e anche un
+    /// panico dell'interprete diventa un errore sul campo.
+    pub(crate) fn take_optional_with<T>(
+        &mut self,
+        field: &'static str,
+        interpret: impl FnOnce(Value) -> Result<T, String>,
+    ) -> Result<Option<T>, DecodeError> {
+        match self.fields.remove(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => catch(|| interpret(value))
+                .unwrap_or_else(|panic| Err(panic))
+                .map(Some)
+                .map_err(|reason| DecodeError::InvalidField {
+                    field: field.to_string(),
+                    reason,
+                }),
+        }
+    }
 }
 
 /// Decodifica un messaggio completo delle superfici A o C.

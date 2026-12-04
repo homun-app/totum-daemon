@@ -1053,3 +1053,34 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Alternative scartate.** Usare `offline` per lo stato ignoto, perché confonde «non vedo la sessione» con «non so cosa fa». Usare un testo libero come motivo, perché l'app non potrebbe tradurlo né scegliere la spiegazione. Introdurre subito la 1.1, che aggiungerebbe una negoziazione senza alcun interlocutore precedente da proteggere.
 
 **Conseguenze.** L'app dovrà avere un glifo per `unknown` e testi per i quattro motivi. La vista delle sessioni sulla superficie B, in M3, riusa gli stessi tipi.
+
+## AD-028 — Richieste del runtime sulla superficie C (M2.1)
+
+**Data:** 4 dicembre 2026. **Stato:** accettata e attuata con M2.1 nella [PR #12](https://github.com/homun-app/totum-daemon/pull/12); M2 autorizzato dal proprietario il 4 dicembre 2026. **Ambito:** `totum-contract` (superficie C), adapter di riferimento. Specifica: [M2](m2-hub.md).
+
+**Contesto.** D8 ha costruito richieste, autorizzazione e comandi, provati con richieste costruite nelle prove. La superficie C non ha però un messaggio con cui un adapter segnali che il runtime chiede una decisione o un input, né uno con cui dica che il runtime l'ha chiusa da solo. Senza questi messaggi l'hub residente di M2 non può aprire richieste reali.
+
+**Decisione.**
+
+- Due messaggi nuovi, adapter → hub: `requestRaised`, con i campi di `RequestDraft`, e `requestResolved`, con `sessionId`, `requestId` e `resolution` (`applied`, `outcomeUnknown`). Riusano `RequestKind`, `StructuredAction`, `ActionDigest` e `RiskClass` della superficie B.
+- Una classe di rischio riportata sconosciuta si decodifica come assente, quindi `high` con conferma. Un valore non stringa resta un errore.
+- La superficie C resta alla 1.0, per le ragioni di AD-027.
+- L'adapter di riferimento ha due modalità di prova, `requests` e `local-decision`. La modalità `normal` non cambia.
+- Le prove di processo dell'adapter usano `serde_json` come dipendenza di sviluppo. Il crate è già approvato; il perimetro aggiunge soltanto l'arco di sviluppo `totum-reference-adapter` → `serde_json`.
+
+**Alternative scartate.** Ricavare la richiesta da un `sessionEvent` con stato `approval`: lo stato non porta l'azione né il digest, quindi la decisione non sarebbe legata all'azione. Un messaggio unico con un campo `kind` per apertura e chiusura: due tipi distinti mantengono obbligatori i campi di ciascuno.
+
+## AD-029 — Hub residente a proprietario unico (M2)
+
+**Data:** 4 dicembre 2026. **Stato:** accettata; si attua con M2.2 e M2.3. **Ambito:** nuovo modulo `hub`, binario `totum-daemon`, superficie A per il riepilogo.
+
+**Decisione.**
+
+- **Proprietario unico.** Un solo thread dell'hub possiede catalogo, journal, richieste, autorizzazione, comandi e stream. Gli altri thread comunicano con lui tramite canali: oggi l'amministrazione locale, in M3 i controller. Il nucleo non usa lock e lo stato mutabile ha un solo scrittore. È lo stesso schema a proprietario unico già usato da journal e catalogo.
+- **Prontezza indipendente dagli adapter.** Un adapter assente o guasto non impedisce `pronto:` e non ferma il daemon.
+- **Adapter perso, stato `unknown`.** Quando un adapter termina, le sue sessioni non concluse passano a `unknown` (AD-027) con una revisione nuova. Lo stato vecchio non resta visibile come se fosse attuale, e la sessione non diventa `offline`, che resta la riconciliazione della discovery.
+- **Riavvio con attesa crescente** fino a 60 secondi; la configurazione degli adapter si legge solo all'avvio.
+- **Stream come messaggi della superficie B.** Il `payload` degli eventi degli stream è un documento B: `requestUpdate` e un nuovo `sessionUpdate`. M3 aggiungerà il trasporto, non un secondo formato.
+- **Tre fasi integrate separatamente** (M2.1, M2.2, M2.3), ciascuna con prove scritte prima dell'implementazione.
+
+**Conseguenze.** Il cursore resta valido solo dentro il processo (AD-020). Dopo un riavvio dell'hub il controller riceve `resyncRequired` con `invalidCursor` e un nuovo snapshot coerente con il journal.

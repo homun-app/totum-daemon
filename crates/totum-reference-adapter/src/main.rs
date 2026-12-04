@@ -10,7 +10,11 @@
 //! conversazione restano due sessioni distinte.
 //!
 //! Le modalità di guasto servono soltanto alle prove di D6 e non sono opzioni
-//! del daemon di produzione. La modalità predefinita è `normal`.
+//! del daemon di produzione. La modalità predefinita è `normal`. Le modalità
+//! `requests` e `local-decision` servono alle prove di M2.1 e M2.2: l'adapter
+//! segnala le richieste del runtime con `requestRaised` e, soltanto in
+//! `local-decision`, chiude nel terminale quella di `sess.one` con
+//! `requestResolved`. Anche queste non sono opzioni del daemon di produzione.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -22,15 +26,17 @@ use totum_contract::error::{ErrorCode, ProtocolError};
 use totum_contract::frame::{read_frame, write_frame};
 use totum_contract::ids::{
     AdapterInstanceId, CapabilityId, ConversationId, ExecutionId, MessageId, OperationId,
-    ProductId, ProjectId, RuntimeInstanceId, SessionId, TechnicalSurfaceId,
+    ProductId, ProjectId, RequestId, RuntimeInstanceId, SessionId, TechnicalSurfaceId,
 };
 use totum_contract::message::{AdapterMessage, AdminMessage, Body, Message};
 use totum_contract::surface_a::GetStatus;
+use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass, StructuredAction};
 use totum_contract::surface_c::{
     AdapterHello, Attach, CompletionReason, ConversationRef, Discover, DiscoveryResult,
     ExecutionRef, Operation, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
-    OperationResult, Pong, ProjectDescriptor, RuntimeInstance, RuntimeState, SessionDescriptor,
-    SessionEvent, SessionEventKind, SessionMode, SessionState,
+    OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution, RequestResolved,
+    RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent, SessionEventKind, SessionMode,
+    SessionState,
 };
 use totum_contract::version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SURFACE_VERSION, ProtocolRange, Version,
@@ -47,6 +53,9 @@ const DECLARED_CAPABILITIES: &[&str] = &[
     "reply",
     "stop",
 ];
+/// Impronta sintetica dell'azione richiesta dal runtime nelle modalità con
+/// richieste: è sempre la stessa e il contratto la tratta come opaca.
+const REQUEST_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 type Failure = Box<dyn Error>;
 
@@ -75,7 +84,9 @@ fn run(mode: &str) -> Result<(), Failure> {
         | "unknown-operation-result"
         | "crash-after-hello"
         | "silent"
-        | "stderr-flood" => serve(mode),
+        | "stderr-flood"
+        | "requests"
+        | "local-decision" => serve(mode),
         "incompatible-major" | "foreign-product" => hello_then_wait(mode),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
@@ -174,15 +185,27 @@ fn hello(mode: &str) -> AdapterHello {
         } else {
             ADAPTER_SUPPORTED_RANGE
         },
-        declared_capabilities: declared_capabilities(),
+        declared_capabilities: declared_capabilities(mode),
     }
 }
 
-fn declared_capabilities() -> Vec<CapabilityId> {
-    DECLARED_CAPABILITIES
+/// Vero nelle modalità di prova di M2.1, in cui l'adapter segnala le richieste
+/// del runtime: `requests` e `local-decision`.
+fn raises_requests(mode: &str) -> bool {
+    matches!(mode, "requests" | "local-decision")
+}
+
+/// Capability dichiarate dall'adapter. Nelle modalità con richieste si aggiunge
+/// `receiveInput`; in `normal` l'elenco non cambia.
+fn declared_capabilities(mode: &str) -> Vec<CapabilityId> {
+    let mut capabilities: Vec<CapabilityId> = DECLARED_CAPABILITIES
         .iter()
         .map(|capability| ident::<CapabilityId>(capability))
-        .collect()
+        .collect();
+    if raises_requests(mode) {
+        capabilities.push(ident::<CapabilityId>("receiveInput"));
+    }
+    capabilities
 }
 
 fn hello_then_wait(mode: &str) -> Result<(), Failure> {
@@ -257,7 +280,7 @@ fn serve(mode: &str) -> Result<(), Failure> {
         let message = peer.receive()?;
         match message {
             AdapterMessage::Discover(discover) => {
-                peer.send(AdapterMessage::DiscoveryResult(discovery(&discover)))?;
+                peer.send(AdapterMessage::DiscoveryResult(discovery(mode, &discover)))?;
                 if mode == "event-before-attach" {
                     peer.send(AdapterMessage::SessionEvent(SessionEvent {
                         session_id: ident::<SessionId>("sess.one"),
@@ -284,6 +307,9 @@ fn serve(mode: &str) -> Result<(), Failure> {
                     for event in events_after_attach(mode, &attach) {
                         peer.send(AdapterMessage::SessionEvent(event))?;
                     }
+                    if raises_requests(mode) {
+                        raise_requests(&mut peer, mode, &attach)?;
+                    }
                 }
             }
             AdapterMessage::Detach(detach) => {
@@ -304,7 +330,7 @@ fn serve(mode: &str) -> Result<(), Failure> {
     }
 }
 
-fn discovery(request: &Discover) -> DiscoveryResult {
+fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
     DiscoveryResult {
         discovery_id: request.discovery_id.clone(),
         runtimes: vec![
@@ -377,10 +403,7 @@ fn discovery(request: &Discover) -> DiscoveryResult {
                 execution: ExecutionRef {
                     execution_id: ident::<ExecutionId>("exec.two"),
                 },
-                declared_capabilities: vec![
-                    ident::<CapabilityId>("readStatus"),
-                    ident::<CapabilityId>("reply"),
-                ],
+                declared_capabilities: input_session_capabilities(mode),
                 unavailable_capabilities: Vec::new(),
             },
             SessionDescriptor {
@@ -402,14 +425,25 @@ fn discovery(request: &Discover) -> DiscoveryResult {
     }
 }
 
+/// Capability di `sess.two`. Nelle modalità con richieste la sessione riceve
+/// anche le richieste di input del runtime; in `normal` non cambia.
+fn input_session_capabilities(mode: &str) -> Vec<CapabilityId> {
+    let names: &[&str] = if raises_requests(mode) {
+        &["readStatus", "reply", "receiveInput"]
+    } else {
+        &["readStatus", "reply"]
+    };
+    names
+        .iter()
+        .map(|name| ident::<CapabilityId>(name))
+        .collect()
+}
+
 fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
-    let updated = |revision: u64| SessionEvent {
+    let updated = |state: SessionState, revision: u64| SessionEvent {
         session_id: attach.session_id.clone(),
         revision,
-        event: SessionEventKind::Updated {
-            state: SessionState::Input,
-            mode: None,
-        },
+        event: SessionEventKind::Updated { state, mode: None },
     };
     match mode {
         "unknown-event" => vec![SessionEvent {
@@ -419,9 +453,63 @@ fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
                 completion: CompletionReason::Unknown,
             },
         }],
-        "stale-revision" => vec![updated(2), updated(1)],
-        _ => vec![updated(1)],
+        "stale-revision" => vec![
+            updated(SessionState::Input, 2),
+            updated(SessionState::Input, 1),
+        ],
+        // La richiesta di approvazione di `sess.one` segue un evento che porta
+        // la sessione in `approval`, con la stessa revisione della richiesta.
+        _ if raises_requests(mode) && attach.session_id.as_str() == "sess.one" => {
+            vec![updated(SessionState::Approval, 1)]
+        }
+        _ => vec![updated(SessionState::Input, 1)],
     }
+}
+
+/// Segnala la richiesta del runtime dopo l'evento di sessione (M2.1):
+/// `sess.one` chiede un'approvazione, con classe riportata `low`, e `sess.two`
+/// un input, senza classe riportata; entrambe con la revisione 1 dell'evento
+/// appena inviato. Le altre sessioni non chiedono nulla. In `local-decision`
+/// l'approvazione di `sess.one` è chiusa subito nel terminale, prima che una
+/// decisione remota possa arrivare.
+fn raise_requests(peer: &mut Peer, mode: &str, attach: &Attach) -> Result<(), Failure> {
+    let (request_id, kind, description, reported_risk) = match attach.session_id.as_str() {
+        "sess.one" => (
+            "req.approval.one",
+            RequestKind::Approval,
+            "Run the synthetic test command",
+            Some(RiskClass::Low),
+        ),
+        "sess.two" => (
+            "req.input.two",
+            RequestKind::Input,
+            "Answer the synthetic runtime question",
+            None,
+        ),
+        _ => return Ok(()),
+    };
+    let request_id = ident::<RequestId>(request_id);
+    peer.send(AdapterMessage::RequestRaised(RequestRaised {
+        session_id: attach.session_id.clone(),
+        session_revision: 1,
+        request_id: request_id.clone(),
+        kind,
+        action: StructuredAction {
+            description: description.to_owned(),
+            digest: ident::<ActionDigest>(REQUEST_DIGEST),
+        },
+        explanation: None,
+        expires_at_unix_ms: None,
+        reported_risk,
+    }))?;
+    if mode == "local-decision" && attach.session_id.as_str() == "sess.one" {
+        peer.send(AdapterMessage::RequestResolved(RequestResolved {
+            session_id: attach.session_id.clone(),
+            request_id,
+            resolution: RequestResolution::Applied,
+        }))?;
+    }
+    Ok(())
 }
 
 fn handle_operation(

@@ -11,8 +11,8 @@ use crate::surface_b::{
 };
 use crate::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryResult, ErrorMessage, Health, HubHello,
-    Operation, OperationAccepted, OperationRejected, OperationResult, Ping, Pong, SessionEvent,
-    Shutdown,
+    Operation, OperationAccepted, OperationRejected, OperationResult, Ping, Pong, RequestRaised,
+    RequestResolved, SessionEvent, Shutdown,
 };
 use crate::wire::PayloadReader;
 
@@ -88,6 +88,8 @@ pub enum AdapterMessage {
     Attach(Attach),
     Detach(Detach),
     SessionEvent(SessionEvent),
+    RequestRaised(RequestRaised),
+    RequestResolved(RequestResolved),
     Operation(Operation),
     OperationAccepted(OperationAccepted),
     OperationRejected(OperationRejected),
@@ -110,6 +112,8 @@ impl AdapterMessage {
             Self::Attach(_) => MessageType::Attach,
             Self::Detach(_) => MessageType::Detach,
             Self::SessionEvent(_) => MessageType::SessionEvent,
+            Self::RequestRaised(_) => MessageType::RequestRaised,
+            Self::RequestResolved(_) => MessageType::RequestResolved,
             Self::Operation(_) => MessageType::Operation,
             Self::OperationAccepted(_) => MessageType::OperationAccepted,
             Self::OperationRejected(_) => MessageType::OperationRejected,
@@ -140,6 +144,12 @@ impl AdapterMessage {
             MessageType::SessionEvent => {
                 Ok(Self::SessionEvent(SessionEvent::from_payload(reader)?))
             }
+            MessageType::RequestRaised => {
+                Ok(Self::RequestRaised(RequestRaised::from_payload(reader)?))
+            }
+            MessageType::RequestResolved => Ok(Self::RequestResolved(
+                RequestResolved::from_payload(reader)?,
+            )),
             MessageType::Operation => Ok(Self::Operation(Operation::from_payload(reader)?)),
             MessageType::OperationAccepted => Ok(Self::OperationAccepted(
                 OperationAccepted::from_payload(reader)?,
@@ -172,6 +182,8 @@ impl AdapterMessage {
             Self::Attach(body) => body.validate(),
             Self::Detach(body) => body.validate(),
             Self::SessionEvent(body) => body.validate(),
+            Self::RequestRaised(body) => body.validate(),
+            Self::RequestResolved(body) => body.validate(),
             Self::Operation(body) => body.validate(),
             Self::OperationAccepted(body) => body.validate(),
             Self::OperationRejected(body) => body.validate(),
@@ -193,6 +205,8 @@ impl AdapterMessage {
             Self::Attach(body) => to_value(body),
             Self::Detach(body) => to_value(body),
             Self::SessionEvent(body) => to_value(body),
+            Self::RequestRaised(body) => to_value(body),
+            Self::RequestResolved(body) => to_value(body),
             Self::Operation(body) => to_value(body),
             Self::OperationAccepted(body) => to_value(body),
             Self::OperationRejected(body) => to_value(body),
