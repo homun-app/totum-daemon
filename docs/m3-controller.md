@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | **M3.1** | Grant gerarchici in streams, autorizzazione e hub; sei messaggi nuovi della superficie B per controllare lo stream; controller `local-test` nel registro, abilitato e disabilitato dall'amministrazione locale | `m3_1_acceptance.rs` (10), `m3_1_grants.rs` (7), `m3_1_local_test.rs` (4), più 13 prove di `m3_1_wire.rs` e 4 di `m3_1_local_test_rules.rs` aggiunte dall'implementatore |
 | **M3.2** | Endpoint `controller.sock` su macOS e Linux, attivo soltanto con `local-test` abilitato, servito da thread che parlano con il thread dell'hub per canali; `totum watch`, `decide`, `reply`; due codici d'errore nuovi | `m3_2_acceptance.rs` (1), `m3_2_controller.rs` (11), più 39 prove di libreria, 8 di `m3_2_endpoint.rs` e 8 di `m3_2_rules.rs` aggiunte dall'implementatore |
-| **M3.3** | Named pipe del controller su Windows, con l'autenticazione dei due estremi di AD-024 | Da scrivere all'avvio della fase |
+| **M3.3** | Named pipe del controller su Windows, con l'autenticazione dei due estremi di AD-024 e I/O sovrapposto per leggere e scrivere sulla stessa connessione; modalità dell'adapter di riferimento dal nome del file; endpoint del controller in `totum doctor` | `m3_3_windows.rs` (10, solo Windows, eseguite in CI) |
 
 Come per M2, la seconda fase si apre dopo il merge della prima, perché dipende dalle API che la prima fissa.
 
@@ -223,9 +223,56 @@ Scelte fatte e scostamenti dal testo sopra, che resta la specifica:
 - **Revisione, difetto 1 (medio): un documento troppo grande chiudeva lo stream.** In `wire::snapshot` il documento tolto a una parte che avrebbe ecceduto tornava nella parte seguente senza essere misurato di nuovo da solo, e la parte finale — l'unica con `final` e cursore — non era mai misurata; `push_deliveries` non misurava affatto. Un documento che da solo, con l'involucro, supera `MAX_MESSAGE_BYTES` faceva fallire `encode` in `Service::emit`: la connessione si chiudeva, lo snapshot non arrivava mai e ogni riconnessione, ogni ripresa e ogni consegna dal vivo ripetevano l'errore. Ora snapshot, ripresa e consegne dal vivo seguono la stessa regola: il documento si salta, su standard error va una riga con tipo, identificativo dell'evento e byte — mai il contenuto —, `seq` conta soltanto i documenti consegnati e il cursore avanza oltre, perché resta quello della libreria. La parte finale è misurata come le altre: se i documenti restanti ci stanno soltanto in una parte non finale, escono in una parte non finale e la parte finale resta vuota, con il cursore; un documento da saltare non chiude la parte in corso. La misura è quella della parte che si emetterebbe davvero — `encode`, con il limite come parametro, e non una stima dell'involucro — presa con l'identificativo della parte che il documento aprirebbe; per questo la regola è la stessa nei tre casi, ma la soglia è quella del messaggio reale, e un documento può stare in una parte dello snapshot e non in una consegna, il cui involucro porta cursore e `seq`: lo snapshot lo mostra e la consegna dal vivo lo salta. Con i limiti del contratto in vigore il caso non è raggiungibile, perché il documento valido più grande è una vista con 64 capability e 64 capability assenti, di poco più di 20 KiB: le prove usano lo stesso algoritmo con un limite di 6 KiB, sette in `controller/wire.rs` (documento enorme in ultima posizione, in mezzo e da solo; parte finale che sta soltanto senza il cursore; misura con l'identificativo della parte che si aprirebbe; consegna dal vivo enorme seguita da una normale, che arriva con il `seq` che le spetta; misura anche oltre il limite del contratto). In produzione il limite resta `MAX_MESSAGE_BYTES` e non esiste un'opzione per cambiarlo. Un documento saltato non è visibile al controller: una richiesta il cui `requestUpdate` non si può consegnare resta, per `decide` e `reply`, una richiesta sconosciuta.
 - **Revisione, difetto 2 (medio): identificatori malformati in `decide` e `reply`.** `Projection::request` scartava l'errore di formato con `.ok()?`, così `totum decide "sess one" req.one approve --confirm` si collegava, leggeva lo snapshot e usciva con 1 («richiesta sconosciuta»). Ora `check_identifiers` verifica sessione e richiesta prima della scoperta dell'endpoint: fuori formato — vuoto, oltre 128 byte o con caratteri fuori da `[A-Za-z0-9._:-]` — è un uso errato con uscita 2, anche senza radice e senza endpoint, e `Projection::request` riceve identificativi già tipizzati, così un rifiuto di formato non può più confondersi con una richiesta sconosciuta. Prove: una unitaria in `controller/client.rs` e una di processo in `crates/totum-cli/tests/m3_2_rules.rs`, con sedici combinazioni di `decide` e `reply` a uscita 2, senza radice e con stato inizializzato ma daemon fermo, senza creare né cambiare nulla, e un identificativo nel formato che passa il controllo e si ferma all'uscita 3 dell'endpoint assente.
 
+## M3.3 — Named pipe del controller su Windows
+
+**Specifica del 5 dicembre 2026**, scritta dopo il merge di M3.2 (`e42c6f2`). Decisione in [AD-033](decisions.md#ad-033--named-pipe-del-controller-su-windows-m33). M3.3 porta su Windows l'endpoint di M3.2 con le scelte del canale amministrativo di D5.3 ([AD-024](decisions.md#ad-024--canale-amministrativo-su-windows-con-named-pipe-e-autenticazione-dei-due-estremi-d53), [windows-pipe.md](windows-pipe.md)). Il comportamento osservabile della conversazione, della CLI e dei codici d'uscita è quello di M3.2; qui si descrive soltanto ciò che cambia.
+
+### Pipe
+
+- **Nome.** `\\.\pipe\totum-controller-<SID>`, con il SID del token del processo, in modalità byte, con lo stesso limite di 256 caratteri e nessuna variabile o opzione che cambi il nome. Esiste soltanto se `local-test` è attivo e intatto all'avvio, come `controller.sock`; con grant alterati vale la regola di M3.2 (diagnosi su stderr, nessuna pipe).
+- **Sicurezza.** DACL esplicita e protetta `O:<SID>D:P(A;;FA;;;<SID>)` a ogni istanza; `FILE_FLAG_FIRST_PIPE_INSTANCE` sulla prima, e un nome già esistente fa fallire l'avvio con uscita 1, senza prontezza, come per la pipe amministrativa. Nessun residuo, evidenza o sonda.
+- **Autenticazione dei due estremi.** Il server, prima di decodificare il primo frame di una connessione, impersona il client con `ImpersonateNamedPipeClient`, richiede il proprio SID e torna con `RevertToSelf`; una verifica fallita chiude la connessione senza risposta. L'identità è legata alla connessione: i frame successivi non si riverificano, perché l'handle del client non cambia. La CLI apre con `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` e verifica il processo server (SID corrente e immagine `totum-daemon.exe` accanto a `totum`) prima di scrivere; una discrepanza è un endpoint non raggiungibile, uscita 3.
+- **Connessioni.** Al più `MAX_CONTROLLER_CONNECTIONS` = 4 istanze connesse. Oltre il limite non c'è un'istanza libera (il client vede la pipe occupata) oppure la connessione è chiusa senza risposta: un client non è mai servito oltre il limite. Una connessione che si chiude rende di nuovo disponibile un'istanza.
+- **Lettura e scrittura concorrenti.** Ogni connessione ha, come su Unix, un thread che legge e uno che scrive. Su un handle sincrono Windows serializza le operazioni: una lettura in attesa bloccherebbe la scrittura del battito. Server e client usano quindi handle sovrapposti (`FILE_FLAG_OVERLAPPED`), una struttura `OVERLAPPED` e un evento per ogni operazione in corso, e `CancelIoEx` alla scadenza, come già fa la pipe amministrativa. La scadenza di 5 secondi vale per un frame iniziato e per ogni scrittura; l'attesa del primo byte non ha scadenza. La chiusura dal lato dell'hub interrompe anche la lettura in attesa.
+- **Generalizzazione.** Il backend Windows del modulo `admin` si generalizza sul nome della pipe e sul limite delle istanze, come su Unix si è generalizzato sul nome del file; non si duplica il codice.
+
+### Daemon, CLI e adapter di riferimento
+
+- **Thread dell'hub.** Il canale delle richieste di `resident::Requests` vale anche su Windows: il sonno di M3.2 sparisce.
+- **CLI.** La diagnosi «non ancora disponibile su Windows» sparisce; `watch`, `decide` e `reply` si comportano come su Unix, con gli stessi messaggi e codici d'uscita. Senza `local-test` abilitato l'uscita è 3 e la diagnosi nomina `local-test`.
+- **`totum doctor`** mostra l'endpoint del controller sui tre sistemi: il percorso di `controller.sock` su macOS e Linux, il nome della pipe su Windows, con la stessa forma della riga dell'endpoint amministrativo e senza aprirlo.
+- **Adapter di riferimento.** Su Windows l'adapter non può essere avvolto in uno script che passi la modalità. Senza argomento, `totum-reference-adapter` deduce la modalità dal nome del proprio eseguibile: `totum-reference-adapter-<modalità>` (con `.exe` su Windows), per le modalità già esistenti; un suffisso sconosciuto è un errore con uscita diversa da 0; senza suffisso resta la modalità predefinita. Un argomento esplicito prevale sul nome. È codice dell'adapter sintetico, non del daemon.
+
+### Prove
+
+`crates/totum-daemon/tests/m3_3_windows.rs`, `#![cfg(windows)]`: le prove di M3.2 sulla pipe, serializzate da un mutex perché il nome della pipe dipende dall'account. Girano soltanto nel job `rust (windows-latest)` della CI; in locale si verifica la compilazione per `x86_64-pc-windows-gnu`.
+
+| Prova | Comportamento |
+| --- | --- |
+| `w01` | Senza `local-test` la pipe non esiste; `watch`, `decide`, `reply` escono con 3 e nominano `local-test`, senza la diagnosi di M3.2 |
+| `w02` | `doctor` nomina la pipe; lo snapshot arriva in parti correlate con il cursore solo nell'ultima; tre sessioni |
+| `w03` | Formato testuale dello snapshot |
+| `w04` | Nessun invio senza `--confirm` |
+| `w05` | Approvazione applicata, poi «non è più decidibile» |
+| `w06` | Risposta a una richiesta di input |
+| `w07` | Battito con il cursore mentre la connessione è in lettura, consegna dal vivo con `seq` crescente |
+| `w08` | Risincronizzazione con `invalidCursor` dopo il riavvio del daemon |
+| `w09` | Limite di 4 connessioni, istanza liberata servita di nuovo, primo messaggio diverso da `streamOpen` chiude |
+| `w10` | Grant alterati: niente pipe fino alla riparazione con `--confirm` |
+
+Le prove di libreria, della CLI e dell'adapter di riferimento che l'implementatore aggiunge si elencano nell'esito.
+
+### File che M3.3 tocca
+
+Backend Windows di `admin` (generalizzazione), `controller` (server e client Windows), `resident.rs`, `startup.rs`, `crates/totum-cli/src/surface.rs` e il comando `doctor`, `crates/totum-reference-adapter/src/main.rs`, i documenti (`windows-pipe.md`, `protocol.md`, `cli.md`, `administration.md`, `README.md`, AD-033 «attuata» e l'esito qui sotto). `Cargo.lock`, `rust-toolchain.toml`, `.github/` e `dependency_perimeter.rs` restano invariati: le feature di `windows-sys` già ammesse bastano.
+
+### Limiti dichiarati
+
+Il rifiuto di un client di un altro account sulla pipe è provato soltanto dalla verifica con impersonazione, non con due account reali: estendere l'harness TB-08 all'endpoint del controller, sui tre sistemi, è un incremento separato. Restano i limiti di AD-024: finestra di riassegnazione del PID del server e nessuna verifica della firma dell'eseguibile.
+
 ## Fuori perimetro
 
-Windows (M3.3), rete, relay, pairing, chiavi del controller, app mobile, controller diversi da `local-test`, identificativi Totum dei progetti, lettura di `policy.json` da parte dell'hub residente.
+Harness TB-08 per l'endpoint del controller, rete, relay, pairing, chiavi del controller, app mobile, controller diversi da `local-test`, identificativi Totum dei progetti, lettura di `policy.json` da parte dell'hub residente.
 
 ## Regole per l'implementatore
 
