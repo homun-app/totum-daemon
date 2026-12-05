@@ -1,4 +1,12 @@
-//! Endpoint amministrativo: creazione protetta e recupero del residuo.
+//! Endpoint locale su socket di dominio Unix: creazione protetta e recupero
+//! del residuo.
+//!
+//! Le primitive sono comuni ai due endpoint del daemon e si specializzano
+//! sul nome del file ([`EndpointKind`]): il socket amministrativo
+//! `admin.sock` (D5.1, D5.2) e il socket del controller di prova
+//! `controller.sock` (M3.2, AD-032). Il codice non è duplicato: cambiano il
+//! nome del socket, il nome e il magico dell'evidenza, lo slot della radice e
+//! l'etichetta delle diagnosi.
 //!
 //! L'endpoint vive nella radice di stato già verificata, quindi è raggiungibile
 //! soltanto dal proprietario: la radice è 0700 e i suoi ACL non concedono
@@ -8,9 +16,9 @@
 //! Una voce di socket esistente non basta a dimostrare che sia stata creata da
 //! Totum: tipo, proprietario, modalità e rifiuto della connessione descrivono
 //! lo stato della voce, non la sua provenienza. Per questo il daemon persiste
-//! un'evidenza accanto al socket: un file `admin.sock.evidence` nella stessa
+//! un'evidenza accanto al socket: un file `<socket>.evidence` nella stessa
 //! radice, 0600, con un formato fisso che registra dispositivo e inode della
-//! voce appena creata. L'evidenza viene scritta e sincronizzata subito dopo il
+//! voce appena creata. L'evidenza viene scritta e sincronizz subito dopo il
 //! `bind`, prima della protezione del socket, e rimossa quando Totum rimuove il
 //! socket.
 //!
@@ -49,11 +57,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::platform::{
-    self, Consumer, EntryInfo, EntryKind, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
+    self, EntryInfo, EntryKind, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
 };
 
+use super::EndpointKind;
 use super::error::AdminError;
-use super::{EVIDENCE_FILE, SOCKET_FILE};
 
 /// Attesa massima della sonda di connessione.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -61,15 +69,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Dimensione massima accettata per il file di evidenza.
 const EVIDENCE_LIMIT: u64 = 128;
 
-/// Prefisso e versione del formato dell'evidenza.
-const EVIDENCE_MAGIC: &str = "totum-admin-sock";
+/// Versione del formato dell'evidenza, comune ai due endpoint.
 const EVIDENCE_VERSION: &str = "v1";
 
 /// Socket in ascolto con la voce che lo rappresenta.
 #[derive(Debug)]
-pub(super) struct Bound {
+pub(crate) struct Bound {
     listener: UnixListener,
     claim: RootClaim,
+    kind: EndpointKind,
     name: OsString,
     info: EntryInfo,
     evidence: EntryInfo,
@@ -78,20 +86,24 @@ pub(super) struct Bound {
 
 impl Bound {
     /// Crea l'endpoint, recuperando un solo residuo riconosciuto come proprio.
-    pub(super) fn bind(root: &SharedRoot) -> Result<Self, AdminError> {
-        let name = OsString::from(SOCKET_FILE);
-        let evidence = OsString::from(EVIDENCE_FILE);
+    pub(crate) fn bind(root: &SharedRoot, kind: EndpointKind) -> Result<Self, AdminError> {
+        let name = OsString::from(kind.socket_file());
+        let evidence = OsString::from(kind.evidence_file());
         let claim = root
-            .claim(Consumer::Admin)
+            .claim(kind.consumer())
             .ok_or_else(|| AdminError::UnexpectedEndpoint {
+                kind,
                 endpoint: root.path().join(&name),
-                detail: "la radice ha già un endpoint amministrativo in questo processo".to_owned(),
+                detail: format!(
+                    "la radice ha già un endpoint {} in questo processo",
+                    kind.label()
+                ),
             })?;
         let verified = claim.verified_root();
         let path = verified.path().join(&name);
         match verified.entry_info(&name).map_err(AdminError::Platform)? {
-            Some(info) => inspect_existing(&path, &name, &evidence, verified, info)?,
-            None => clear_stale_evidence(verified, &evidence)?,
+            Some(info) => inspect_existing(&path, &name, &evidence, kind, verified, info)?,
+            None => clear_stale_evidence(verified, &evidence, kind)?,
         }
         let listener = verified
             .bind_socket(&name)
@@ -100,11 +112,13 @@ impl Bound {
             .entry_info(&name)
             .map_err(AdminError::Platform)?
             .ok_or_else(|| AdminError::UnexpectedEndpoint {
+                kind,
                 endpoint: path.clone(),
                 detail: "la voce creata dal bind è scomparsa prima dell'evidenza".to_owned(),
             })?;
         if created.kind != EntryKind::Socket {
             return Err(AdminError::UnexpectedEndpoint {
+                kind,
                 endpoint: path,
                 detail: format!(
                     "la voce creata dal bind è di tipo {:?}, atteso un socket locale",
@@ -114,7 +128,7 @@ impl Bound {
         }
         // Se questa scrittura non riesce il socket resta senza evidenza e non
         // viene rimosso: la provenienza non è dimostrabile e l'avvio fallisce.
-        let evidence_info = persist_evidence(verified, &evidence, created)?;
+        let evidence_info = persist_evidence(verified, &evidence, kind, created)?;
         let info = match verified.protect_socket(&name, &listener) {
             Ok(info) => info,
             Err(error) => {
@@ -128,6 +142,7 @@ impl Bound {
         Ok(Self {
             listener,
             claim,
+            kind,
             name,
             info,
             evidence: evidence_info,
@@ -136,12 +151,12 @@ impl Bound {
     }
 
     /// Socket in ascolto.
-    pub(super) fn listener(&self) -> &UnixListener {
+    pub(crate) fn listener(&self) -> &UnixListener {
         &self.listener
     }
 
     /// Percorso nominale dell'endpoint.
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -155,7 +170,11 @@ impl Drop for Bound {
         // viene trasformato in un panico.
         let verified = self.claim.verified_root();
         if remove_owned(verified, &self.name, self.info) {
-            let _ = remove_evidence(verified, OsStr::new(EVIDENCE_FILE), self.evidence);
+            let _ = remove_evidence(
+                verified,
+                OsStr::new(self.kind.evidence_file()),
+                self.evidence,
+            );
         }
     }
 }
@@ -179,18 +198,20 @@ impl Evidence {
         self.device == info.device && self.inode == info.inode
     }
 
-    fn render(self) -> Vec<u8> {
+    fn render(self, kind: EndpointKind) -> Vec<u8> {
         format!(
-            "{EVIDENCE_MAGIC} {EVIDENCE_VERSION} {} {}\n",
-            self.device, self.inode
+            "{} {EVIDENCE_VERSION} {} {}\n",
+            kind.evidence_magic(),
+            self.device,
+            self.inode
         )
         .into_bytes()
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    fn parse(bytes: &[u8], kind: EndpointKind) -> Option<Self> {
         let text = std::str::from_utf8(bytes).ok()?;
         let mut fields = text.split_whitespace();
-        if fields.next()? != EVIDENCE_MAGIC || fields.next()? != EVIDENCE_VERSION {
+        if fields.next()? != kind.evidence_magic() || fields.next()? != EVIDENCE_VERSION {
             return None;
         }
         let device = fields.next()?.parse().ok()?;
@@ -212,34 +233,27 @@ impl Evidence {
 fn persist_evidence(
     verified: &VerifiedRoot,
     name: &OsStr,
+    kind: EndpointKind,
     identity: EntryInfo,
 ) -> Result<EntryInfo, AdminError> {
+    let evidence_write = |path: &Path, detail: String| AdminError::EvidenceWrite {
+        kind,
+        endpoint: path.to_path_buf(),
+        detail,
+    };
     let path = verified.path().join(name);
     let mut file = verified
         .create_file(name)
-        .map_err(|error| AdminError::EvidenceWrite {
-            endpoint: path.clone(),
-            detail: error.to_string(),
-        })?;
-    file.write_all(&Evidence::of(&identity).render())
-        .map_err(|error| AdminError::EvidenceWrite {
-            endpoint: path.clone(),
-            detail: error.to_string(),
-        })?;
-    platform::sync_file(&file, &path).map_err(|error| AdminError::EvidenceWrite {
-        endpoint: path.clone(),
-        detail: error.to_string(),
-    })?;
+        .map_err(|error| evidence_write(&path, error.to_string()))?;
+    file.write_all(&Evidence::of(&identity).render(kind))
+        .map_err(|error| evidence_write(&path, error.to_string()))?;
+    platform::sync_file(&file, &path).map_err(|error| evidence_write(&path, error.to_string()))?;
     verified
         .sync_directory()
-        .map_err(|error| AdminError::EvidenceWrite {
-            endpoint: path.clone(),
-            detail: error.to_string(),
-        })?;
-    let metadata = file.metadata().map_err(|error| AdminError::EvidenceWrite {
-        endpoint: path,
-        detail: error.to_string(),
-    })?;
+        .map_err(|error| evidence_write(&path, error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| evidence_write(&path, error.to_string()))?;
     Ok(entry_identity(&metadata))
 }
 
@@ -272,6 +286,7 @@ fn entry_identity(metadata: &Metadata) -> EntryInfo {
 fn read_evidence(
     verified: &VerifiedRoot,
     name: &OsStr,
+    kind: EndpointKind,
     unproven: impl Fn(String) -> AdminError,
 ) -> Result<(Evidence, EntryInfo), AdminError> {
     let info = verified
@@ -308,7 +323,7 @@ fn read_evidence(
             "evidenza oltre il limite dopo la lettura".to_owned(),
         ));
     }
-    let evidence = Evidence::parse(&bytes)
+    let evidence = Evidence::parse(&bytes, kind)
         .ok_or_else(|| unproven("contenuto dell'evidenza non riconosciuto".to_owned()))?;
     Ok((evidence, identity))
 }
@@ -318,40 +333,50 @@ fn inspect_existing(
     path: &Path,
     name: &OsStr,
     evidence_name: &OsStr,
+    kind: EndpointKind,
     verified: &VerifiedRoot,
     info: EntryInfo,
 ) -> Result<(), AdminError> {
+    let unexpected = |detail: String| AdminError::UnexpectedEndpoint {
+        kind,
+        endpoint: path.to_path_buf(),
+        detail,
+    };
     if info.kind != EntryKind::Socket {
-        return Err(AdminError::UnexpectedEndpoint {
-            endpoint: path.to_path_buf(),
-            detail: format!("tipo della voce {:?}, atteso un socket locale", info.kind),
-        });
+        return Err(unexpected(format!(
+            "tipo della voce {:?}, atteso un socket locale",
+            info.kind
+        )));
     }
     if info.uid != platform::euid() {
-        return Err(AdminError::UnexpectedEndpoint {
-            endpoint: path.to_path_buf(),
-            detail: format!("proprietario UID {}, atteso {}", info.uid, platform::euid()),
-        });
+        return Err(unexpected(format!(
+            "proprietario UID {}, atteso {}",
+            info.uid,
+            platform::euid()
+        )));
     }
     if info.mode != 0o600 {
-        return Err(AdminError::UnexpectedEndpoint {
-            endpoint: path.to_path_buf(),
-            detail: format!("modalità {:04o}, attesa 0600", info.mode),
-        });
+        return Err(unexpected(format!(
+            "modalità {:04o}, attesa 0600",
+            info.mode
+        )));
     }
-    match probe(path)? {
+    match probe(path, kind)? {
         Probe::Listening => Err(AdminError::ServerAlreadyListening {
             endpoint: path.to_path_buf(),
         }),
         Probe::Residual => {
-            let (evidence, evidence_info) = read_evidence(verified, evidence_name, |detail| {
-                AdminError::UnprovenEndpoint {
-                    endpoint: path.to_path_buf(),
-                    detail,
-                }
-            })?;
+            let (evidence, evidence_info) =
+                read_evidence(verified, evidence_name, kind, |detail| {
+                    AdminError::UnprovenEndpoint {
+                        kind,
+                        endpoint: path.to_path_buf(),
+                        detail,
+                    }
+                })?;
             if !evidence.matches(&info) {
                 return Err(AdminError::EvidenceMismatch {
+                    kind,
                     endpoint: path.to_path_buf(),
                     detail: format!(
                         "evidenza dispositivo {} inode {}, voce dispositivo {} inode {}",
@@ -368,7 +393,8 @@ fn inspect_existing(
             }
             remove_evidence(verified, evidence_name, evidence_info)?;
             eprintln!(
-                "totum-daemon: endpoint amministrativo residuo rimosso: {}",
+                "totum-daemon: endpoint {} residuo rimosso: {}",
+                kind.label(),
                 path.display()
             );
             Ok(())
@@ -384,7 +410,11 @@ fn inspect_existing(
 /// recupero verifica il contenuto: un'evidenza illeggibile o estranea resta al
 /// suo posto e l'avvio fallisce. La rimozione ricontrolla che il nome indichi
 /// ancora il file letto; il controllo e l'`unlink` restano distinti.
-fn clear_stale_evidence(verified: &VerifiedRoot, name: &OsStr) -> Result<(), AdminError> {
+fn clear_stale_evidence(
+    verified: &VerifiedRoot,
+    name: &OsStr,
+    kind: EndpointKind,
+) -> Result<(), AdminError> {
     let path = verified.path().join(name);
     let info = match verified.entry_info(name).map_err(AdminError::Platform)? {
         None => return Ok(()),
@@ -392,6 +422,7 @@ fn clear_stale_evidence(verified: &VerifiedRoot, name: &OsStr) -> Result<(), Adm
     };
     if info.kind != EntryKind::Regular || info.uid != platform::euid() || info.mode != 0o600 {
         return Err(AdminError::UnexpectedEvidence {
+            kind,
             path,
             detail: format!(
                 "tipo {:?}, proprietario UID {}, modalità {:04o}",
@@ -399,9 +430,12 @@ fn clear_stale_evidence(verified: &VerifiedRoot, name: &OsStr) -> Result<(), Adm
             ),
         });
     }
-    let (_, identity) = read_evidence(verified, name, |detail| AdminError::UnexpectedEvidence {
-        path: path.clone(),
-        detail,
+    let (_, identity) = read_evidence(verified, name, kind, |detail| {
+        AdminError::UnexpectedEvidence {
+            kind,
+            path: path.clone(),
+            detail,
+        }
     })?;
     match verified.remove_entry_if(name, identity) {
         Ok(()) | Err(PlatformError::FileAbsent { .. }) => Ok(()),
@@ -459,11 +493,11 @@ enum Probe {
 ///
 /// Un rifiuto o un nome scomparso sono l'evidenza del residuo; un errore
 /// diverso o una sonda non conclusa restano ambigui.
-fn probe(endpoint: &Path) -> Result<Probe, AdminError> {
+fn probe(endpoint: &Path, kind: EndpointKind) -> Result<Probe, AdminError> {
     let (sender, receiver) = mpsc::channel();
     let target = endpoint.to_path_buf();
     thread::Builder::new()
-        .name("totum-admin-probe".to_owned())
+        .name(kind.probe_thread().to_owned())
         .spawn(move || {
             let _ = sender.send(UnixStream::connect(&target).map(drop));
         })

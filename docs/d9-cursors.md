@@ -69,7 +69,10 @@ restituisce senza interpretarlo.
   e dichiara se esistono eventi visibili oltre, senza emettere token nuovi;
 - `streamSeq` cresce di uno in uno sulla connessione e non conta gli eventi non
   consegnati, quindi dai numeri ricevuti non si ricava il volume dell'attività
-  altrui;
+  altrui. Sulla rete di M3.2 il numero lo tiene l'endpoint del controller e
+  conta soltanto i documenti consegnati: un evento visibile per il grant ma
+  che non è un documento della superficie B, come un `controllerChanged`
+  dell'amministrazione, si salta senza consumarne uno;
 - la consegna è almeno una volta: un evento ripetuto si scarta per
   identificativo.
 
@@ -93,7 +96,8 @@ dell'ultimo consegnato, oppure `resyncRequired` con il motivo:
 In nessun caso la ripresa inventa eventi: dopo `resyncRequired` serve uno
 snapshot nuovo. Dal M3.1 `resumed` e i quattro motivi sono anche i nomi wire di
 `streamResumed` e di `resyncRequired.reason` sulla superficie B
-([protocol.md](protocol.md)); l'endpoint che li produce arriva con M3.2.
+([protocol.md](protocol.md)); dal M3.2 li produce l'endpoint locale del
+controller ([m3-controller.md](m3-controller.md)).
 
 ## Cambi dei grant
 
@@ -161,6 +165,12 @@ Il contratto 14 richiede un runtime reale e resta fuori da D9.
   identificativi Totum per i progetti (AD-031).
 - I sei messaggi della superficie B che portano snapshot, ripresa, consegna e
   battito sulla rete sono nel contratto (M3.1), ma in M3.1 nessun endpoint li
-  produce: arrivano con M3.2.
+  produce: dal M3.2 l'endpoint locale del controller li produce e li consuma
+  ([m3-controller.md](m3-controller.md)). Due scelte di quell'endpoint toccano
+  questo modulo: il `seq` della rete è numerato dall'endpoint e conta soltanto
+  i documenti consegnati, mentre il `stream_seq` della libreria conta anche gli
+  eventi saltati; e il cursore resta quello della libreria, per cui un battito
+  può ripetere il cursore di un evento che il client non ha ricevuto. Il
+  cursore è opaco e la ripresa da quel cursore funziona.
 - Nessuna modifica al binario residente, nessun comando CLI e nessun adapter di
   prodotto.

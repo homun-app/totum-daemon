@@ -7,6 +7,8 @@ use totum_daemon::journal::{self, Publication};
 use totum_daemon::platform;
 use totum_daemon::startup::{self, Startup};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use totum_daemon::controller_registry;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::resident;
 
@@ -51,6 +53,8 @@ fn run_daemon() -> ExitCode {
             }
         };
         report(&startup);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        announce_controller(&resident);
         announce(&startup);
         serve(startup, resident)
     }
@@ -77,6 +81,21 @@ fn announce(startup: &Startup) {
         admin.endpoint_path().display(),
         admin.max_connections()
     );
+}
+
+/// Dichiara l'endpoint del controller (M3.2), prima della prontezza: esiste
+/// soltanto se `local-test` era attivo con i grant fissi all'avvio, e in quel
+/// caso è già in ascolto.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn announce_controller(resident: &resident::Resident) {
+    if let Some(endpoint) = resident.controller_endpoint() {
+        eprintln!(
+            "totum-daemon: endpoint del controller {} (al massimo {} connessioni contemporanee); controller {} attivo",
+            endpoint.display(),
+            totum_daemon::controller::MAX_CONTROLLER_CONNECTIONS,
+            controller_registry::LOCAL_TEST_ID
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -130,6 +149,16 @@ fn start() -> Result<Startup, String> {
 /// della durabilità non confermata. Un commit avvenuto senza durabilità resta
 /// un'operazione riuscita e non viene ritentato.
 fn report(startup: &Startup) {
+    // M3.2: una voce `local-test` attiva ma alterata conta come non abilitata.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if startup.local_test() == controller_registry::LocalTest::Altered {
+        eprintln!(
+            "totum-daemon: controller {}: grant diversi da quelli fissi nel registro; l'endpoint del controller non è creato; ripristina la voce con `totum controllers {} enable --confirm` e riavvia il daemon",
+            controller_registry::LOCAL_TEST_ID,
+            controller_registry::LOCAL_TEST_ID
+        );
+    }
+
     for created in &startup.identity().created {
         eprintln!(
             "totum-daemon: prima esecuzione: creato {}",

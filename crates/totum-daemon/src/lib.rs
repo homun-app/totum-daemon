@@ -48,7 +48,11 @@
 //! sessione, AD-031), con il progetto della sessione che viaggia negli eventi
 //! del flusso e nelle ammissioni, e aggiunge al registro dei controller la
 //! voce di prova `local-test`, a nome e grant fissi, attivata e disattivata
-//! dall'amministrazione locale.
+//! dall'amministrazione locale. M3.2 aggiunge [`controller`] (solo macOS e
+//! Linux): l'endpoint `controller.sock` che serve la superficie B a nome di
+//! `local-test` quando la voce è attiva con i grant fissi, servito da thread
+//! che parlano con il thread dell'hub soltanto per canali (AD-032), e il
+//! client che la CLI usa per `totum watch`, `totum decide` e `totum reply`.
 
 pub mod adapter_host;
 pub mod administration;
@@ -73,6 +77,12 @@ pub mod streaming;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub mod admin;
+
+/// Endpoint locale del controller di prova `local-test` e suo client (M3.2,
+/// AD-032): esiste soltanto su macOS e Linux, dove l'endpoint è un socket di
+/// dominio Unix nella radice di stato.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod controller;
 
 #[cfg(test)]
 mod test_support;

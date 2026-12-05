@@ -328,8 +328,9 @@ pub struct LockedRoot {
 /// Configurazione, journal, diagnostica e amministrazione possono coesistere
 /// perché occupano slot distinti; due istanze dello stesso componente no, perché
 /// ognuna avrebbe la propria serializzazione interna e non vedrebbe le scritture
-/// dell'altra. Su macOS e Linux esiste inoltre lo slot dell'endpoint
-/// amministrativo, che impedisce due listener amministrativi sulla stessa radice.
+/// dell'altra. Su macOS e Linux esistono inoltre gli slot dei due endpoint
+/// locali, amministrativo e del controller, che impediscono due listener dello
+/// stesso canale sulla stessa radice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consumer {
     Config,
@@ -338,6 +339,8 @@ pub(crate) enum Consumer {
     Administration,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Admin,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Controller,
 }
 
 #[derive(Debug, Default)]
@@ -348,6 +351,8 @@ struct Consumers {
     administration: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     admin: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    controller: bool,
 }
 
 impl Consumers {
@@ -359,6 +364,8 @@ impl Consumers {
             Consumer::Administration => &mut self.administration,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Consumer::Admin => &mut self.admin,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Consumer::Controller => &mut self.controller,
         }
     }
 }

@@ -1169,7 +1169,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 
 ## AD-032 — Endpoint locale del controller (M3.2)
 
-**Data:** 5 dicembre 2026. **Stato:** accettata, da attuare con M3.2. **Ambito:** modulo `controller`, `resident`, `startup`, CLI; estende AD-015, AD-023 e AD-029. Specifica in [m3-controller.md](m3-controller.md#m32--endpoint-del-controller-e-cli-macos-e-linux).
+**Data:** 5 dicembre 2026. **Stato:** accettata, attuata con M3.2 il 5 dicembre 2026; scelte e scostamenti nell'[esito dell'implementazione](m3-controller.md#esito-dellimplementazione-5-dicembre-2026). **Ambito:** modulo `controller`, `resident`, `startup`, CLI; estende AD-015, AD-023 e AD-029. Specifica in [m3-controller.md](m3-controller.md#m32--endpoint-del-controller-e-cli-macos-e-linux).
 
 **Problema.** La superficie B esiste come libreria (D8, D9, M3.1) ma nessun processo la serve. M3 deve farla usare dalla CLI sullo stesso account, senza aprire una superficie che resti in ascolto quando nessun controller è abilitato e senza che un client lento rallenti l'hub.
 
@@ -1189,5 +1189,7 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 - **Mappare i rifiuti su `invalidPayload`.** Nasconde al controller se deve confermare o se non ha il permesso.
 
 **Conseguenze.** Abilitare o disabilitare `local-test` richiede il riavvio del daemon, coerente con il rifiuto delle modifiche al registro a daemon in esecuzione. La CLI diventa il primo client reale della superficie B.
+
+**Attuazione (M3.2, 5 dicembre 2026).** L'endpoint è una tipologia del canale amministrativo (`admin::EndpointKind`), non una copia: stesse primitive di creazione, evidenza, sonda e recupero, con evidenza dal magico proprio, così quella di un socket non dichiara la creazione dell'altro. Il thread dell'hub attende le richieste con `recv_timeout` al posto del sonno, serve al più 64 richieste per giro e per ogni stream aperto accoda le consegne di `poll` a lotti di 32 e, dopo 10 secondi di silenzio, un battito. Una connessione oltre il limite di 4 è chiusa in scrittura appena accettata. Un rifiuto dell'autorizzazione è una ricevuta `rejected` con `confirmationRequired` oppure `permissionDenied` e il solo nome della variante come dettaglio; ogni altro errore dell'hub su un comando chiude la connessione, salvo quello che coinvolge una scrittura e blocca l'hub. Gli eventi dell'amministrazione, che hanno destinazione `hub` ma non sono documenti della superficie B, non si consegnano. `commandLookup` è ristretto al controller che ha registrato il comando. Dettagli e limiti in [m3-controller.md](m3-controller.md).
 
 **Revisione.** Con M3.3 (Windows) e con il primo controller remoto, che porterà un'identità del controller distinta dall'account.

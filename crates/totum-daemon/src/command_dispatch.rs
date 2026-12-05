@@ -401,6 +401,28 @@ impl Commands {
         }
     }
 
+    /// Come [`Self::lookup`], ristretta al controller che ha registrato il
+    /// comando (M3.2): la ricevuta di un comando appartiene a chi lo ha
+    /// inviato, e per ogni altro controller — o per un comando letto da un
+    /// documento scritto prima che il proprietario fosse registrato — l'esito
+    /// è `NotFound`, lo stesso di un comando mai esistito.
+    pub fn lookup_for(&self, controller: &str, command_id: &CommandId) -> CommandLookupResult {
+        let owned = self
+            .records
+            .get(command_id)
+            .filter(|record| record.submission.controller_id.as_deref() == Some(controller));
+        let result = match owned {
+            Some(record) => CommandLookupOutcome::Found {
+                receipt: record.receipt(command_id),
+            },
+            None => CommandLookupOutcome::NotFound,
+        };
+        CommandLookupResult {
+            command_id: command_id.clone(),
+            result,
+        }
+    }
+
     /// Cerca un comando già registrato con lo stesso identificativo, dallo
     /// stesso controller e con lo stesso payload, senza autorizzare nulla: ne
     /// restituisce la ricevuta, perché una ripetizione non produce una seconda
@@ -1157,6 +1179,44 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_for_a_controller_answers_only_for_its_own_commands() {
+        // M3.2: l'endpoint della superficie B consulta a nome di un controller.
+        let mut commands = Commands::new();
+        let receipt = accepted(&mut commands, "cmd.one");
+        match commands
+            .lookup_for("controller-1", &command_id("cmd.one"))
+            .result
+        {
+            CommandLookupOutcome::Found { receipt: found } => assert_eq!(found, receipt),
+            CommandLookupOutcome::NotFound => panic!("il titolare ritrova il suo comando"),
+        }
+        // Per ogni altro controller la ricevuta è quella di un comando mai
+        // esistito: come un identificativo ignoto.
+        for controller in ["controller-2", "controller-10", ""] {
+            assert!(
+                matches!(
+                    commands
+                        .lookup_for(controller, &command_id("cmd.one"))
+                        .result,
+                    CommandLookupOutcome::NotFound
+                ),
+                "la ricevuta non va a {controller:?}"
+            );
+        }
+        assert!(matches!(
+            commands
+                .lookup_for("controller-1", &command_id("cmd.none"))
+                .result,
+            CommandLookupOutcome::NotFound
+        ));
+        // La consultazione senza chiamante resta quella di prima.
+        assert!(matches!(
+            commands.lookup(&command_id("cmd.one")).result,
+            CommandLookupOutcome::Found { .. }
+        ));
+    }
+
+    #[test]
     fn a_document_written_before_the_controller_was_recorded_is_read_and_belongs_to_nobody() {
         // Documento così come lo scriveva la seconda tornata di M2.2: la
         // sottomissione non porta il controller.
@@ -1218,6 +1278,17 @@ mod tests {
             Err(DispatchError::IdempotencyConflict)
         ));
         assert_eq!(commands.len(), 1);
+        for controller in ["controller-1", "controller-2"] {
+            assert!(
+                matches!(
+                    commands
+                        .lookup_for(controller, &command_id("cmd.one"))
+                        .result,
+                    CommandLookupOutcome::NotFound
+                ),
+                "la consultazione di un comando senza proprietario non risponde a {controller}"
+            );
+        }
     }
 
     #[test]

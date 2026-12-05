@@ -233,6 +233,20 @@ pub enum RequestState {
     Expired,
 }
 
+impl RequestState {
+    /// Nome con cui lo stato viaggia sul filo.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Decided => "decided",
+            Self::Applied => "applied",
+            Self::DeliveryFailed => "deliveryFailed",
+            Self::OutcomeUnknown => "outcomeUnknown",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 /// Richiesta dell'hub mostrata al controller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -463,6 +477,23 @@ pub enum CommandState {
     Expired,
 }
 
+impl CommandState {
+    /// Nome con cui lo stato viaggia sul filo.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+            Self::Dispatched => "dispatched",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::OutcomeUnknown => "outcomeUnknown",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 /// Stato del comando comunicato dall'hub.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -658,6 +689,18 @@ pub enum ResyncReason {
     RetentionExpired,
 }
 
+impl ResyncReason {
+    /// Nome con cui il motivo viaggia sul filo.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::InvalidCursor => "invalidCursor",
+            Self::GrantsChanged => "grantsChanged",
+            Self::EpochChanged => "epochChanged",
+            Self::RetentionExpired => "retentionExpired",
+        }
+    }
+}
+
 /// Apertura di uno stream, client → hub. Senza `cursor` l'hub risponde con
 /// uno snapshot nuovo; con il cursore di uno stream precedente tenta la
 /// ripresa.
@@ -847,4 +890,58 @@ fn validate_stream_document(field: &str, message: &Message) -> Result<(), Valida
             reason,
         },
     })
+}
+
+#[cfg(test)]
+mod wire_name_tests {
+    use super::{CommandState, RequestState, ResyncReason};
+
+    #[test]
+    fn the_wire_names_are_the_serialized_ones() {
+        // I nomi sono scritti a mano perché la CLI li stampa senza
+        // serializzare: devono coincidere con quelli della codifica.
+        for state in [
+            RequestState::Pending,
+            RequestState::Decided,
+            RequestState::Applied,
+            RequestState::DeliveryFailed,
+            RequestState::OutcomeUnknown,
+            RequestState::Expired,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("stato serializzabile"),
+                serde_json::json!(state.wire_name()),
+                "{state:?}"
+            );
+        }
+        for state in [
+            CommandState::Submitted,
+            CommandState::Accepted,
+            CommandState::Rejected,
+            CommandState::Dispatched,
+            CommandState::Succeeded,
+            CommandState::Failed,
+            CommandState::OutcomeUnknown,
+            CommandState::Cancelled,
+            CommandState::Expired,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("stato serializzabile"),
+                serde_json::json!(state.wire_name()),
+                "{state:?}"
+            );
+        }
+        for reason in [
+            ResyncReason::InvalidCursor,
+            ResyncReason::GrantsChanged,
+            ResyncReason::EpochChanged,
+            ResyncReason::RetentionExpired,
+        ] {
+            assert_eq!(
+                serde_json::to_value(reason).expect("motivo serializzabile"),
+                serde_json::json!(reason.wire_name()),
+                "{reason:?}"
+            );
+        }
+    }
 }

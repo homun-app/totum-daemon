@@ -1,0 +1,13 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-receipt-confirmation",
+  "type": "commandReceipt",
+  "commandId": "command-4",
+  "state": "rejected",
+  "error": {
+    "code": "confirmationRequired",
+    "retryable": true,
+    "detail": "confirmationRequired"
+  }
+}

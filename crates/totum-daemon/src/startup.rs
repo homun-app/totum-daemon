@@ -1,5 +1,6 @@
 //! Inizializzazione operativa del daemon (D3, passo P8; journal in D4;
-//! endpoint amministrativo in D5.1; hub residente in M2.3).
+//! endpoint amministrativo in D5.1; hub residente in M2.3; endpoint del
+//! controller in M3.2).
 //!
 //! Collega i moduli nell'ordine del piano: la radice verificata e il lock
 //! esclusivo arrivano dal chiamante; il modulo completa i soli file iniziali
@@ -13,18 +14,24 @@
 //! [`LockedRoot`] unico, prima che l'accesso venga condiviso, con lo stesso
 //! riferimento esclusivo degli incrementi precedenti.
 //!
-//! Su macOS e Linux, dopo il journal, viene creato e protetto l'endpoint amministrativo
-//! nella stessa radice. La prontezza dichiarata dal binario segue questa
-//! apertura: prima del socket non esiste un canale amministrativo.
+//! Su macOS e Linux, dopo il journal, vengono creati e protetti gli endpoint
+//! locali nella stessa radice: quello amministrativo, sempre, e — dal M3.2 —
+//! quello del controller di prova, soltanto se la voce `local-test` del
+//! registro è attiva con nome e grant fissi. Il registro si legge una volta
+//! qui, prima della prontezza, e la voce alterata conta come non abilitata.
+//! La prontezza dichiarata dal binario segue queste aperture: prima dei socket
+//! non esiste alcun canale locale.
 //!
 //! Dal M2.3 lo [`Startup`] cede il journal all'hub residente
 //! ([`crate::resident`]), che da quel momento ne è il solo proprietario, e gli
-//! offre la cella del riepilogo che l'endpoint amministrativo legge.
+//! offre la cella del riepilogo che l'endpoint amministrativo legge e, dal
+//! M3.2, l'endpoint del controller già creato.
 //!
 //! Non esistono qui classificatori, regole di persistenza o controlli di
 //! sicurezza propri: ogni decisione, scrittura, recupero, migrazione e rifiuto
-//! appartiene a `identity`, `config`, `journal` e `admin`. Il modulo non apre
-//! socket di rete e non guarda lo standard input.
+//! appartiene a `identity`, `config`, `journal`, `admin`, `controller` e
+//! `controller_registry`. Il modulo non apre socket di rete e non guarda lo
+//! standard input.
 
 use std::error::Error;
 use std::fmt;
@@ -38,6 +45,12 @@ use crate::{config, identity, journal};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::admin::{AdminError, Listener};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::administration;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::controller::Listener as ControllerListener;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::controller_registry::LocalTest;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::resident::SummaryCell;
 
@@ -57,6 +70,14 @@ pub struct Startup {
     shared: SharedRoot,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     admin: Listener,
+    /// Endpoint del controller di prova, creato soltanto se `local-test` era
+    /// attivo con nome e grant fissi (M3.2). Da [`Startup::take_controller"]
+    /// in poi appartiene all'hub residente e qui resta `None`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    controller: Option<ControllerListener>,
+    /// Stato della voce `local-test` letto all'avvio (M3.2).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    local_test: LocalTest,
 }
 
 impl Startup {
@@ -76,6 +97,21 @@ impl Startup {
     /// poi lo [`Startup`] non lo trattiene più. `None` se è già stato ceduto.
     pub fn take_journal(&mut self) -> Option<Journal> {
         self.journal.take()
+    }
+
+    /// Cede l'endpoint del controller all'hub residente (M2.3, M3.2): lo
+    /// restituisce e da qui in poi lo [`Startup`] non lo trattiene più. `None`
+    /// se `local-test` non era abilitato o se è già stato ceduto.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn take_controller(&mut self) -> Option<ControllerListener> {
+        self.controller.take()
+    }
+
+    /// Stato della voce `local-test` letto all'avvio (M3.2): l'endpoint del
+    /// controller esiste soltanto per [`LocalTest::Enabled`].
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn local_test(&self) -> LocalTest {
+        self.local_test
     }
 
     /// Radice verificata su cui sono aperti i documenti di stato.
@@ -138,6 +174,13 @@ pub enum StartupError {
     /// L'endpoint amministrativo non è stato creato o protetto.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Admin(AdminError),
+    /// Il registro dei controller non è leggibile dall'amministrazione locale
+    /// (M3.2).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Registry(administration::AdminError),
+    /// L'endpoint del controller non è stato creato o protetto (M3.2).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Controller(AdminError),
 }
 
 impl fmt::Display for StartupError {
@@ -158,6 +201,14 @@ impl fmt::Display for StartupError {
             StartupError::Admin(error) => {
                 write!(f, "apertura dell'endpoint amministrativo fallita: {error}")
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            StartupError::Registry(error) => {
+                write!(f, "lettura di controllers.json fallita: {error}")
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            StartupError::Controller(error) => {
+                write!(f, "apertura dell'endpoint del controller fallita: {error}")
+            }
         }
     }
 }
@@ -171,6 +222,10 @@ impl Error for StartupError {
             StartupError::Journal(error) => Some(error),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Admin(error) => Some(error),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            StartupError::Registry(error) => Some(error),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            StartupError::Controller(error) => Some(error),
         }
     }
 }
@@ -196,9 +251,14 @@ impl Error for StartupError {
 /// 4. [`Journal::open`] classifica o inizializza il journal sullo stesso
 ///    accesso, prima che il daemon dichiari la prontezza. Un errore bloccante
 ///    produce una diagnosi e nessuna prontezza;
-/// 5. su macOS e Linux [`Listener::bind`] crea e protegge `admin.sock` nella stessa
-///    radice, recuperando soltanto un residuo verificato. Anche questo errore
-///    precede la prontezza.
+/// 5. su macOS e Linux [`Listener::bind`] crea e protegge `admin.sock` nella
+///    stessa radice, recuperando soltanto un residuo verificato. Anche questo
+///    errore precede la prontezza;
+/// 6. su macOS e Linux il registro dei controller viene letto una volta
+///    (M3.2): se `local-test` è attivo con nome e grant fissi, l'endpoint
+///    `controller.sock` viene creato e protetto con le stesse primitive;
+///    altrimenti non nasce e la voce alterata è soltanto segnalata. Un registro
+///    illeggibile o un endpoint non creato precedono la prontezza.
 ///
 /// Dopo questo passo il binario cede il journal all'hub residente
 /// ([`crate::resident`]), che lo possiede da solo, e solo allora dichiara la
@@ -228,6 +288,8 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         Journal::open(shared.clone()).map_err(StartupError::Journal)?;
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let admin = Listener::bind(&shared, &identity_startup.identity).map_err(StartupError::Admin)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (controller, local_test) = controller_endpoint(&shared)?;
 
     Ok(Startup {
         store,
@@ -239,5 +301,25 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         shared,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         admin,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        controller,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        local_test,
     })
+}
+
+/// Legge il registro e decide l'endpoint del controller (M3.2): esiste
+/// soltanto per una voce `local-test` attiva con nome e grant fissi.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn controller_endpoint(
+    shared: &SharedRoot,
+) -> Result<(Option<ControllerListener>, LocalTest), StartupError> {
+    let registry =
+        administration::load_registry(shared.verified_root()).map_err(StartupError::Registry)?;
+    let local_test = registry.local_test();
+    if local_test != LocalTest::Enabled {
+        return Ok((None, local_test));
+    }
+    let listener = ControllerListener::bind(shared).map_err(StartupError::Controller)?;
+    Ok((Some(listener), local_test))
 }

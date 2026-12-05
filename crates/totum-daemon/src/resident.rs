@@ -29,6 +29,19 @@
 //! - un giro senza lavoro è seguito da un'attesa di al più [`IDLE_WAIT`]: il
 //!   thread dell'hub non fa mai attesa attiva.
 //!
+//! Dal M3.2 (AD-032) il thread dell'hub serve anche l'endpoint del controller
+//! di prova ([`crate::controller`]), che gli arriva soltanto per canale:
+//!
+//! - l'attesa fra due giri senza lavoro è l'attesa delle richieste
+//!   dell'endpoint, così una richiesta non aspetta mai la fine di un sonno;
+//!   ogni giro serve al più [`controller::REQUEST_BATCH`] richieste prima di
+//!   tornare agli adapter;
+//! - chiusa l'apertura di una connessione, ogni giro consegna a ogni stream
+//!   aperto ciò che `poll` produce a lotti di [`controller::POLL_LIMIT`] e
+//!   manda un battito dopo [`controller::HEARTBEAT_INTERVAL`] senza consegne;
+//! - l'hub resta del thread dell'hub: quando si blocca, il ciclo termina e
+//!   con esso i canali verso le connessioni, che si chiudono.
+//!
 //! Le costanti sono pubbliche per le prove e non sono configurabili in questo
 //! incremento. Il modulo non apre canali e non espone comandi.
 
@@ -37,6 +50,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::mpsc;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::controller;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::controller_registry::{self, ControllerGrants};
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
 use totum_contract::surface_a::{
@@ -146,6 +167,13 @@ pub enum ResidentError {
         /// Errore di sistema.
         detail: String,
     },
+    /// Il thread che serve l'endpoint del controller non è stato creato
+    /// (M3.2).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ControllerThread {
+        /// Errore di sistema.
+        detail: String,
+    },
 }
 
 impl fmt::Display for ResidentError {
@@ -173,6 +201,13 @@ impl fmt::Display for ResidentError {
             Self::Thread { detail } => {
                 write!(formatter, "thread dell'hub non creato: {detail}")
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ControllerThread { detail } => {
+                write!(
+                    formatter,
+                    "thread dell'endpoint del controller non creato: {detail}"
+                )
+            }
         }
     }
 }
@@ -185,6 +220,8 @@ impl std::error::Error for ResidentError {
             Self::Host(error) => Some(error),
             Self::InvalidIdentifier(error) => Some(error),
             Self::AlreadyStarted | Self::Thread { .. } | Self::UnsupportedAdapter { .. } => None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::ControllerThread { .. } => None,
         }
     }
 }
@@ -328,6 +365,12 @@ impl Supervisor {
     /// Hub supervisionato, in sola lettura.
     pub fn hub(&self) -> &Hub {
         &self.hub
+    }
+
+    /// Hub supervisionato, esclusivo: è l'accesso del giro sul thread
+    /// dell'hub, che resta il solo proprietario (M3.2, AD-029).
+    pub(crate) fn hub_mut(&mut self) -> &mut Hub {
+        &mut self.hub
     }
 
     /// Ferma gli adapter e restituisce il journal, come [`Hub::close`]: chi
@@ -621,18 +664,112 @@ fn adapter_summary_state(hub: &Hub, name: &str, supervision: &Supervision) -> Ad
 
 /// Ciclo del thread dell'hub: un giro dopo l'altro finché una chiamata non
 /// blocca l'hub. Un giro senza lavoro è seguito da un'attesa di al più
-/// [`IDLE_WAIT`], così il thread non fa mai attesa attiva. Il ciclo è
-/// protetto da [`guarded`].
-fn supervise(supervisor: &mut Supervisor) {
+/// [`IDLE_WAIT`], così il thread non fa mai attesa attiva: l'attesa è la
+/// prima fase del giro seguente, che una richiesta del controller interrompe
+/// subito. Il ciclo è protetto da [`guarded`]: quando termina, le richieste
+/// dell'endpoint e i canali in uscita delle connessioni vengono rilasciati con
+/// esso, così l'hub bloccato chiude tutte le connessioni del controller.
+fn supervise(supervisor: &mut Supervisor, mut requests: Requests) {
     guarded(supervisor, |supervisor| {
+        let mut wait = Duration::ZERO;
         loop {
-            match supervisor.tick(Instant::now()) {
-                Ok(Round::Busy) => {}
-                Ok(Round::Idle) => thread::sleep(IDLE_WAIT),
-                Err(_) => break,
+            match requests.serve(supervisor.hub_mut(), wait) {
+                Ok(served) => {
+                    match supervisor.tick(Instant::now()) {
+                        Ok(Round::Busy) => wait = Duration::ZERO,
+                        Ok(Round::Idle) => {
+                            wait = if served { Duration::ZERO } else { IDLE_WAIT };
+                        }
+                        Err(_) => break,
+                    }
+                    if requests.poll(supervisor.hub_mut(), Instant::now()) {
+                        wait = Duration::ZERO;
+                    }
+                }
+                Err(error) => {
+                    supervisor.halt(&error.to_string());
+                    break;
+                }
             }
         }
     });
+}
+
+/// Richieste dell'endpoint del controller in attesa del thread dell'hub e il
+/// servizio che le evade (M3.2, AD-032).
+///
+/// [`Requests::serve`] attende fino a `wait` la prima richiesta, poi serve
+/// quel giro e fino a [`REQUEST_BATCH`] richieste già in coda, senza attendere
+/// la fine di un'attesa: una richiesta non aspetta mai il giro successivo. Vero
+/// se ha servito qualcosa. `Err` soltanto quando l'hub va bloccato.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct Requests {
+    inbox: mpsc::Receiver<controller::Request>,
+    service: controller::Service,
+    /// Falso quando più nessun mittente esiste: il daemon gira senza endpoint
+    /// del controller, oppure il suo listener è terminato.
+    connected: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Requests {
+    fn new(inbox: mpsc::Receiver<controller::Request>) -> Self {
+        Self {
+            inbox,
+            service: controller::Service::new(controller_registry::LOCAL_TEST_ID),
+            connected: true,
+        }
+    }
+
+    fn serve(&mut self, hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
+        let mut batch = Vec::new();
+        if self.connected {
+            match self.inbox.recv_timeout(wait) {
+                Ok(request) => batch.push(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.connected = false,
+            }
+            while batch.len() < controller::REQUEST_BATCH {
+                match self.inbox.try_recv() {
+                    Ok(request) => batch.push(request),
+                    Err(_) => break,
+                }
+            }
+        } else if !wait.is_zero() {
+            // Senza endpoint nessuna richiesta può arrivare: l'attesa è quella
+            // del giro senza lavoro.
+            thread::sleep(wait);
+        }
+        let served = !batch.is_empty();
+        let now = Instant::now();
+        for request in batch {
+            self.service.serve(hub, request, now)?;
+        }
+        Ok(served)
+    }
+
+    fn poll(&mut self, hub: &mut Hub, now: Instant) -> bool {
+        self.service.has_streams() && self.service.poll(hub, now)
+    }
+}
+
+/// Sui sistemi senza endpoint del controller nessuna richiesta arriva e
+/// l'attesa di un giro senza lavoro è un sonno.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+struct Requests;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl Requests {
+    fn serve(&mut self, _hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        Ok(false)
+    }
+
+    fn poll(&mut self, _hub: &mut Hub, _now: Instant) -> bool {
+        false
+    }
 }
 
 /// Esegue `body` sul supervisore e, se va in panico, applica lo stesso esito
@@ -650,11 +787,24 @@ fn guarded(supervisor: &mut Supervisor, body: impl FnOnce(&mut Supervisor)) {
 /// Causa registrata quando il thread dell'hub è terminato per un panico.
 const PANIC_DETAIL: &str = "il thread dell'hub è terminato per un panico";
 
-/// Hub residente avviato: il thread che lo supervisiona e la cella del
-/// riepilogo che il canale amministrativo legge.
+/// Hub residente avviato: il thread che lo supervisiona, la cella del
+/// riepilogo che il canale amministrativo legge e, se `local-test` era
+/// abilitato all'avvio, l'endpoint del controller con il thread che lo serve.
 #[derive(Debug)]
 pub struct Resident {
     summary: SummaryCell,
+    thread: thread::JoinHandle<()>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    controller: Option<Serving>,
+}
+
+/// Endpoint del controller in ascolto, con il suo percorso e il thread che
+/// accetta le connessioni. Il listener appartiene a quel thread: se il ciclo
+/// termina, l'endpoint viene rilasciato con esso.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+struct Serving {
+    path: std::path::PathBuf,
     thread: thread::JoinHandle<()>,
 }
 
@@ -669,6 +819,24 @@ impl Resident {
     pub fn is_running(&self) -> bool {
         !self.thread.is_finished()
     }
+
+    /// Percorso dell'endpoint del controller creato all'avvio (M3.2), `None`
+    /// quando `local-test` non era abilitato.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn controller_endpoint(&self) -> Option<&std::path::Path> {
+        self.controller
+            .as_ref()
+            .map(|serving| serving.path.as_path())
+    }
+
+    /// Vero finché il thread che accetta le connessioni del controller sta
+    /// girando (M3.2): `None` senza endpoint del controller.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn is_serving_controller(&self) -> Option<bool> {
+        self.controller
+            .as_ref()
+            .map(|serving| !serving.thread.is_finished())
+    }
 }
 
 /// Avvio dell'hub residente sullo stato che [`Startup`](crate::startup::Startup)
@@ -679,27 +847,80 @@ impl Resident {
 /// con gli adapter ancora `starting` a generazione zero e infine parte il
 /// thread dell'hub. La prontezza del daemon non attende gli adapter.
 ///
-/// L'hub usa la policy prudente di AD-019: in questo incremento non legge
-/// `policy.json`, perché nessun controller può ancora decidere.
+/// Se lo [`Startup`] ha creato l'endpoint del controller (M3.2), l'hub riceve
+/// qui la registrazione di `local-test` con i suoi grant fissi — prima che il
+/// thread parta, perché da quel momento l'hub ha un solo proprietario
+/// (AD-029) — e il thread dell'hub attende le richieste dell'endpoint al posto
+/// di dormire fra un giro e l'altro. Il thread che accetta le connessioni del
+/// controller parte per ultimo: una connessione accettata prima che il thread
+/// dell'hub giri attende sul canale, e l'hub bloccato chiude tutte le
+/// connessioni.
+///
+/// L'hub usa la policy prudente di AD-019: non legge `policy.json`. Dal M3.2
+/// il controller di prova decide, ma la policy locale dell'amministrazione
+/// non alimenta ancora l'hub.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
     let adapters = configured_adapters(startup.verified_root())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let controller = startup.take_controller();
     let journal = startup
         .take_journal()
         .ok_or(ResidentError::AlreadyStarted)?;
     let mut hub =
         Hub::open(journal, adapters, HubOptions::default()).map_err(ResidentError::Hub)?;
     hub.mark_detached_unknown().map_err(ResidentError::Hub)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if controller.is_some() {
+        hub.register_controller(
+            controller_registry::LOCAL_TEST_ID,
+            ControllerGrants::local_test(),
+        )
+        .map_err(ResidentError::Hub)?;
+    }
     let summary = startup.hub_summary();
     let mut supervisor = Supervisor::new(hub, summary.clone());
     supervisor.publish();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (handle, requests) = mailbox();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let inbox = Requests::new(requests);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let inbox = Requests;
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
-        .spawn(move || supervise(&mut supervisor))
+        .spawn(move || supervise(&mut supervisor, inbox))
         .map_err(|error| ResidentError::Thread {
             detail: error.to_string(),
         })?;
-    Ok(Resident { summary, thread })
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let controller = match controller {
+        Some(listener) => {
+            let path = listener.endpoint_path().to_path_buf();
+            let thread = thread::Builder::new()
+                .name("totum-controller".to_owned())
+                .spawn(move || listener.serve(handle))
+                .map_err(|error| ResidentError::ControllerThread {
+                    detail: error.to_string(),
+                })?;
+            Some(Serving { path, thread })
+        }
+        None => None,
+    };
+    Ok(Resident {
+        summary,
+        thread,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        controller,
+    })
+}
+
+/// Canale dall'endpoint del controller al thread dell'hub (M3.2): il lato che
+/// il listener tiene e quello che il thread dell'hub attende.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn mailbox() -> (controller::HubHandle, mpsc::Receiver<controller::Request>) {
+    let (sender, receiver) = mpsc::sync_channel(controller::REQUEST_BATCH);
+    (controller::HubHandle::new(sender), receiver)
 }
 
 #[cfg(test)]

@@ -1,12 +1,17 @@
 //! Canale amministrativo locale per account (D5.1 su macOS, D5.2 su Linux,
 //! D5.3 su Windows).
 //!
-//! Il modulo implementa **un solo endpoint** per account: `admin.sock`, un
-//! socket di dominio Unix nella radice verificata su macOS e Linux, e una named
-//! pipe `\\.\pipe\totum-admin-<SID>` derivata dal token su Windows. Ogni frame
-//! è un prefisso di lunghezza unsigned a 32 bit big-endian seguito da un
-//! documento JSON UTF-8 del crate [`totum_contract`]: il prefisso è trasporto,
-//! non envelope.
+//! Il modulo implementa **un solo endpoint amministrativo** per account:
+//! `admin.sock`, un socket di dominio Unix nella radice verificata su macOS e
+//! Linux, e una named pipe `\\.\pipe\totum-admin-<SID>` derivata dal token su
+//! Windows. Ogni frame è un prefisso di lunghezza unsigned a 32 bit big-endian
+//! seguito da un documento JSON UTF-8 del crate [`totum_contract`]: il
+//! prefisso è trasporto, non envelope.
+//!
+//! Da M3.2 le primitive dell'endpoint su socket di dominio Unix — creazione
+//! protetta, evidenza, recupero del residuo e cornice — sono comuni all'endpoint
+//! del controller di prova ([`crate::controller`]) e si specializzano sulla
+//! tipologia [`EndpointKind`]: il codice non è duplicato.
 //!
 //! Regole:
 //!
@@ -39,13 +44,15 @@ mod protocol;
 mod status;
 
 #[cfg(unix)]
-mod client;
+pub(crate) mod client;
 #[cfg(unix)]
-mod endpoint;
+pub(crate) mod endpoint;
+// Cornice dei canali locali su socket di dominio Unix: condivisa
+// dall'endpoint amministrativo e da quello del controller.
 #[cfg(unix)]
-mod frame;
+pub(crate) mod frame;
 #[cfg(unix)]
-mod server;
+pub(crate) mod server;
 #[cfg(unix)]
 #[cfg(test)]
 mod tests;
@@ -69,6 +76,8 @@ pub use windows::Listener;
 #[cfg(windows)]
 pub use windows::{query_status, status_endpoint};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::platform::Consumer;
 use std::time::Duration;
 
 /// Nome del socket amministrativo nella radice di stato per account.
@@ -82,6 +91,87 @@ pub const SOCKET_FILE: &str = "admin.sock";
 /// Formato `totum-admin-sock v1 <dispositivo> <inode>\n`, al massimo 128 byte;
 /// esiste soltanto mentre esiste il socket che descrive. Non esiste su Windows.
 pub const EVIDENCE_FILE: &str = "admin.sock.evidence";
+
+/// Nome del socket del controller di prova nella radice di stato (M3.2).
+///
+/// Esiste soltanto se `local-test` è attivo con i grant fissi, e soltanto su
+/// macOS e Linux.
+pub const CONTROLLER_SOCKET_FILE: &str = "controller.sock";
+
+/// Nome dell'evidenza persistita della creazione del socket del controller.
+///
+/// Stesso formato dell'evidenza amministrativa, con il magico
+/// `totum-controller-sock`: le due evidenze non sono intercambiabili.
+pub const CONTROLLER_EVIDENCE_FILE: &str = "controller.sock.evidence";
+
+/// Tipologia di endpoint locale su socket di dominio Unix.
+///
+/// Ogni tipologia ha il proprio socket, la propria evidenza e il proprio slot
+/// della radice: due listener della stessa tipologia sulla stessa radice sono
+/// esclusi, mentre l'endpoint amministrativo e quello del controller
+/// coesistono. Il tipo esiste su ogni piattaforma perché le diagnosi
+/// ([`AdminError`]) lo portano; i socket esistono soltanto su macOS e Linux.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndpointKind {
+    /// Il canale amministrativo, `admin.sock` (D5.1, D5.2).
+    Admin,
+    /// L'endpoint del controller di prova, `controller.sock` (M3.2, AD-032).
+    Controller,
+}
+
+impl EndpointKind {
+    /// Nome del socket nella radice di stato.
+    pub const fn socket_file(self) -> &'static str {
+        match self {
+            Self::Admin => SOCKET_FILE,
+            Self::Controller => CONTROLLER_SOCKET_FILE,
+        }
+    }
+
+    /// Nome dell'evidenza persistita della creazione, accanto al socket.
+    pub const fn evidence_file(self) -> &'static str {
+        match self {
+            Self::Admin => EVIDENCE_FILE,
+            Self::Controller => CONTROLLER_EVIDENCE_FILE,
+        }
+    }
+
+    /// Etichetta con cui le diagnosi nominano l'endpoint.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Admin => "amministrativo",
+            Self::Controller => "del controller",
+        }
+    }
+
+    /// Magico dell'evidenza: distingue il formato dei due endpoint, così
+    /// l'evidenza di un socket non può dichiarare la creazione dell'altro.
+    #[cfg(unix)]
+    pub(crate) const fn evidence_magic(self) -> &'static str {
+        match self {
+            Self::Admin => "totum-admin-sock",
+            Self::Controller => "totum-controller-sock",
+        }
+    }
+
+    /// Slot della radice che l'endpoint occupa per tutta la sua vita.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn consumer(self) -> Consumer {
+        match self {
+            Self::Admin => Consumer::Admin,
+            Self::Controller => Consumer::Controller,
+        }
+    }
+
+    /// Nome del thread della sonda di connessione.
+    #[cfg(unix)]
+    pub(crate) const fn probe_thread(self) -> &'static str {
+        match self {
+            Self::Admin => "totum-admin-probe",
+            Self::Controller => "totum-controller-probe",
+        }
+    }
+}
 
 /// Limite totale di uno scambio richiesta/risposta, dalla connessione alla
 /// chiusura. Vale anche per un peer che invia i byte lentamente.
