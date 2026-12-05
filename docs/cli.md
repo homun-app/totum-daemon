@@ -343,7 +343,7 @@ $ totum reply totum.session.2 req.input.two "risposta sintetica" --confirm
 Comando cmd-1796459940028-18065-1: succeeded
 ```
 
-`decide` e `reply` aprono uno snapshot, cercano l'ultimo `requestUpdate` della coppia e decidono prima di inviare nulla: una richiesta sconosciuta, una non più decidibile o di tipo diverso da quello del comando escono con 1 e il messaggio dice quale delle tre; una classe `high` senza `--confirm` esce con 1 senza inviare nulla. Il comando porta la revisione e l'impronta dello snapshot e un `commandId` nuovo nella forma `cmd-<unix_ms>-<pid>-<n>`; l'esito è `Comando <commandId>: <stato>`, con ` (<codice>)` quando c'è un errore. Se la ricevuta non è definitiva il comando interroga l'hub ogni 200 ms per al massimo dieci secondi.
+`decide` e `reply` aprono uno snapshot, cercano l'ultimo `requestUpdate` della coppia e decidono prima di inviare nulla: una richiesta sconosciuta, una non più decidibile o di tipo diverso da quello del comando escono con 1 e il messaggio dice quale delle tre; una classe `high` senza `--confirm` esce con 1 senza inviare nulla. Il comando porta la revisione e l'impronta dello snapshot e un `commandId` nuovo nella forma `cmd-<unix_ms>-<pid>-<n>`; l'esito è `Comando <commandId>: <stato>`, con ` (<codice>)` quando c'è un errore. Se la ricevuta non è definitiva il comando interroga l'hub ogni 200 ms per al massimo dieci secondi. Un identificatore di sessione o di richiesta fuori formato — vuoto, oltre 128 byte o con caratteri fuori da `[A-Za-z0-9._:-]` — non è una richiesta sconosciuta ma un uso errato: uscita 2, decisa prima dello stato e della rete, quindi anche con il daemon fermo.
 
 Senza endpoint — daemon fermo o `local-test` non abilitato — la diagnosi nomina il comando che serve:
 

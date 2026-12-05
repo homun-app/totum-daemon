@@ -1,8 +1,10 @@
 //! Prove supplementari di M3.2 sulla CLI: gli usi errati di `watch`, `decide`
-//! e `reply` escono con 2 prima di toccare lo stato; senza radice o senza
-//! endpoint i tre comandi escono con 3 e la diagnosi nomina `local-test` e il
-//! comando che lo abilita; una voce `local-test` alterata a mano è segnalata
-//! nell'elenco e `enable --confirm` la ripristina.
+//! e `reply` escono con 2 prima di toccare lo stato — compresi un identificativo
+//! di sessione o di richiesta fuori formato, che non è una richiesta
+//! sconosciuta; senza radice o senza endpoint i tre comandi escono con 3 e la
+//! diagnosi nomina `local-test` e il comando che lo abilita; una voce
+//! `local-test` alterata a mano è segnalata nell'elenco e `enable --confirm` la
+//! ripristina.
 //!
 //! Ogni prova usa una HOME temporanea sotto `/tmp`: nessun comando tocca il
 //! profilo reale e nessun daemon viene avviato.
@@ -298,6 +300,98 @@ fn a_command_text_outside_the_contract_limits_is_a_usage_error() {
     );
     assert!(!stderr.contains("Uso: totum"), "{stderr}");
     assert_eq!(entries(&state), before, "lo stato non cambia");
+}
+
+/// Argomenti di `decide` e di `reply` per la sessione e la richiesta indicate.
+fn identifier_commands(session: &str, request: &str) -> [Vec<String>; 2] {
+    [
+        vec![
+            "decide".to_owned(),
+            session.to_owned(),
+            request.to_owned(),
+            "approve".to_owned(),
+            "--confirm".to_owned(),
+        ],
+        vec![
+            "reply".to_owned(),
+            session.to_owned(),
+            request.to_owned(),
+            "testo".to_owned(),
+            "--confirm".to_owned(),
+        ],
+    ]
+}
+
+#[test]
+fn malformed_identifiers_exit_two_before_the_state_and_the_network() {
+    // La sessione e la richiesta sono identificatori del contratto: fuori
+    // formato è un uso errato, non una richiesta sconosciuta, e lo si decide
+    // prima dello stato e della rete.
+    let scratch = Scratch::new("malformed");
+    let too_long = "s".repeat(129);
+    let mut cases: Vec<(String, String, &str)> = [
+        ("sess one", "req.one", "SessionId"),
+        ("sess.one", "req one", "RequestId"),
+        ("", "req.one", "SessionId"),
+        ("sess.one", "", "RequestId"),
+        ("sess/one", "req.one", "SessionId"),
+        ("sess.one", "req@one", "RequestId"),
+    ]
+    .into_iter()
+    .map(|(session, request, field)| (session.to_owned(), request.to_owned(), field))
+    .collect();
+    cases.push((too_long.clone(), "req.one".to_owned(), "SessionId"));
+    cases.push(("sess.one".to_owned(), too_long, "RequestId"));
+
+    // Senza radice l'uso errato viene prima dell'uscita 3 della radice
+    // assente, e nulla viene creato.
+    for (session, request, field) in &cases {
+        for args in identifier_commands(session, request) {
+            let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = scratch.run(&borrowed);
+            assert_eq!(code(&output), 2, "{borrowed:?}: {}", stderr(&output));
+            assert!(stdout(&output).is_empty(), "{borrowed:?}");
+            let stderr = stderr(&output);
+            assert!(stderr.contains("Uso: totum"), "{borrowed:?}: {stderr}");
+            assert!(stderr.contains(field), "{borrowed:?}: {stderr}");
+            assert!(
+                !stderr.contains("richiesta sconosciuta")
+                    && !stderr.contains("radice di stato assente"),
+                "{borrowed:?}: {stderr}"
+            );
+        }
+    }
+    assert!(
+        entries(&scratch.path).is_empty(),
+        "nessun accesso allo stato: {:?}",
+        entries(&scratch.path)
+    );
+
+    // Con lo stato inizializzato e il daemon fermo vale lo stesso: 2, non il 3
+    // dell'endpoint assente, e lo stato non cambia.
+    let state = scratch.initialize();
+    let before = entries(&state);
+    for (session, request, field) in &cases {
+        for args in identifier_commands(session, request) {
+            let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = scratch.run(&borrowed);
+            assert_eq!(code(&output), 2, "{borrowed:?}: {}", stderr(&output));
+            assert!(stdout(&output).is_empty(), "{borrowed:?}");
+            let stderr = stderr(&output);
+            assert!(stderr.contains(field), "{borrowed:?}: {stderr}");
+            assert!(
+                !stderr.contains("endpoint del controller assente"),
+                "{borrowed:?}: {stderr}"
+            );
+        }
+    }
+    assert_eq!(entries(&state), before, "lo stato non cambia");
+
+    // Un identificativo nel formato passa il controllo: il comando arriva
+    // alla scoperta dell'endpoint e si ferma lì, con l'uscita 3.
+    let output = scratch.run(&["decide", "sess.one", "req.one", "approve", "--confirm"]);
+    assert_eq!(code(&output), 3, "{}", stderr(&output));
+    assert!(stderr(&output).contains("endpoint del controller assente"));
 }
 
 #[test]

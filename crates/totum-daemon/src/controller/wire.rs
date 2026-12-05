@@ -15,9 +15,16 @@
 //!   porta quando arriva a uno stream aperto; consegne, battiti, ricevute ed
 //!   esiti delle consultazioni non sono risposte e non la portano;
 //! - uno snapshot è diviso in parti di al più [`MAX_SNAPSHOT_EVENTS`] documenti,
-//!   ognuna entro [`MAX_MESSAGE_BYTES`] una volta codificata: un documento che
-//!   farebbe eccedere la parte apre la seguente, e la sola parte finale porta
-//!   `final` vero e il cursore;
+//!   ognuna entro [`MAX_MESSAGE_BYTES`] una volta codificata, parte finale
+//!   compresa: un documento che farebbe eccedere la parte apre la seguente, e
+//!   la sola parte finale porta `final` vero e il cursore — che occupano più
+//!   spazio, quindi quando i documenti restanti ci stanno soltanto in una
+//!   parte non finale la parte finale è vuota;
+//! - un documento che da solo, con il suo involucro, supera
+//!   [`MAX_MESSAGE_BYTES`] non sta in nessuna parte né in una
+//!   `streamDelivery`: si salta invece di chiudere la connessione, è segnalato
+//!   in [`Outbound::skipped`] senza alcun contenuto e non consuma un numero di
+//!   `seq`; il cursore è quello della libreria, che è già oltre;
 //! - un evento del flusso il cui contenuto non è un `sessionUpdate` o un
 //!   `requestUpdate` — per esempio un `controllerChanged` dell'amministrazione,
 //!   che ha destinazione `hub` ed è quindi coperto dal grant — non è un
@@ -31,7 +38,7 @@
 use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
 use totum_contract::error::{EncodeError, ErrorCode, ProtocolError};
 use totum_contract::ids::{CommandId, CorrelationId, InvalidValue, MessageId};
-use totum_contract::limits::MAX_SNAPSHOT_EVENTS;
+use totum_contract::limits::{MAX_MESSAGE_BYTES, MAX_SNAPSHOT_EVENTS};
 use totum_contract::message::{Body, ControllerMessage, Message};
 use totum_contract::surface_b::{
     CommandLookupResult, CommandReceipt, CommandState, Heartbeat, ResyncReason, ResyncRequired,
@@ -55,6 +62,12 @@ impl Ids {
     fn next(&mut self, kind: &str) -> Result<MessageId, InvalidValue> {
         self.0 = self.0.wrapping_add(1);
         MessageId::new(format!("totum.{kind}.{}", self.0))
+    }
+
+    /// L'identificativo che [`Self::next`] darebbe, senza consumarlo: serve a
+    /// misurare una parte prima di decidere se si emette.
+    fn peek(&self, kind: &str) -> Result<MessageId, InvalidValue> {
+        MessageId::new(format!("totum.{kind}.{}", self.0.wrapping_add(1)))
     }
 }
 
@@ -115,13 +128,45 @@ fn message(
     }
 }
 
+/// Byte del messaggio una volta codificato, anche oltre il limite del
+/// contratto: `encode` rifiuta un messaggio troppo grande, ma ne riporta la
+/// dimensione, che è ciò che serve per decidere come dividere e cosa saltare.
+fn encoded_len(message: &Message) -> Result<usize, EncodeError> {
+    match encode(message) {
+        Ok(text) => Ok(text.len()),
+        Err(EncodeError::TooLarge { found, .. }) => Ok(found),
+        Err(error) => Err(error),
+    }
+}
+
+/// Byte della parte di snapshot che conterrebbe i documenti indicati: la
+/// misura della parte che si emetterebbe, non una stima del suo involucro.
+fn part_bytes<'a>(
+    id: &MessageId,
+    events: impl IntoIterator<Item = &'a Message>,
+    correlation: &CorrelationId,
+    is_final: bool,
+    cursor: Option<&StreamCursor>,
+) -> Result<usize, EncodeError> {
+    let events = events.into_iter().cloned().collect();
+    encoded_len(&snapshot_message(
+        id.clone(),
+        events,
+        correlation,
+        is_final,
+        cursor.cloned(),
+    ))
+}
+
 /// Messaggi prodotti da una traduzione, nell'ordine in cui vanno spediti, e
 /// quante sono consegne: il numero d'ordine dello stream avanza soltanto di
-/// quelle.
+/// quelle. `skipped` elenca i documenti che la traduzione ha saltato perché
+/// non consegnabili in un messaggio.
 #[derive(Debug, Default)]
 pub(crate) struct Outbound {
     pub(crate) messages: Vec<Message>,
     pub(crate) deliveries: u64,
+    pub(crate) skipped: Vec<Skipped>,
 }
 
 impl Outbound {
@@ -138,7 +183,34 @@ impl From<Message> for Outbound {
         Self {
             messages: vec![message],
             deliveries: 0,
+            skipped: Vec::new(),
         }
+    }
+}
+
+/// Documento dello stream che da solo, con il suo involucro, non sta in un
+/// messaggio e quindi non è stato consegnato: tipo, identificativo
+/// dell'evento e dimensioni. Non porta alcun contenuto del documento, così
+/// la riga che ne nasce può andare su standard error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    /// Tipo del documento, come sulla rete.
+    pub(crate) kind: &'static str,
+    /// Identificativo dell'evento del flusso che lo porta.
+    pub(crate) event_id: String,
+    /// Byte del messaggio che lo conterrebbe da solo.
+    pub(crate) bytes: usize,
+    /// Limite superato.
+    pub(crate) limit: usize,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} {}, {} byte contro il limite di {}",
+            self.kind, self.event_id, self.bytes, self.limit
+        )
     }
 }
 
@@ -219,25 +291,82 @@ fn snapshot_message(
 
 /// Parti di uno snapshot, tutte correlate allo `streamOpen`: al più
 /// [`MAX_SNAPSHOT_EVENTS`] documenti per parte, ognuna entro
-/// [`MAX_MESSAGE_BYTES`], e il cursore soltanto nell'ultima, che è anche
-/// l'unica con `final` vero. Uno snapshot senza documenti è una sola parte
-/// finale vuota. Le parti non sono consegne: il numero d'ordine dello stream
-/// resta a uno.
+/// [`MAX_MESSAGE_BYTES`] una volta codificata — la parte finale compresa — e
+/// il cursore soltanto nell'ultima, che è anche l'unica con `final` vero. Uno
+/// snapshot senza documenti è una sola parte finale vuota. Un documento che
+/// da solo non sta in una parte si salta ed è segnalato in
+/// [`Outbound::skipped`]. Le parti non sono consegne: il numero d'ordine dello
+/// stream resta a uno.
 pub(crate) fn snapshot(
     ids: &mut Ids,
     events: &[StreamEvent],
     snapshot_cursor: &Cursor,
     request: &MessageId,
 ) -> Result<Outbound, WireError> {
+    split(ids, events, snapshot_cursor, request, MAX_MESSAGE_BYTES)
+}
+
+/// Lo stesso algoritmo di [`snapshot`], con il limite come parametro: la
+/// produzione usa quello del contratto e le prove uno più piccolo, perché un
+/// documento valido non lo raggiunge da solo.
+fn split(
+    ids: &mut Ids,
+    events: &[StreamEvent],
+    snapshot_cursor: &Cursor,
+    request: &MessageId,
+    limit: usize,
+) -> Result<Outbound, WireError> {
     let correlation = correlation(request)?;
+    let cursor = cursor(snapshot_cursor.as_str())?;
     let mut parts = Vec::new();
+    let mut skipped = Vec::new();
     let mut batch: Vec<Message> = Vec::new();
     let mut id = ids.next("snapshot")?;
     for event in events {
         let Some(document) = stream_document(event) else {
             continue;
         };
-        if batch.len() == MAX_SNAPSHOT_EVENTS {
+        // Il documento apre una parte nuova quando la corrente è vuota o
+        // piena, o quando lui la farebbe eccedere. In quel caso si misura da
+        // solo, con l'identificativo della parte che aprirebbe: se non ci sta
+        // non sta in nessuna — la finale porta anche `final` e il cursore — e
+        // si salta, senza chiudere la connessione e senza toccare la parte in
+        // corso. Il cursore dello snapshot è comunque oltre.
+        let opens_next_part = batch.is_empty()
+            || batch.len() == MAX_SNAPSHOT_EVENTS
+            || part_bytes(
+                &id,
+                batch.iter().chain(std::iter::once(&document)),
+                &correlation,
+                false,
+                None,
+            )? > limit;
+        if opens_next_part {
+            let next_part = if batch.is_empty() {
+                id.clone()
+            } else {
+                ids.peek("snapshot")?
+            };
+            let bytes = part_bytes(
+                &next_part,
+                std::iter::once(&document),
+                &correlation,
+                false,
+                None,
+            )?;
+            if bytes > limit {
+                skipped.push(Skipped {
+                    kind: document.message_type().wire_name(),
+                    event_id: event.event_id.as_str().to_owned(),
+                    bytes,
+                    limit,
+                });
+                continue;
+            }
+        }
+        // La parte piena, o che il documento farebbe eccedere, si chiude qui:
+        // il documento apre la seguente.
+        if !batch.is_empty() && opens_next_part {
             parts.push(snapshot_message(
                 id,
                 std::mem::take(&mut batch),
@@ -248,66 +377,78 @@ pub(crate) fn snapshot(
             id = ids.next("snapshot")?;
         }
         batch.push(document);
-        // La parte deve stare in un messaggio: il documento che la farebbe
-        // eccedere apre la parte seguente.
-        let candidate = snapshot_message(id.clone(), batch.clone(), &correlation, false, None);
-        if matches!(encode(&candidate), Err(EncodeError::TooLarge { .. })) {
-            let Some(last) = batch.pop() else {
-                continue;
-            };
-            if batch.is_empty() {
-                // Il documento da solo non sta in un messaggio: non si può
-                // incorporare e si salta, senza bloccare lo snapshot.
-                continue;
-            }
-            parts.push(snapshot_message(
-                id,
-                std::mem::take(&mut batch),
-                &correlation,
-                false,
-                None,
-            ));
-            id = ids.next("snapshot")?;
-            batch.push(last);
-        }
     }
-    parts.push(snapshot_message(
-        id,
-        batch,
+    // La parte finale porta `final` e il cursore, che occupano più di una
+    // parte non finale con gli stessi documenti: se non ci sta, i documenti
+    // escono in una parte non finale e la parte finale resta vuota, con il
+    // cursore. Così la parte finale si codifica sempre.
+    let closing = snapshot_message(
+        id.clone(),
+        batch.clone(),
         &correlation,
         true,
-        Some(cursor(snapshot_cursor.as_str())?),
-    ));
+        Some(cursor.clone()),
+    );
+    if !batch.is_empty() && encoded_len(&closing)? > limit {
+        parts.push(snapshot_message(id, batch, &correlation, false, None));
+        id = ids.next("snapshot")?;
+        parts.push(snapshot_message(
+            id,
+            Vec::new(),
+            &correlation,
+            true,
+            Some(cursor),
+        ));
+    } else {
+        parts.push(closing);
+    }
     Ok(Outbound {
         messages: parts,
         deliveries: 0,
+        skipped,
     })
 }
 
+/// Una `streamDelivery` per ogni consegna che porta un documento della
+/// superficie B, numerate da `first_seq`. Un documento che da solo non sta in
+/// una consegna si salta ed è segnalato in [`Outbound::skipped`], senza
+/// consumare un numero d'ordine.
 fn push_deliveries(
     ids: &mut Ids,
     outbound: &mut Outbound,
     deliveries: &[Delivery],
     first_seq: u64,
+    limit: usize,
 ) -> Result<(), WireError> {
     let mut seq = first_seq;
     for delivery in deliveries {
         let Some(document) = stream_document(&delivery.event) else {
             continue;
         };
-        outbound.push(
-            message(
-                ids.next("delivery")?,
-                MessageType::StreamDelivery,
-                None,
-                ControllerMessage::StreamDelivery(StreamDelivery {
-                    seq,
-                    cursor: cursor(delivery.cursor.as_str())?,
-                    message: Box::new(document),
-                }),
-            ),
-            true,
+        let kind = document.message_type().wire_name();
+        let message = message(
+            ids.next("delivery")?,
+            MessageType::StreamDelivery,
+            None,
+            ControllerMessage::StreamDelivery(StreamDelivery {
+                seq,
+                cursor: cursor(delivery.cursor.as_str())?,
+                message: Box::new(document),
+            }),
         );
+        let bytes = encoded_len(&message)?;
+        if bytes > limit {
+            // Lo stream della libreria è già oltre: il cursore di questa
+            // consegna arriva al client con la consegna o il battito seguenti.
+            outbound.skipped.push(Skipped {
+                kind,
+                event_id: delivery.event.event_id.as_str().to_owned(),
+                bytes,
+                limit,
+            });
+            continue;
+        }
+        outbound.push(message, true);
         seq += 1;
     }
     Ok(())
@@ -316,7 +457,8 @@ fn push_deliveries(
 /// Risposta a uno `streamOpen` con un cursore valido: `streamResumed`
 /// correlato, poi una `streamDelivery` per ogni consegna della ripresa. `seq`
 /// è il numero progressivo delle consegne su questo stream e conta soltanto
-/// i documenti consegnati.
+/// i documenti consegnati. Un documento che da solo non sta in una consegna si
+/// salta, come nelle consegne dal vivo.
 pub(crate) fn resumed(
     ids: &mut Ids,
     stream_cursor: &Cursor,
@@ -324,6 +466,27 @@ pub(crate) fn resumed(
     up_to_date: bool,
     request: &MessageId,
     first_seq: u64,
+) -> Result<Outbound, WireError> {
+    resume(
+        ids,
+        stream_cursor,
+        deliveries,
+        up_to_date,
+        request,
+        first_seq,
+        MAX_MESSAGE_BYTES,
+    )
+}
+
+/// Lo stesso algoritmo di [`resumed`], con il limite come parametro.
+fn resume(
+    ids: &mut Ids,
+    stream_cursor: &Cursor,
+    deliveries: &[Delivery],
+    up_to_date: bool,
+    request: &MessageId,
+    first_seq: u64,
+    limit: usize,
 ) -> Result<Outbound, WireError> {
     let mut outbound = Outbound::default();
     outbound.push(
@@ -338,19 +501,31 @@ pub(crate) fn resumed(
         ),
         false,
     );
-    push_deliveries(ids, &mut outbound, deliveries, first_seq)?;
+    push_deliveries(ids, &mut outbound, deliveries, first_seq, limit)?;
     Ok(outbound)
 }
 
 /// Consegne spontanee di un giro di `poll`: una `streamDelivery` per ogni
 /// evento che porta un documento della superficie B, numerate da `first_seq`.
+/// Un documento che da solo non sta in una consegna si salta ed è segnalato in
+/// [`Outbound::skipped`].
 pub(crate) fn deliveries(
     ids: &mut Ids,
     deliveries: &[Delivery],
     first_seq: u64,
 ) -> Result<Outbound, WireError> {
+    deliver(ids, deliveries, first_seq, MAX_MESSAGE_BYTES)
+}
+
+/// Lo stesso algoritmo di [`deliveries`], con il limite come parametro.
+fn deliver(
+    ids: &mut Ids,
+    deliveries: &[Delivery],
+    first_seq: u64,
+    limit: usize,
+) -> Result<Outbound, WireError> {
     let mut outbound = Outbound::default();
-    push_deliveries(ids, &mut outbound, deliveries, first_seq)?;
+    push_deliveries(ids, &mut outbound, deliveries, first_seq, limit)?;
     Ok(outbound)
 }
 
@@ -776,6 +951,386 @@ mod tests {
             .map(|index| format!("evt.session.s{index}"))
             .collect();
         assert_eq!(documents, expected, "nessuna vista è perduta né riordinata");
+    }
+
+    /// Limite di prova al posto di `MAX_MESSAGE_BYTES`. Con i limiti di oggi un
+    /// documento valido non raggiunge da solo i 64 KiB, quindi il salto si
+    /// prova con lo stesso algoritmo e un limite più piccolo: una richiesta o
+    /// una vista con poche capability ci stanno da sole in una parte, una
+    /// vista con 64 capability no.
+    const PROBE_LIMIT: usize = 6 * 1024;
+
+    /// Una vista che, da sola, supera il limite di prova.
+    fn oversized(session: &str) -> Message {
+        session_update(session, 64)
+    }
+
+    /// Lo stesso algoritmo di [`snapshot`], con il limite di prova.
+    fn split_at_probe_limit(events: &[StreamEvent]) -> Outbound {
+        split(
+            &mut Ids::new(),
+            events,
+            &Cursor::from_token("c0042"),
+            &open_id(),
+            PROBE_LIMIT,
+        )
+        .expect("parti")
+    }
+
+    /// Byte della parte non finale che conterrebbe i documenti indicati: la
+    /// misura della traduzione.
+    fn measured(events: &[&Message]) -> usize {
+        part_bytes(
+            &MessageId::new("totum.snapshot.1").expect("identificatore"),
+            events.iter().copied(),
+            &CorrelationId::new("cli.open.1").expect("correlazione"),
+            false,
+            None,
+        )
+        .expect("misura")
+    }
+
+    /// Identificativi dei documenti delle parti, nell'ordine in cui arrivano.
+    fn document_ids(outbound: &Outbound) -> Vec<&str> {
+        outbound
+            .messages
+            .iter()
+            .flat_map(|part| match body(part) {
+                ControllerMessage::StreamSnapshot(part) => part.events.as_slice(),
+                other => panic!("attesa una parte di snapshot: {other:?}"),
+            })
+            .map(|document| document.envelope.message_id.as_str())
+            .collect()
+    }
+
+    /// Ogni parte codifica entro il limite, risponde allo `streamOpen` ed è
+    /// finale — con il cursore — soltanto l'ultima.
+    fn assert_parts_within(outbound: &Outbound, limit: usize) {
+        let parts = &outbound.messages;
+        assert!(!parts.is_empty(), "uno snapshot ha sempre una parte finale");
+        for (position, part) in parts.iter().enumerate() {
+            assert_eq!(correlation_of(part), Some("cli.open.1"));
+            let snapshot = match body(part) {
+                ControllerMessage::StreamSnapshot(snapshot) => snapshot,
+                other => panic!("attesa una parte di snapshot: {other:?}"),
+            };
+            let last = position + 1 == parts.len();
+            assert_eq!(snapshot.is_final, last, "solo l'ultima parte è finale");
+            assert_eq!(
+                snapshot.cursor.as_ref().map(StreamCursor::as_str),
+                last.then_some("c0042"),
+                "il cursore è solo nell'ultima parte"
+            );
+            let bytes = encoded_len(part).expect("parte codificabile");
+            assert!(bytes <= limit, "la parte {position} è di {bytes} byte");
+        }
+    }
+
+    /// Il salto è segnalato con tipo, identificativo e dimensioni, e senza
+    /// contenuto del documento.
+    fn assert_skipped(outbound: &Outbound, kind: &'static str, event_id: &str, limit: usize) {
+        assert_eq!(outbound.skipped.len(), 1, "{:?}", outbound.skipped);
+        let skipped = &outbound.skipped[0];
+        assert_eq!(skipped.kind, kind);
+        assert_eq!(skipped.event_id, event_id);
+        assert_eq!(skipped.limit, limit);
+        assert!(
+            skipped.bytes > limit,
+            "il messaggio che lo conterrebbe supera il limite: {}",
+            skipped.bytes
+        );
+        let line = skipped.to_string();
+        assert!(
+            line.contains(kind) && line.contains(event_id),
+            "tipo e identificativo: {line}"
+        );
+        // Né la sessione del documento, né una capability, né il nome con cui
+        // la prova distingue i documenti: la riga porta solo tipo,
+        // identificativo dell'evento e dimensioni.
+        for content in ["s.oversized", "s.before", "s.after", "sess.one", "xxxx"] {
+            assert!(
+                !line.contains(content),
+                "la riga non porta contenuto del documento: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_too_large_for_a_part_is_skipped_even_in_the_last_position() {
+        let events = [
+            event("evt.first", Some(&request_update("sess.one", "req.first"))),
+            event(
+                "evt.second",
+                Some(&request_update("sess.one", "req.second")),
+            ),
+            event("evt.oversized", Some(&oversized("s.oversized"))),
+        ];
+        let outbound = split_at_probe_limit(&events);
+        assert_parts_within(&outbound, PROBE_LIMIT);
+        assert_eq!(
+            document_ids(&outbound),
+            ["evt.request.req.first", "evt.request.req.second"],
+            "i documenti consegnabili arrivano tutti, nell'ordine"
+        );
+        assert_eq!(
+            outbound.messages.len(),
+            1,
+            "le due richieste stanno nella parte finale"
+        );
+        assert_eq!(outbound.deliveries, 0, "le parti non sono consegne");
+        assert_skipped(&outbound, "sessionUpdate", "evt.oversized", PROBE_LIMIT);
+
+        // Se i documenti restanti riempiono una parte non finale fino al
+        // limite, la parte finale — che porta anche il cursore — non li
+        // tiene: escono in una parte non finale e la parte finale resta
+        // vuota, con il cursore. Si codifica sempre.
+        let big = session_update("s.big", 40);
+        let limit = measured(&[&big]);
+        let events = [
+            event("evt.big", Some(&big)),
+            event("evt.oversized", Some(&oversized("s.oversized"))),
+        ];
+        let outbound = split(
+            &mut Ids::new(),
+            &events,
+            &Cursor::from_token("c0042"),
+            &open_id(),
+            limit,
+        )
+        .expect("parti");
+        assert_parts_within(&outbound, limit);
+        assert_eq!(document_ids(&outbound), ["evt.session.s.big"]);
+        assert_eq!(outbound.messages.len(), 2);
+        let ControllerMessage::StreamSnapshot(closing) = body(&outbound.messages[1]) else {
+            panic!("attesa una parte di snapshot");
+        };
+        assert!(closing.events.is_empty(), "la parte finale resta vuota");
+        assert_skipped(&outbound, "sessionUpdate", "evt.oversized", limit);
+    }
+
+    #[test]
+    fn a_batch_that_fits_only_without_the_cursor_leaves_an_empty_final_part() {
+        // La parte finale porta `final` e il cursore, che occupano più di una
+        // parte non finale con gli stessi documenti: è misurata come le
+        // altre e non chiude la connessione.
+        let big = session_update("s.big", 40);
+        let small = request_update("sess.one", "req.small");
+        let limit = measured(&[&big, &small]);
+        assert!(measured(&[&small]) < limit);
+        let events = [
+            event("evt.big", Some(&big)),
+            event("evt.small", Some(&small)),
+        ];
+        let outbound = split(
+            &mut Ids::new(),
+            &events,
+            &Cursor::from_token("c0042"),
+            &open_id(),
+            limit,
+        )
+        .expect("parti");
+        assert_parts_within(&outbound, limit);
+        assert!(outbound.skipped.is_empty(), "nessun documento è perduto");
+        assert_eq!(
+            document_ids(&outbound),
+            ["evt.session.s.big", "evt.request.req.small"]
+        );
+        assert_eq!(
+            outbound.messages.len(),
+            2,
+            "i documenti stanno in una parte non finale, la finale resta vuota"
+        );
+    }
+
+    #[test]
+    fn a_document_too_large_in_the_middle_is_skipped_and_the_others_keep_their_order() {
+        let events = [
+            event("evt.before", Some(&session_update("s.before", 32))),
+            event("admin.1", None),
+            event("evt.oversized", Some(&oversized("s.oversized"))),
+            event("evt.after", Some(&session_update("s.after", 32))),
+        ];
+        let outbound = split_at_probe_limit(&events);
+        assert_parts_within(&outbound, PROBE_LIMIT);
+        assert_eq!(
+            document_ids(&outbound),
+            ["evt.session.s.before", "evt.session.s.after"],
+            "l'ordine del journal è conservato attorno al documento saltato"
+        );
+        assert_eq!(
+            outbound.messages.len(),
+            2,
+            "una parte per lato del documento saltato: insieme eccedono il limite"
+        );
+        assert_skipped(&outbound, "sessionUpdate", "evt.oversized", PROBE_LIMIT);
+    }
+
+    #[test]
+    fn a_snapshot_of_only_oversized_documents_is_an_empty_final_part_with_the_cursor() {
+        let events = [
+            event("evt.oversized", Some(&oversized("s.oversized"))),
+            event("admin.1", None),
+            event("evt.oversized.again", Some(&oversized("s.again"))),
+        ];
+        let outbound = split_at_probe_limit(&events);
+        assert_parts_within(&outbound, PROBE_LIMIT);
+        assert_eq!(outbound.messages.len(), 1, "una sola parte, finale e vuota");
+        assert!(document_ids(&outbound).is_empty());
+        assert_eq!(outbound.deliveries, 0);
+        let ids: Vec<&str> = outbound
+            .skipped
+            .iter()
+            .map(|skipped| skipped.event_id.as_str())
+            .collect();
+        assert_eq!(ids, ["evt.oversized", "evt.oversized.again"]);
+        for skipped in &outbound.skipped {
+            assert_eq!(skipped.kind, "sessionUpdate");
+            assert_eq!(skipped.limit, PROBE_LIMIT);
+        }
+    }
+
+    #[test]
+    fn an_oversized_delivery_is_skipped_and_the_next_one_keeps_its_seq() {
+        let deliveries = [
+            Delivery {
+                stream_seq: 1,
+                cursor: Cursor::from_token("c000000000000000a"),
+                event: event("evt.oversized", Some(&oversized("s.oversized"))),
+            },
+            Delivery {
+                stream_seq: 2,
+                cursor: Cursor::from_token("c000000000000000b"),
+                event: event("evt.next", Some(&request_update("sess.one", "req.next"))),
+            },
+        ];
+
+        // Consegna dal vivo: il documento successivo prende il numero d'ordine
+        // che gli spetta, come se quello saltato non fosse mai passato.
+        let live = deliver(&mut Ids::new(), &deliveries, 7, PROBE_LIMIT).expect("consegne");
+        assert_eq!(
+            live.deliveries, 1,
+            "il documento saltato non è una consegna"
+        );
+        assert_eq!(live.messages.len(), 1);
+        let ControllerMessage::StreamDelivery(delivery) = body(&live.messages[0]) else {
+            panic!("attesa una consegna");
+        };
+        assert_eq!(
+            delivery.seq, 7,
+            "la consegna dopo il salto ha il suo numero"
+        );
+        assert_eq!(delivery.cursor.as_str(), "c000000000000000b");
+        assert_eq!(
+            delivery.message.envelope.message_id.as_str(),
+            "evt.request.req.next"
+        );
+        assert!(encoded_len(&live.messages[0]).expect("misura") <= PROBE_LIMIT);
+        assert_skipped(&live, "sessionUpdate", "evt.oversized", PROBE_LIMIT);
+
+        // La ripresa segue la stessa regola: `streamResumed`, poi la sola
+        // consegna consegnabile, numerata da uno.
+        let resumed = resume(
+            &mut Ids::new(),
+            &Cursor::from_token("c0000000000000009"),
+            &deliveries,
+            false,
+            &open_id(),
+            1,
+            PROBE_LIMIT,
+        )
+        .expect("ripresa");
+        assert_eq!(resumed.deliveries, 1);
+        assert_eq!(
+            resumed.messages.len(),
+            2,
+            "`streamResumed` e la sola consegna consegnabile"
+        );
+        assert_eq!(
+            resumed.messages[0].message_type(),
+            MessageType::StreamResumed
+        );
+        let ControllerMessage::StreamDelivery(delivery) = body(&resumed.messages[1]) else {
+            panic!("attesa una consegna");
+        };
+        assert_eq!(delivery.seq, 1);
+        assert_eq!(
+            delivery.message.envelope.message_id.as_str(),
+            "evt.request.req.next"
+        );
+        assert_skipped(&resumed, "sessionUpdate", "evt.oversized", PROBE_LIMIT);
+    }
+
+    #[test]
+    fn a_skipped_document_is_measured_with_the_identifier_of_the_part_it_would_open() {
+        // `totum.snapshot.10` è un byte più lungo di `totum.snapshot.9`: un
+        // documento che sta esattamente nel limite con il primo non ci sta con
+        // il secondo. La misura usa l'identificativo della parte che il
+        // documento aprirebbe davvero, non quello della parte in corso.
+        let first = request_update("sess.one", "req.first");
+        let second = request_update("sess.one", "req.second");
+        let correlation = CorrelationId::new("cli.open.1").expect("correlazione");
+        let bytes_within = |part: &str| {
+            part_bytes(
+                &MessageId::new(part).expect("identificatore"),
+                std::iter::once(&second),
+                &correlation,
+                false,
+                None,
+            )
+            .expect("misura")
+        };
+        let limit = bytes_within("totum.snapshot.9");
+        assert_eq!(bytes_within("totum.snapshot.10"), limit + 1);
+        let events = [
+            event("evt.first", Some(&first)),
+            event("evt.second", Some(&second)),
+        ];
+        // La parte in corso è la numero 9; quella che il secondo documento
+        // aprirebbe è la 10, dove non sta.
+        let outbound = split(
+            &mut Ids(8),
+            &events,
+            &Cursor::from_token("c0042"),
+            &open_id(),
+            limit,
+        )
+        .expect("parti");
+        assert_parts_within(&outbound, limit);
+        assert_eq!(document_ids(&outbound), ["evt.request.req.first"]);
+        assert_skipped(&outbound, "requestUpdate", "evt.second", limit);
+        assert_eq!(outbound.skipped[0].bytes, limit + 1);
+    }
+
+    #[test]
+    fn a_part_is_measured_even_beyond_the_limit_of_the_contract() {
+        let correlation = CorrelationId::new("cli.open.1").expect("correlazione");
+        let id = MessageId::new("totum.snapshot.1").expect("identificatore");
+        let beyond = snapshot_message(
+            id.clone(),
+            vec![oversized("s.oversized"); 10],
+            &correlation,
+            false,
+            None,
+        );
+        let EncodeError::TooLarge { found, .. } =
+            encode(&beyond).expect_err("oltre il limite del contratto")
+        else {
+            panic!("atteso il rifiuto di un messaggio troppo grande");
+        };
+        assert!(found > MAX_MESSAGE_BYTES);
+        assert_eq!(encoded_len(&beyond).expect("misura"), found);
+
+        let within = snapshot_message(
+            id,
+            vec![oversized("s.oversized")],
+            &correlation,
+            false,
+            None,
+        );
+        assert_eq!(
+            encoded_len(&within).expect("misura"),
+            encode(&within).expect("codificabile").len()
+        );
     }
 
     #[test]

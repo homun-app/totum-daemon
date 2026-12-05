@@ -18,7 +18,8 @@
 //!   nulla.
 //! - [`Projection`] applica i documenti dello snapshot e delle consegne, così
 //!   ogni sessione e ogni richiesta compare una volta sola, con l'ultima
-//!   revisione.
+//!   revisione. Gli identificatori con cui la si interroga si verificano
+//!   prima della rete con [`check_identifiers`].
 
 use std::collections::BTreeMap;
 use std::io;
@@ -295,6 +296,18 @@ pub fn check_decision(choice: Decision<'_>) -> Result<(), ControllerError> {
     submit_message(submit).map(|_| ())
 }
 
+/// Verifica che gli identificatori di sessione e di richiesta di un comando
+/// abbiano il formato del contratto, senza bisogno dello snapshot, e li
+/// restituisce tipizzati. Un identificatore fuori formato è un uso errato,
+/// deciso prima di toccare lo stato o la rete: non è una richiesta
+/// sconosciuta, che si cerca nello snapshot.
+pub fn check_identifiers(
+    session: &str,
+    request: &str,
+) -> Result<(SessionId, RequestId), ControllerError> {
+    Ok((SessionId::new(session)?, RequestId::new(request)?))
+}
+
 /// Messaggio che consulta un comando.
 pub fn lookup_message(command: &CommandId) -> Result<Message, ControllerError> {
     let message = Message {
@@ -349,10 +362,12 @@ impl Projection {
         }
     }
 
-    /// Ultimo stato noto della richiesta, per identificativi come sulla rete.
-    pub fn request(&self, session: &str, request: &str) -> Option<&RequestUpdate> {
-        let (session, request) = (SessionId::new(session).ok()?, RequestId::new(request).ok()?);
-        self.requests.get(&(session, request))
+    /// Ultimo stato noto della richiesta, per identificativi già tipizzati
+    /// ([`check_identifiers`]). Il formato non si decide qui: un identificatore
+    /// fuori formato rifiutato in questa lookup si confonderebbe con una
+    /// richiesta sconosciuta.
+    pub fn request(&self, session: &SessionId, request: &RequestId) -> Option<&RequestUpdate> {
+        self.requests.get(&(session.clone(), request.clone()))
     }
 
     /// Sessioni note, in ordine di identificativo.
@@ -840,6 +855,38 @@ mod tests {
     }
 
     #[test]
+    fn identifiers_are_typed_before_the_state_and_the_network() {
+        let (session, request) = check_identifiers("totum.session.1", "req.approval.one")
+            .expect("identificatori nel formato del contratto");
+        assert_eq!(session.as_str(), "totum.session.1");
+        assert_eq!(request.as_str(), "req.approval.one");
+        let longest = "s".repeat(128);
+        check_identifiers(&longest, &longest).expect("il limite di 128 byte è ammesso");
+
+        // Fuori formato è un uso errato, con l'uscita 2: non dipende dalla
+        // rete e non si presenta come una richiesta sconosciuta.
+        let too_long = "s".repeat(129);
+        for (session, request, field) in [
+            ("sess one", "req.one", "SessionId"),
+            ("sess.one", "req one", "RequestId"),
+            ("", "req.one", "SessionId"),
+            ("sess.one", "", "RequestId"),
+            ("sess/one", "req.one", "SessionId"),
+            ("sess.one", "req@one", "RequestId"),
+            (too_long.as_str(), "req.one", "SessionId"),
+            ("sess.one", too_long.as_str(), "RequestId"),
+        ] {
+            let refused =
+                check_identifiers(session, request).expect_err("identificatore fuori formato");
+            assert!(
+                matches!(&refused, ControllerError::Invalid(error) if error.field == field),
+                "{refused:?}"
+            );
+            assert_eq!(refused.exit(), Exit::Usage, "{refused}");
+        }
+    }
+
+    #[test]
     fn a_projection_keeps_one_entry_per_session_and_request_with_the_last_revision() {
         let mut projection = Projection::new();
         assert!(
@@ -893,14 +940,20 @@ mod tests {
         )));
         assert!(projection.apply(&update_message("r.1", &applied)));
         assert_eq!(projection.pending().count(), 0, "l'ultimo stato vince");
-        assert_eq!(
-            projection.request("totum.session.1", "req.approval.one"),
-            Some(&applied)
-        );
-        assert!(projection.request("totum.session.1", "req.other").is_none());
+        let session = SessionId::new("totum.session.1").expect("sessione");
+        let request = RequestId::new("req.approval.one").expect("richiesta");
+        assert_eq!(projection.request(&session, &request), Some(&applied));
         assert!(
             projection
-                .request("totum.session.9", "req.approval.one")
+                .request(&session, &RequestId::new("req.other").expect("richiesta"))
+                .is_none()
+        );
+        assert!(
+            projection
+                .request(
+                    &SessionId::new("totum.session.9").expect("sessione"),
+                    &request
+                )
                 .is_none()
         );
 

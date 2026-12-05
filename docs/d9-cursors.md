@@ -72,7 +72,9 @@ restituisce senza interpretarlo.
   altrui. Sulla rete di M3.2 il numero lo tiene l'endpoint del controller e
   conta soltanto i documenti consegnati: un evento visibile per il grant ma
   che non è un documento della superficie B, come un `controllerChanged`
-  dell'amministrazione, si salta senza consumarne uno;
+  dell'amministrazione, si salta senza consumarne uno; e si salta, senza
+  consumarne uno e senza chiudere la connessione, anche un documento che da
+  solo, con il suo involucro, supera il limite di un messaggio;
 - la consegna è almeno una volta: un evento ripetuto si scarta per
   identificativo.
 

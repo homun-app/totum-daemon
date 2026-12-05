@@ -37,9 +37,10 @@ mod wire;
 
 pub use client::{
     Client, Decision, LOOKUP_INTERVAL, OUTCOME_LIMIT, Projection, RECONNECT_INTERVAL,
-    RECONNECT_LIMIT, REPLY_PATIENCE, SILENCE_LIMIT, check_decision, command_exit,
-    controller_endpoint, decision, document_line, encode_line, lookup_message, new_command_id,
-    receipt_line, request_line, resync_line, session_line, snapshot_lines, submit_message,
+    RECONNECT_LIMIT, REPLY_PATIENCE, SILENCE_LIMIT, check_decision, check_identifiers,
+    command_exit, controller_endpoint, decision, document_line, encode_line, lookup_message,
+    new_command_id, receipt_line, request_line, resync_line, session_line, snapshot_lines,
+    submit_message,
 };
 pub use error::{ControllerError, Exit};
 pub use totum_contract::message::{Body, ControllerMessage, Message};

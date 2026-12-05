@@ -12,8 +12,10 @@
 //!   le consegne; senza `--once` riconnette con l'ultimo cursore se la
 //!   connessione cade o tace per tre battiti, per al più trenta secondi.
 //! - **`decide` e `reply`.** Cercano la richiesta nello snapshot, decidono
-//!   prima della rete se il comando è ammissibile, lo inviano e attendono
-//!   l'esito con la ricevuta e, se non è definitiva, con le consultazioni.
+//!   prima della rete se il comando è ammissibile — formato degli
+//!   identificatori di sessione e di richiesta compreso — lo inviano e
+//!   attendono l'esito con la ricevuta e, se non è definitiva, con le
+//!   consultazioni.
 //!
 //! Su Windows l'endpoint del controller arriva con M3.3: i tre comandi escono
 //! con 3 e lo dicono.
@@ -367,6 +369,13 @@ mod local {
     /// `totum decide` e `totum reply`: cercano la richiesta nello snapshot,
     /// inviano il comando e attendono l'esito.
     fn command(session: &str, request: &str, decision: Decision<'_>, confirm: bool) -> ExitCode {
+        // Gli identificatori devono avere il formato del contratto. Fuori
+        // formato è un uso errato, deciso prima dello stato e della rete: non
+        // una richiesta sconosciuta, che si cerca nello snapshot.
+        let (session_id, request_id) = match controller::check_identifiers(session, request) {
+            Ok(identifiers) => identifiers,
+            Err(error) => return usage_error(error),
+        };
         let endpoint = match endpoint() {
             Ok(endpoint) => endpoint,
             Err(code) => return code,
@@ -388,7 +397,7 @@ mod local {
                     projection.apply(document);
                 }
                 if part.is_final {
-                    break projection.request(session, request).cloned();
+                    break projection.request(&session_id, &request_id).cloned();
                 }
             }
         };
@@ -429,9 +438,10 @@ mod local {
             Ok(command_id) => command_id,
             Err(error) => return failed(error),
         };
-        let sent = controller::decision(&command_id, session, &update, decision, confirm)
-            .and_then(controller::submit_message)
-            .and_then(|message| client.send(&message));
+        let sent =
+            controller::decision(&command_id, session_id.as_str(), &update, decision, confirm)
+                .and_then(controller::submit_message)
+                .and_then(|message| client.send(&message));
         if let Err(error) = sent {
             return failed(error);
         }

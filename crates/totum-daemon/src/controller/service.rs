@@ -26,7 +26,11 @@
 //! - ogni giro serve gli stream aperti: consegne di `poll` a lotti di
 //!   [`POLL_LIMIT`] e, dopo [`HEARTBEAT_INTERVAL`] senza consegne, un battito;
 //! - un errore di lettura del journal chiude la connessione e non blocca
-//!   l'hub, perché nulla è stato scritto.
+//!   l'hub, perché nulla è stato scritto;
+//! - un documento dello stream che da solo non sta in un messaggio non si
+//!   consegna: la traduzione lo salta, lo segnala senza contenuto e il
+//!   cursore avanza oltre, così uno snapshot o una consegna troppo grande non
+//!   chiudono la connessione a ogni tentativo.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -358,8 +362,15 @@ impl Service {
     }
 
     /// Spegne i messaggi sulla connessione e avanza il numero d'ordine delle
-    /// consegne. Falso se la connessione è stata chiusa.
+    /// consegne. I documenti che la traduzione ha saltato perché non
+    /// consegnabili in un messaggio sono segnalati su standard error, senza
+    /// contenuto. Falso se la connessione è stata chiusa.
     fn emit(&mut self, hub: &mut Hub, conn: ConnId, outbound: Outbound, now: Instant) -> bool {
+        for skipped in &outbound.skipped {
+            eprintln!(
+                "totum-daemon: documento dello stream non consegnabile e saltato: {skipped}; la connessione resta aperta e il cursore avanza oltre"
+            );
+        }
         let count = outbound.deliveries;
         let frames = match frames(outbound.messages) {
             Ok(frames) => frames,
