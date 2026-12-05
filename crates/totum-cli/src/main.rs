@@ -1,4 +1,4 @@
-//! CLI locale di Totum (D1, D5.1, D10).
+//! CLI locale di Totum (D1, D5.1, D10, M3.1).
 //!
 //! `status` interroga il canale amministrativo di macOS, Linux e Windows e,
 //! quando il rapporto lo porta, stampa il riepilogo dell'hub residente (M2.3).
@@ -7,7 +7,9 @@
 //! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
 //! in esecuzione; le modifiche richiedono la radice libera e falliscono con
 //! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
-//! ampliano capacità richiedono `--confirm`.
+//! ampliano capacità richiedono `--confirm`. `controllers local-test enable`
+//! e `disable` attivano e disattivano il controller di prova locale, con nome
+//! e grant fissi (M3.1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -35,6 +37,8 @@ Comandi:
   controllers rename <id> <nome>
   controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
   controllers revoke <id>
+  controllers local-test enable [--confirm]
+  controllers local-test disable
   policy                        mostra la policy
   policy --action <impronta> --class <low|medium|high> [--confirm]
   policy --minimum <approval|input> --class <low|medium|high> [--confirm]
@@ -270,11 +274,61 @@ fn controllers(rest: &[OsString]) -> ExitCode {
                 Ok(())
             })
         }
+        [word, action, rest @ ..] if word == controller_registry::LOCAL_TEST_ID => {
+            local_test(action, rest)
+        }
         _ => {
             eprintln!("totum: argomenti non supportati per controllers");
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// `controllers local-test enable|disable` (M3.1): attiva e disattiva il
+/// controller di prova locale, che ha nome e grant fissi. Le opzioni sono
+/// decise prima di qualunque accesso allo stato; la modifica segue la regola
+/// di D10, con la radice libera dal daemon.
+fn local_test(action: &str, rest: &[String]) -> ExitCode {
+    let options = match Options::parse(rest) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    match action {
+        "enable" => {
+            if !options.allows_only(&["confirm"]) {
+                return usage_error("opzioni non riconosciute per local-test enable");
+            }
+            let confirmation = Confirmation::from_flag(options.flag("confirm"));
+            mutate(|shared| {
+                let (mut journal, _) =
+                    Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+                let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+                let applied = admin
+                    .enable_local_test(confirmation, &mut journal)
+                    .map_err(|error| error.to_string())?;
+                report_registry_applied("abilitazione", &applied);
+                Ok(())
+            })
+        }
+        "disable" => {
+            if !options.is_empty() {
+                return usage_error(
+                    "local-test disable non prende opzioni: la disabilitazione non richiede conferma",
+                );
+            }
+            mutate(|shared| {
+                let (mut journal, _) =
+                    Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+                let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+                let applied = admin
+                    .disable_local_test(&mut journal)
+                    .map_err(|error| error.to_string())?;
+                report_registry_applied("disabilitazione", &applied);
+                Ok(())
+            })
+        }
+        other => usage_error(format!("azione non supportata per local-test: {other}")),
     }
 }
 
@@ -695,6 +749,10 @@ impl Options {
             .keys()
             .all(|name| names.contains(&name.as_str()))
             && self.flags.iter().all(|flag| names.contains(&flag.as_str()))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.flags.is_empty()
     }
 
     fn value(&self, name: &str) -> Option<&String> {

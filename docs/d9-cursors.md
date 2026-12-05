@@ -2,18 +2,54 @@
 
 `totum_daemon::streaming` realizza AD-020: lo stato iniziale di un controller,
 il cursore opaco, la ripresa, il heartbeat e la chiusura degli stream quando i
-grant cambiano. Il modulo è una libreria testabile con un controller simulato:
-non apre canali, non conosce il trasporto e non è collegato al binario
-residente.
+grant cambiano. Dal M3.1 i grant sono gerarchici secondo AD-031: `hub` copre
+ogni evento, un progetto copre i propri eventi e le proprie sessioni, una
+sessione copre soltanto se stessa. Il modulo è una libreria testabile con un
+controller simulato: non apre canali, non conosce il trasporto e non è
+collegato al binario residente.
 
 ## Eventi e journal
 
-Gli eventi del flusso sono documenti versionati con il dominio `stream`, schema
-1 e limite di 64 KiB, scritti nel journal condiviso. Ogni evento porta un
-identificativo opaco (per la deduplica del client), una destinazione — hub,
+Gli eventi del flusso sono documenti versionati con il dominio `stream`,
+schema 1 e limite di 64 KiB, scritti nel journal condiviso. Ogni evento porta
+un identificativo opaco (per la deduplica del client), una destinazione — hub,
 progetto o sessione — e un contenuto già redatto, che il flusso non interpreta.
-Il replay ignora i domini estranei e rifiuta uno schema futuro; un record
-corrotto interrompe la consegna senza inventare eventi.
+Dal M3.1 un evento di sessione porta anche il progetto della sessione: nel
+journal si chiama `project`, si omette quando manca e un documento scritto
+senza si rilegge. Il replay ignora i domini estranei e rifiuta uno schema
+futuro; un record corrotto interrompe la consegna senza inventare eventi.
+
+## Copertura dei grant (AD-031)
+
+`Grants::covers(&StreamEvent)` decide la visibilità con una sola regola,
+usata da snapshot, ripresa, `poll` e `heartbeat`:
+
+- un evento con destinazione `hub` è coperto soltanto dal grant `hub`;
+- un evento con destinazione `project:<p>` è coperto da `hub` o da
+  `project:<p>`;
+- un evento con destinazione `session:<s>` è coperto da `hub`, da
+  `session:<s>` o da `project:<p>` quando l'evento porta `project` uguale a
+  `p`.
+
+Il progetto viaggia con l'evento, non si legge dal catalogo: la visibilità di
+un evento passato non cambia se il catalogo cambia, e lo snapshot dopo una
+riapertura è riproducibile. Un controller con il solo grant `hub` vede ogni
+sessione, anche quelle nate dopo la registrazione, perché l'hub pubblica ogni
+vista e ogni richiesta con destinazione di sessione.
+
+- **Eventi senza progetto.** Un evento di sessione scritto prima di M3.1 non
+  ha `project`: lo coprono soltanto `hub` e `session:<s>`. Non c'è migrazione
+  e nessuno schema nuovo, perché il lettore accetta entrambe le forme.
+- **Destinazioni annidate.** Grant come `hub` e `session:<s>` insieme sono
+  ammessi: la copertura è un sì o un no, l'evento si consegna una volta e le
+  destinazioni non si contano due volte.
+- **Sottoscrizioni e letture per destinazione.** `subscribe` e `check_read`
+  ricevono una destinazione, non un evento: `hub` copre ogni destinazione e
+  ogni altra destinazione copre soltanto se stessa. Una sessione di un
+  progetto concesso resta fuori, perché senza l'evento non c'è un progetto da
+  confrontare.
+- **Autorizzazione.** La stessa regola decide se un controller può decidere le
+  richieste di una sessione: vedi [authz.md](authz.md).
 
 La posizione e l'epoch del journal restano interne. Un nuovo controller vede il
 risultato di una rilettura filtrata dai grant correnti: lo snapshot è coerente a
@@ -55,7 +91,9 @@ dell'ultimo consegnato, oppure `resyncRequired` con il motivo:
 | `invalidCursor` | token mai emesso, di un altro controller o di un altro hub |
 
 In nessun caso la ripresa inventa eventi: dopo `resyncRequired` serve uno
-snapshot nuovo.
+snapshot nuovo. Dal M3.1 `resumed` e i quattro motivi sono anche i nomi wire di
+`streamResumed` e di `resyncRequired.reason` sulla superficie B
+([protocol.md](protocol.md)); l'endpoint che li produce arriva con M3.2.
 
 ## Cambi dei grant
 
@@ -72,7 +110,22 @@ svuota le sottoscrizioni. Un insieme di destinazioni identico non cambia nulla.
   revisione precedente e riceve `grantsChanged`; nel frattempo ogni consegna è
   filtrata con i grant correnti.
 
+La gerarchia non cambia la revisione: aggiungere `session:<s>` a un controller
+che ha già `hub` è un insieme di destinazioni diverso e chiude gli stream, ma
+non amplia ciò che il controller vede, perché `hub` copre già tutto. Le
+destinazioni sono quelle elencate; la copertura è la regola qui sopra.
+
 ## Prove
+
+Oltre alle prove della tabella, dal M3.1 le prove unitarie di `streaming.rs`
+fissano la copertura gerarchica: `hub` copre ogni destinazione, un progetto
+copre i propri eventi e le proprie sessioni e non quelle di altri progetti, una
+sessione copre soltanto se stessa, un evento `hub` è coperto soltanto da `hub`,
+le destinazioni annidate non cambiano la copertura e un evento scritto prima di
+M3.1 si rilegge senza progetto e si riscrive senza. Sul journal reale la
+gerarchia è provata dalle sette prove di
+[`m3_1_grants.rs`](../crates/totum-reference-adapter/tests/m3_1_grants.rs)
+nell'adapter di riferimento.
 
 | Contratto o test | Prova in `crates/totum-daemon/tests/d9_streams.rs` |
 | --- | --- |
@@ -102,5 +155,12 @@ Il contratto 14 richiede un runtime reale e resta fuori da D9.
   disconnessione e la ripresa senza perdita entro la retention.
 - La retention di Q23 resta aperta: `retentionExpired` è implementato senza
   fissare durate.
+- Il progetto nell'evento è l'identificativo dichiarato dall'adapter, lo stesso
+  che la vista `sessionUpdate` pubblica: due adapter che dichiarano lo stesso
+  `projectId` sono coperti dallo stesso grant di progetto finché non esisteranno
+  identificativi Totum per i progetti (AD-031).
+- I sei messaggi della superficie B che portano snapshot, ripresa, consegna e
+  battito sulla rete sono nel contratto (M3.1), ma in M3.1 nessun endpoint li
+  produce: arrivano con M3.2.
 - Nessuna modifica al binario residente, nessun comando CLI e nessun adapter di
   prodotto.

@@ -1,11 +1,11 @@
 # Contratti di lavoro delle superfici A, B e C
 
-**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1); stato `unknown` e capability assenti con motivo dal 4 dicembre 2026 (M1, AD-027); richieste del runtime sulla superficie C dal 4 dicembre 2026 (M2.1, AD-028); vista della sessione sulla superficie B dal 4 dicembre 2026 (M2.2, AD-029), con la revisione corrente della richiesta in `requestUpdate` dalla stessa data; riepilogo dell'hub residente in `statusReport` dal 4 dicembre 2026 (M2.3, AD-030).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora pairing, crittografia o adapter di prodotto. La superficie B resta tipi del crate secondo AD-019: dal M2.2 l'hub in libreria li pubblica come contenuto degli eventi del flusso, ma non esiste un canale del controller, un controller reale o un trasporto. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
+**Ambito: incremento D2, 26 novembre 2026; superficie B come documento di lavoro dal 2 dicembre 2026 (D8 P1); uso locale della superficie A dal 28 novembre 2026 (D5.1); stato `unknown` e capability assenti con motivo dal 4 dicembre 2026 (M1, AD-027); richieste del runtime sulla superficie C dal 4 dicembre 2026 (M2.1, AD-028); vista della sessione sulla superficie B dal 4 dicembre 2026 (M2.2, AD-029), con la revisione corrente della richiesta in `requestUpdate` dalla stessa data; riepilogo dell'hub residente in `statusReport` dal 4 dicembre 2026 (M2.3, AD-030); messaggi dello stream sulla superficie B dal 4 dicembre 2026 (M3.1, AD-031).** Questa è una specifica di lavoro per il crate `totum-contract`, non un protocollo stabile. Descrive solo ciò che il crate codifica, decodifica e valida oggi. Dal 28 novembre 2026 la superficie A è usata dal canale amministrativo locale su socket Unix descritto in [admin.md](admin.md); non esistono ancora pairing, crittografia o adapter di prodotto. La superficie B resta tipi del crate secondo AD-019: dal M2.2 l'hub in libreria pubblica `sessionUpdate` e `requestUpdate` come contenuto degli eventi del flusso, dal M3.1 il contratto ha anche i sei messaggi che controllano lo stream, ma non esiste un canale del controller, un controller reale o un trasporto, e in M3.1 nessuno produce ancora quei sei messaggi. La codifica scelta qui non fissa quella del futuro protocollo mobile o del relay.
 
 ## Ambito
 
 - **Superficie A — amministrazione locale.** Solo richiesta e risposta di stato e identità dell'hub. Il canale locale serve soltanto `getStatus`; `getHubIdentity` resta definito nel crate ma non è servito.
-- **Superficie B — controllo operativo da controller associati.** Tipi di lavoro per richieste da approvare o rispondere, invio, ricevuta e consultazione di comandi. Non esiste un trasporto e l'hub non ne è ancora un server.
+- **Superficie B — controllo operativo da controller associati.** Tipi di lavoro per richieste da approvare o rispondere, invio, ricevuta e consultazione di comandi, e per controllare lo stream di un controller (M3.1). Non esiste un trasporto e l'hub non ne è ancora un server.
 - **Superficie C — comunicazione adapter–hub.** Handshake, capability dichiarate, discovery, collegamento alla sessione, eventi, richieste del runtime e loro chiusura, operazioni e loro esiti, liveness.
 - **Fuori ambito.** Trasporti remoti, hub operativo, registry, journal, autorizzazione operativa, pairing, crittografia, identità dei controller, persistenza e qualunque implementazione dell'app mobile o del relay. Il framing locale (prefisso di lunghezza e credenziali del peer) non fa parte del documento e non aggiunge campi all'envelope.
 
@@ -19,7 +19,7 @@ Ogni messaggio è un singolo oggetto JSON con i campi dell'envelope e i campi de
 | `version` | `{ "major": n, "minor": n }` | sempre |
 | `id` | identificatore del messaggio | sempre |
 | `type` | nome del tipo sulla superficie | sempre |
-| `correlationId` | identificatore del messaggio a cui si risponde | solo nelle risposte della superficie A |
+| `correlationId` | identificatore del messaggio a cui si risponde | nelle risposte: obbligatorio nella superficie A e in `streamSnapshot` e `streamResumed`, facoltativo in `resyncRequired` (M3.1) |
 
 Regole verificate dalla decodifica:
 
@@ -46,6 +46,7 @@ Esempio di richiesta di stato ([fixture](../crates/totum-contract/tests/fixtures
 - `statusReport` e `hubIdentityReport` richiedono `correlationId` uguale all'`id` della richiesta.
 - Le richieste della superficie A non devono portare `correlationId`.
 - Sulla superficie C la risposta si correla con `discoveryId` o `operationId` nel payload; l'envelope non viene usato per la correlazione.
+- Sulla superficie B (M3.1) `streamSnapshot` e `streamResumed` rispondono a uno `streamOpen` e richiedono `correlationId`; `resyncRequired` lo porta quando risponde a uno `streamOpen` e non lo porta quando arriva senza richiesta a uno stream aperto, perché i grant sono cambiati; `streamOpen`, `streamDelivery` e `heartbeat` non sono risposte e non lo portano.
 
 La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianza con la richiesta è verificata da chi gestisce la conversazione e dai test sulle fixture.
 
@@ -57,6 +58,7 @@ La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianz
 - Questa revisione supporta `1.0` per le superfici A e B, che condividono la stessa versione, e `1.0` per la superficie C, con intervallo `1.0..=1.0`. Una differenza minore è additiva soltanto entro la stessa maggiore; un lettore precedente ignora i campi nuovi ma rifiuta i tipi di messaggio nuovi.
 - Lo stato `unknown` e il campo `unavailableCapabilities` (M1) sono entrati nel contratto di lavoro della superficie C senza una versione minore, secondo AD-027: il contratto non è ancora stabile e nessun adapter o hub è distribuito fuori da questo repository. Per le revisioni successive alla prima distribuzione vale invece la regola di AD-027: un valore nuovo di un insieme chiuso richiede una versione minore e non viene inviato a un interlocutore che ha negoziato la precedente, perché un lettore precedente lo rifiuterebbe invece di ignorarlo.
 - I tipi `requestRaised` e `requestResolved` (M2.1) sono entrati allo stesso modo e per le stesse ragioni (AD-028), e come loro il tipo `sessionUpdate` della superficie B (M2.2, AD-029) e il campo facoltativo `hub` dello `statusReport` (M2.3, AD-030), che un lettore precedente ignora. Dopo la prima distribuzione varrà anche per loro la regola di AD-027, visto che un lettore precedente rifiuta un tipo di messaggio nuovo invece di ignorarlo.
+- I sei tipi che controllano lo stream (M3.1, AD-031) sono entrati nella `1.0` della superficie B per le stesse ragioni: `streamOpen`, `streamSnapshot`, `streamResumed`, `resyncRequired`, `streamDelivery` e `heartbeat` non sono ancora distribuiti e nessun processo li produce.
 - La negoziazione non finge compatibilità: una versione sconosciuta produce un rifiuto, non una selezione arbitraria.
 
 ## Superficie A: amministrazione locale
@@ -123,7 +125,7 @@ Esempio di risposta ([fixture](../crates/totum-contract/tests/fixtures/valid/adm
 
 ## Superficie B: controllo operativo
 
-**Stato: tipi di lavoro, nessun canale.** La superficie B condivide `protocolVersion` con la superficie A. I tipi seguenti esistono nel crate per rendere verificabile il modello di AD-019; nessun processo li serve e nessuna conversazione è definita. Dal M2.2 l'hub pubblica `sessionUpdate` e `requestUpdate` come contenuto degli eventi del flusso di un controller ([m2-hub.md](m2-hub.md)); il trasporto arriva con M3 e non aggiunge un secondo formato.
+**Stato: tipi di lavoro, nessun canale.** La superficie B condivide `protocolVersion` con la superficie A. I tipi seguenti esistono nel crate per rendere verificabile il modello di AD-019; nessun processo li serve e nessuna conversazione è definita. Dal M2.2 l'hub pubblica `sessionUpdate` e `requestUpdate` come contenuto degli eventi del flusso di un controller ([m2-hub.md](m2-hub.md)); il trasporto arriva con M3 e non aggiunge un secondo formato. Dal M3.1 la superficie ha anche i sei messaggi che controllano lo stream, di cui il contratto fissa soltanto il formato: l'endpoint che li produce e li consuma arriva con M3.2.
 
 | Tipo | Direzione | Payload |
 | --- | --- | --- |
@@ -133,6 +135,12 @@ Esempio di risposta ([fixture](../crates/totum-contract/tests/fixtures/valid/adm
 | `commandReceipt` | hub → controller | `commandId`, `state`, `outcome?`, `error?` |
 | `commandLookup` | controller → hub | `commandId` |
 | `commandLookupResult` | hub → controller | `commandId`, `result` |
+| `streamOpen` | controller → hub | `cursor?` |
+| `streamSnapshot` | hub → controller | `events`, `final`, `cursor` |
+| `streamResumed` | hub → controller | `cursor`, `upToDate` |
+| `resyncRequired` | hub → controller | `reason` |
+| `streamDelivery` | hub → controller | `seq`, `cursor`, `message` |
+| `heartbeat` | hub → controller | `cursor?`, `upToDate` |
 
 ### Richieste e classe di rischio
 
@@ -220,6 +228,44 @@ Esempio ([fixture](../crates/totum-contract/tests/fixtures/valid/session-update.
 | `ended` | facoltativo: il motivo di conclusione di una sessione conclusa ([fixture](../crates/totum-contract/tests/fixtures/valid/session-update-ended.json)) |
 
 Un campo sconosciuto di `state`, `mode` o del motivo è un errore di decodifica sul campo `session`. Il tipo esiste **soltanto sulla superficie `controller`**: con `"surface": "adapter"` è un tipo sconosciuto. La versione resta 1.0, per la stessa ragione di AD-027.
+
+### Messaggi dello stream
+
+I sei tipi seguenti (M3.1) sono la forma wire con cui un controller apre, riprende e segue lo stream dei documenti della superficie B. Esistono **soltanto sulla superficie `controller`** e la versione resta 1.0, come per AD-027. Il contratto fissa il formato; la semantica di snapshot, cursori, heartbeat e `resyncRequired` è quella di [d9-cursors.md](d9-cursors.md), e in M3.1 nessun processo li produce: l'endpoint arriva con M3.2. Le risposte portano `correlationId` uguale all'`id` della richiesta; le consegne spontanee non lo portano.
+
+- **`cursor`** è una stringa opaca da 1 a 128 byte ASCII stampabili, senza spazi: il controller la conserva e la restituisce senza interpretarla.
+- **`streamOpen`** chiede uno stream: senza `cursor` l'hub risponde con uno snapshot nuovo, con il cursore di uno stream precedente tenta la ripresa.
+- **`streamSnapshot`** è una parte di uno snapshot. `events` è un array di documenti B completi, da 0 a 32; `final` è un booleano. Uno snapshot occupa uno o più messaggi con lo stesso `correlationId`: soltanto l'ultimo ha `final` vero e porta il `cursor` della posizione dello snapshot, che nelle altre parti è vietato. Uno snapshot vuoto è una sola parte, finale, senza eventi: è quello di un controller a cui i grant non mostrano nulla.
+- **`streamResumed`** dice che il cursore era valido: `upToDate` è vero quando non restano eventi visibili oltre.
+- **`resyncRequired`** dice che serve uno snapshot nuovo e non inventa nulla. `reason` è uno chiuso fra `invalidCursor`, `grantsChanged`, `epochChanged` e `retentionExpired`. Il messaggio risponde a uno `streamOpen` con `correlationId`, oppure arriva senza correlazione a uno stream aperto quando i grant del controller cambiano.
+- **`streamDelivery`** è una consegna spontanea: `seq` è un intero da 1 in su, il numero d'ordine sulla connessione; `cursor` è quello da conservare; `message` è il documento consegnato.
+- **`heartbeat`** ripete l'ultimo cursore consegnato — assente finché la connessione non ha consegnato nulla — e dichiara con `upToDate` se restano eventi visibili oltre. Non emette token nuovi.
+
+Esempio ([fixture](../crates/totum-contract/tests/fixtures/valid/stream-delivery.json)):
+
+```json
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-stream-delivery",
+  "type": "streamDelivery",
+  "seq": 3,
+  "cursor": "c1.0123456789abcdef",
+  "message": {
+    "surface": "controller",
+    "version": { "major": 1, "minor": 0 },
+    "id": "fixture-session-update",
+    "type": "sessionUpdate",
+    "session": { "sessionId": "totum.session.1", "productId": "reference", "projectId": "proj.alpha", "revision": 2 }
+  }
+}
+```
+
+**Documenti incorporati.** Un elemento di `events` e il campo `message` sono messaggi completi, con envelope, della superficie `controller` e di tipo `sessionUpdate` oppure `requestUpdate`, e nient'altro: un altro tipo, un'altra superficie — compreso un `sessionUpdate` dichiarato sulla superficie dell'adapter — e un messaggio di stream incorporato in un altro sono rifiutati sul campo che lo contiene, `events` o `message`, e non su un sottocampo. L'envelope incorporato si valida come uno di primo livello, versione compresa: anche dentro, un campo obbligatorio che manca, una correlazione non ammessa o un valore fuori limite sono rifiutati sul campo che contiene il documento. I campi sconosciuti di un documento incorporato si ignorano e non si riscrivono, come nel resto del contratto.
+
+Il lettore controlla il tipo dichiarato di un documento incorporato prima di leggerlo: un messaggio di stream annidato in un altro è rifiutato subito, così la profondità di decodifica non segue l'annidamento dell'input. Un documento che eccede la profondità del lettore JSON è rifiutato come JSON non valido, senza panici.
+
+**Valori sconosciuti.** Un valore sconosciuto di un insieme chiuso o un vincolo violato è rifiutato sul campo: il motivo di `resyncRequired` su `reason`, `seq` zero su `seq`, il cursore assente nell'ultima parte o presente nelle altre su `cursor`.
 
 ## Superficie C: adapter–hub
 
@@ -463,6 +509,8 @@ Sono parametri di lavoro, non valori misurati del prodotto; potranno cambiare do
 | Sessioni in una discovery | 512 |
 | Componente di versione | 999 |
 | Adapter nel riepilogo dell'hub | 16 |
+| Cursore di uno stream (M3.1) | da 1 a 128 byte, ASCII stampabili senza spazi |
+| Documenti in una parte di `streamSnapshot` (M3.1) | 32 |
 
 Gli identificatori sono opachi: il contratto non impone un formato Totum o del fornitore oltre ai caratteri ammessi.
 
@@ -470,11 +518,11 @@ Gli identificatori sono opachi: il contratto non impone un formato Totum o del f
 
 Le fixture sono in [`crates/totum-contract/tests/fixtures/`](../crates/totum-contract/tests/fixtures/README.md), con dati interamente sintetici:
 
-- `valid/` — un esempio per ogni messaggio supportato, inclusi i sei della superficie B, più due documenti di M1: `discovery-result-unknown.json`, con una sessione in stato `unknown` e `reply` assente per `sessionNotPrepared`, e `session-event-unknown.json`, con un evento che porta una sessione a `unknown`; più tre di M2.1: `request-raised.json`, con tutti i campi facoltativi, `request-raised-minimal.json`, senza, e `request-resolved.json`; più due di M2.2: `session-update.json`, con le capability assenti, e `session-update-ended.json`, con `ended` e senza l'elenco vuoto; più due di M2.3: `admin-status-report-hub.json`, con il riepilogo dell'hub, e `admin-status-report-hub-empty.json`, senza adapter e senza sessioni;
+- `valid/` — un esempio per ogni messaggio supportato, inclusi i sei della superficie B, più due documenti di M1: `discovery-result-unknown.json`, con una sessione in stato `unknown` e `reply` assente per `sessionNotPrepared`, e `session-event-unknown.json`, con un evento che porta una sessione a `unknown`; più tre di M2.1: `request-raised.json`, con tutti i campi facoltativi, `request-raised-minimal.json`, senza, e `request-resolved.json`; più due di M2.2: `session-update.json`, con le capability assenti, e `session-update-ended.json`, con `ended` e senza l'elenco vuoto; più due di M2.3: `admin-status-report-hub.json`, con il riepilogo dell'hub, e `admin-status-report-hub-empty.json`, senza adapter e senza sessioni; più otto di M3.1: `stream-open.json` e `stream-open-fresh.json`, apertura con e senza cursore, `stream-snapshot.json`, ultima parte di uno snapshot con due documenti incorporati, e `stream-snapshot-part.json`, parte non finale senza cursore, `stream-resumed.json`, `resync-required.json`, `stream-delivery.json` e `heartbeat.json`;
 - `invalid/` — superficie e tipo sconosciuti, campi mancanti, tipi errati, JSON malformato, carattere di controllo, impronta non valida, correlazione mancante o non ammessa, intervallo invalido, capability duplicata o riconosciuta pur essendo sconosciuta, classificazione di rischio incoerente con la base, ricevuta con stato ed esito incoerenti, consultazione con la ricevuta di un altro comando; di M1, motivo di assenza sconosciuto (`unavailable-unknown-reason.json`), capability dichiarata e assente insieme (`unavailable-also-declared.json`), capability assente due volte (`unavailable-duplicate.json`), sessione senza `conversation` o senza `execution` (`session-missing-conversation.json`, `session-missing-execution.json`); di M2.1, revisione di sessione zero (`request-raised-zero-revision.json`), impronta dell'azione non valida (`request-raised-bad-digest.json`), azione mancante (`request-raised-missing-action.json`) e risoluzione sconosciuta (`request-resolved-unknown-resolution.json`); di M2.2, revisione della vista negativa (`session-update-negative-revision.json`; la revisione zero è lo stato appena scoperto dalla discovery ed è valida), capability insieme efficace e assente (`session-update-also-declared.json`) e prodotto mancante (`session-update-missing-product.json`); di M2.3, conteggi del riepilogo che non tornano (`admin-status-report-hub-count-mismatch.json`), conteggio zero (`admin-status-report-hub-zero-count.json`), stato di sessione ripetuto (`admin-status-report-hub-duplicate-state.json`), adapter ripetuto (`admin-status-report-hub-duplicate-adapter.json`), stato dell'adapter sconosciuto (`admin-status-report-hub-unknown-adapter-state.json`) e stato dell'hub sconosciuto (`admin-status-report-hub-unknown-hub-state.json`);
 - `incompatible/` — handshake con maggiore 2.0, rifiutato come incompatibile.
 
-I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le 17 prove di [`m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) fissano il formato wire di M1: lo stato `unknown` distinto da `offline` e i sette stati precedenti invariati, il round-trip delle capability assenti, l'omissione della lista vuota, i quattro motivi, i rifiuti, il limite di 64 voci, la capability sconosciuta ammessa, i riferimenti a conversazione ed esecuzione ancora obbligatori, la versione che resta `1.0` e nessuna capability `observe`. Le 16 prove di [`m2_1_acceptance.rs`](../crates/totum-contract/tests/m2_1_acceptance.rs) fissano il formato wire di M2.1: il round-trip dei due messaggi, l'omissione dei campi facoltativi, i due tipi di richiesta, la classe riportata conosciuta conservata e quella sconosciuta resa assente, il valore non stringa rifiutato, i limiti dei testi, i campi obbligatori, i due tipi assenti sulle altre superfici e la versione che resta `1.0`. Le 16 prove di [`m2_1_wire.rs`](../crates/totum-contract/tests/m2_1_wire.rs) ne sono il complemento: i valori decodificati dei due messaggi, i valori non stringa di `reportedRisk`, il suo `null` esplicito, un nome di classe riconosciuto solo se esatto, il testo di `explanation`, la correlazione rifiutata, l'assenza sulla superficie A, l'omissione in codifica e l'assenza di panici sui documenti troncati o alterati. Le 12 prove di [`m2_2_acceptance.rs`](../crates/totum-contract/tests/m2_2_acceptance.rs) fissano il formato wire di M2.2: il round-trip di `sessionUpdate` sulla superficie del controller, l'omissione dei campi facoltativi, il tipo sconosciuto sulla superficie dell'adapter, la revisione zero ammessa e quella negativa rifiutata, i rifiuti di una capability insieme efficace e assente, del prodotto mancante e di stato o motivo sconosciuti, e la `revision` obbligatoria e positiva di `requestUpdate`. Le 8 prove di [`m2_3_acceptance.rs`](../crates/totum-contract/tests/m2_3_acceptance.rs) fissano il formato wire del riepilogo `hub`: il round-trip del rapporto con il riepilogo, quello del riepilogo vuoto e il rapporto senza `hub`, che resta valido e non scrive il campo; i rifiuti di conteggi che non tornano, del conteggio zero, dello stato o dell'adapter ripetuti o fuori ordine, dei più di 16 adapter e dello stato dell'adapter, dell'hub o della sessione sconosciuto, con il campo obbligatorio assente e i campi sconosciuti ignorati. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
+I test verificano i valori decodificati, non soltanto il round-trip del serializzatore; coprono inoltre i limiti, la negoziazione, i rifiuti di codifica e il rifiuto di input malformati senza panico. Le 17 prove di [`m1_acceptance.rs`](../crates/totum-contract/tests/m1_acceptance.rs) fissano il formato wire di M1: lo stato `unknown` distinto da `offline` e i sette stati precedenti invariati, il round-trip delle capability assenti, l'omissione della lista vuota, i quattro motivi, i rifiuti, il limite di 64 voci, la capability sconosciuta ammessa, i riferimenti a conversazione ed esecuzione ancora obbligatori, la versione che resta `1.0` e nessuna capability `observe`. Le 16 prove di [`m2_1_acceptance.rs`](../crates/totum-contract/tests/m2_1_acceptance.rs) fissano il formato wire di M2.1: il round-trip dei due messaggi, l'omissione dei campi facoltativi, i due tipi di richiesta, la classe riportata conosciuta conservata e quella sconosciuta resa assente, il valore non stringa rifiutato, i limiti dei testi, i campi obbligatori, i due tipi assenti sulle altre superfici e la versione che resta `1.0`. Le 16 prove di [`m2_1_wire.rs`](../crates/totum-contract/tests/m2_1_wire.rs) ne sono il complemento: i valori decodificati dei due messaggi, i valori non stringa di `reportedRisk`, il suo `null` esplicito, un nome di classe riconosciuto solo se esatto, il testo di `explanation`, la correlazione rifiutata, l'assenza sulla superficie A, l'omissione in codifica e l'assenza di panici sui documenti troncati o alterati. Le 12 prove di [`m2_2_acceptance.rs`](../crates/totum-contract/tests/m2_2_acceptance.rs) fissano il formato wire di M2.2: il round-trip di `sessionUpdate` sulla superficie del controller, l'omissione dei campi facoltativi, il tipo sconosciuto sulla superficie dell'adapter, la revisione zero ammessa e quella negativa rifiutata, i rifiuti di una capability insieme efficace e assente, del prodotto mancante e di stato o motivo sconosciuti, e la `revision` obbligatoria e positiva di `requestUpdate`. Le 8 prove di [`m2_3_acceptance.rs`](../crates/totum-contract/tests/m2_3_acceptance.rs) fissano il formato wire del riepilogo `hub`: il round-trip del rapporto con il riepilogo, quello del riepilogo vuoto e il rapporto senza `hub`, che resta valido e non scrive il campo; i rifiuti di conteggi che non tornano, del conteggio zero, dello stato o dell'adapter ripetuti o fuori ordine, dei più di 16 adapter e dello stato dell'adapter, dell'hub o della sessione sconosciuto, con il campo obbligatorio assente e i campi sconosciuti ignorati. Le 10 prove di [`m3_1_acceptance.rs`](../crates/totum-contract/tests/m3_1_acceptance.rs) fissano il formato wire di M3.1: il round-trip dei sei messaggi dello stream e la loro assenza sulle altre superfici, il cursore obbligatorio nell'ultima parte dello snapshot e vietato nelle altre, il limite di 32 documenti, i documenti incorporati ammessi e quelli rifiutati sul campo che li contiene, `seq` che parte da uno, i motivi chiusi di `resyncRequired` e il cursore vuoto, troppo lungo o con spazi. Le 13 prove di [`m3_1_wire.rs`](../crates/totum-contract/tests/m3_1_wire.rs) ne sono il complemento: i valori decodificati, la correlazione obbligatoria, facoltativa o vietata per tipo, i tipi errati dei campi, il messaggio di stream annidato rifiutato senza seguirne la profondità, i campi sconosciuti di un documento incorporato e i rifiuti simmetrici in codifica. Le fixture e i tipi non sono uno schema stabile e non esiste alcun client Dart o di altre piattaforme in questo repository.
 
 ## Non obiettivi
 

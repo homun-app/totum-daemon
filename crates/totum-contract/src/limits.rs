@@ -1,4 +1,4 @@
-//! Limiti di lavoro dei contratti A/C.
+//! Limiti di lavoro dei contratti A, B e C.
 //!
 //! Sono parametri di lavoro, non valori di prodotto già misurati: servono a
 //! rendere finiti gli input esterni e potranno cambiare dopo i primi
@@ -6,6 +6,7 @@
 //! caratteri per i testi.
 
 use crate::error::ValidationError;
+use crate::ids::InvalidValue;
 
 /// Dimensione massima di un messaggio codificato, envelope compreso.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -49,6 +50,12 @@ pub const MAX_DISCOVERED_SESSIONS: usize = 512;
 
 /// Numero massimo di adapter nel riepilogo dell'hub di uno `statusReport`.
 pub const MAX_SUMMARY_ADAPTERS: usize = 16;
+
+/// Lunghezza massima in byte del cursore opaco di uno stream (M3.1).
+pub const MAX_CURSOR_BYTES: usize = 128;
+
+/// Numero massimo di documenti in una parte di `streamSnapshot` (M3.1).
+pub const MAX_SNAPSHOT_EVENTS: usize = 32;
 
 /// Valore massimo di una componente di versione.
 pub const MAX_VERSION_COMPONENT: u16 = 999;
@@ -106,6 +113,28 @@ pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<(), Valida
         return Err(ValidationError::invalid(
             field,
             "contains characters outside [A-Za-z0-9._:-]",
+        ));
+    }
+    Ok(())
+}
+
+/// Regola di lavoro del cursore opaco di uno stream (M3.1): da 1 a
+/// [`MAX_CURSOR_BYTES`] byte ASCII stampabili, senza spazi. Il contratto non
+/// lo interpreta: lo emette e lo verifica l'hub.
+pub(crate) fn check_cursor(value: &str) -> Result<(), InvalidValue> {
+    let refused = |reason: &'static str| InvalidValue {
+        field: "StreamCursor",
+        reason,
+    };
+    if value.is_empty() {
+        return Err(refused("must not be empty"));
+    }
+    if value.len() > MAX_CURSOR_BYTES {
+        return Err(refused("is longer than the working limit"));
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(refused(
+            "contains characters outside the printable ASCII range, without spaces",
         ));
     }
     Ok(())

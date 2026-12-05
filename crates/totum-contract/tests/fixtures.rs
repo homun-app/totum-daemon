@@ -9,15 +9,16 @@ use totum_contract::{
     CommandBody, CommandLookupOutcome, CommandState, CompletionReason, ControllerMessage,
     CorrelationId, DecodeError, EncodeError, ErrorCode, Fingerprint, IdentityState,
     MAX_MESSAGE_BYTES, Message, MessageId, MessageType, OperationBody, OperationOutcome,
-    ProtocolRange, RequestId, RequestKind, RequestState, RiskBasis, RiskClass, SessionEventKind,
-    SessionMode, SessionState, UnknownOutcomeReason, ValidationError, Version, decode, encode,
+    ProtocolRange, RequestId, RequestKind, RequestState, ResyncReason, RiskBasis, RiskClass,
+    SessionEventKind, SessionMode, SessionState, StreamCursor, UnknownOutcomeReason,
+    ValidationError, Version, decode, encode,
 };
 
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const VALID_FIXTURES: [&str; 28] = [
+const VALID_FIXTURES: [&str; 36] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
@@ -46,6 +47,14 @@ const VALID_FIXTURES: [&str; 28] = [
     "valid/command-receipt.json",
     "valid/command-lookup.json",
     "valid/command-lookup-result.json",
+    "valid/stream-open.json",
+    "valid/stream-open-fresh.json",
+    "valid/stream-snapshot.json",
+    "valid/stream-snapshot-part.json",
+    "valid/stream-resumed.json",
+    "valid/resync-required.json",
+    "valid/stream-delivery.json",
+    "valid/heartbeat.json",
 ];
 
 fn fixture_path(relative: &str) -> PathBuf {
@@ -495,6 +504,108 @@ fn session_update_fixtures_decode_with_expected_values() {
             assert_eq!(session.ended, Some(CompletionReason::Completed));
         }
         other => panic!("expected a session update, found {other:?}"),
+    }
+}
+
+#[test]
+fn stream_fixtures_decode_with_expected_values() {
+    // I sei messaggi dello stream (M3.1) esistono soltanto sulla superficie del
+    // controller; i documenti incorporati sono messaggi completi.
+    let message = decode_fixture("valid/stream-open.json");
+    assert_eq!(message.envelope.surface, ApiSurface::Controller);
+    assert_eq!(message.envelope.message_type, MessageType::StreamOpen);
+    assert_eq!(message.envelope.correlation_id, None);
+    match controller(&message) {
+        ControllerMessage::StreamOpen(open) => {
+            assert_eq!(
+                open.cursor.as_ref().map(StreamCursor::as_str),
+                Some("c1.0123456789abcdef")
+            );
+        }
+        other => panic!("expected a stream open, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/stream-snapshot.json");
+    assert_eq!(
+        message
+            .envelope
+            .correlation_id
+            .as_ref()
+            .map(CorrelationId::as_str),
+        Some("fixture-stream-open"),
+        "a snapshot part answers the streamOpen it names"
+    );
+    match controller(&message) {
+        ControllerMessage::StreamSnapshot(snapshot) => {
+            assert_eq!(snapshot.events.len(), 2);
+            assert!(snapshot.is_final);
+            assert_eq!(
+                snapshot.cursor.as_ref().map(StreamCursor::as_str),
+                Some("c1.0123456789abcdef")
+            );
+            assert_eq!(
+                snapshot.events[0].message_type(),
+                MessageType::SessionUpdate
+            );
+            assert_eq!(
+                snapshot.events[0].envelope.message_id.as_str(),
+                "fixture-session-update"
+            );
+            assert_eq!(
+                snapshot.events[1].message_type(),
+                MessageType::RequestUpdate
+            );
+            assert_eq!(
+                snapshot.events[1].envelope.message_id.as_str(),
+                "fixture-request-update"
+            );
+            assert_eq!(snapshot.events[1].envelope.correlation_id, None);
+        }
+        other => panic!("expected a stream snapshot, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/stream-delivery.json");
+    assert_eq!(message.envelope.correlation_id, None);
+    match controller(&message) {
+        ControllerMessage::StreamDelivery(delivery) => {
+            assert_eq!(delivery.seq, 3);
+            assert_eq!(delivery.cursor.as_str(), "c1.0123456789abcdef");
+            assert_eq!(delivery.message.message_type(), MessageType::SessionUpdate);
+            assert_eq!(
+                delivery.message.envelope.message_id.as_str(),
+                "fixture-session-update"
+            );
+        }
+        other => panic!("expected a stream delivery, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/heartbeat.json");
+    match controller(&message) {
+        ControllerMessage::Heartbeat(heartbeat) => {
+            assert!(heartbeat.up_to_date);
+            assert_eq!(
+                heartbeat.cursor.as_ref().map(StreamCursor::as_str),
+                Some("c1.0123456789abcdef")
+            );
+        }
+        other => panic!("expected a heartbeat, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/stream-resumed.json");
+    match controller(&message) {
+        ControllerMessage::StreamResumed(resumed) => {
+            assert!(!resumed.up_to_date);
+            assert_eq!(resumed.cursor.as_str(), "c1.0123456789abcdef");
+        }
+        other => panic!("expected a resumed stream, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/resync-required.json");
+    match controller(&message) {
+        ControllerMessage::ResyncRequired(resync) => {
+            assert_eq!(resync.reason, ResyncReason::InvalidCursor);
+        }
+        other => panic!("expected a resync request, found {other:?}"),
     }
 }
 

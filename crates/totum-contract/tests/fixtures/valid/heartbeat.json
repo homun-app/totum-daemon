@@ -1,0 +1,11 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-heartbeat",
+  "type": "heartbeat",
+  "cursor": "c1.0123456789abcdef",
+  "upToDate": true
+}

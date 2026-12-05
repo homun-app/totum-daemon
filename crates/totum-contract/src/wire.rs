@@ -5,6 +5,12 @@
 //! [`DecodeError`] e nessun panico deve sfuggire. I campi non consumati dal
 //! payload sono ignorati, così un'aggiunta minore non interrompe un lettore
 //! precedente. Un tipo di messaggio sconosciuto, invece, è rifiutato.
+//!
+//! I documenti che un messaggio di stream incorpora (M3.1) sono messaggi
+//! completi, decodificati con le stesse regole di uno di primo livello. Sono
+//! ammessi soltanto `sessionUpdate` e `requestUpdate`, che non incorporano
+//! nulla: l'annidamento non va oltre un livello e non esiste ricorsione da
+//! seguire.
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use crate::envelope::{ApiSurface, Envelope, MessageType};
+use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError};
 use crate::ids::{CorrelationId, MessageId};
 use crate::limits::MAX_MESSAGE_BYTES;
@@ -72,9 +78,47 @@ impl PayloadReader {
                 }),
         }
     }
+
+    /// Preleva un documento incorporato in un messaggio di stream: un
+    /// messaggio completo della superficie `controller`, di un tipo che lo
+    /// stream ammette. Ogni rifiuto è riportato sul campo che lo contiene.
+    pub(crate) fn take_stream_document(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Message, DecodeError> {
+        let value = self
+            .fields
+            .remove(field)
+            .ok_or(DecodeError::MissingField { field })?;
+        decode_stream_document(value, field)
+    }
+
+    /// Come [`Self::take_stream_document`], per un elenco di documenti: al
+    /// più `limit`, e anche il limite superato è riportato sul campo.
+    pub(crate) fn take_stream_documents(
+        &mut self,
+        field: &'static str,
+        limit: usize,
+    ) -> Result<Vec<Message>, DecodeError> {
+        let value = self
+            .fields
+            .remove(field)
+            .ok_or(DecodeError::MissingField { field })?;
+        let Value::Array(items) = value else {
+            return Err(DecodeError::InvalidField {
+                field: field.to_string(),
+                reason: "must be an array of stream documents".to_owned(),
+            });
+        };
+        crate::limits::check_len(field, items.len(), limit)?;
+        items
+            .into_iter()
+            .map(|item| decode_stream_document(item, field))
+            .collect()
+    }
 }
 
-/// Decodifica un messaggio completo delle superfici A o C.
+/// Decodifica un messaggio completo delle superfici A, B e C.
 pub fn decode(input: &[u8]) -> Result<Message, DecodeError> {
     if input.len() > MAX_MESSAGE_BYTES {
         return Err(DecodeError::TooLarge {
@@ -86,6 +130,13 @@ pub fn decode(input: &[u8]) -> Result<Message, DecodeError> {
     let value = parsed.map_err(|error| DecodeError::InvalidJson {
         reason: error.to_string(),
     })?;
+    decode_value(value)
+}
+
+/// Decodifica un messaggio già letto come documento JSON. È lo stesso
+/// percorso di [`decode`] per un messaggio di primo livello e per un documento
+/// incorporato in un messaggio di stream.
+fn decode_value(value: Value) -> Result<Message, DecodeError> {
     let Value::Object(mut fields) = value else {
         return Err(DecodeError::NotAnObject);
     };
@@ -110,43 +161,55 @@ pub fn decode(input: &[u8]) -> Result<Message, DecodeError> {
     Ok(message)
 }
 
-/// Codifica un messaggio completo delle superfici A o C.
+/// Decodifica un documento incorporato in un messaggio di stream. Ogni
+/// errore è riportato sul campo che lo contiene.
+///
+/// Prima di decodificare, il tipo dichiarato deve essere quello di un
+/// documento dello stream: un messaggio di stream annidato in un altro è
+/// rifiutato qui, senza essere letto a sua volta, così la profondità di
+/// decodifica non segue l'annidamento dell'input.
+fn decode_stream_document(value: Value, field: &'static str) -> Result<Message, DecodeError> {
+    let refused = |reason: &str| DecodeError::InvalidField {
+        field: field.to_string(),
+        reason: reason.to_owned(),
+    };
+    if !value.is_object() {
+        return Err(refused("must be a complete message, with its envelope"));
+    }
+    let declared = value
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|name| MessageType::parse(ApiSurface::Controller, name));
+    if !declared.is_some_and(MessageType::is_stream_document) {
+        return Err(refused(
+            "must embed a sessionUpdate or a requestUpdate of the controller surface",
+        ));
+    }
+    let message = decode_value(value).map_err(|error| match error {
+        DecodeError::LimitExceeded { limit, found, .. } => DecodeError::LimitExceeded {
+            field: field.to_string(),
+            limit,
+            found,
+        },
+        other => DecodeError::InvalidField {
+            field: field.to_string(),
+            reason: other.to_string(),
+        },
+    })?;
+    if !message.message_type().is_stream_document() {
+        return Err(refused(
+            "must embed a sessionUpdate or a requestUpdate of the controller surface",
+        ));
+    }
+    Ok(message)
+}
+
+/// Codifica un messaggio completo delle superfici A, B e C.
 pub fn encode(message: &Message) -> Result<String, EncodeError> {
     message.validate().map_err(EncodeError::InvalidMessage)?;
 
-    let mut fields = match message.body.payload_value()? {
-        Value::Object(fields) => fields,
-        _ => {
-            return Err(EncodeError::Serialization {
-                reason: "message payload must be a JSON object".to_string(),
-            });
-        }
-    };
-    let envelope = &message.envelope;
-    fields.insert(
-        "surface".to_string(),
-        Value::String(envelope.surface.wire_name().to_string()),
-    );
-    fields.insert(
-        "version".to_string(),
-        serde_json::to_value(envelope.version).map_err(serialization_error)?,
-    );
-    fields.insert(
-        "id".to_string(),
-        serde_json::to_value(&envelope.message_id).map_err(serialization_error)?,
-    );
-    fields.insert(
-        "type".to_string(),
-        Value::String(envelope.message_type.wire_name().to_string()),
-    );
-    if let Some(correlation_id) = &envelope.correlation_id {
-        fields.insert(
-            "correlationId".to_string(),
-            serde_json::to_value(correlation_id).map_err(serialization_error)?,
-        );
-    }
-
-    let text = catch(|| serde_json::to_string(&Value::Object(fields)))
+    let value = message.to_object()?;
+    let text = catch(|| serde_json::to_string(&value))
         .map_err(|reason| EncodeError::Serialization { reason })?
         .map_err(|error| EncodeError::Serialization {
             reason: error.to_string(),
@@ -175,16 +238,19 @@ fn read_envelope(fields: &mut Map<String, Value>) -> Result<Envelope, DecodeErro
         })?;
     let correlation_id: Option<CorrelationId> = take_optional_field(fields, "correlationId")?;
 
-    if message_type.requires_correlation() && correlation_id.is_none() {
-        return Err(DecodeError::MissingField {
-            field: "correlationId",
-        });
-    }
-    if !message_type.requires_correlation() && correlation_id.is_some() {
-        return Err(DecodeError::InvalidField {
-            field: "correlationId".to_string(),
-            reason: "is only used by responses".to_string(),
-        });
+    match (message_type.correlation(), &correlation_id) {
+        (Correlation::Required, None) => {
+            return Err(DecodeError::MissingField {
+                field: "correlationId",
+            });
+        }
+        (Correlation::Forbidden, Some(_)) => {
+            return Err(DecodeError::InvalidField {
+                field: "correlationId".to_string(),
+                reason: "is only used by responses".to_string(),
+            });
+        }
+        _ => {}
     }
 
     let envelope = Envelope {
@@ -229,12 +295,6 @@ fn convert_field<T: DeserializeOwned>(field: &'static str, value: Value) -> Resu
         field: field.to_string(),
         reason: error.to_string(),
     })
-}
-
-fn serialization_error(error: serde_json::Error) -> EncodeError {
-    EncodeError::Serialization {
-        reason: error.to_string(),
-    }
 }
 
 fn catch<T>(operation: impl FnOnce() -> T) -> Result<T, String> {

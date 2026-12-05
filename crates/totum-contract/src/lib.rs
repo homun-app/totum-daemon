@@ -21,6 +21,12 @@
 //! facoltativo dell'hub residente (`HubSummary`): stato, adapter supervisionati
 //! e conteggio delle sessioni, senza contenuto di dominio.
 //!
+//! Dal M3.1 (AD-031) la superficie B ha sei messaggi che controllano lo
+//! stream di un controller — apertura, snapshot a parti, ripresa, richiesta di
+//! risincronizzazione, consegna e battito — con il cursore opaco
+//! (`StreamCursor`). Il contratto ne fissa soltanto il formato: li produce
+//! l'hub dall'endpoint di M3.2.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -39,7 +45,7 @@ pub mod surface_c;
 pub mod version;
 pub mod wire;
 
-pub use envelope::{ApiSurface, Envelope, MessageType};
+pub use envelope::{ApiSurface, Correlation, Envelope, MessageType};
 pub use error::{DecodeError, EncodeError, ErrorCode, ProtocolError, ValidationError};
 pub use ids::{
     AdapterInstanceId, CapabilityId, CommandId, ConversationId, CorrelationId, DiscoveryId,
@@ -54,8 +60,10 @@ pub use surface_a::{
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,
-    CommandReceipt, CommandState, CommandSubmit, RequestDescriptor, RequestKind, RequestState,
-    RequestUpdate, RiskBasis, RiskClass, SessionUpdate, SessionView, StructuredAction,
+    CommandReceipt, CommandState, CommandSubmit, Heartbeat, RequestDescriptor, RequestKind,
+    RequestState, RequestUpdate, ResyncReason, ResyncRequired, RiskBasis, RiskClass, SessionUpdate,
+    SessionView, StreamCursor, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot,
+    StructuredAction,
 };
 pub use surface_c::{
     AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryResult,

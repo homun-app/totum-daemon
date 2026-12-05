@@ -1,8 +1,9 @@
 # Amministrazione locale, diagnostica e CLI (D10)
 
-**Ambito: D10, 3 dicembre 2026, decisione AD-022.** Descrive il registro dei
+**Ambito: D10, 3 dicembre 2026, decisione AD-022; controller di prova
+`local-test` dal 4 dicembre 2026 (M3.1).** Descrive il registro dei
 controller schema 2, la policy locale, l'elenco degli adapter abilitati, le
-conferme esplicite, gli eventi pubblicati nel journal e i cinque comandi di
+conferme esplicite, gli eventi pubblicati nel journal e i comandi di
 `totum` che li espongono. Non descrive pairing, chiavi, un'identità
 crittografica dei controller o un canale operativo: restano fuori perimetro.
 
@@ -34,11 +35,51 @@ duplicati:
   viene migrato. Uno schema diverso da 1 o 2 è uno schema futuro e blocca il
   comando con una diagnosi.
 - D10 non aggiunge voci: l'inserimento appartiene al pairing, fuori perimetro.
-  I comandi modificano soltanto voci già presenti.
+  I comandi modificano soltanto voci già presenti. L'unica eccezione è il
+  controller di prova `local-test` (M3.1), descritto più sotto, che è anche
+  l'unica voce a nome e grant fissi.
 
 Il registro è puro: `controller_registry` non legge file, non usa orologi e non
 genera identificativi. Persistenza, lock ed eventi appartengono ad
 `administration`.
+
+## Controller di prova `local-test` (M3.1)
+
+M3.1 espone la superficie B sullo stesso account e ha bisogno di un controller
+di prova con grant che restino validi mentre nascono sessioni. È la voce
+riservata `local-test`:
+
+- **Identità.** Id `local-test`, nome `Prova locale` e grant fissi: `maxClass`
+  `high`, tipi `approval` e `input`, sola destinazione `hub`, che con la
+  copertura gerarchica di AD-031 copre tutto ciò che l'hub pubblica. In M3.2 la
+  connessione dallo stesso account verificato parla come `local-test` se la
+  voce è attiva. Non ci sono chiavi né identità crittografica: non è un
+  pairing.
+- **Abilitazione.** `totum controllers local-test enable [--confirm]`. Se la
+  voce manca viene creata attiva alla revisione 1; se esiste revocata torna
+  attiva con nome e grant fissi e la sua revisione avanza; se è già attiva non
+  cambia nulla e l'uscita è 0 con «nessuna modifica». Abilitare è un
+  ampliamento e richiede `--confirm`: senza, l'uscita è 1 con «conferma
+  esplicita richiesta» e nulla cambia. La revisione dei grant del registro
+  avanza a ogni cambio.
+- **Disabilitazione.** `totum controllers local-test disable` revoca la voce
+  come `controllers revoke`; non richiede conferma. Se la voce è assente o già
+  revocata non cambia nulla, con uscita 0. `totum controllers revoke
+  local-test` equivale a `disable`.
+- **Ritorno da revocato ad attivo.** È consentito **soltanto** per
+  `local-test`, perché la sua identità è l'account stesso e non esiste una
+  chiave da revocare. Per ogni altro controller la revoca resta definitiva.
+- **Grant e nome fissi.** `controllers grants local-test …` e
+  `controllers rename local-test …` sono rifiutati con uscita 1 e il messaggio
+  che i grant di `local-test` sono fissi; il rifiuto precede la richiesta di
+  conferma, anche per un ampliamento, e il registro resta invariato. Una voce
+  `local-test` attiva con grant diversi da quelli fissi — si può ottenere
+  soltanto modificando il file a mano — resta leggibile e `enable` non la
+  cambia: la si riporta ai grant fissi disabilitandola e riabilitandola.
+- **Regola di D10.** Come ogni modifica, anche queste richiedono il daemon
+  fermo e lo stato inizializzato, e pubblicano `controllerChanged` nel journal
+  della radice: con il tipo `enabled` per l'abilitazione e con `revoked` per la
+  disabilitazione.
 
 ## Policy, schema 1
 
@@ -98,6 +139,9 @@ abilitato:
 | Allentamento della policy | richiesta |
 | Abilitazione o cambio del percorso dell'adapter | richiesta |
 | Percorso dell'adapter identico | non richiesta |
+| Abilitazione del controller di prova `local-test` (M3.1) | richiesta |
+| `local-test` già attivo | non richiesta |
+| Disabilitazione di `local-test` (M3.1) | non richiesta |
 
 Senza `Confirmation::Confirmed` l'operazione è rifiutata prima di qualunque
 scrittura: il file resta invariato e nessun evento viene pubblicato. Sulla riga
@@ -111,8 +155,9 @@ dominio `stream`, schema 1, destinazione hub, con un identificativo opaco
 generato dall'amministrazione:
 
 - `controllerChanged`: `controller`, `change` (`renamed`, `grantsChanged`,
-  `revoked`, `policyChanged`) e `grantRevision`. Un cambio di policy non ha il
-  campo `controller`.
+  `revoked`, `enabled`, `policyChanged`) e `grantRevision`. Un cambio di policy non ha il
+  campo `controller`. `enabled` compare soltanto per il controller di prova
+  `local-test` (M3.1), creato o riportato attivo.
 - `adapterChanged`: `adapter` e `revision`.
 
 Gli eventi non contengono percorsi, prompt, impronte o altri contenuti. Ogni
@@ -130,6 +175,8 @@ non esiste un nuovo tentativo automatico.
 | `totum controllers rename <id> <nome>` | rinomina una voce |
 | `totum controllers grants <id> --max-class <classe> [--destinations <lista>] [--kinds <lista>] [--confirm]` | sostituisce i grant della voce; le liste sono separate da virgole |
 | `totum controllers revoke <id>` | revoca una voce senza conferma |
+| `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
+| `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |
 | `totum policy` | mostra azioni e minimi |
 | `totum policy --action <impronta> --class <classe> [--confirm]` | assegna una classe all'impronta |
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |
@@ -172,7 +219,9 @@ con 0.
 ## Limiti
 
 - Pairing, inserimento e identità crittografica dei controller restano fuori
-  perimetro; il registro può essere letto e modificato, non popolato.
+  perimetro; il registro può essere letto e modificato, non popolato, salvo il
+  controller di prova `local-test` (M3.1), che l'amministrazione crea con nome e
+  grant fissi e che non è un controller associato.
 - Nessun comando elimina i log: valgono la retention di AD-021 e la rimozione
   manuale documentata; la cancellazione legata all'identità arriva con D11.
 - Nessun comando abilita adapter di prodotto o gestisce sessioni. L'avvio

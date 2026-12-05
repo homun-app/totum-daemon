@@ -1,0 +1,12 @@
+{
+  "surface": "controller",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-stream-resumed",
+  "type": "streamResumed",
+  "correlationId": "fixture-stream-open",
+  "cursor": "c1.0123456789abcdef",
+  "upToDate": false
+}

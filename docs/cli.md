@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
 
 ## Invocazioni
 
@@ -10,7 +10,7 @@
 | `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS e Linux, l'endpoint amministrativo, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
 | `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione, stato dell'identità e riepilogo dell'hub; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
-| `totum controllers [list|rename|grants|revoke]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
@@ -196,6 +196,32 @@ $ totum controllers revoke ctrl-1
 revoca: controller ctrl-1 con revisione 3.
 ```
 
+Il controller di prova `local-test` (M3.1) ha nome e grant fissi: si attiva e
+si disattiva, non si rinomina e non si cambia. L'abilitazione è un ampliamento
+e richiede `--confirm`:
+
+```text
+$ totum controllers local-test enable
+totum: conferma esplicita richiesta per l'abilitazione del controller local-test
+$ totum controllers local-test enable --confirm
+abilitazione: controller local-test con revisione 1.
+$ totum controllers
+local-test "Prova locale" active rev=1 maxClass=high kinds=approval,input destinations=hub
+$ totum controllers local-test enable
+abilitazione: nessuna modifica per local-test.
+$ totum controllers local-test disable
+disabilitazione: controller local-test con revisione 2.
+$ totum controllers local-test enable --confirm
+abilitazione: controller local-test con revisione 3.
+$ totum controllers grants local-test --max-class low --confirm
+totum: i grant di local-test sono fissi: si abilita e si disabilita con `totum controllers local-test`
+```
+
+La voce, una volta disabilitata, torna attiva soltanto con `enable`; è
+l'unico controller per cui è consentito, perché la sua identità è l'account
+stesso. `controllers revoke local-test` equivale a `disable`. Le due voci
+seguono la regola di D10: daemon fermo e stato inizializzato.
+
 ```text
 $ totum policy
 policy.json:
@@ -294,7 +320,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice; su Windows soltanto la named pipe locale derivata dal SID. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
 - `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
-- `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller, non abilitano adapter di prodotto e non aprono canali. Le modifiche richiedono che il daemon sia fermo.
+- `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter di prodotto e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
 - Pairing, identità crittografica, chiavi e cancellazione legata all'identità non hanno comandi; non vengono aggiunti comandi per funzionalità future.

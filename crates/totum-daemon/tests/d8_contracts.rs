@@ -102,6 +102,7 @@ fn draft(
     RequestDraft {
         request_id: request_id.parse().expect("richiesta"),
         session_id: session_id.clone(),
+        project: None,
         session_revision: 1,
         kind,
         action: StructuredAction {

@@ -78,6 +78,12 @@ pub enum MessageType {
     CommandReceipt,
     CommandLookup,
     CommandLookupResult,
+    StreamOpen,
+    StreamSnapshot,
+    StreamResumed,
+    ResyncRequired,
+    StreamDelivery,
+    Heartbeat,
 }
 
 impl MessageType {
@@ -112,6 +118,12 @@ impl MessageType {
             Self::CommandReceipt => "commandReceipt",
             Self::CommandLookup => "commandLookup",
             Self::CommandLookupResult => "commandLookupResult",
+            Self::StreamOpen => "streamOpen",
+            Self::StreamSnapshot => "streamSnapshot",
+            Self::StreamResumed => "streamResumed",
+            Self::ResyncRequired => "resyncRequired",
+            Self::StreamDelivery => "streamDelivery",
+            Self::Heartbeat => "heartbeat",
         }
     }
 
@@ -127,7 +139,13 @@ impl MessageType {
             | Self::CommandSubmit
             | Self::CommandReceipt
             | Self::CommandLookup
-            | Self::CommandLookupResult => ApiSurface::Controller,
+            | Self::CommandLookupResult
+            | Self::StreamOpen
+            | Self::StreamSnapshot
+            | Self::StreamResumed
+            | Self::ResyncRequired
+            | Self::StreamDelivery
+            | Self::Heartbeat => ApiSurface::Controller,
             _ => ApiSurface::Adapter,
         }
     }
@@ -164,6 +182,12 @@ impl MessageType {
             "commandReceipt" => Self::CommandReceipt,
             "commandLookup" => Self::CommandLookup,
             "commandLookupResult" => Self::CommandLookupResult,
+            "streamOpen" => Self::StreamOpen,
+            "streamSnapshot" => Self::StreamSnapshot,
+            "streamResumed" => Self::StreamResumed,
+            "resyncRequired" => Self::ResyncRequired,
+            "streamDelivery" => Self::StreamDelivery,
+            "heartbeat" => Self::Heartbeat,
             _ => return None,
         };
         if message_type.surface() == surface {
@@ -173,15 +197,49 @@ impl MessageType {
         }
     }
 
+    /// Regola di correlazione del tipo di messaggio.
+    pub const fn correlation(self) -> Correlation {
+        match self {
+            Self::StatusReport
+            | Self::HubIdentityReport
+            | Self::StreamSnapshot
+            | Self::StreamResumed => Correlation::Required,
+            // `resyncRequired` risponde a uno `streamOpen` oppure arriva, senza
+            // richiesta, a uno stream aperto quando i grant cambiano.
+            Self::ResyncRequired => Correlation::Optional,
+            _ => Correlation::Forbidden,
+        }
+    }
+
     /// Vero se la risposta deve portare l'identificatore del messaggio a cui
     /// risponde. Le risposte della superficie C si correlano con gli
     /// identificatori di discovery e di operazione.
     pub const fn requires_correlation(self) -> bool {
-        matches!(self, Self::StatusReport | Self::HubIdentityReport)
+        matches!(self.correlation(), Correlation::Required)
+    }
+
+    /// Vero se il messaggio è un documento che lo stream incorpora (M3.1):
+    /// l'unico tipo, con l'envelope, che uno `streamSnapshot` elenca in
+    /// `events` e che uno `streamDelivery` porta in `message`. Un messaggio
+    /// di stream incorporato in un altro non esiste.
+    pub const fn is_stream_document(self) -> bool {
+        matches!(self, Self::SessionUpdate | Self::RequestUpdate)
     }
 }
 
-/// Campi comuni a ogni messaggio delle superfici A e C.
+/// Regola di correlazione dell'envelope di un tipo di messaggio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Correlation {
+    /// La risposta deve portare l'identificatore del messaggio a cui risponde.
+    Required,
+    /// Il messaggio porta la correlazione quando risponde a una richiesta e
+    /// non la porta quando arriva senza richiesta.
+    Optional,
+    /// Il messaggio non è una risposta: la correlazione è rifiutata.
+    Forbidden,
+}
+
+/// Campi comuni a ogni messaggio delle superfici A, B e C.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Envelope {
     pub surface: ApiSurface,

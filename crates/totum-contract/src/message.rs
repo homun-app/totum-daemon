@@ -1,13 +1,14 @@
 //! Messaggi tipizzati delle superfici A, B e C e dispatcher per tipo.
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use crate::envelope::{ApiSurface, Envelope, MessageType};
+use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{GetHubIdentity, GetStatus, HubIdentityReport, StatusReport};
 use crate::surface_b::{
-    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, RequestUpdate, SessionUpdate,
+    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
+    ResyncRequired, SessionUpdate, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot,
 };
 use crate::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryResult, ErrorMessage, Health, HubHello,
@@ -229,6 +230,12 @@ pub enum ControllerMessage {
     CommandReceipt(CommandReceipt),
     CommandLookup(CommandLookup),
     CommandLookupResult(CommandLookupResult),
+    StreamOpen(StreamOpen),
+    StreamSnapshot(StreamSnapshot),
+    StreamResumed(StreamResumed),
+    ResyncRequired(ResyncRequired),
+    StreamDelivery(StreamDelivery),
+    Heartbeat(Heartbeat),
 }
 
 impl ControllerMessage {
@@ -241,6 +248,12 @@ impl ControllerMessage {
             Self::CommandReceipt(_) => MessageType::CommandReceipt,
             Self::CommandLookup(_) => MessageType::CommandLookup,
             Self::CommandLookupResult(_) => MessageType::CommandLookupResult,
+            Self::StreamOpen(_) => MessageType::StreamOpen,
+            Self::StreamSnapshot(_) => MessageType::StreamSnapshot,
+            Self::StreamResumed(_) => MessageType::StreamResumed,
+            Self::ResyncRequired(_) => MessageType::ResyncRequired,
+            Self::StreamDelivery(_) => MessageType::StreamDelivery,
+            Self::Heartbeat(_) => MessageType::Heartbeat,
         }
     }
 
@@ -267,6 +280,20 @@ impl ControllerMessage {
             MessageType::CommandLookupResult => Ok(Self::CommandLookupResult(
                 CommandLookupResult::from_payload(reader)?,
             )),
+            MessageType::StreamOpen => Ok(Self::StreamOpen(StreamOpen::from_payload(reader)?)),
+            MessageType::StreamSnapshot => {
+                Ok(Self::StreamSnapshot(StreamSnapshot::from_payload(reader)?))
+            }
+            MessageType::StreamResumed => {
+                Ok(Self::StreamResumed(StreamResumed::from_payload(reader)?))
+            }
+            MessageType::ResyncRequired => {
+                Ok(Self::ResyncRequired(ResyncRequired::from_payload(reader)?))
+            }
+            MessageType::StreamDelivery => {
+                Ok(Self::StreamDelivery(StreamDelivery::from_payload(reader)?))
+            }
+            MessageType::Heartbeat => Ok(Self::Heartbeat(Heartbeat::from_payload(reader)?)),
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Controller,
                 message_type: other.wire_name().to_string(),
@@ -283,6 +310,12 @@ impl ControllerMessage {
             Self::CommandReceipt(body) => body.validate(),
             Self::CommandLookup(body) => body.validate(),
             Self::CommandLookupResult(body) => body.validate(),
+            Self::StreamOpen(body) => body.validate(),
+            Self::StreamSnapshot(body) => body.validate(),
+            Self::StreamResumed(body) => body.validate(),
+            Self::ResyncRequired(body) => body.validate(),
+            Self::StreamDelivery(body) => body.validate(),
+            Self::Heartbeat(body) => body.validate(),
         }
     }
 
@@ -294,6 +327,12 @@ impl ControllerMessage {
             Self::CommandReceipt(body) => to_value(body),
             Self::CommandLookup(body) => to_value(body),
             Self::CommandLookupResult(body) => to_value(body),
+            Self::StreamOpen(body) => to_value(body),
+            Self::StreamSnapshot(body) => to_value(body),
+            Self::StreamResumed(body) => to_value(body),
+            Self::ResyncRequired(body) => to_value(body),
+            Self::StreamDelivery(body) => to_value(body),
+            Self::Heartbeat(body) => to_value(body),
         }
     }
 }
@@ -363,8 +402,9 @@ impl Message {
 
     /// Verifica gli invarianti del messaggio, non soltanto del corpo:
     /// l'envelope dichiara la superficie e il tipo del corpo, la versione è
-    /// supportata dalla superficie, `correlationId` compare soltanto nelle
-    /// risposte, e il corpo rispetta limiti e riferimenti interni.
+    /// supportata dalla superficie, `correlationId` compare secondo la regola
+    /// del tipo — obbligatorio nelle risposte, vietato altrove, facoltativo in
+    /// `resyncRequired` — e il corpo rispetta limiti e riferimenti interni.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.envelope.surface != self.body.surface() {
             return Err(ValidationError::invalid(
@@ -385,16 +425,16 @@ impl Message {
             ));
         }
         match (
+            self.envelope.message_type.correlation(),
             &self.envelope.correlation_id,
-            self.envelope.message_type.requires_correlation(),
         ) {
-            (None, true) => {
+            (Correlation::Required, None) => {
                 return Err(ValidationError::invalid(
                     "correlationId",
                     "is required by a response",
                 ));
             }
-            (Some(_), false) => {
+            (Correlation::Forbidden, Some(_)) => {
                 return Err(ValidationError::invalid(
                     "correlationId",
                     "is only used by responses",
@@ -403,6 +443,61 @@ impl Message {
             _ => {}
         }
         self.body.validate()
+    }
+
+    /// Il messaggio come oggetto JSON unico: i campi dell'envelope e quelli
+    /// del payload allo stesso livello, come sulla rete. È la forma che
+    /// [`encode`](crate::encode) scrive e quella che un messaggio di stream
+    /// incorpora in `events` o in `message`.
+    pub(crate) fn to_object(&self) -> Result<Value, EncodeError> {
+        let Value::Object(mut fields) = self.body.payload_value()? else {
+            return Err(EncodeError::Serialization {
+                reason: "message payload must be a JSON object".to_string(),
+            });
+        };
+        let envelope = &self.envelope;
+        fields.insert(
+            "surface".to_string(),
+            Value::String(envelope.surface.wire_name().to_string()),
+        );
+        fields.insert(
+            "version".to_string(),
+            serde_json::to_value(envelope.version).map_err(serialization_error)?,
+        );
+        fields.insert(
+            "id".to_string(),
+            serde_json::to_value(&envelope.message_id).map_err(serialization_error)?,
+        );
+        fields.insert(
+            "type".to_string(),
+            Value::String(envelope.message_type.wire_name().to_string()),
+        );
+        if let Some(correlation_id) = &envelope.correlation_id {
+            fields.insert(
+                "correlationId".to_string(),
+                serde_json::to_value(correlation_id).map_err(serialization_error)?,
+            );
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// Un messaggio si serializza come l'oggetto unico che [`encode`] scrive:
+/// serve ai messaggi di stream che ne incorporano altri.
+impl Serialize for Message {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.to_object()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+fn serialization_error(error: serde_json::Error) -> EncodeError {
+    EncodeError::Serialization {
+        reason: error.to_string(),
     }
 }
 

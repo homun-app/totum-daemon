@@ -43,7 +43,12 @@
 //! supervisore che possiede l'hub sul thread dell'hub, con riavvio a attesa
 //! crescente e il riepilogo pubblicato nella cella letta dal canale
 //! amministrativo, ed è collegato all'avvio del binario `totum-daemon`, che
-//! avvia gli adapter elencati in `adapters.json` (AD-030).
+//! avvia gli adapter elencati in `adapters.json` (AD-030). M3.1 rende
+//! gerarchici i grant di [`streaming`] e [`authz`] (`hub` ⊇ progetto ⊇
+//! sessione, AD-031), con il progetto della sessione che viaggia negli eventi
+//! del flusso e nelle ammissioni, e aggiunge al registro dei controller la
+//! voce di prova `local-test`, a nome e grant fissi, attivata e disattivata
+//! dall'amministrazione locale.
 
 pub mod adapter_host;
 pub mod administration;
