@@ -1477,7 +1477,9 @@ mod tests {
                 }
                 Component::RootDir => text.push('\\'),
                 Component::Normal(name) => {
-                    text.push('\\');
+                    if !text.ends_with('\\') {
+                        text.push('\\');
+                    }
                     text.push_str(&name.to_string_lossy());
                 }
                 Component::CurDir | Component::ParentDir => {
