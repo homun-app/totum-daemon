@@ -7,11 +7,20 @@
 //! Il binario reale viene copiato con i nomi da provare in una directory
 //! temporanea sotto `target/`: è ciò che fa chi usa l'adapter su Windows, dove
 //! non esiste uno script che passi la modalità.
+//!
+//! Copie e avvii dell'eseguibile si escludono per tutto il processo di prova
+//! ([`EXECUTABLES`]). Su Linux `execve` risponde `ETXTBSY` — «Text file busy» —
+//! a un eseguibile che chiunque tenga aperto in scrittura; `fs::copy` chiude i
+//! suoi file prima di tornare, ma un `fork` di un altro thread mentre una
+//! copia è aperta ne copia il descrittore nel figlio, che lo tiene fino al
+//! proprio `exec`. In quella finestra l'eseguibile appena copiato, avviato
+//! dal thread che lo ha copiato, non parte.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
 use totum_daemon::adapter_host::{AdapterHost, HostConfig};
@@ -22,6 +31,25 @@ const INPUT: &str = "receiveInput";
 
 /// Numerazione delle copie del processo.
 static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// Copie e avvii dell'eseguibile dell'intero processo di prova.
+///
+/// Le prove girano su thread concorrenti e ognuna copia l'eseguibile e lo
+/// avvia più volte. Finché una copia è aperta in scrittura, il figlio di un
+/// `fork` di un altro thread — `Command::spawn`, con cui l'host avvia
+/// l'adapter e la prova esegue l'eseguibile — ne eredita il descrittore e lo
+/// tiene fino al proprio `exec`: l'eseguibile appena copiato riceve `ETXTBSY`
+/// se viene avviato in quel frattempo. Con copie e avvii mutuamente esclusi
+/// nessun figlio eredita mai il descrittore di una copia, e la gara non esiste
+/// invece di essere ritentata.
+static EXECUTABLES: Mutex<()> = Mutex::new(());
+
+/// Esegue l'azione — una copia o un avvio — fuori dalla finestra di ogni
+/// altra.
+fn exclusive<T>(action: impl FnOnce() -> T) -> T {
+    let _guard = EXECUTABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    action()
+}
 
 struct Copies(PathBuf);
 
@@ -43,14 +71,19 @@ impl Copies {
     /// nome conta, perché è da lì che si deduce la modalità —, in una
     /// directory propria: lo stesso nome non si riscrive mai sopra un
     /// eseguibile già avviato.
+    ///
+    /// `fs::copy` chiude il file prima di tornare, e nessun avvio parte mentre
+    /// è aperto: il descrittore di scrittura non sopravvive alla copia.
     fn named(&self, file_name: &str) -> PathBuf {
         let directory = self
             .0
             .join(format!("copy-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir(&directory).expect("directory della copia");
         let path = directory.join(file_name);
-        fs::copy(env!("CARGO_BIN_EXE_totum-reference-adapter"), &path)
-            .expect("adapter di riferimento copiato");
+        exclusive(|| {
+            fs::copy(env!("CARGO_BIN_EXE_totum-reference-adapter"), &path)
+                .expect("adapter di riferimento copiato");
+        });
         path
     }
 }
@@ -77,7 +110,9 @@ fn host(program: PathBuf, argument: Option<&str>) -> AdapterHost {
 /// Avvia l'adapter e restituisce le capability dichiarate nell'hello.
 fn declared_by(program: PathBuf, argument: Option<&str>) -> Vec<String> {
     let mut host = host(program, argument);
-    host.start().expect("avvio dell'adapter di riferimento");
+    // `start` è il `fork` del processo: avviene fuori dalla finestra di ogni
+    // copia.
+    exclusive(|| host.start()).expect("avvio dell'adapter di riferimento");
     let declared: Vec<String> = host
         .hello()
         .expect("hello dell'adapter")
@@ -87,6 +122,20 @@ fn declared_by(program: PathBuf, argument: Option<&str>) -> Vec<String> {
         .collect();
     host.stop().expect("arresto cooperativo");
     declared
+}
+
+/// Esegue l'eseguibile, con gli argomenti dati, fino all'uscita e fuori dalla
+/// finestra di ogni copia.
+fn run(program: &Path, arguments: &[&str]) -> std::process::Output {
+    exclusive(|| {
+        Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("adapter eseguito")
+    })
 }
 
 fn has_input(capabilities: &[String]) -> bool {
@@ -144,12 +193,8 @@ fn an_unknown_suffix_exits_with_an_error_before_the_hello() {
         "totum-reference-adapter-bogus",
         "totum-reference-adapter-bogus.exe",
     ] {
-        let output = Command::new(copies.named(name))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("adapter eseguito");
+        let path = copies.named(name);
+        let output = run(&path, &[]);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_ne!(output.status.code(), Some(0), "{name}: {stderr}");
         assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
@@ -165,13 +210,8 @@ fn an_unknown_suffix_exits_with_an_error_before_the_hello() {
 
     // Una modalità sconosciuta passata come argomento resta un errore, con la
     // stessa uscita: il nome non aggiunge modalità.
-    let output = Command::new(copies.named("totum-reference-adapter"))
-        .arg("bogus")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("adapter eseguito");
+    let path = copies.named("totum-reference-adapter");
+    let output = run(&path, &["bogus"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }

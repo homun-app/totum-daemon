@@ -213,3 +213,78 @@ fn the_readonly_open_creates_nothing_and_refuses_a_root_that_is_not_ours() {
     }
     assert!(loose.is_dir(), "la scoperta non ripara né rimuove nulla");
 }
+
+/// La forma del daemon: ogni componente del percorso, separato dal separatore
+/// di sistema.
+fn daemon_form(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let mut text = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                assert!(
+                    matches!(prefix.kind(), Prefix::Disk(_)),
+                    "soltanto volumi locali: {prefix:?}"
+                );
+                text.push_str(&prefix.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => text.push('\\'),
+            Component::Normal(name) => {
+                text.push('\\');
+                text.push_str(&name.to_string_lossy());
+            }
+            Component::CurDir | Component::ParentDir => {
+                panic!("componente non ammesso: {}", path.display())
+            }
+        }
+    }
+    text
+}
+
+/// La radice verificata nomina il percorso nominale nella forma del daemon:
+/// ricostruito dai suoi componenti, con i separatori di sistema e senza
+/// prefisso verbatim. È la forma che il daemon annuncia nella riga di
+/// prontezza e che `totum doctor` riporta. Un `PathBuf` costruito con `join`
+/// conserva le barre dei percorsi aggiunti: le due forme indicano la stessa
+/// radice e come `Path` sono uguali, perché il confronto è per componenti, ma
+/// non hanno lo stesso testo.
+#[test]
+fn the_verified_root_names_the_nominal_path_in_the_daemon_form() {
+    let base = scratch("win-form");
+    // Un percorso nominale con separatori misti, come quelli che `join`
+    // produce.
+    let nominal = base.join("localappdata/Totum");
+    let mixed = nominal.to_string_lossy().into_owned();
+    assert!(
+        mixed.contains('/'),
+        "il percorso di prova ha separatori misti: {mixed}"
+    );
+
+    let root = platform::prepare_root(&nominal).expect("radice preparata");
+    let form = root.path().to_string_lossy().into_owned();
+    assert_eq!(form, daemon_form(&nominal));
+    assert!(
+        !form.contains('/'),
+        "soltanto separatori di sistema: {form}"
+    );
+    assert!(
+        !form.starts_with("\\\\?\\"),
+        "nessun prefisso verbatim: {form}"
+    );
+    assert!(
+        form.ends_with(r"\localappdata\Totum"),
+        "le maiuscole sono quelle del percorso nominale: {form}"
+    );
+    assert_eq!(
+        root.path(),
+        nominal.as_path(),
+        "le due forme indicano la stessa radice"
+    );
+
+    // L'apertura in sola lettura nomina la radice allo stesso modo.
+    let opened = platform::open_root_readonly(&nominal)
+        .expect("apertura in sola lettura")
+        .expect("la radice conforme si apre");
+    assert_eq!(opened.path().to_string_lossy(), form);
+}

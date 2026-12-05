@@ -166,6 +166,58 @@ fn daemon_version(stderr: &str) -> String {
         .to_owned()
 }
 
+/// Radice annunciata dal daemon nella riga di prontezza, fra `radice di stato`
+/// e il punto e virgola che apre l'endpoint.
+fn announced_root(stderr: &str) -> String {
+    const MARK: &str = "radice di stato ";
+    const END: &str = "; endpoint";
+    let line = stderr
+        .lines()
+        .find(|line| line.contains(" pronto:"))
+        .unwrap_or_else(|| panic!("riga di prontezza assente:\n{stderr}"));
+    let start = line
+        .find(MARK)
+        .unwrap_or_else(|| panic!("la prontezza non nomina la radice:\n{line}"))
+        + MARK.len();
+    let end = start + line[start..].find(END).unwrap_or(line.len() - start);
+    line[start..end].to_owned()
+}
+
+/// La forma con cui il daemon nomina la radice e `totum doctor` la riporta:
+/// il percorso nominale ricostruito dai suoi componenti (`platform`), quindi
+/// con i separatori di sistema e senza prefisso verbatim.
+///
+/// Un `PathBuf` ottenuto con `join` conserva le barre dei percorsi aggiunti —
+/// qui `target/status-windows-tests` —: le due forme indicano la stessa radice,
+/// e come `Path` sono uguali perché il confronto è per componenti, ma il loro
+/// testo non coincide. Confrontare il referto con `display` del percorso della
+/// prova falliva per questo.
+fn daemon_form(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let mut text = String::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                assert!(
+                    matches!(prefix.kind(), Prefix::Disk(_)),
+                    "soltanto volumi locali: {prefix:?}"
+                );
+                text.push_str(&prefix.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => text.push('\\'),
+            Component::Normal(name) => {
+                text.push('\\');
+                text.push_str(&name.to_string_lossy());
+            }
+            Component::CurDir | Component::ParentDir => {
+                panic!("componente non ammesso: {}", path.display())
+            }
+        }
+    }
+    text
+}
+
 fn snapshot(directory: &Path) -> Vec<(String, Option<Vec<u8>>)> {
     let mut names: Vec<String> = fs::read_dir(directory)
         .expect("directory leggibile")
@@ -246,6 +298,10 @@ fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
 /// journal che il daemon trattiene — senza modificare nulla. Senza radice non
 /// si ferma alla prima riga: le named pipe derivano dal SID del token, non
 /// dalla radice, e sono nominate fin dalla prima esecuzione.
+///
+/// La riga della radice è confrontata con la forma documentata — il percorso
+/// nominale ricostruito dai suoi componenti ([`daemon_form`]) — e con la
+/// radice che il daemon stesso annuncia: [`announced_root`].
 #[test]
 fn doctor_diagnoses_the_root_in_use_and_names_the_pipes_without_a_root() {
     let _serial = serial();
@@ -274,7 +330,7 @@ fn doctor_diagnoses_the_root_in_use_and_names_the_pipes_without_a_root() {
     // Con il daemon in esecuzione la radice è aperta in sola lettura e
     // diagnosticata, e nulla cambia.
     let mut daemon = Running::spawn(&scratch);
-    daemon.wait_ready();
+    let stderr = daemon.wait_ready();
     let before = snapshot(&state);
     let output = run(&scratch, &["doctor"]);
     assert_eq!(
@@ -284,8 +340,26 @@ fn doctor_diagnoses_the_root_in_use_and_names_the_pipes_without_a_root() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report = String::from_utf8(output.stdout).expect("stdout UTF-8");
+
+    // `doctor` nomina la radice nella forma del daemon: lo stesso percorso che
+    // la prontezza annuncia, con i separatori di sistema e senza prefisso
+    // verbatim.
+    let root = daemon_form(&state);
     assert!(
-        report.contains(&format!("[ok] radice: {}", state.display())),
+        !root.contains('/'),
+        "soltanto separatori di sistema: {root}"
+    );
+    assert!(
+        !root.starts_with("\\\\?\\"),
+        "nessun prefisso verbatim: {root}"
+    );
+    assert_eq!(
+        announced_root(&stderr),
+        root,
+        "il daemon annuncia la radice nella forma documentata:\n{stderr}"
+    );
+    assert!(
+        report.contains(&format!("[ok] radice: {root}")),
         "la radice è quella che il daemon sta usando: {report}"
     );
     assert!(report.contains("[ok] journal.redb: "), "{report}");

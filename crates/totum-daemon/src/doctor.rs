@@ -20,6 +20,11 @@
 //! ferma alla riga della radice ([`diagnose_absent_root`]): mostra anche gli
 //! endpoint locali, perché su Windows derivano dal SID del token e non dalla
 //! radice; su macOS e Linux i socket vivono nella radice e sono assenti.
+//!
+//! La riga della radice nomina il percorso nella forma con cui il daemon apre
+//! la radice ([`VerifiedRoot::path`]), la stessa della riga di prontezza: su
+//! Windows è il percorso nominale ricostruito dai suoi componenti, con i
+//! separatori di sistema e senza prefisso verbatim.
 
 use std::ffi::OsStr;
 
@@ -124,6 +129,11 @@ impl Level {
 /// La radice è già stata verificata e ancorata: il referto non la modifica.
 /// Un errore di una singola verifica diventa il dettaglio del controllo
 /// corrispondente, non un'interruzione.
+///
+/// La prima riga, `radice`, riporta il percorso così come lo nomina il daemon
+/// ([`VerifiedRoot::path`]), senza riscriverlo: su Windows il percorso
+/// nominale ricostruito dai suoi componenti, con i separatori di sistema e
+/// senza prefisso verbatim.
 pub fn diagnose(root: &VerifiedRoot) -> Report {
     let mut report = Report { checks: Vec::new() };
     report.push("radice", Level::Ok, root.path().display().to_string());

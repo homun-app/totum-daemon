@@ -25,6 +25,12 @@
 //! ne sta in uno del limite massimo, e quanto un consumatore che non legge può
 //! ricevere prima che una scrittura si blocchi non dipende dalla dimensione
 //! che il sistema sceglie per lo zero predefinito.
+//!
+//! Una scrittura conclude quando i suoi byte sono nel buffer dell'istanza, non
+//! quando l'altro capo li ha letti, e `DisconnectNamedPipe` scarta i dati non
+//! letti: chi scrive e poi scollega l'istanza attende prima la chiusura
+//! dell'altro capo (`frame::await_departure`), altrimenti la risposta scritta
+//! con successo non arriva.
 
 use std::ffi::OsStr;
 use std::io;
@@ -210,6 +216,11 @@ impl Pipe {
 
     /// Scollega l'istanza dal client: l'handle resta aperto e attende una
     /// connessione nuova con [`Self::connect`].
+    ///
+    /// **I dati scritti e non ancora letti dal client sono scartati**: è il
+    /// comportamento documentato di `DisconnectNamedPipe`. Dopo una scrittura
+    /// riuscita si attende la chiusura del client con `frame::await_departure`
+    /// prima di chiamarla, nei limiti di tempo dello scambio.
     pub(crate) fn disconnect(&self) {
         // SAFETY: l'handle è valido; un errore non richiede riparazioni.
         unsafe {
@@ -239,15 +250,16 @@ impl Pipe {
         self.retired.load(Ordering::Acquire)
     }
 
-    /// Vero se l'istanza è ancora connessa all'altro capo. Per le prove:
-    /// osserva la connessione senza leggere un byte, così un client può
-    /// attendere la chiusura senza liberare il buffer della pipe.
+    /// Byte che l'altro capo ha scritto e questo non ha ancora letto; `None`
+    /// se l'istanza non è più connessa all'altro capo. Per le prove: osserva
+    /// la pipe senza leggere un byte, così un client può attendere la chiusura
+    /// senza liberare il buffer della pipe.
     #[cfg(test)]
-    pub(crate) fn is_connected(&self) -> bool {
+    pub(crate) fn pending_bytes(&self) -> Option<u32> {
         let mut available = 0u32;
         // SAFETY: l'handle è valido finché `self` vive; nessun buffer è passato
         // e nulla viene consumato.
-        unsafe {
+        let ok = unsafe {
             PeekNamedPipe(
                 self.raw(),
                 ptr::null_mut(),
@@ -255,8 +267,15 @@ impl Pipe {
                 ptr::null_mut(),
                 &mut available,
                 ptr::null_mut(),
-            ) != 0
-        }
+            )
+        };
+        (ok != 0).then_some(available)
+    }
+
+    /// Vero se l'istanza è ancora connessa all'altro capo. Per le prove.
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.pending_bytes().is_some()
     }
 
     /// Chiude la connessione da questo lato.
@@ -328,6 +347,10 @@ impl Pipe {
     }
 
     /// Scrive l'intero buffer entro la scadenza.
+    ///
+    /// Torna quando i byte sono nella pipe — il buffer dell'istanza ne tiene
+    /// fino a [`BUFFER_BYTES`] senza che nessuno legga —, non quando l'altro
+    /// capo li ha letti.
     pub(super) fn write_all(&self, buffer: &[u8], deadline: Instant) -> Result<(), AdminError> {
         if self.is_shutdown() {
             return Err(closed());

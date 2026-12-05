@@ -238,6 +238,12 @@ in errore, altrimenti con 0.
   La radice è aperta in sola lettura (`platform::open_root_readonly`): deve
   essere già conforme alla politica del daemon e un componente non sicuro è un
   errore, mai un'assenza.
+- La riga `radice` riporta il percorso nella forma con cui il daemon apre la
+  radice e la annuncia nella riga di prontezza (`VerifiedRoot::path`), senza
+  riscriverlo né canonicalizzarlo: su Windows è il percorso nominale
+  ricostruito dai suoi componenti, con i separatori di sistema e senza
+  prefisso verbatim; su macOS e Linux è il percorso canonicalizzato del
+  prefisso esistente seguito dai componenti creati.
 - Senza radice di stato — la prima esecuzione — il referto è `[nota] radice:
   assente, prima esecuzione` seguito dagli endpoint locali, anche loro `nota`:
   su Windows le due named pipe, che derivano dal SID del token e non dalla

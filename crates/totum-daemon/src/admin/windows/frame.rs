@@ -9,6 +9,11 @@
 //! scadenza entro cui il frame iniziato deve completarsi. Le funzioni hanno
 //! gli stessi nomi e la stessa semantica del backend Unix, così il servizio
 //! delle connessioni non distingue la piattaforma.
+//!
+//! [`write_document`] torna quando il frame è nel buffer della pipe, non quando
+//! l'altro capo l'ha letto, e `DisconnectNamedPipe` scarta i dati non letti:
+//! chi scrive e poi scollega l'istanza attende prima la chiusura dell'altro
+//! capo con [`await_departure`].
 
 use std::time::{Duration, Instant};
 
@@ -85,6 +90,10 @@ pub(crate) fn read_header_after(
 }
 
 /// Scrive un frame completo.
+///
+/// Torna quando il frame è nel buffer della pipe, non quando l'altro capo l'ha
+/// letto: chi poi scollega l'istanza attende prima la sua chiusura con
+/// [`await_departure`].
 pub(crate) fn write_document(
     pipe: &Pipe,
     document: &[u8],
@@ -95,6 +104,46 @@ pub(crate) fn write_document(
     frame.extend_from_slice(&header);
     frame.extend_from_slice(document);
     pipe.write_all(&frame, deadline)
+}
+
+/// Byte del client letti e scartati insieme dopo la risposta.
+const DISCARDED_BYTES: usize = 4 * 1024;
+
+/// Attende che il client lasci la connessione, al più fino a `deadline`.
+///
+/// `DisconnectNamedPipe` — con cui il ciclo di un'istanza la rimette in
+/// ascolto — scarta i dati che il client non ha letto, e una scrittura riuscita
+/// dice soltanto che la risposta è nel buffer della pipe. Dopo l'ultima
+/// risposta si attende qui la chiusura del client, che ha così il tempo di
+/// leggerla, senza superare la scadenza dello scambio: un client che non
+/// chiude libera l'istanza alla scadenza come un client lento. Byte che il
+/// client scrivesse dopo la richiesta sono scartati — la connessione serve una
+/// sola richiesta — e l'attesa prosegue, perché anche quel client riceva la
+/// risposta.
+///
+/// L'esito è [`Lead::Closed`] quando il client ha chiuso la propria estremità
+/// — e anche quando l'istanza non si legge più per qualunque altro errore,
+/// perché non c'è più nulla da attendere — e [`Lead::Silent`] quando la
+/// scadenza arriva con il client ancora collegato. Una scadenza già passata è
+/// subito `Silent`: diversamente da [`await_first_byte`], un'attesa nulla non
+/// significa «senza scadenza».
+pub(crate) fn await_departure(pipe: &Pipe, deadline: Instant) -> Lead {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return Lead::Silent;
+    }
+    let mut sink = [0u8; DISCARDED_BYTES];
+    loop {
+        match pipe.read_exact(&mut sink, deadline) {
+            // Altri byte del client, letti insieme e scartati.
+            Ok(()) => {}
+            Err(AdminError::Timeout { .. }) => return Lead::Silent,
+            Err(_) => return Lead::Closed,
+        }
+        // Una lettura conclusa senza attesa non guarda la scadenza.
+        if Instant::now() >= deadline {
+            return Lead::Silent;
+        }
+    }
 }
 
 fn map_frame_error(error: FrameError) -> AdminError {

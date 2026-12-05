@@ -309,6 +309,7 @@ che il daemon sia attivo o che partirà. Su un sistema senza systemd lo stato è
 
 ```text
 $ totum doctor
+[ok] radice: /Users/<utente>/Library/Application Support/Totum
 [ok] radice: modo: 700
 [ok] state.lock: modo: 600
 [ok] identity.json: modo: 600
@@ -332,6 +333,12 @@ nessuna sonda e nessuna creazione` e `[nota] endpoint del controller: named pipe
 creazione`, entrambe senza aprire la pipe. Un controllo in `errore` produce
 uscita 1. La descrizione completa dei formati, delle conferme e degli eventi è
 in [administration.md](administration.md).
+
+La riga `radice` nomina il percorso così come lo nomina il daemon nella riga di
+prontezza, che è la forma con cui il daemon apre la radice: su Windows è il
+percorso nominale ricostruito dai suoi componenti — separatori di sistema,
+nessun prefisso verbatim, per esempio `C:\Users\<utente>\AppData\Local\Totum` —;
+su macOS e Linux è il percorso canonicalizzato. `doctor` non lo riscrive.
 
 Senza radice di stato — la prima esecuzione — il referto si riduce alla riga
 della radice e agli endpoint locali, tutti `nota`, ed esce con 0:
