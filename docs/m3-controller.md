@@ -4,12 +4,13 @@
 
 **Criterio di uscita del piano.** Dalla CLI si vedono lo snapshot e lo stream, si decide una richiesta e si invia un comando all'adapter sintetico. Una connessione da un altro account è rifiutata.
 
-## Due fasi
+## Fasi
 
 | Fase | Contenuto | Prove |
 | --- | --- | --- |
 | **M3.1** | Grant gerarchici in streams, autorizzazione e hub; sei messaggi nuovi della superficie B per controllare lo stream; controller `local-test` nel registro, abilitato e disabilitato dall'amministrazione locale | `m3_1_acceptance.rs` (10), `m3_1_grants.rs` (7), `m3_1_local_test.rs` (4), più 13 prove di `m3_1_wire.rs` e 4 di `m3_1_local_test_rules.rs` aggiunte dall'implementatore |
-| **M3.2** | Endpoint `controller.sock` (named pipe su Windows) servito da un thread che parla con il thread dell'hub per canali; `totum watch`, `decide`, `reply`; prove di processo | Scritte all'avvio della fase |
+| **M3.2** | Endpoint `controller.sock` su macOS e Linux, attivo soltanto con `local-test` abilitato, servito da thread che parlano con il thread dell'hub per canali; `totum watch`, `decide`, `reply`; due codici d'errore nuovi | `m3_2_acceptance.rs` (1), `m3_2_controller.rs` (11) |
+| **M3.3** | Named pipe del controller su Windows, con l'autenticazione dei due estremi di AD-024 | Da scrivere all'avvio della fase |
 
 Come per M2, la seconda fase si apre dopo il merge della prima, perché dipende dalle API che la prima fissa.
 
@@ -120,25 +121,73 @@ Revisione indipendente di DeepSeek, revisione automatica di sicurezza e revision
 - **Rinviato a M3.2: sottoscrizioni per sessione** (DeepSeek, media). `subscribe` e `check_read` non applicano il ramo di progetto, quindi un controller con `project:<p>` non può sottoscrivere `session:<s>` di quel progetto. In M3.1 non hanno un chiamante remoto; M3.2 fissa la regola sotto.
 - **Non confermati** (DeepSeek, basse). Il decoder applica già `Message::validate` dopo `from_payload`, quindi `seq` zero e la regola del cursore dello snapshot sono rifiutati in decodifica (prove `c03` e `c07`). `ControllerGrants::with_destinations` imposta esplicitamente `approval` e `input`.
 
-## M3.2 — Endpoint e CLI (anticipazione, da dettagliare all'avvio)
+## M3.2 — Endpoint del controller e CLI (macOS e Linux)
 
-- **Endpoint.** `controller.sock` nella radice di stato, con le primitive del canale amministrativo: verifica dell'account del peer (AD-015, AD-023) e, su Windows, la named pipe `…-controller` con l'autenticazione dei due estremi (AD-024). Stessa cornice e stesso limite.
-- **Thread.** Il thread della connessione non tocca lo stato: inoltra le richieste al thread dell'hub e riceve risposte e consegne per canale (AD-029). Le connessioni simultanee hanno un limite piccolo e fisso; oltre il limite, rifiuto esplicito.
-- **Sessione.** `streamOpen` produce uno snapshot a parti o una ripresa; poi seguono consegne e battiti. `commandSubmit` e `commandLookup` ricevono la risposta correlata.
-- **Ambito dello stream.** Lo stream di una connessione copre l'intero ambito dei grant del controller e filtra con `Grants::covers`; il controller non sottoscrive destinazioni singole, quindi il limite di `subscribe` non si presenta. Una selezione per sessione o progetto, se servirà, è un filtro del client dentro quell'ambito.
-- **Snapshot a parti anche per dimensione.** Una parte porta al più 32 documenti **e** resta sotto `MAX_MESSAGE_BYTES` una volta codificata: l'hub chiude la parte prima del documento che la farebbe superare.
-- **Grant di `local-test` dal file.** Se la voce attiva nel file ha grant diversi da quelli fissi (scritti a mano), il daemon non la usa: la connessione come `local-test` è rifiutata e `totum controllers` lo segnala; `enable --confirm` ripristina i grant fissi. Si chiude in sicurezza invece di fidarsi in silenzio del file o di ignorarlo.
-- **CLI.**
-  - `totum watch [--json]`: snapshot, poi aggiornamenti dal vivo. Il testo ha una riga per sessione e una per richiesta aperta; `--json` scrive un documento B per riga.
-  - `totum decide <sessione> <richiesta> approve|reject [--reason …] [--confirm]` e `totum reply <sessione> <richiesta> <testo> [--confirm]`: leggono revisione e impronta dallo snapshot, generano il `commandId` e stampano la ricevuta. Una richiesta di classe `high` senza `--confirm` non viene inviata.
-  - Codici di uscita: 0 riuscito; 1 rifiutato, fallito o negato; 2 uso errato; 3 daemon non raggiungibile; 4 esito sconosciuto.
-- **Prove.**
-  - Di processo: snapshot e stream dalla CLI, decisione e risposta sull'adapter sintetico in modalità `requests`, `local-test` disabilitato che fa rifiutare la connessione, `resyncRequired` dopo un riavvio.
-  - Il rifiuto di un altro account si prova soltanto nell'attrezzatura effimera di TB-08 in CI, mai su una macchina di sviluppo.
+**Specifica del 5 dicembre 2026**, scritta dopo il merge di M3.1 (`34789a3`). Decisione in [AD-032](decisions.md#ad-032--endpoint-locale-del-controller-m32). M3.2 vale per macOS e Linux; la named pipe di Windows è **M3.3**, come già avvenuto per il canale amministrativo (D5.1, poi D5.2 e D5.3). Su Windows i tre comandi escono con 3 e con la diagnosi «non ancora disponibile su Windows».
+
+### Endpoint
+
+- **Esiste soltanto se `local-test` è attivo all'avvio.** Il daemon legge `controllers.json` una volta, prima della prontezza. Se la voce `local-test` è `active` e ha esattamente i grant fissi, registra il controller nell'hub e crea `controller.sock` nella radice di stato. Altrimenti non crea l'endpoint e non registra nulla: nessuna superficie in ascolto senza un controller abilitato. Le modifiche al registro sono già rifiutate a daemon in esecuzione (M3.1, `l04`), quindi il registro letto all'avvio resta valido per tutta la vita del processo.
+- **Grant alterati.** Una voce `local-test` attiva con grant o nome diversi da quelli fissi, che si ottiene soltanto scrivendo il file a mano, conta come non abilitata: niente endpoint, e il daemon scrive su stderr una riga che contiene `local-test` e `grant diversi da quelli fissi`. `totum controllers` aggiunge alla riga della voce il suffisso ` (grant diversi da quelli fissi: riabilita con --confirm)`. `totum controllers local-test enable --confirm` su una voce attiva ma alterata ripristina nome e grant fissi con una revisione nuova e un evento `enabled`; su una voce attiva e integra resta «nessuna modifica».
+- **Stesse protezioni del canale amministrativo.** Socket di dominio Unix nella radice 0700, evidenza persistita `controller.sock.evidence` con lo stesso formato e la stessa regola di rimozione dei residui sotto il lock (AD-015, AD-023), verifica dell'UID del peer da entrambe le parti, stessa cornice e stesso limite di 64 KiB. Le primitive dell'endpoint amministrativo si generalizzano sul nome del file; non si duplica il codice.
+- **Connessioni.** Al più `MAX_CONTROLLER_CONNECTIONS` = 4 contemporanee. Oltre il limite la connessione è chiusa subito senza risposta. Ogni connessione ha due thread: uno legge i frame del client, l'altro scrive i messaggi dell'hub. Un frame iniziato deve completarsi entro 5 secondi (`EXCHANGE_TIMEOUT`); l'attesa del primo byte di un frame non ha scadenza, perché una connessione di `watch` resta muta per ore.
+
+### Thread dell'hub (AD-029)
+
+- I thread delle connessioni non toccano l'hub. Inviano le richieste al thread dell'hub su un canale e ricevono risposte e consegne su un canale per connessione, limitato a `OUTBOUND_CAPACITY` = 256 messaggi.
+- Il giro del supervisore attende le richieste con `recv_timeout(IDLE_WAIT)` al posto di `thread::sleep`, così una richiesta non aspetta la fine dell'attesa. Ogni giro serve al più 64 richieste, poi per ogni stream aperto chiama `poll` con limite 32 e accoda le consegne.
+- **Consumatore lento.** Se il canale in uscita di una connessione è pieno, l'hub chiude lo stream (`disconnect`) e la connessione: il client riprende con il cursore. Non si accoda senza limite e non si blocca il thread dell'hub.
+- **Battito.** Uno stream senza consegne da `HEARTBEAT_INTERVAL` = 10 secondi riceve un `heartbeat`.
+- Una connessione che si chiude, da una parte o dall'altra, chiama `disconnect` sul suo stream.
+- Un hub bloccato (`faulted`) chiude tutte le connessioni; l'endpoint resta, ma ogni nuova connessione è chiusa dopo la lettura del primo messaggio.
+
+### Conversazione
+
+1. Il primo messaggio del client deve essere `streamOpen`; qualunque altro messaggio, o un documento che il contratto rifiuta, chiude la connessione senza risposta.
+2. `streamOpen` senza cursore: l'hub risponde con uno snapshot a parti, tutte correlate allo `streamOpen`. Ogni parte porta al più 32 documenti e resta sotto `MAX_MESSAGE_BYTES` una volta codificata; l'ultima ha `final` vero e il cursore. Uno snapshot vuoto è una sola parte finale senza documenti.
+3. `streamOpen` con cursore: `streamResumed` correlato, poi una `streamDelivery` per ogni consegna della ripresa; oppure `resyncRequired` correlato con il motivo della libreria. Dopo `resyncRequired` il client può inviare un altro `streamOpen` sulla stessa connessione.
+4. Dopo l'apertura arrivano `streamDelivery` e `heartbeat` senza correlazione. `seq` è il numero d'ordine della consegna sullo stream, il cursore quello della consegna, il messaggio il documento del journal decodificato.
+5. Dopo l'apertura il client può inviare `commandSubmit` e `commandLookup`. L'hub risponde con `commandReceipt` e `commandLookupResult`, che portano il `commandId`. Un secondo `streamOpen` mentre uno stream è aperto chiude la connessione.
+6. **Rifiuti dell'autorizzazione sulla rete.** `HubError::Denied` diventa una ricevuta `rejected` con due codici nuovi del contratto: `confirmationRequired` (riprovabile) per `ConfirmationRequired`, `permissionDenied` (non riprovabile) per ogni altro rifiuto dell'autorizzazione. Il dettaglio è il nome della variante (`sessionNotGranted`, `kindNotGranted`, `classAboveGrant`, `suspended`, `unverifiedProvenance`) e non porta altro. Ogni altro errore dell'hub su un comando chiude la connessione. I due codici si aggiungono a `ErrorCode` senza cambiare la versione del contratto (regola di AD-027: il contratto non è mai stato distribuito).
+
+### CLI
+
+Il client vive nella libreria del daemon (modulo `controller`, parte client) e la CLI lo usa: la CLI non acquisisce `serde_json` e il perimetro delle dipendenze non cambia. Il client trova l'endpoint come `status_endpoint`, in sola lettura: radice assente o endpoint assente sono uscita 3.
+
+- `totum watch [--json] [--once]`
+  - Testo: dopo lo snapshot una riga per sessione, `sessione <sessionId> <state> <productId> <projectId> rev=<revision>`, e una per richiesta in stato `pending`, `richiesta <sessionId> <requestId> <kind> <risk> pending rev=<revision> <descrizione>`, con i valori della rete; poi `Snapshot: <n> sessioni, <m> richieste aperte`. Lo snapshot si proietta prima di stampare, così ogni sessione e richiesta compare una volta, con l'ultima revisione. Dal vivo ogni consegna stampa la riga della sessione o della richiesta che porta, in qualunque stato.
+  - `--json`: ogni messaggio ricevuto dall'hub, codificato con `totum_contract::encode`, uno per riga e senza altro testo su stdout.
+  - `--once`: esce con 0 dopo lo snapshot finale.
+  - Senza `--once` resta in ascolto. Se la connessione cade, o se per 30 secondi non arriva nulla (tre battiti mancati), si riconnette con l'ultimo cursore ogni secondo per al più 30 secondi, poi esce con 3. Dopo `resyncRequired` apre uno snapshot nuovo; in testo stampa prima `Risincronizzazione: <motivo>`.
+- `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` e `totum reply <sessione> <richiesta> <testo> [--confirm]`
+  1. Aprono uno snapshot e cercano l'ultimo `requestUpdate` della coppia. Assente: uscita 1 con `richiesta sconosciuta`. Stato diverso da `pending`: uscita 1 con `non è più decidibile`. Tipo diverso da quello del comando (`approval` per `decide`, `input` per `reply`): uscita 1 con `tipo di richiesta`.
+  2. Classe `high` senza `--confirm`: uscita 1 con `conferma esplicita richiesta`, senza inviare nulla.
+  3. Inviano `commandSubmit` con revisione e impronta dello snapshot, `confirmed` uguale a `--confirm` e un `commandId` nuovo nella forma `cmd-<unix_ms>-<pid>-<n>`.
+  4. Attendono la `commandReceipt` con quel `commandId`, ignorando consegne e battiti. Se lo stato non è finale (`succeeded`, `failed`, `rejected`, `expired`, `outcomeUnknown`), interrogano con `commandLookup` ogni 200 ms per al più 10 secondi.
+  5. Stampano `Comando <commandId>: <stato>`, più ` (<codice>)` se c'è un errore. Escono con 0 per `succeeded`; con 1 per `rejected`, `failed` ed `expired`; con 4 per `outcomeUnknown` e per un esito che non arriva entro i 10 secondi.
+- **Codici di uscita**: 0 riuscito; 1 rifiutato, fallito o negato; 2 uso errato, deciso prima di toccare lo stato o la rete; 3 daemon non raggiungibile, endpoint assente o `local-test` non abilitato; 4 esito sconosciuto.
+- Senza endpoint la diagnosi su stderr nomina `local-test` e i due comandi che servono: `totum controllers local-test enable --confirm` e il riavvio del daemon.
+
+### Prove
+
+| Prove | File | Contenuto |
+| --- | --- | --- |
+| e01 | `crates/totum-contract/tests/m3_2_acceptance.rs` | `permissionDenied` e `confirmationRequired` in una ricevuta `rejected`, andata e ritorno; un codice sconosciuto resta rifiutato |
+| w01–w11 | `crates/totum-daemon/tests/m3_2_controller.rs` (solo Unix) | Daemon reale, `totum` reale e adapter di riferimento in modalità `requests`: endpoint assente senza `local-test` e con grant alterati; snapshot JSON e testo; `decide` senza conferma; `decide` e `reply` applicati; errori della CLI prima della rete; consegna dal vivo e battito; risincronizzazione dopo il riavvio; limite di connessioni e primo messaggio errato; riparazione dei grant alterati |
+
+Le prove di processo usano una HOME temporanea sotto `/tmp`, come quelle di M2.3. Il rifiuto di un peer di un altro account si prova soltanto con l'attrezzatura effimera di TB-08 in CI, mai su una macchina di sviluppo: l'implementatore aggiunge il controller endpoint all'harness esistente se l'harness lo consente senza ampliare i privilegi, altrimenti lo segnala nell'esito.
+
+### File che M3.2 tocca
+
+Contratto: `error.rs` (due codici), fixture e README delle fixture. Daemon: un modulo `controller` (endpoint, server, client), `admin/endpoint.rs` generalizzato sul nome, `resident.rs` (canali e giro), `startup.rs` e `main.rs` (lettura del registro, endpoint, prontezza), `controller_registry.rs` (integrità della voce `local-test`), `administration` (riparazione con `enable`). CLI: `main.rs`. Documenti: `protocol.md`, `cli.md`, `administration.md`, `decisions.md`, questo file, `README.md`.
+
+### Limiti dichiarati
+
+Un solo controller (`local-test`) e nessuna identità del controller oltre l'account: ogni processo dello stesso account che apre il socket parla come `local-test`, come per il canale amministrativo. È accettabile soltanto perché `local-test` si abilita a mano con conferma e il socket non esce dalla macchina; l'identità del controller remoto arriva con pairing e chiavi (fuori perimetro). La policy resta quella prudente di AD-019: ogni richiesta è `high` e chiede `--confirm`.
 
 ## Fuori perimetro
 
-Rete, relay, pairing, chiavi del controller, app mobile, controller diversi da `local-test`, identificativi Totum dei progetti, lettura di `policy.json` da parte dell'hub residente.
+Windows (M3.3), rete, relay, pairing, chiavi del controller, app mobile, controller diversi da `local-test`, identificativi Totum dei progetti, lettura di `policy.json` da parte dell'hub residente.
 
 ## Regole per l'implementatore
 
