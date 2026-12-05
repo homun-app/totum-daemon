@@ -2,13 +2,15 @@
 
 **Ambito: D10, 3 dicembre 2026, decisione AD-022; controller di prova
 `local-test` dal 4 dicembre 2026 (M3.1) e suo endpoint dal 5 dicembre 2026
-(M3.2, AD-032).** Descrive il registro dei controller schema 2, la policy
+(M3.2, AD-032; su Windows M3.3, AD-033).** Descrive il registro dei controller schema 2, la policy
 locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
 pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
 pairing, chiavi, un'identità crittografica dei controller o un canale
-operativo di rete: restano fuori perimetro. L'endpoint locale di prova,
-`controller.sock`, è descritto in [m3-controller.md](m3-controller.md): qui
-sta soltanto la regola del registro che lo accende.
+operativo di rete: restano fuori perimetro. L'endpoint locale di prova —
+`controller.sock` su macOS e Linux, la named pipe
+`\\.\pipe\totum-controller-<SID>` su Windows — è descritto in
+[m3-controller.md](m3-controller.md): qui sta soltanto la regola del registro
+che lo accende.
 
 Le operazioni sono locali e per account. Le letture non acquisiscono il lock e
 funzionano anche mentre il daemon residente è in esecuzione; le modifiche
@@ -56,8 +58,9 @@ riservata `local-test`:
   `high`, tipi `approval` e `input`, sola destinazione `hub`, che con la
   copertura gerarchica di AD-031 copre tutto ciò che l'hub pubblica. Dal M3.2
   la connessione dallo stesso account verificato parla come `local-test`
-  sull'endpoint `controller.sock`, che esiste soltanto se la voce è attiva e
-  integra. Non ci sono chiavi né identità crittografica: non è un pairing.
+  sull'endpoint del controller, che esiste soltanto se la voce è attiva e
+  integra: `controller.sock` su macOS e Linux, la named pipe del controller su
+  Windows (M3.3). Non ci sono chiavi né identità crittografica: non è un pairing.
 - **Abilitazione.** `totum controllers local-test enable [--confirm]`. Se la
   voce manca viene creata attiva alla revisione 1; se esiste revocata torna
   attiva con nome e grant fissi e la sua revisione avanza; se è già attiva e
@@ -91,9 +94,10 @@ riservata `local-test`:
   altra voce revocata.
 - **Endpoint (M3.2).** Il daemon legge il registro una sola volta, prima
   della prontezza: con la voce `local-test` attiva e integra registra il
-  controller nell'hub e crea `controller.sock` nella radice di stato, con
-  le protezioni e l'evidenza del canale amministrativo; in ogni altro caso
-  non crea nulla. Abilitare, disabilitare o riparare la voce richiede
+  controller nell'hub e crea l'endpoint del controller — `controller.sock`
+  nella radice di stato, con le protezioni e l'evidenza del canale
+  amministrativo, su macOS e Linux; la named pipe con la DACL del canale
+  amministrativo su Windows —; in ogni altro caso non crea nulla. Abilitare, disabilitare o riparare la voce richiede
   quindi il riavvio del daemon, coerente con la regola di D10 che le
   modifiche vogliono il daemon fermo.
 - **Regola di D10.** Come ogni modifica, anche queste richiedono il daemon
@@ -197,7 +201,7 @@ non esiste un nuovo tentativo automatico.
 | `totum controllers revoke <id>` | revoca una voce senza conferma |
 | `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
 | `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |
-| `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint `controller.sock` (M3.2): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
+| `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint del controller, `controller.sock` o la named pipe di Windows (M3.2, M3.3): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
 | `totum policy` | mostra azioni e minimi |
 | `totum policy --action <impronta> --class <classe> [--confirm]` | assegna una classe all'impronta |
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |

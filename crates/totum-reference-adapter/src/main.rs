@@ -32,6 +32,14 @@
 //! come `normal`. Con lo stesso programma la prima generazione si perde e la
 //! seconda resta in esecuzione. Anche queste non sono opzioni del daemon di
 //! produzione.
+//!
+//! Dal M3.3 la modalità si può dichiarare anche col nome dell'eseguibile:
+//! `totum-reference-adapter-<modalità>` (con o senza `.exe`) è la modalità
+//! indicata, `totum-reference-adapter` senza suffisso è la predefinita e un
+//! suffisso sconosciuto è un errore. Serve a Windows, dove l'adapter non può
+//! essere avvolto in uno script che passi la modalità come argomento: il
+//! daemon avvia infatti il programma di `adapters.json` senza argomenti. Un
+//! argomento esplicito prevale sul nome.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -75,6 +83,81 @@ const DECLARED_CAPABILITIES: &[&str] = &[
 /// richieste: è sempre la stessa e il contratto la tratta come opaca.
 const REQUEST_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// Prefisso del nome dell'eseguibile da cui si deduce la modalità (M3.3).
+const PROGRAM_PREFIX: &str = "totum-reference-adapter";
+
+/// Tutte le modalità dell'adapter, nell'ordine in cui sono descritte sopra.
+///
+/// È l'elenco da cui il nome dell'eseguibile può dedurre una modalità: quelle
+/// che non hanno un comportamento fisso in [`run`] parlano con l'hub dal primo
+/// messaggio, come `normal`.
+const MODES: &[&str] = &[
+    "normal",
+    "crash-after-ack",
+    "ignore-shutdown",
+    "unknown-event",
+    "event-before-attach",
+    "stale-revision",
+    "unrepresented-event",
+    "unknown-operation-result",
+    "crash-after-hello",
+    "silent",
+    "stderr-flood",
+    "requests",
+    "local-decision",
+    "stray-request",
+    "no-attach-event",
+    "failed-delivery",
+    "stray-event-on-operation",
+    "exit-once",
+    "incompatible-major",
+    "foreign-product",
+    "crash-before-hello",
+    "admin-message",
+    "garbage",
+    "oversized",
+    "truncated",
+];
+
+/// Modalità deducibile dal nome dell'eseguibile.
+#[derive(Debug, Eq, PartialEq)]
+enum Named {
+    /// Nessun suffisso: la modalità predefinita.
+    Default,
+    /// Il suffisso è una modalità dell'adapter.
+    Mode(&'static str),
+    /// Il suffisso non è una modalità dell'adapter.
+    Unknown(String),
+}
+
+/// Legge la modalità dal nome di file dell'eseguibile: `<prefisso>-<modalità>`,
+/// con o senza estensione `.exe`. Senza suffisso è la predefinita.
+fn named_mode(file_name: &str) -> Named {
+    let stem = file_name.strip_suffix(".exe").unwrap_or(file_name);
+    let Some(suffix) = stem
+        .strip_prefix(PROGRAM_PREFIX)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return Named::Default;
+    };
+    match MODES.iter().find(|mode| **mode == suffix) {
+        Some(mode) => Named::Mode(mode),
+        None => Named::Unknown(suffix.to_owned()),
+    }
+}
+
+/// Modalità dichiarata dal nome dell'eseguibile in esecuzione. Un nome non
+/// leggibile lascia la modalità predefinita: non è un errore di chi lo avvia.
+fn executable_mode() -> Named {
+    let Ok(path) = std::env::current_exe() else {
+        return Named::Default;
+    };
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => named_mode(name),
+        None => Named::Default,
+    }
+}
+
 type Failure = Box<dyn Error>;
 
 /// Attesa fra la risposta al primo ping e l'uscita in `exit-once`: lascia
@@ -83,7 +166,15 @@ const EXIT_ONCE_DELAY: Duration = Duration::from_millis(300);
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().unwrap_or_else(|| "normal".to_owned());
+    // Un argomento esplicito prevale sul nome dell'eseguibile.
+    let mode = args.next().unwrap_or_else(|| match executable_mode() {
+        Named::Default => "normal".to_owned(),
+        Named::Mode(mode) => mode.to_owned(),
+        Named::Unknown(suffix) => {
+            eprintln!("reference adapter: unknown mode `{suffix}` in the executable name");
+            process::exit(2);
+        }
+    });
     let marker = if mode == "exit-once" {
         args.next()
     } else {
@@ -100,23 +191,6 @@ fn main() {
 
 fn run(mode: &str, marker: Option<&str>) -> Result<(), Failure> {
     match mode {
-        "normal"
-        | "crash-after-ack"
-        | "ignore-shutdown"
-        | "unknown-event"
-        | "event-before-attach"
-        | "stale-revision"
-        | "unrepresented-event"
-        | "unknown-operation-result"
-        | "crash-after-hello"
-        | "silent"
-        | "stderr-flood"
-        | "requests"
-        | "local-decision"
-        | "stray-request"
-        | "no-attach-event"
-        | "failed-delivery"
-        | "stray-event-on-operation" => serve(mode, false),
         "exit-once" => {
             let marker = marker.ok_or("exit-once richiede il percorso del marcatore")?;
             serve("normal", create_marker(marker)?)
@@ -125,6 +199,9 @@ fn run(mode: &str, marker: Option<&str>) -> Result<(), Failure> {
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
         "garbage" | "oversized" | "truncated" => emit_hostile_frame(mode),
+        // Ogni altra modalità nota parla con l'hub dal primo messaggio, con
+        // le varianti di guasto delle prove.
+        other if MODES.contains(&other) => serve(other, false),
         other => {
             eprintln!("reference adapter: unknown mode `{other}`");
             process::exit(2);
@@ -706,4 +783,85 @@ where
     T::Err: std::fmt::Debug,
 {
     value.parse().expect("synthetic identifier is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mode_is_declared_once() {
+        let mut sorted = MODES.to_vec();
+        sorted.sort_unstable();
+        let mut unique = sorted.clone();
+        unique.dedup();
+        assert_eq!(sorted, unique, "nessuna modalità è dichiarata due volte");
+        // Le modalità a comportamento fisso in `run` e la predefinita fanno
+        // parte dell'elenco: tutto il resto passa da `serve`.
+        for fixed in [
+            "normal",
+            "exit-once",
+            "incompatible-major",
+            "foreign-product",
+            "crash-before-hello",
+            "admin-message",
+            "garbage",
+            "oversized",
+            "truncated",
+        ] {
+            assert!(
+                MODES.contains(&fixed),
+                "{fixed} è una modalità dell'adapter"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mode_is_read_from_the_executable_name_with_or_without_the_extension() {
+        assert_eq!(named_mode("totum-reference-adapter"), Named::Default);
+        assert_eq!(named_mode("totum-reference-adapter.exe"), Named::Default);
+        assert_eq!(
+            named_mode("adapter"),
+            Named::Default,
+            "senza prefisso è la predefinita"
+        );
+        for mode in MODES {
+            assert_eq!(
+                named_mode(&format!("totum-reference-adapter-{mode}")),
+                Named::Mode(mode),
+                "{mode}"
+            );
+            assert_eq!(
+                named_mode(&format!("totum-reference-adapter-{mode}.exe")),
+                Named::Mode(mode),
+                "{mode}.exe"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_suffix_is_an_error_and_not_the_default_mode() {
+        assert_eq!(
+            named_mode("totum-reference-adapter-bogus"),
+            Named::Unknown("bogus".to_owned())
+        );
+        assert_eq!(
+            named_mode("totum-reference-adapter-bogus.exe"),
+            Named::Unknown("bogus".to_owned())
+        );
+        // Il suffisso vuoto non è una modalità.
+        assert_eq!(
+            named_mode("totum-reference-adapter-"),
+            Named::Unknown(String::new())
+        );
+        assert_eq!(
+            named_mode("totum-reference-adapter-.exe"),
+            Named::Unknown(String::new())
+        );
+        // Il suffisso è una modalità intera, non un prefisso.
+        assert_eq!(
+            named_mode("totum-reference-adapter-request"),
+            Named::Unknown("request".to_owned())
+        );
+    }
 }

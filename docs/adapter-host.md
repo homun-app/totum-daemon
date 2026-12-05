@@ -6,7 +6,7 @@
 
 - `totum_contract::frame` contiene l'unica cornice condivisa: quattro byte big-endian di lunghezza, documento JSON della superficie C, corpo massimo 64 KiB, zero rifiutato prima di allocare. Il canale amministrativo macOS usa la stessa cornice.
 - `totum_daemon::adapter_host` avvia un processo figlio con percorso assoluto e argomenti strutturati, senza shell, con `env_clear` e la sola `SystemRoot` su Windows. Gli handle di lock, stato e segreti non vengono ereditati.
-- `totum-reference-adapter` è un membro del workspace con dipendenza normale da `totum-contract` e di sviluppo da `totum-daemon`. Produce fixture deterministiche: due runtime, due progetti, tre sessioni, con due esecuzioni distinte della stessa conversazione. Non legge file, credenziali o rete; l'unico file che tocca è il marcatore della modalità di prova `exit-once`.
+- `totum-reference-adapter` è un membro del workspace con dipendenza normale da `totum-contract` e di sviluppo da `totum-daemon`. Produce fixture deterministiche: due runtime, due progetti, tre sessioni, con due esecuzioni distinte della stessa conversazione. Non legge file, credenziali o rete; l'unico file che tocca è il marcatore della modalità di prova `exit-once`. Dal M3.3, senza argomenti, deduce la modalità di prova dal nome del proprio eseguibile (`totum-reference-adapter-<modalità>`, con o senza `.exe`): serve a Windows, dove il daemon lo avvia senza argomenti e nessuno script può passare la modalità ([protocol.md](protocol.md)).
 
 Il processo separato è un confine contro guasti e accessi accidentali dal contratto; non è una sandbox contro codice dello stesso account. L'adapter resta codice fidato dell'utente: nessun confine del contratto dimostra un isolamento del filesystem.
 

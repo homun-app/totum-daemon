@@ -10,6 +10,11 @@
 //! primitive di `platform` e il controllo qui riporta esplicitamente che la
 //! lettura dei permessi POSIX non è applicabile. L'archivio delle chiavi non
 //! esiste in D10: la sua verifica appartiene a D11.
+//!
+//! Dal M3.3 il referto mostra anche l'endpoint del controller di prova, accanto
+//! a quello amministrativo: su macOS e Linux la voce `controller.sock` della
+//! radice, con tipo e modo; su Windows il nome della named pipe derivata dal
+//! SID. Anche questo senza aprirlo.
 
 use std::ffi::OsStr;
 
@@ -121,7 +126,7 @@ pub fn diagnose(root: &VerifiedRoot) -> Report {
     check_identity_and_config(root, &mut report);
     check_logs(root, &mut report);
     check_journal(root, &mut report);
-    check_admin_socket(root, &mut report);
+    check_local_endpoints(root, &mut report);
     check_autostart(&mut report);
     report.push(
         "archivio",
@@ -286,29 +291,38 @@ fn check_journal(root: &VerifiedRoot, report: &mut Report) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_admin_socket(root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(root: &VerifiedRoot, report: &mut Report) {
+    check_socket(root, report, crate::admin::EndpointKind::Admin);
+    // L'endpoint del controller esiste soltanto con `local-test` abilitato e
+    // attivo: assente è lo stato ordinario, non un'anomalia.
+    check_socket(root, report, crate::admin::EndpointKind::Controller);
+}
+
+/// Voce di un endpoint su socket di dominio Unix nella radice: assente è una
+/// nota, perché `controller.sock` esiste soltanto con `local-test` attivo e
+/// `admin.sock` scompare a ogni arresto del daemon; presente deve essere un
+/// socket dell'utente a 0600.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_socket(root: &VerifiedRoot, report: &mut Report, kind: crate::admin::EndpointKind) {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-    let path = root.path().join(crate::admin::SOCKET_FILE);
+    let name = kind.socket_file();
+    let path = root.path().join(name);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.push(crate::admin::SOCKET_FILE, Level::Note, "assente");
+            report.push(name, Level::Note, "assente");
         }
-        Err(error) => report.push(crate::admin::SOCKET_FILE, Level::Warning, error.to_string()),
+        Err(error) => report.push(name, Level::Warning, error.to_string()),
         Ok(metadata) => {
             if !metadata.file_type().is_socket() {
-                report.push(
-                    crate::admin::SOCKET_FILE,
-                    Level::Failure,
-                    "presente ma non è un socket",
-                );
+                report.push(name, Level::Failure, "presente ma non è un socket");
             } else {
                 let mode = metadata.permissions().mode() & 0o777;
                 if mode == FILE_MODE {
-                    report.push(crate::admin::SOCKET_FILE, Level::Ok, format!("{mode:o}"));
+                    report.push(name, Level::Ok, format!("{mode:o}"));
                 } else {
                     report.push(
-                        crate::admin::SOCKET_FILE,
+                        name,
                         Level::Failure,
                         format!("modo {mode:o}, atteso {FILE_MODE:o}"),
                     );
@@ -319,29 +333,54 @@ fn check_admin_socket(root: &VerifiedRoot, report: &mut Report) {
 }
 
 #[cfg(target_os = "windows")]
-fn check_admin_socket(_root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(_root: &VerifiedRoot, report: &mut Report) {
     // La scoperta non apre la pipe e non crea nulla: il nome è una derivazione
     // del SID del token. L'assenza di una pipe con quel nome non è distinguibile
-    // qui da un daemon in esecuzione senza una sonda, che `doctor` non esegue.
-    match crate::admin::status_endpoint() {
+    // qui da un daemon in esecuzione senza una sonda, che `doctor` non esegue —
+    // e per il controller da `local-test` non abilitato.
+    check_pipe(
+        report,
+        "canale amministrativo",
+        &crate::admin::status_endpoint(),
+    );
+    check_pipe(
+        report,
+        "endpoint del controller",
+        &crate::controller::controller_endpoint(),
+    );
+}
+
+/// Riga di un endpoint su named pipe: il nome derivato dal SID, senza sonda.
+#[cfg(target_os = "windows")]
+fn check_pipe<E: std::fmt::Display>(
+    report: &mut Report,
+    name: &str,
+    endpoint: &Result<std::path::PathBuf, E>,
+) {
+    match endpoint {
         Ok(endpoint) => report.push(
-            "canale amministrativo",
+            name,
             Level::Note,
             format!(
                 "named pipe {} derivata dal SID; nessuna sonda e nessuna creazione",
                 endpoint.display()
             ),
         ),
-        Err(error) => report.push("canale amministrativo", Level::Warning, error.to_string()),
+        Err(error) => report.push(name, Level::Warning, error.to_string()),
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn check_admin_socket(_root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(_root: &VerifiedRoot, report: &mut Report) {
     report.push(
         "canale amministrativo",
         Level::Note,
         "nessun canale amministrativo su questa piattaforma",
+    );
+    report.push(
+        "endpoint del controller",
+        Level::Note,
+        "nessun endpoint del controller su questa piattaforma",
     );
 }
 

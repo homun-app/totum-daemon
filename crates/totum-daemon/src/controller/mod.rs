@@ -1,9 +1,10 @@
-//! Endpoint locale del controller di prova `local-test` (M3.2, AD-032), su
-//! macOS e Linux.
+//! Endpoint locale del controller di prova `local-test` (M3.2, M3.3; AD-032,
+//! AD-033), su macOS, Linux e Windows.
 //!
 //! È il primo canale reale della superficie B: il daemon residente serve
-//! `streamOpen`, `commandSubmit` e `commandLookup` a nome di `local-test` sul
-//! socket `controller.sock` della radice di stato, e la CLI — `totum watch`,
+//! `streamOpen`, `commandSubmit` e `commandLookup` a nome di `local-test` — sul
+//! socket `controller.sock` della radice di stato a macOS e Linux, sulla named
+//! pipe `\\.\pipe\totum-controller-<SID>` a Windows — e la CLI — `totum watch`,
 //! `totum decide` e `totum reply` — è il suo primo client, attraverso la
 //! [parte client](client) di questo modulo.
 //!
@@ -12,27 +13,44 @@
 //!   ([`crate::controller_registry::LocalTest::Enabled`]): lo legge una sola
 //!   volta [`super::startup::open`], prima della prontezza, e la voce è già
 //!   registrata nell'hub quando il thread dell'hub parte.
-//! - **Stesse protezioni del canale amministrativo** (AD-015, AD-023): socket
-//!   nella radice 0700, modalità 0600 verificata, evidenza persistita
-//!   `controller.sock.evidence`, recupero del solo residuo proprio sotto il
-//!   lock, verifica dell'UID del peer dalle due parti, stessa cornice e limite
-//!   di 64 KiB. Le primitive sono quelle di [`crate::admin`], generalizzate
-//!   sul nome del file.
+//! - **Stesse protezioni del canale amministrativo** (AD-015, AD-023, AD-024):
+//!   su macOS e Linux socket nella radice 0700, modalità 0600 verificata,
+//!   evidenza persistita `controller.sock.evidence`, recupero del solo residuo
+//!   proprio sotto il lock e verifica dell'UID del peer dalle due parti; su
+//!   Windows named pipe con DACL esplicita e protetta, prima istanza esclusiva,
+//!   impersonazione del client sul server e verifica del processo server sul
+//!   client. Cornice e limite di 64 KiB sono gli stessi. Le primitive sono
+//!   quelle di [`crate::admin`], generalizzate sul nome dell'endpoint e, su
+//!   Windows, sul limite delle istanze.
 //! - **Proprietario unico dell'hub** (AD-029): i thread delle connessioni non
 //!   toccano l'hub. Parlano con il thread dell'hub con un canale di richieste
 //!   e ricevono le risposte su un canale in uscita per connessione, limitato a
 //!   [`OUTBOUND_CAPACITY`] messaggi: se è pieno, l'hub chiude lo stream e la
 //!   connessione invece di attendere.
 //! - **Nessuna identità oltre l'account.** Ogni processo dello stesso account
-//!   che apre il socket parla come `local-test`: è accettabile soltanto perché
-//!   la voce si abilita a mano con conferma e il socket non esce dalla
+//!   che apre l'endpoint parla come `local-test`: è accettabile soltanto perché
+//!   la voce si abilita a mano con conferma e l'endpoint non esce dalla
 //!   macchina.
+//!
+//! Il servizio di una connessione ([`connection`]) è lo stesso sui tre
+//! sistemi; cambiano soltanto il listener — [`server`] sul socket,
+//! [`windows`] sulla pipe — e il trasporto ([`transport`]). Le prove che
+//! attraversano l'endpoint vero con un hub sono comuni ai tre sistemi
+//! ([`harness`]).
 
 pub(crate) mod client;
+pub(crate) mod connection;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod endpoint;
 mod error;
+#[cfg(test)]
+mod harness;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod server;
 pub(crate) mod service;
+pub(crate) mod transport;
+#[cfg(windows)]
+mod windows;
 mod wire;
 
 pub use client::{
@@ -54,13 +72,20 @@ use std::time::Duration;
 use crate::admin::{CONTROLLER_EVIDENCE_FILE, CONTROLLER_SOCKET_FILE, EXCHANGE_TIMEOUT};
 
 /// Nome del socket del controller nella radice di stato.
+///
+/// Esiste su macOS e Linux; su Windows l'endpoint è una named pipe il cui nome
+/// deriva dal SID dell'account.
 pub const SOCKET_FILE: &str = CONTROLLER_SOCKET_FILE;
 
 /// Nome dell'evidenza persistita della creazione del socket del controller.
+///
+/// Esiste su macOS e Linux; su Windows non esistono residui né evidenze.
 pub const EVIDENCE_FILE: &str = CONTROLLER_EVIDENCE_FILE;
 
-/// Connessioni servite contemporaneamente. Le eccedenti sono chiuse subito in
-/// scrittura, senza risposta e senza leggere alcun frame.
+/// Connessioni servite contemporaneamente. Su macOS e Linux le eccedenti sono
+/// chiuse subito in scrittura, senza risposta e senza leggere alcun frame; su
+/// Windows è il numero di istanze della pipe, e un client che le trova tutte
+/// connesse vede la pipe occupata.
 pub const MAX_CONTROLLER_CONNECTIONS: usize = 4;
 
 /// Messaggi che il canale in uscita di una connessione tiene prima che
@@ -82,10 +107,16 @@ pub(crate) const WRITE_TIMEOUT: Duration = EXCHANGE_TIMEOUT;
 
 /// Attesa dopo un errore di accettazione, così un errore persistente non
 /// diventa un ciclo attivo.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Documento codificato, pronto per la rete: il corpo di un frame.
 pub(crate) type Frame = Vec<u8>;
 
-pub(crate) use server::{HubHandle, Listener};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use server::Listener;
+#[cfg(windows)]
+pub(crate) use windows::Listener;
+
+pub(crate) use connection::HubHandle;
 pub(crate) use service::{Request, Service};

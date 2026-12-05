@@ -11,7 +11,11 @@
 //! di `watch` resta muta per ore: il primo byte di un frame si attende senza
 //! scadenza — o entro la pazienza del client — e soltanto da lì parte la
 //! scadenza di [`EXCHANGE_TIMEOUT`] entro cui il frame iniziato deve
-//! completarsi.
+//! completarsi. Il frame iniziato si completa in due passi — il prefisso e poi
+//! il corpo, con [`read_header_after`] e [`read_body_after`] — perché chi
+//! serve la connessione verifica l'account del peer quando il prefisso è
+//! arrivato e il corpo non è ancora allocato; su Windows lo stesso ordine è
+//! imposto dall'impersonazione della pipe (M3.3).
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -23,17 +27,7 @@ use super::{AdminError, EXCHANGE_TIMEOUT};
 
 const EINVAL: i32 = 22;
 
-/// Esito dell'attesa del primo byte di un frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Lead {
-    /// Il primo byte è arrivato.
-    Byte(u8),
-    /// Il peer ha chiuso la connessione.
-    Closed,
-    /// Con una pazienza, nessun byte è arrivato entro quel tempo: la
-    /// connessione resta aperta e il frame non è iniziato.
-    Silent,
-}
+pub(crate) use super::Lead;
 
 /// Legge un frame completo entro la scadenza.
 pub(crate) fn read_document(
@@ -42,7 +36,8 @@ pub(crate) fn read_document(
 ) -> Result<Vec<u8>, AdminError> {
     let mut header = [0u8; HEADER_BYTES];
     read_exact(stream, &mut header, deadline)?;
-    finish(stream, header, deadline)
+    let length = declared_length(header).map_err(map_frame_error)?;
+    read_body_after(stream, length, deadline)
 }
 
 /// Attende il primo byte del frame successivo.
@@ -73,17 +68,32 @@ pub(crate) fn await_first_byte(
     }
 }
 
-/// Completa un frame di cui il primo byte è già arrivato: il resto, dal secondo
-/// byte del prefisso al corpo, deve arrivare entro la scadenza.
-pub(crate) fn read_document_after(
+/// Completa il prefisso di cui il primo byte è già arrivato e restituisce la
+/// lunghezza dichiarata, già validata: zero e valori oltre il limite del
+/// contratto sono rifiutati prima di allocare il corpo. Il corpo si legge poi
+/// con [`read_body_after`]; fra i due passi chi serve la connessione può fare
+/// ciò che richiede un messaggio già incominciato, come verificare l'account
+/// del client.
+pub(crate) fn read_header_after(
     stream: &mut UnixStream,
     first: u8,
     deadline: Instant,
-) -> Result<Vec<u8>, AdminError> {
+) -> Result<usize, AdminError> {
     let mut header = [0u8; HEADER_BYTES];
     header[0] = first;
     read_exact(stream, &mut header[1..], deadline)?;
-    finish(stream, header, deadline)
+    declared_length(header).map_err(map_frame_error)
+}
+
+/// Legge il corpo della lunghezza già validata da [`read_header_after`].
+pub(crate) fn read_body_after(
+    stream: &mut UnixStream,
+    length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, AdminError> {
+    let mut document = vec![0u8; length];
+    read_exact(stream, &mut document, deadline)?;
+    Ok(document)
 }
 
 /// Scrive un frame completo entro la scadenza.
@@ -97,17 +107,6 @@ pub(crate) fn write_document(
     frame.extend_from_slice(&header);
     frame.extend_from_slice(document);
     write_all(stream, &frame, deadline)
-}
-
-fn finish(
-    stream: &mut UnixStream,
-    header: [u8; HEADER_BYTES],
-    deadline: Instant,
-) -> Result<Vec<u8>, AdminError> {
-    let length = declared_length(header).map_err(map_frame_error)?;
-    let mut document = vec![0u8; length];
-    read_exact(stream, &mut document, deadline)?;
-    Ok(document)
 }
 
 fn read_exact(

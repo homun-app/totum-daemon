@@ -2,7 +2,10 @@
 //! processo server.
 //!
 //! Le prove che creano la pipe derivata dal SID sono serializzate da un mutex:
-//! il nome è globale per account e due prove concorrenti colliderebbero.
+//! il nome è globale per account e due prove concorrenti colliderebbero. Qui
+//! si prova il solo nome amministrativo; il nome dell'endpoint del controller,
+//! globale come questo, è provato dal modulo `controller` con il proprio
+//! mutex.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,9 +19,12 @@ use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Storage::FileSystem as fs;
 
+use crate::admin::{EndpointKind, MAX_CONNECTIONS};
 use crate::platform;
 
+use super::AdminError;
 use super::client::query_status_at;
+use super::endpoint::PipeEndpoint;
 use super::name;
 use super::pipe::Pipe;
 use super::security::PipeSecurity;
@@ -27,7 +33,7 @@ static PIPE_LOCK: Mutex<()> = Mutex::new(());
 
 fn derived() -> (String, std::ffi::OsString, PipeSecurity) {
     let sid = platform::current_user_sid().expect("SID del processo leggibile");
-    let name = name::pipe_name(&sid).expect("nome della pipe");
+    let name = name::pipe_name(EndpointKind::Admin, &sid).expect("nome della pipe");
     let security = PipeSecurity::new(&sid).expect("descrittore della pipe");
     (sid, name, security)
 }
@@ -39,7 +45,8 @@ fn the_first_instance_is_exclusive_and_the_dacl_admits_only_the_user() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (sid, name, security) = derived();
 
-    let first = Pipe::create(&name, true, &security.attributes()).expect("prima istanza creata");
+    let first = Pipe::create(&name, true, &security.attributes(), MAX_CONNECTIONS)
+        .expect("prima istanza creata");
 
     let info =
         platform::SecurityInfo::read_object(first.raw(), Path::new("<pipe>"), SE_KERNEL_OBJECT)
@@ -82,14 +89,62 @@ fn the_first_instance_is_exclusive_and_the_dacl_admits_only_the_user() {
     let owner = platform::sid_to_string(info.owner).expect("proprietario leggibile");
     assert_eq!(owner, sid);
 
-    match Pipe::create(&name, true, &security.attributes()) {
+    match Pipe::create(&name, true, &security.attributes(), MAX_CONNECTIONS) {
         Ok(_) => panic!("una seconda prima istanza non deve essere ammessa"),
         Err(error) => assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32)),
     }
 
-    let second = Pipe::create(&name, false, &security.attributes()).expect("seconda istanza");
+    let second = Pipe::create(&name, false, &security.attributes(), MAX_CONNECTIONS)
+        .expect("seconda istanza");
     drop(second);
     drop(first);
+}
+
+/// Un nome aperto è esclusivo e cede esattamente le istanze del suo limite,
+/// una sola volta.
+#[test]
+fn an_endpoint_is_exclusive_and_yields_as_many_instances_as_its_limit() {
+    let _guard = PIPE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let endpoint = PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS).expect("pipe aperta");
+    assert_eq!(
+        endpoint.sid(),
+        platform::current_user_sid().expect("SID del processo"),
+        "il SID è quello del token del processo"
+    );
+    let text = endpoint.path().to_string_lossy().into_owned();
+    assert!(
+        text.starts_with(EndpointKind::Admin.pipe_prefix()),
+        "{text}"
+    );
+
+    match PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS) {
+        Err(AdminError::PipeOccupied { endpoint: other }) => assert_eq!(other, endpoint.path()),
+        other => panic!("atteso PipeOccupied, osservato {other:?}"),
+    }
+
+    let pipes = endpoint.instances().expect("istanze create");
+    assert_eq!(pipes.len(), MAX_CONNECTIONS);
+    assert!(
+        matches!(endpoint.instances(), Err(AdminError::PipeCreate { .. })),
+        "la prima istanza si cede una sola volta"
+    );
+    drop(pipes);
+
+    // Rilasciate le istanze, il nome torna libero: la stessa apertura riesce.
+    drop(endpoint);
+    let again = PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS);
+    match again {
+        Ok(reopened) => drop(reopened),
+        Err(AdminError::PipeOccupied { .. }) => {
+            // La chiusura degli handle è asincrona rispetto al kernel: può
+            // servire un istante perché il nome sparisca.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS).expect("nome rilasciato");
+        }
+        other => panic!("riapertura fallita: {other:?}"),
+    }
 }
 
 /// Server di prova: risponde con un `statusReport` correlato.
@@ -129,8 +184,10 @@ fn a_matching_server_is_verified_and_answers() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_sid, name, security) = derived();
     let endpoint = std::path::PathBuf::from(&name);
-    let first = Pipe::create(&name, true, &security.attributes()).expect("prima istanza");
-    let second = Pipe::create(&name, false, &security.attributes()).expect("seconda istanza");
+    let first =
+        Pipe::create(&name, true, &security.attributes(), MAX_CONNECTIONS).expect("prima istanza");
+    let second = Pipe::create(&name, false, &security.attributes(), MAX_CONNECTIONS)
+        .expect("seconda istanza");
 
     let helper = thread::spawn(move || {
         first.connect().expect("connessione del client");
@@ -151,8 +208,10 @@ fn a_server_with_another_executable_is_refused() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_sid, name, security) = derived();
     let endpoint = std::path::PathBuf::from(&name);
-    let first = Pipe::create(&name, true, &security.attributes()).expect("prima istanza");
-    let second = Pipe::create(&name, false, &security.attributes()).expect("seconda istanza");
+    let first =
+        Pipe::create(&name, true, &security.attributes(), MAX_CONNECTIONS).expect("prima istanza");
+    let second = Pipe::create(&name, false, &security.attributes(), MAX_CONNECTIONS)
+        .expect("seconda istanza");
 
     let helper = thread::spawn(move || {
         // Il client rifiuta prima di inviare: la connessione si chiude.

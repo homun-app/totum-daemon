@@ -1,5 +1,5 @@
-//! Client dell'endpoint del controller (M3.2, AD-032) e presentazione per la
-//! CLI.
+//! Client dell'endpoint del controller (M3.2, M3.3; AD-032, AD-033) e
+//! presentazione per la CLI.
 //!
 //! Il client vive nella libreria del daemon e la CLI lo usa senza acquisire
 //! una dipendenza dai documenti JSON: qui ci sono la scoperta in sola lettura
@@ -10,8 +10,10 @@
 //! - [`controller_endpoint`] trova l'endpoint come `status_endpoint`, senza
 //!   creare nulla: una radice assente o un endpoint assente sono un errore
 //!   «non raggiungibile».
-//! - [`Client::connect`] verifica l'UID del server prima di inviare qualunque
-//!   messaggio; un server di un altro account o non verificabile è rifiutato.
+//! - [`Client::connect`] verifica l'account del server prima di inviare
+//!   qualunque messaggio — l'UID del peer su macOS e Linux, il SID e il
+//!   percorso immagine del processo server su Windows —; un server di un altro
+//!   account o non verificabile è rifiutato.
 //! - [`Client::open`] invia `streamOpen` con o senza cursore;
 //!   [`Client::receive`] attende un messaggio con la pazienza data — senza,
 //!   per sempre — e `Silent` lascia la connessione aperta senza consumare
@@ -20,12 +22,11 @@
 //!   ogni sessione e ogni richiesta compare una volta sola, con l'ultima
 //!   revisione. Gli identificatori con cui la si interroga si verificano
 //!   prima della rete con [`check_identifiers`].
+//!
+//! Il trasporto è quello di [`super::transport`]: il client non distingue il
+//! socket di dominio Unix dalla named pipe.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::io::ErrorKind;
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,13 +42,19 @@ use totum_contract::surface_b::{
 };
 use totum_contract::{ADMIN_SURFACE_VERSION, decode, encode};
 
-use crate::admin::EXCHANGE_TIMEOUT;
-use crate::admin::client::require_server_account;
-use crate::admin::frame::{self, Lead};
+use crate::admin::{EXCHANGE_TIMEOUT, Lead};
 use crate::administration::{request_kind_name, risk_class_name};
+
+#[cfg(windows)]
+use crate::admin::EndpointKind;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform;
 
-use super::{ControllerError, Exit, SOCKET_FILE};
+use super::transport::{Link, connect};
+use super::{ControllerError, Exit};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::SOCKET_FILE;
 
 /// Contatore dei comandi del processo: l'ultimo numero di `commandId`.
 static COMMANDS: AtomicU64 = AtomicU64::new(1);
@@ -73,24 +80,38 @@ pub const LOOKUP_INTERVAL: Duration = Duration::from_millis(200);
 /// e quello con cui `decide` e `reply` cercano la richiesta.
 pub const REPLY_PATIENCE: Duration = Duration::from_secs(30);
 
-/// Percorso dell'endpoint del controller, ricavato senza scrivere nulla.
+/// Indirizzo dell'endpoint del controller, ricavato senza scrivere nulla.
 ///
-/// Richiede che la radice per account esista e rispetti già la politica del
-/// daemon. Una radice assente produce [`ControllerError::StateAbsent`] e resta
-/// assente; l'endpoint può mancare perché il daemon non è in esecuzione o
-/// perché `local-test` non è abilitato, e la scoperta non li distingue.
+/// Su macOS e Linux è il percorso di `controller.sock` e richiede che la
+/// radice per account esista e rispetti già la politica del daemon: una radice
+/// assente produce [`ControllerError::StateAbsent`] e resta assente. Su
+/// Windows è il nome della named pipe, derivato dal SID del token del processo
+/// senza leggere la radice di stato. Su tutti i sistemi l'endpoint può mancare
+/// perché il daemon non è in esecuzione o perché `local-test` non è abilitato,
+/// e la scoperta non li distingue.
 pub fn controller_endpoint() -> Result<PathBuf, ControllerError> {
-    let nominal = platform::state_root()?;
-    match platform::open_root_readonly(&nominal)? {
-        Some(root) => Ok(root.path().join(SOCKET_FILE)),
-        None => Err(ControllerError::StateAbsent { root: nominal }),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let nominal = platform::state_root()?;
+        match platform::open_root_readonly(&nominal)? {
+            Some(root) => Ok(root.path().join(SOCKET_FILE)),
+            None => Err(ControllerError::StateAbsent { root: nominal }),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let sid = crate::platform::current_user_sid()?;
+        Ok(PathBuf::from(crate::admin::pipe_name(
+            EndpointKind::Controller,
+            &sid,
+        )?))
     }
 }
 
 /// Client connesso all'endpoint del controller.
 #[derive(Debug)]
 pub struct Client {
-    stream: UnixStream,
+    link: Link,
     next: u64,
 }
 
@@ -102,10 +123,24 @@ impl Client {
     /// verificabile è rifiutato. Un endpoint assente o non in ascolto è
     /// [`ControllerError::EndpointAbsent`].
     pub fn connect(endpoint: &Path) -> Result<Self, ControllerError> {
-        let stream =
-            UnixStream::connect(endpoint).map_err(|error| connect_error(endpoint, &error))?;
-        require_server_account(platform::peer_uid(&stream), platform::euid())?;
-        Ok(Self { stream, next: 0 })
+        Ok(Self {
+            link: connect(endpoint)?,
+            next: 0,
+        })
+    }
+
+    /// Come [`Self::connect`], con il processo server atteso iniettabile
+    /// dalle prove: la verifica confronta l'immagine del server con
+    /// `expected_daemon` invece che con `totum-daemon.exe` accanto a `totum`.
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) fn connect_at(
+        endpoint: &Path,
+        expected_daemon: &Path,
+    ) -> Result<Self, ControllerError> {
+        Ok(Self {
+            link: super::transport::connect_at(endpoint, expected_daemon)?,
+            next: 0,
+        })
     }
 
     /// Invia `streamOpen`: senza cursore chiede uno snapshot nuovo, con il
@@ -130,12 +165,8 @@ impl Client {
     /// Invia un messaggio, codificandolo con il contratto.
     pub fn send(&mut self, message: &Message) -> Result<(), ControllerError> {
         let text = encode(message)?;
-        frame::write_document(
-            &mut self.stream,
-            text.as_bytes(),
-            Instant::now() + EXCHANGE_TIMEOUT,
-        )
-        .map_err(ControllerError::from)?;
+        self.link
+            .write_frame(text.as_bytes(), Instant::now() + EXCHANGE_TIMEOUT)?;
         Ok(())
     }
 
@@ -144,19 +175,20 @@ impl Client {
     /// nulla è stato consumato. Un frame arrivato deve poi completarsi entro
     /// [`EXCHANGE_TIMEOUT`].
     pub fn receive(&mut self, patience: Option<Duration>) -> Result<Message, ControllerError> {
-        let first = match frame::await_first_byte(&mut self.stream, patience)? {
+        let first = match self.link.await_lead(patience)? {
             Lead::Byte(first) => first,
             Lead::Closed => return Err(ControllerError::Closed),
             Lead::Silent => return Err(ControllerError::Silent),
         };
-        let document =
-            frame::read_document_after(&mut self.stream, first, Instant::now() + EXCHANGE_TIMEOUT)?;
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        let length = self.link.read_header(first, deadline)?;
+        let document = self.link.read_body(length, deadline)?;
         Ok(decode(&document)?)
     }
 
     /// Chiude la connessione da entrambi i lati.
     pub fn close(self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        self.link.close();
     }
 
     fn message_id(&mut self, kind: &str) -> Result<MessageId, ControllerError> {
@@ -166,18 +198,6 @@ impl Client {
             process::id(),
             self.next
         ))?)
-    }
-}
-
-fn connect_error(endpoint: &Path, error: &io::Error) -> ControllerError {
-    match error.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => ControllerError::EndpointAbsent {
-            endpoint: endpoint.to_path_buf(),
-        },
-        _ => ControllerError::Connect {
-            endpoint: endpoint.to_path_buf(),
-            detail: error.to_string(),
-        },
     }
 }
 
@@ -481,20 +501,34 @@ pub fn snapshot_lines(projection: &Projection) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicU32;
-    use std::sync::mpsc;
-    use std::thread;
-    use totum_contract::decode;
-    use totum_contract::ids::CorrelationId;
-    use totum_contract::surface_b::{SessionUpdate, StreamSnapshot};
+    use totum_contract::surface_b::SessionUpdate;
     use totum_contract::surface_c::{SessionMode, SessionState};
+
+    // Le prove sul trasporto usano un socket di dominio Unix: su Windows lo
+    // stesso client è provato sulla named pipe da `controller::windows`.
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicU32;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use totum_contract::decode;
+    #[cfg(unix)]
+    use totum_contract::ids::CorrelationId;
+    #[cfg(unix)]
+    use totum_contract::surface_b::StreamSnapshot;
 
     const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+    #[cfg(unix)]
     struct Scratch(PathBuf);
 
+    #[cfg(unix)]
     impl Scratch {
         fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -515,6 +549,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -581,6 +616,7 @@ mod tests {
 
     /// Server finto su un socket di prova: legge il primo frame e risponde
     /// come indicato dall'azione.
+    #[cfg(unix)]
     enum Reply {
         /// Risponde subito con una parte finale di snapshot.
         Snapshot,
@@ -590,6 +626,7 @@ mod tests {
         Drop,
     }
 
+    #[cfg(unix)]
     fn serve(scratch: &Scratch, reply: Reply) -> mpsc::Receiver<Message> {
         let listener = UnixListener::bind(scratch.socket()).expect("socket di prova");
         let (sent, seen) = mpsc::channel();
@@ -629,6 +666,7 @@ mod tests {
         seen
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_opens_a_stream_and_receives_the_correlated_snapshot() {
         let scratch = Scratch::new();
@@ -653,6 +691,7 @@ mod tests {
         client.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_client_opens_with_a_cursor_only_if_the_contract_accepts_it() {
         let scratch = Scratch::new();
@@ -682,6 +721,7 @@ mod tests {
         client.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn silence_leaves_the_connection_open_and_consumes_nothing() {
         let scratch = Scratch::new();
@@ -704,6 +744,7 @@ mod tests {
         client.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_closed_connection_and_an_absent_endpoint_are_distinct_diagnoses() {
         let scratch = Scratch::new();
