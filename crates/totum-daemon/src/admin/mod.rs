@@ -76,6 +76,10 @@ pub(crate) use windows::{
     PipeEndpoint, authenticate_client, expected_daemon_path, pipe_connect_error, pipe_name,
     verify_server,
 };
+// Il rilevatore d'impersonazione serve alle prove del controller, che stanno
+// in un altro modulo: esiste soltanto nelle build di prova.
+#[cfg(all(windows, test))]
+pub(crate) use windows::is_impersonating;
 
 /// Esito dell'attesa del primo byte di un frame.
 ///

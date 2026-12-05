@@ -34,6 +34,8 @@ pub use client::{query_status, status_endpoint};
 pub(crate) use endpoint::PipeEndpoint;
 pub(crate) use name::pipe_name;
 pub(crate) use security::authenticate_client;
+#[cfg(test)]
+pub(crate) use security::is_impersonating;
 pub use server::Listener;
 
 fn timeout() -> AdminError {

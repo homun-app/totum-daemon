@@ -9,7 +9,9 @@
 //! `ImpersonateNamedPipeClient` richiede un messaggio già letto e il corpo non
 //! deve essere allocato prima della verifica dell'account. `RevertToSelf` è
 //! chiamato in ogni caso. Un client di un altro account, un'impersonazione
-//! fallita o un frame malformato chiudono soltanto quella connessione.
+//! fallita o un frame malformato chiudono soltanto quella connessione. Se è la
+//! revoca a fallire, il thread resta nel contesto del client: l'istanza viene
+//! ritirata e il thread termina con quella connessione.
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -106,6 +108,11 @@ fn worker(pipe: Pipe, sid: String, status: Status) {
         }
         handle(&pipe, &sid, &status);
         pipe.disconnect();
+        // Un'istanza ritirata non serve altre connessioni: il thread termina,
+        // e con lui l'impersonazione che non è stato possibile revocare.
+        if pipe.is_retired() {
+            return;
+        }
     }
 }
 

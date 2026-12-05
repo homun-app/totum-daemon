@@ -200,6 +200,35 @@ pub(super) fn prepare_root(nominal: &Path) -> Result<VerifiedRoot, PlatformError
     prepare_root_with(nominal, is_elevated)
 }
 
+/// Apre in sola lettura una radice di stato esistente e già conforme.
+///
+/// È la variante non mutante di [`prepare_root`], con la stessa semantica di
+/// Unix: [`walk_existing`] verifica gli antenati esistenti — nessun reparse
+/// point, proprietario l'utente o un principale di sistema, nessuna voce che
+/// conceda ad altri di sostituire la voce successiva — e la radice passa lo
+/// stesso [`check_object`] della preparazione: proprietario, DACL protetta e un
+/// solo controllo completo per il SID dell'utente. Nulla viene creato o
+/// riparato e `state.lock` non viene aperto; l'esecuzione elevata non viene
+/// rifiutata, perché nulla viene scritto. Se nel percorso manca un componente
+/// l'esito è `Ok(None)`: un'assenza non diventa mai una radice nuova.
+pub(super) fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, PlatformError> {
+    validate_nominal(nominal)?;
+    let user = UserSid::current()?;
+    let (path, missing) = walk_existing(nominal, &user)?;
+    if !missing.is_empty() {
+        return Ok(None);
+    }
+    let sddl = format!("D:P(A;;FA;;;{})", user.string);
+    let handle = open_directory(&path)?;
+    check_object(&handle, &path, &user, ObjectKind::Directory)?;
+    Ok(Some(VerifiedRoot {
+        handle,
+        path,
+        user,
+        sddl,
+    }))
+}
+
 /// Come [`prepare_root`], con rilevamento dell'elevazione iniettabile nei test.
 pub(super) fn prepare_root_with(
     nominal: &Path,

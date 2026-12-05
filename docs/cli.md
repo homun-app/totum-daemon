@@ -322,15 +322,34 @@ $ totum doctor
 ```
 
 Il referto non acquisisce il lock e non scrive nulla: può essere eseguito
-mentre il daemon è in esecuzione. `controller.sock` è assente quando
-`local-test` non è abilitato e, di norma, a daemon fermo; su Windows al posto delle due
-voci dei socket compaiono `[nota] canale amministrativo: named pipe
-\\.\pipe\totum-admin-S-1-5-21-… derivata dal SID; nessuna sonda e nessuna
-creazione` e `[nota] endpoint del controller: named pipe
+mentre il daemon è in esecuzione, anche su Windows, dove dal 5 dicembre 2026 la
+radice è aperta in sola lettura come su macOS e Linux. `controller.sock` è
+assente quando `local-test` non è abilitato e, di norma, a daemon fermo; su
+Windows al posto delle due voci dei socket compaiono `[nota] canale
+amministrativo: named pipe \\.\pipe\totum-admin-S-1-5-21-… derivata dal SID;
+nessuna sonda e nessuna creazione` e `[nota] endpoint del controller: named pipe
 \\.\pipe\totum-controller-S-1-5-21-… derivata dal SID; nessuna sonda e nessuna
-creazione`, entrambe senza aprire la pipe. Un controllo in `errore` produce uscita 1. La
-descrizione completa dei formati, delle conferme e degli eventi è in
-[administration.md](administration.md).
+creazione`, entrambe senza aprire la pipe. Un controllo in `errore` produce
+uscita 1. La descrizione completa dei formati, delle conferme e degli eventi è
+in [administration.md](administration.md).
+
+Senza radice di stato — la prima esecuzione — il referto si riduce alla riga
+della radice e agli endpoint locali, tutti `nota`, ed esce con 0:
+
+```text
+$ totum doctor
+[nota] radice: assente, prima esecuzione
+[nota] admin.sock: assente
+[nota] controller.sock: assente
+```
+
+Su Windows le ultime due righe sono quelle delle due named pipe, identiche a
+quelle del referto completo: i nomi derivano dal SID del token e non dalla
+radice, quindi `totum doctor` li nomina fin dalla prima esecuzione. Fino al 5
+dicembre 2026 la riga della radice era `! radice: assente, prima esecuzione`,
+da sola, e su Windows `doctor`, `controllers`, `policy` e `agents` dichiaravano
+lo stato assente anche con il daemon in esecuzione, perché l'apertura in sola
+lettura della radice esisteva soltanto per Unix.
 
 ### Controller di prova: `watch`, `decide` e `reply` (M3.2, M3.3)
 

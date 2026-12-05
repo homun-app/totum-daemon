@@ -19,6 +19,12 @@
 //! e una scrittura, perché ogni operazione ha la propria struttura `OVERLAPPED`
 //! e il proprio evento: su un handle sincrono Windows serializzerebbe le
 //! operazioni e una lettura in attesa bloccherebbe la scrittura del battito.
+//!
+//! Ogni istanza riserva per ciascun senso [`BUFFER_BYTES`], un frame del limite
+//! massimo del contratto: qualunque frame entra intero, non entra più di quanto
+//! ne sta in uno del limite massimo, e quanto un consumatore che non legge può
+//! ricevere prima che una scrittura si blocchi non dipende dalla dimensione
+//! che il sistema sceglie per lo zero predefinito.
 
 use std::ffi::OsStr;
 use std::io;
@@ -29,6 +35,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use totum_contract::MAX_MESSAGE_BYTES;
+use totum_contract::frame::HEADER_BYTES;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
@@ -37,6 +45,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem as fs;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(test)]
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -44,6 +54,18 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
 use super::AdminError;
+
+/// Byte riservati a ciascun buffer di un'istanza, in uscita e in ingresso: un
+/// frame del limite massimo del contratto, prefisso compreso.
+///
+/// Con lo zero predefinito la dimensione la sceglie il sistema, con la sua
+/// versione e i suoi arrotondamenti, e con essa quanto un consumatore che non
+/// legge riceve prima che una scrittura si blocchi. Fissata, qualunque frame del
+/// contratto entra intero — una scrittura non attende mai spazio per un solo
+/// frame — e nella pipe non entra più di quanto ne sta in uno del limite
+/// massimo. Le dimensioni sono indicative: il sistema le arrotonda al confine
+/// di allocazione successivo.
+pub(super) const BUFFER_BYTES: u32 = (MAX_MESSAGE_BYTES + HEADER_BYTES) as u32;
 
 /// Handle di un'istanza della pipe.
 #[derive(Debug)]
@@ -53,6 +75,9 @@ pub(crate) struct Pipe {
     /// corso: nessuna operazione nuova viene iniziata e quelle in attesa sono
     /// annullate. Vale fino a [`Self::reopen`].
     shutdown: AtomicBool,
+    /// Istanza ritirata con [`Self::retire`]: dopo la connessione in corso
+    /// non ne serve altre.
+    retired: AtomicBool,
 }
 
 impl Pipe {
@@ -60,7 +85,7 @@ impl Pipe {
     ///
     /// `max_instances` è il tetto di istanze che il nome ammette: un client che
     /// le trova tutte connesse vede la pipe occupata. Ogni istanza del nome
-    /// dichiara lo stesso tetto.
+    /// dichiara lo stesso tetto e riserva [`BUFFER_BYTES`] per ciascun senso.
     pub(super) fn create(
         name: &OsStr,
         first: bool,
@@ -81,8 +106,8 @@ impl Pipe {
                 open_mode,
                 pipe_mode,
                 max_instances as u32,
-                0,
-                0,
+                BUFFER_BYTES,
+                BUFFER_BYTES,
                 0,
                 security,
             )
@@ -94,6 +119,7 @@ impl Pipe {
         Ok(Self {
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
             shutdown: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -127,6 +153,7 @@ impl Pipe {
         Ok(Self {
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
             shutdown: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -135,6 +162,11 @@ impl Pipe {
     }
 
     /// Attende una connessione sull'istanza. L'attesa non ha scadenza.
+    ///
+    /// Una connessione è riuscita soltanto se lo dice la chiamata o il suo
+    /// completamento: un client che chiude la propria estremità prima che
+    /// l'istanza lo serva non è una connessione, e l'errore fa sì che il
+    /// chiamante scolleghi l'istanza prima di attendere di nuovo.
     pub(crate) fn connect(&self) -> Result<(), AdminError> {
         let event = Event::new().map_err(transport)?;
         // SAFETY: `OVERLAPPED` è una struttura di soli interi e puntori che
@@ -148,12 +180,12 @@ impl Pipe {
         }
         let error = last_error();
         match error.raw_os_error() {
+            // Un client si è collegato fra la creazione dell'istanza e questa
+            // chiamata: la connessione è buona.
             Some(code) if code == ERROR_PIPE_CONNECTED as i32 => return Ok(()),
             Some(code) if code == ERROR_IO_PENDING as i32 => {}
             Some(code) if code == ERROR_NO_DATA as i32 => {
-                return Err(AdminError::Transport {
-                    detail: "connessione chiusa prima di essere servita".to_owned(),
-                });
+                return Err(closed_before_served());
             }
             _ => {
                 return Err(AdminError::Transport {
@@ -171,18 +203,9 @@ impl Pipe {
                 detail: "attesa di connessione interrotta".to_owned(),
             });
         }
-        let mut transferred = 0u32;
-        // SAFETY: l'evento segnala il completamento dell'OVERLAPPED.
-        if unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut transferred, 0) } == 0 {
-            let error = last_error();
-            if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
-                return Ok(());
-            }
-            return Err(AdminError::Transport {
-                detail: format!("connessione non completata: {error}"),
-            });
-        }
-        Ok(())
+        // L'evento segnala il completamento, non la riuscita: l'esito
+        // dell'operazione si raccoglie con `GetOverlappedResult`.
+        connect_completed(outcome(self.raw(), &overlapped))
     }
 
     /// Scollega l'istanza dal client: l'handle resta aperto e attende una
@@ -197,6 +220,43 @@ impl Pipe {
     /// Vero dopo [`Self::shutdown`], fino a [`Self::reopen`].
     pub(super) fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Ritira l'istanza: dopo la connessione in corso non ne servirà altre.
+    ///
+    /// Lo imposta la verifica del client quando la revoca dell'impersonazione
+    /// fallisce: il thread che serve l'istanza resta nel contesto del client e
+    /// non deve proseguire. Chi serve l'istanza chiude la connessione in corso
+    /// e termina il proprio thread non appena lo legge; con il thread finisce
+    /// anche l'impersonazione, e l'istanza sparisce con il suo handle. Il nome
+    /// conserva le altre istanze.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// Vero dopo [`Self::retire`].
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Vero se l'istanza è ancora connessa all'altro capo. Per le prove:
+    /// osserva la connessione senza leggere un byte, così un client può
+    /// attendere la chiusura senza liberare il buffer della pipe.
+    #[cfg(test)]
+    pub(crate) fn is_connected(&self) -> bool {
+        let mut available = 0u32;
+        // SAFETY: l'handle è valido finché `self` vive; nessun buffer è passato
+        // e nulla viene consumato.
+        unsafe {
+            PeekNamedPipe(
+                self.raw(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            ) != 0
+        }
     }
 
     /// Chiude la connessione da questo lato.
@@ -314,8 +374,14 @@ impl Pipe {
         if let Some(count) = operation(&mut overlapped)? {
             return Ok(Some(count));
         }
-        // L'operazione è in sospeso. Una chiusura arrivata prima dell'attesa
-        // va raccolta qui: dopo, l'annullamento di `shutdown` la interrompe.
+        // L'operazione è in sospeso e la bandiera di chiusura si rilegge
+        // **dopo** averla emessa. `shutdown` alza la bandiera e poi annulla
+        // con `CancelIoEx` ogni operazione dell'handle, di qualunque thread:
+        // se qui la bandiera è falsa, l'emissione è avvenuta prima di
+        // quell'annullamento, che quindi la trova già in coda e la interrompe;
+        // se è vera, l'annullamento può essere arrivato prima dell'emissione e
+        // averla mancata, quindi la si annulla da qui. In entrambi i casi una
+        // lettura senza scadenza non resta appesa dopo la chiusura.
         if self.is_shutdown() {
             return settle(self.raw(), &overlapped);
         }
@@ -386,6 +452,33 @@ fn completion(started: i32, count: u32) -> io::Result<Option<usize>> {
         };
     }
     Ok(Some(count as usize))
+}
+
+/// Esito di un'attesa di connessione il cui evento si è segnato: soltanto
+/// un'operazione completata è una connessione.
+///
+/// L'evento dice che il completamento c'è stato, non com'è andato, e l'esito
+/// si raccoglie con `GetOverlappedResult`: un'istanza il cui client ha chiuso
+/// prima di essere servita — `ERROR_NO_DATA`, `ERROR_PIPE_NOT_CONNECTED` — è un
+/// errore, come qualunque altro esito che non sia un completamento riuscito.
+/// `ERROR_PIPE_CONNECTED` vale come connessione soltanto quando lo restituisce
+/// la chiamata, non il suo completamento.
+fn connect_completed(result: io::Result<Option<usize>>) -> Result<(), AdminError> {
+    match result {
+        Ok(Some(_)) => Ok(()),
+        Err(error) if is_closed(&error) => Err(closed_before_served()),
+        Err(error) => Err(transport(error)),
+        Ok(None) => Err(AdminError::Transport {
+            detail: "connessione non completata".to_owned(),
+        }),
+    }
+}
+
+/// Il client ha chiuso la propria estremità prima che l'istanza lo servisse.
+fn closed_before_served() -> AdminError {
+    AdminError::Transport {
+        detail: "connessione chiusa prima di essere servita".to_owned(),
+    }
 }
 
 /// Esito di un'operazione il cui evento si è segnato.
@@ -503,4 +596,54 @@ pub(super) fn first_instance_error(error: &io::Error) -> bool {
             if code == ERROR_ACCESS_DENIED as i32
                 || code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_buffers_hold_one_frame_of_the_contract_limit() {
+        assert_eq!(
+            BUFFER_BYTES as usize,
+            MAX_MESSAGE_BYTES + HEADER_BYTES,
+            "un frame del limite massimo, prefisso compreso"
+        );
+    }
+
+    /// L'evento dell'attesa di connessione dice che il completamento c'è
+    /// stato, non com'è andato: sola un'operazione riuscita è una connessione.
+    #[test]
+    fn only_a_completed_connect_is_a_connection() {
+        const CLOSED: &str =
+            "errore di trasporto locale: connessione chiusa prima di essere servita";
+
+        assert!(connect_completed(Ok(Some(0))).is_ok());
+
+        // Un client che ha chiuso prima di essere servito non è una connessione.
+        for code in [
+            ERROR_NO_DATA,
+            ERROR_PIPE_NOT_CONNECTED,
+            ERROR_BROKEN_PIPE,
+            ERROR_OPERATION_ABORTED,
+        ] {
+            let error = connect_completed(Err(io::Error::from_raw_os_error(code as i32)))
+                .expect_err("un'istanza chiusa non è una connessione");
+            assert_eq!(error.to_string(), CLOSED, "{error}");
+        }
+
+        // `ERROR_PIPE_CONNECTED` è una connessione soltanto quando lo
+        // restituisce la chiamata; come esito del completamento è un errore
+        // come gli altri, e non riceve la diagnosi della connessione riuscita.
+        let other = connect_completed(Err(io::Error::from_raw_os_error(
+            ERROR_PIPE_CONNECTED as i32,
+        )))
+        .expect_err("l'esito del completamento non è la chiamata");
+        assert!(matches!(other, AdminError::Transport { .. }), "{other:?}");
+        assert_ne!(other.to_string(), CLOSED);
+
+        let uncompleted = connect_completed(Ok(None)).expect_err("nessun completamento");
+        assert!(matches!(uncompleted, AdminError::Transport { .. }));
+        assert_ne!(uncompleted.to_string(), CLOSED);
+    }
 }

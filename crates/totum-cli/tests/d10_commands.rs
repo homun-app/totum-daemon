@@ -164,6 +164,30 @@ fn doctor_reports_the_root_and_creates_nothing() {
     assert_eq!(entries(&state), before, "doctor non deve creare file");
 }
 
+/// Senza radice di stato il referto è una nota di prima esecuzione e nomina
+/// comunque gli endpoint locali — che sulla radice vivono, quindi assenti —,
+/// senza creare nulla: è lo stesso referto che, su Windows, nomina le pipe.
+#[test]
+fn doctor_reports_an_absent_root_with_the_local_endpoints_and_creates_nothing() {
+    let scratch = Scratch::new("doctor-absent");
+    let output = scratch.run(&["doctor"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.contains("[nota] radice: assente, prima esecuzione"),
+        "{report}"
+    );
+    assert!(report.contains("[nota] admin.sock: assente"), "{report}");
+    assert!(
+        report.contains("[nota] controller.sock: assente"),
+        "{report}"
+    );
+    assert!(
+        !scratch.state().exists(),
+        "doctor non deve creare la radice"
+    );
+}
+
 #[test]
 fn controllers_list_shows_the_registered_controller() {
     let scratch = Scratch::new("list");

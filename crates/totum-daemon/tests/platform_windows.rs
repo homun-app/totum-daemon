@@ -1,8 +1,9 @@
 //! Prove d'integrazione del contratto di apertura su Windows.
 //!
-//! Le prove sono compilate per `x86_64-pc-windows-gnu` ma non sono state
-//! eseguite in questa fase: richiedono una macchina Windows con un utente non
-//! elevato. Usano soltanto directory temporanee sotto `target/platform-tests`.
+//! Le prove sono eseguite in CI dal job `windows-non-elevated`, che compila
+//! l'albero di prova e le esegue con un account locale effimero e non elevato:
+//! `prepare_root` rifiuta correttamente un token elevato. Usano soltanto
+//! directory temporanee sotto `target/platform-tests`.
 
 #![cfg(windows)]
 
@@ -146,4 +147,69 @@ fn directory_in_place_of_a_file_is_refused() {
         ),
         Ok(_) => panic!("una directory non deve essere aperta come file"),
     }
+}
+
+/// Nomi delle voci di una directory, in ordine.
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .expect("directory leggibile")
+        .map(|entry| {
+            entry
+                .expect("voce leggibile")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_readonly_open_creates_nothing_and_refuses_a_root_that_is_not_ours() {
+    let base = scratch("win-readonly");
+    let nominal = base.join("Totum");
+
+    // Assente: nessuna creazione, come su Unix.
+    assert!(
+        matches!(platform::open_root_readonly(&nominal), Ok(None)),
+        "una radice assente è `None`"
+    );
+    assert!(!nominal.exists(), "la scoperta non crea la radice");
+
+    // Conforme: si apre, legge e non crea nulla — nemmeno `state.lock`.
+    let prepared = platform::prepare_root(&nominal).expect("radice preparata");
+    let mut file = prepared
+        .create_file(OsStr::new("config.json"))
+        .expect("file di stato creato");
+    file.write_all(b"{\"schemaVersion\":1,\"revision\":0}")
+        .expect("contenuto scritto");
+    drop(file);
+    drop(prepared);
+    let before = entries(&nominal);
+
+    let root = platform::open_root_readonly(&nominal)
+        .expect("apertura in sola lettura")
+        .expect("la radice conforme si apre");
+    assert_eq!(root.path(), nominal.as_path());
+    let mut reopened = root
+        .open_file(OsStr::new("config.json"))
+        .expect("file di stato leggibile dalla radice aperta in sola lettura");
+    let mut content = String::new();
+    reopened
+        .read_to_string(&mut content)
+        .expect("contenuto leggibile");
+    assert_eq!(content, "{\"schemaVersion\":1,\"revision\":0}");
+    assert_eq!(entries(&nominal), before, "l'apertura non crea nulla");
+
+    // Una directory creata a mano, con le protezioni ereditate dal
+    // contenitore al posto della DACL protetta: rifiutata, non riparata e non
+    // confusa con un'assenza.
+    let loose = scratch("win-readonly-loose").join("Totum");
+    fs::create_dir(&loose).expect("directory creata a mano");
+    match platform::open_root_readonly(&loose) {
+        Err(PlatformError::AclViolation { .. }) | Err(PlatformError::WrongOwner { .. }) => {}
+        other => panic!("una radice non conforme è un errore, non un'assenza: {other:?}"),
+    }
+    assert!(loose.is_dir(), "la scoperta non ripara né rimuove nulla");
 }

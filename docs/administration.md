@@ -224,17 +224,24 @@ meccanismo riporta `Unavailable`.
 ## `totum doctor`
 
 Il referto elenca, nell'ordine, radice e protezioni, identità e registro,
-configurazione, log, journal, canale amministrativo, avvio automatico e
-archivio delle chiavi. Ogni controllo ha un livello: `ok`, `nota`, `attenzione`
-o `errore`. Il comando esce con 1 se almeno un controllo è in errore, altrimenti
-con 0.
+configurazione, log, journal, canale amministrativo, endpoint del controller,
+avvio automatico e archivio delle chiavi. Ogni controllo ha un livello: `ok`,
+`nota`, `attenzione` o `errore`. Il comando esce con 1 se almeno un controllo è
+in errore, altrimenti con 0.
 
 - Su Unix verifica il modo della radice (0700) e dei file di stato (`state.lock`,
   `identity.json`, `controllers.json`, `journal.redb`) a 0600. Su Windows le ACL
   effettive restano verificate dalle primitive di `platform` e il referto
   dichiara che la lettura dei permessi POSIX non è applicabile.
 - Non acquisisce il lock, non crea file, non applica retention e non cancella
-  nulla: può essere eseguito mentre il daemon è in esecuzione.
+  nulla: può essere eseguito mentre il daemon è in esecuzione, sui tre sistemi.
+  La radice è aperta in sola lettura (`platform::open_root_readonly`): deve
+  essere già conforme alla politica del daemon e un componente non sicuro è un
+  errore, mai un'assenza.
+- Senza radice di stato — la prima esecuzione — il referto è `[nota] radice:
+  assente, prima esecuzione` seguito dagli endpoint locali, anche loro `nota`:
+  su Windows le due named pipe, che derivano dal SID del token e non dalla
+  radice; su macOS e Linux i due socket, assenti perché nella radice vivono.
 - `journal.redb`, `state.lock` o i file di identità assenti sono una `nota` di
   prima esecuzione, non un errore.
 - Sopra i tetti dei log il livello è `attenzione`, senza cancellazioni.

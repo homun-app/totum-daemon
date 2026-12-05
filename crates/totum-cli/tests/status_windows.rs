@@ -1,25 +1,38 @@
-//! Prove di processo di `totum status` su Windows (D5.3) contro il daemon reale.
+//! Prove di processo di `totum status` su Windows (D5.3) contro il daemon reale
+//! e di `totum doctor` (D10): il referto sulla radice che il daemon sta usando
+//! e, senza radice, le righe delle named pipe, che derivano dal SID.
 //!
 //! `LOCALAPPDATA` è reindirizzata sotto una base temporanea e i due binari sono
 //! adiacenti, come nell'installazione: il client verifica il processo server
-//! reale e la pipe derivata dal SID. Nessuna prova tocca il profilo reale.
+//! reale e la pipe derivata dal SID. Il nome della pipe è per account, quindi
+//! le prove che avviano il daemon si escludono con un mutex. Nessuna prova
+//! tocca il profilo reale.
 
 #![cfg(target_os = "windows")]
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(10);
+
+/// Il nome della pipe deriva dall'account: due daemon non possono vivi insieme.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Scratch {
     path: PathBuf,
 }
 
 impl Scratch {
-    fn new() -> Self {
+    fn new(label: &str) -> Self {
         // La base vive nell'albero di lavoro posseduto dall'account di prova:
         // il profilo dell'utente che ha avviato il processo può non essere
         // scrivibile da quell'account.
@@ -29,7 +42,7 @@ impl Scratch {
             .expect("radice del workspace")
             .join("target/status-windows-tests");
         fs::create_dir_all(&base).expect("directory base creabile");
-        let path = base.join(format!("run-{}", std::process::id()));
+        let path = base.join(format!("run-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).expect("directory di prova creabile");
         Scratch { path }
@@ -54,6 +67,18 @@ fn totum(scratch: &Scratch) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_totum"));
     command.env("LOCALAPPDATA", scratch.local_app_data());
     command
+}
+
+fn run(scratch: &Scratch, args: &[&str]) -> Output {
+    totum(scratch)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("totum avviato")
+        .wait_with_output()
+        .expect("uscita di totum")
 }
 
 fn run_status(scratch: &Scratch) -> Output {
@@ -165,7 +190,8 @@ fn snapshot(directory: &Path) -> Vec<(String, Option<Vec<u8>>)> {
 
 #[test]
 fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
-    let scratch = Scratch::new();
+    let _serial = serial();
+    let scratch = Scratch::new("status");
     let mut daemon = Running::spawn(&scratch);
     let stderr = daemon.wait_ready();
     let version = daemon_version(&stderr);
@@ -213,4 +239,63 @@ fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
         stderr.contains("endpoint amministrativo assente o non in ascolto"),
         "la causa è il daemon non in ascolto:\n{stderr}"
     );
+}
+
+/// `doctor` è in sola lettura e lavora sulla stessa radice del daemon: con il
+/// daemon in esecuzione la apre senza crearla e la diagnostica — anche il
+/// journal che il daemon trattiene — senza modificare nulla. Senza radice non
+/// si ferma alla prima riga: le named pipe derivano dal SID del token, non
+/// dalla radice, e sono nominate fin dalla prima esecuzione.
+#[test]
+fn doctor_diagnoses_the_root_in_use_and_names_the_pipes_without_a_root() {
+    let _serial = serial();
+    let scratch = Scratch::new("doctor");
+    let state = scratch.state();
+    let admin_pipe = r"canale amministrativo: named pipe \\.\pipe\totum-admin-S-1-5-";
+    let controller_pipe = r"endpoint del controller: named pipe \\.\pipe\totum-controller-S-1-5-";
+
+    // Prima esecuzione: la radice manca e non viene creata.
+    let output = run(&scratch, &["doctor"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "senza radice il referto è una nota:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    assert!(
+        report.contains("[nota] radice: assente, prima esecuzione"),
+        "{report}"
+    );
+    assert!(report.contains(admin_pipe), "{report}");
+    assert!(report.contains(controller_pipe), "{report}");
+    assert!(!state.exists(), "doctor non crea la radice");
+
+    // Con il daemon in esecuzione la radice è aperta in sola lettura e
+    // diagnosticata, e nulla cambia.
+    let mut daemon = Running::spawn(&scratch);
+    daemon.wait_ready();
+    let before = snapshot(&state);
+    let output = run(&scratch, &["doctor"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "nessun controllo in errore:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    assert!(
+        report.contains(&format!("[ok] radice: {}", state.display())),
+        "la radice è quella che il daemon sta usando: {report}"
+    );
+    assert!(report.contains("[ok] journal.redb: "), "{report}");
+    assert!(report.contains("[ok] controllers.json: "), "{report}");
+    assert!(report.contains(admin_pipe), "{report}");
+    assert!(report.contains(controller_pipe), "{report}");
+    assert_eq!(
+        snapshot(&state),
+        before,
+        "doctor non modifica documenti, journal o lock"
+    );
+    daemon.stop();
 }

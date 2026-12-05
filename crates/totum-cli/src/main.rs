@@ -660,15 +660,20 @@ fn doctor_command() -> ExitCode {
         Ok(path) => path,
         Err(error) => return fail(error),
     };
-    let root = match platform::open_root_readonly(&nominal) {
-        Ok(Some(root)) => root,
-        Ok(None) => {
-            println!("! radice: assente, prima esecuzione");
-            return ExitCode::SUCCESS;
-        }
+    let report = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => doctor::diagnose(&root),
+        // Senza radice di stato il referto non si ferma alla radice assente:
+        // nomina anche gli endpoint locali, che su Windows derivano dal SID
+        // del token e non dalla radice.
+        Ok(None) => doctor::diagnose_absent_root(),
         Err(error) => return fail(error),
     };
-    let report = doctor::diagnose(&root);
+    print_report(&report)
+}
+
+/// Stampa il referto sullo standard output, un controllo per riga, ed esce
+/// con 1 se almeno un controllo è in errore.
+fn print_report(report: &doctor::Report) -> ExitCode {
     for check in report.checks() {
         println!(
             "[{}] {}: {}",

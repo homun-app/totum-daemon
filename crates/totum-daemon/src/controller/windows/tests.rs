@@ -4,9 +4,9 @@
 //! Le prove che attraversano l'endpoint vero con un hub — chiusura senza hub,
 //! snapshot correlato e battito, limite delle connessioni, hub che termina —
 //! sono comuni ai tre sistemi e stanno in [`super::super::harness`]. Qui
-//! restano il nome per account, il client e il server finti sulla pipe, la
-//! verifica del processo server, l'impersonazione e il consumatore lento, che
-//! sulla pipe si riempie dopo pochi KiB.
+//! restano il nome per account, il client e il server finti sulla pipe,
+//! la verifica del processo server, l'impersonazione e il consumatore lento,
+//! che non dipende da quanta memoria tengano i buffer della pipe.
 //!
 //! Il nome per account è unico nel sistema, e un listener vive quanto il
 //! processo: le prove che tengono aperta una pipe usano quindi un nome di
@@ -31,7 +31,9 @@ use totum_contract::surface_b::{StreamCursor, StreamOpen, StreamSnapshot};
 use totum_contract::{ADMIN_SURFACE_VERSION, decode, encode};
 
 use crate::admin::pipe::Pipe;
-use crate::admin::{AdminError, EndpointKind, Lead, PipeEndpoint, authenticate_client, frame};
+use crate::admin::{
+    AdminError, EndpointKind, Lead, PipeEndpoint, authenticate_client, frame, is_impersonating,
+};
 use crate::controller::client::Client;
 use crate::controller::{ControllerError, Exit, WRITE_TIMEOUT, controller_endpoint};
 use crate::platform;
@@ -259,9 +261,18 @@ fn a_server_that_is_not_the_daemon_is_unreachable_and_receives_nothing() {
     );
 }
 
-/// Il server impersona il client dopo il primo byte letto e confronta il SID:
-/// con il SID dell'account la verifica passa, con un SID atteso diverso è
-/// rifiutata e nomina entrambi.
+/// Il server impersona il client dopo l'inizio del primo frame e confronta il
+/// SID: con il SID dell'account la verifica passa, con un SID atteso diverso è
+/// rifiutata e nomina entrambi. In entrambi i casi la revoca segue, e il thread
+/// che serve non resta impersonato.
+///
+/// Il server segue lo stesso ordine del servizio — primo byte, prefisso,
+/// verifica, corpo — e legge il frame del client fino in fondo prima di
+/// lasciare l'istanza: su Windows una scrittura sovrapposta può concludersi
+/// soltanto quando l'altro capo l'ha letta, e un server che chiudesse l'istanza
+/// a metà frame farebbe fallire la scrittura del client con un fine pipe, come
+/// `os error 109` nella prima esecuzione in CI. Così la scrittura del client
+/// non è in corsa con la chiusura dell'istanza.
 #[test]
 fn the_server_impersonates_the_client_after_the_first_byte_and_compares_the_sid() {
     let sid = platform::current_user_sid().expect("SID del processo");
@@ -276,18 +287,24 @@ fn the_server_impersonates_the_client_after_the_first_byte_and_compares_the_sid(
         if pipe.connect().is_err() {
             return;
         }
-        if !matches!(
-            frame::await_first_byte(&pipe, Some(PROMPT)),
-            Ok(Lead::Byte(_))
-        ) {
+        // Lo stesso ordine del servizio: primo byte, prefisso, verifica, corpo.
+        let deadline = Instant::now() + PROMPT;
+        let Ok(Lead::Byte(first)) = frame::await_first_byte(&pipe, Some(PROMPT)) else {
             return;
-        }
+        };
+        let Ok(length) = frame::read_header_after(&pipe, first, deadline) else {
+            return;
+        };
         let own = authenticate_client(&pipe, &expected).map_err(|error| error.to_string());
+        let reverted = !is_impersonating();
         let foreign = match authenticate_client(&pipe, "S-1-5-18") {
             Err(AdminError::ForeignClientSid { expected, actual }) => (expected, actual),
             other => panic!("atteso ForeignClientSid, osservato {other:?}"),
         };
-        let _ = sent.send((own, foreign));
+        let reverted_again = !is_impersonating();
+        // Il corpo si legge dopo la verifica, prima di lasciare l'istanza.
+        let _ = frame::read_body(&pipe, length, deadline);
+        let _ = sent.send((own, reverted, foreign, reverted_again));
     });
 
     // Un client grezzo, senza verifica del server: basta un frame perché il
@@ -300,32 +317,52 @@ fn the_server_impersonates_the_client_after_the_first_byte_and_compares_the_sid(
         Instant::now() + PROMPT,
     )
     .expect("frame scritto");
-    let (own, foreign) = seen.recv_timeout(PROMPT).expect("verifica del server");
+    let (own, reverted, foreign, reverted_again) =
+        seen.recv_timeout(PROMPT).expect("verifica del server");
     assert_eq!(own, Ok(()), "il SID dell'account che esegue è accettato");
+    assert!(
+        reverted,
+        "dopo la verifica riuscita il thread non impersona più il client"
+    );
     assert_eq!(foreign.0, "S-1-5-18");
     assert_eq!(foreign.1.as_deref(), Some(sid.as_str()));
+    assert!(
+        reverted_again,
+        "dopo il rifiuto il thread non impersona più il client"
+    );
 }
 
+/// Un consumatore che non legge è disconnesso alla scadenza di scrittura
+/// mentre l'hub serve un altro client per intero, e la sua istanza torna libera.
+///
+/// La prova non presuppone né quanta memoria tengano i buffer della pipe né
+/// quando una scrittura su di essi si conclude: il client lento non legge un
+/// byte finché la connessione non risulta chiusa, perché un byte letto
+/// libererebbe il buffer e potrebbe far passare lo snapshot prima della
+/// scadenza. Prima della scadenza la connessione deve essere ancora aperta; la
+/// connessione si osserva senza leggere.
 #[test]
 fn a_slow_consumer_is_disconnected_at_the_write_timeout_and_the_hub_keeps_serving() {
     if skip_if_elevated() {
         return;
     }
-    // Trecento documenti, oltre cento KiB: chi non legge riempie il buffer
-    // della pipe, di pochi KiB, e blocca la scrittura della propria istanza.
+    // Trecento documenti, circa 118 KiB in dieci parti: per un consumatore
+    // che non legge, più di quanto la pipe possa trattenere con qualunque
+    // dimensione effettiva dei suoi buffer.
     let mut hub = HubThread::new(300);
     let name = test_name("slow");
     let listener = Listener::bind_test_name(&name).expect("listener");
     let address = PathBuf::from(&name);
     let _serving = listener.start(hub.handle()).expect("servizio avviato");
 
+    // Il client lento apre lo stream e da quel momento non legge più.
     let slow = Pipe::open(OsStr::new(&name)).expect("client lento collegato");
     let opened = Instant::now();
     let stream_open = Message {
         envelope: Envelope::new(
             ApiSurface::Controller,
             ADMIN_SURFACE_VERSION,
-            totum_contract::ids::MessageId::new("slow.open").expect("identificatore"),
+            totum_contract::ids::MessageId::new("slow.open").expect("identificativo"),
             MessageType::StreamOpen,
         ),
         body: Body::Controller(ControllerMessage::StreamOpen(StreamOpen { cursor: None })),
@@ -348,18 +385,39 @@ fn a_slow_consumer_is_disconnected_at_the_write_timeout_and_the_hub_keeps_servin
     assert_eq!(parts, 10, "trecento documenti in dieci parti");
     assert!(
         Instant::now() < deadline,
-        "l'hub serve anche accanto a un consumatore lento"
+        "l'hub serve anche accanto a un consumatore lento: {:?}",
+        opened.elapsed()
     );
 
-    // Alla scadenza di scrittura la connessione lenta è chiusa: il client vede
-    // il fine connessione, non prima della scadenza.
+    // Nessun frame può scadere prima di `WRITE_TIMEOUT` da quando lo stream è
+    // stato aperto: fino a subito prima di quell'istante la connessione lenta
+    // è ancora aperta. Si osserva senza leggere.
+    let expires = opened + WRITE_TIMEOUT;
+    while Instant::now() < expires - Duration::from_secs(1) {
+        assert!(
+            slow.is_connected(),
+            "la connessione lenta è chiusa prima della scadenza di scrittura, a {:?}",
+            opened.elapsed()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Alla scadenza la connessione è chiusa dal lato del daemon: la si attende
+    // senza leggere e poi la prima lettura la trova. Se l'osservazione senza
+    // lettura non riesce a vederla, la lettura arriva comunque un secondo dopo
+    // la scadenza del primo frame.
+    let by = expires + Duration::from_secs(1);
+    while slow.is_connected() && Instant::now() < by {
+        thread::sleep(Duration::from_millis(20));
+    }
     let mut drained = 0;
     loop {
-        match frame::await_first_byte(&slow, Some(WRITE_TIMEOUT + PROMPT)) {
+        match frame::await_first_byte(&slow, Some(PROMPT)) {
             Ok(Lead::Byte(_)) => drained += 1,
             Ok(Lead::Closed) => break,
             Ok(Lead::Silent) => panic!(
-                "la connessione lenta non è chiusa entro la scadenza di scrittura; byte letti: {drained}"
+                "la connessione lenta non è chiusa dopo la scadenza di scrittura, a {:?}; byte letti: {drained}",
+                opened.elapsed()
             ),
             Err(error) => panic!("lettura del client lento: {error}"),
         }
@@ -370,9 +428,10 @@ fn a_slow_consumer_is_disconnected_at_the_write_timeout_and_the_hub_keeps_servin
         "la chiusura segue la scadenza di scrittura: {elapsed:?}, byte letti {drained}"
     );
     assert!(
-        elapsed < WRITE_TIMEOUT + Duration::from_secs(5),
-        "la chiusura segue subito la scadenza di scrittura: {elapsed:?}"
+        elapsed < WRITE_TIMEOUT + PROMPT,
+        "la chiusura segue subito la scadenza di scrittura: {elapsed:?}, byte letti {drained}"
     );
+    drop(slow);
 
     // L'istanza del client lento torna libera e l'hub serve ancora.
     let again = opened_client(&address, "connessione dopo il client lento");

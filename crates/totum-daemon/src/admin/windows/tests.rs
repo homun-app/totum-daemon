@@ -18,6 +18,7 @@ use totum_contract::{
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Storage::FileSystem as fs;
+use windows_sys::Win32::System::Pipes::GetNamedPipeInfo;
 
 use crate::admin::{EndpointKind, MAX_CONNECTIONS};
 use crate::platform;
@@ -26,7 +27,7 @@ use super::AdminError;
 use super::client::query_status_at;
 use super::endpoint::PipeEndpoint;
 use super::name;
-use super::pipe::Pipe;
+use super::pipe::{self, Pipe};
 use super::security::PipeSecurity;
 
 static PIPE_LOCK: Mutex<()> = Mutex::new(());
@@ -145,6 +146,58 @@ fn an_endpoint_is_exclusive_and_yields_as_many_instances_as_its_limit() {
         }
         other => panic!("riapertura fallita: {other:?}"),
     }
+}
+
+/// Ogni istanza riserva per ciascun senso almeno un frame del limite massimo
+/// del contratto: quanto un consumatore che non legge può ricevere prima che
+/// una scrittura si blocchi non dipende dalla dimensione predefinita del
+/// sistema. Il sistema può arrotondare la dimensione richiesta, per eccesso o
+/// al suo tetto: la prova chiede almeno il limite dei documenti.
+#[test]
+fn an_instance_reserves_a_maximum_frame_in_each_buffer() {
+    let _guard = PIPE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sid, name, security) = derived();
+    let first = Pipe::create(&name, true, &security.attributes(), MAX_CONNECTIONS)
+        .expect("prima istanza creata");
+
+    let mut mode = 0u32;
+    let mut outgoing = 0u32;
+    let mut incoming = 0u32;
+    let mut instances = 0u32;
+    // SAFETY: l'handle è un'istanza appena creata e aperta in lettura e
+    // scrittura; i puntatori indicano variabili vive per la durata della
+    // chiamata.
+    let read = unsafe {
+        GetNamedPipeInfo(
+            first.raw(),
+            &mut mode,
+            &mut outgoing,
+            &mut incoming,
+            &mut instances,
+        )
+    };
+    assert_ne!(
+        read,
+        0,
+        "GetNamedPipeInfo: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(
+        pipe::BUFFER_BYTES as usize,
+        totum_contract::MAX_MESSAGE_BYTES + totum_contract::frame::HEADER_BYTES,
+        "l'istanza chiede un frame del limite massimo, prefisso compreso"
+    );
+    let expected = totum_contract::MAX_MESSAGE_BYTES as u32;
+    assert!(
+        outgoing >= expected && incoming >= expected,
+        "in uscita {outgoing} byte, in ingresso {incoming} byte, attesi almeno {expected}"
+    );
+    assert_eq!(
+        instances as usize, MAX_CONNECTIONS,
+        "l'istanza dichiara il tetto del nome"
+    );
 }
 
 /// Server di prova: risponde con un `statusReport` correlato.

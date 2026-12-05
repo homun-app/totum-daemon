@@ -17,7 +17,9 @@
 //! - **Autenticazione.** L'account del client è verificato con
 //!   l'impersonazione della pipe dopo il prefisso del primo frame, come nel
 //!   canale amministrativo; una verifica fallita chiude la connessione senza
-//!   risposta.
+//!   risposta. Se è la revoca dell'impersonazione a fallire, il thread resterebbe
+//!   nel contesto del client: l'istanza viene ritirata e il thread termina con
+//!   quella connessione.
 //! - **Lettura e scrittura concorrenti.** L'istanza è un handle sovrapposto
 //!   condiviso dal thread che legge e da quello che scrive, così il battito e le
 //!   consegne partono mentre la lettura attende senza scadenza: la chiusura di
@@ -142,6 +144,11 @@ fn instance(pipe: Arc<Pipe>, sid: String, hub: HubHandle, next: Arc<AtomicU64>) 
         }
         pipe.reopen();
         pipe.disconnect();
+        // Un'istanza ritirata non serve altre connessioni: il thread termina,
+        // e con lui l'impersonazione che non è stato possibile revocare.
+        if pipe.is_retired() {
+            return;
+        }
     }
 }
 

@@ -15,6 +15,11 @@
 //! a quello amministrativo: su macOS e Linux la voce `controller.sock` della
 //! radice, con tipo e modo; su Windows il nome della named pipe derivata dal
 //! SID. Anche questo senza aprirlo.
+//!
+//! Quando la radice di stato manca — la prima esecuzione — il referto non si
+//! ferma alla riga della radice ([`diagnose_absent_root`]): mostra anche gli
+//! endpoint locali, perché su Windows derivano dal SID del token e non dalla
+//! radice; su macOS e Linux i socket vivono nella radice e sono assenti.
 
 use std::ffi::OsStr;
 
@@ -126,13 +131,29 @@ pub fn diagnose(root: &VerifiedRoot) -> Report {
     check_identity_and_config(root, &mut report);
     check_logs(root, &mut report);
     check_journal(root, &mut report);
-    check_local_endpoints(root, &mut report);
+    check_local_endpoints(Some(root), &mut report);
     check_autostart(&mut report);
     report.push(
         "archivio",
         Level::Note,
         "nessun archivio delle chiavi in D10: la verifica appartiene a D11",
     );
+    report
+}
+
+/// Referto di una radice di stato assente, senza aprirla né crearla.
+///
+/// L'assenza è una `nota` di prima esecuzione, non un errore, e il livello del
+/// referto resta `nota`. Con la radice manca tutto ciò che in essa vive —
+/// file di stato, log e journal, che non vengono elencati — e, su macOS e
+/// Linux, i socket degli endpoint locali. Su Windows gli endpoint non
+/// dipendono dalla radice: le due named pipe, derivate dal SID del token, sono
+/// nominate come nel referto completo, così `doctor` le mostra fin dalla prima
+/// esecuzione.
+pub fn diagnose_absent_root() -> Report {
+    let mut report = Report { checks: Vec::new() };
+    report.push("radice", Level::Note, "assente, prima esecuzione");
+    check_local_endpoints(None, &mut report);
     report
 }
 
@@ -291,7 +312,7 @@ fn check_journal(root: &VerifiedRoot, report: &mut Report) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_local_endpoints(root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(root: Option<&VerifiedRoot>, report: &mut Report) {
     check_socket(root, report, crate::admin::EndpointKind::Admin);
     // L'endpoint del controller esiste soltanto con `local-test` abilitato e
     // attivo: assente è lo stato ordinario, non un'anomalia.
@@ -301,12 +322,20 @@ fn check_local_endpoints(root: &VerifiedRoot, report: &mut Report) {
 /// Voce di un endpoint su socket di dominio Unix nella radice: assente è una
 /// nota, perché `controller.sock` esiste soltanto con `local-test` attivo e
 /// `admin.sock` scompare a ogni arresto del daemon; presente deve essere un
-/// socket dell'utente a 0600.
+/// socket dell'utente a 0600. Senza radice non c'è nemmeno la voce.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn check_socket(root: &VerifiedRoot, report: &mut Report, kind: crate::admin::EndpointKind) {
+fn check_socket(
+    root: Option<&VerifiedRoot>,
+    report: &mut Report,
+    kind: crate::admin::EndpointKind,
+) {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let name = kind.socket_file();
+    let Some(root) = root else {
+        report.push(name, Level::Note, "assente");
+        return;
+    };
     let path = root.path().join(name);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -333,11 +362,13 @@ fn check_socket(root: &VerifiedRoot, report: &mut Report, kind: crate::admin::En
 }
 
 #[cfg(target_os = "windows")]
-fn check_local_endpoints(_root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(_root: Option<&VerifiedRoot>, report: &mut Report) {
     // La scoperta non apre la pipe e non crea nulla: il nome è una derivazione
-    // del SID del token. L'assenza di una pipe con quel nome non è distinguibile
-    // qui da un daemon in esecuzione senza una sonda, che `doctor` non esegue —
-    // e per il controller da `local-test` non abilitato.
+    // del SID del token, che non dipende dalla radice di stato — per questo
+    // le due righe ci sono anche quando la radice manca. L'assenza di una pipe
+    // con quel nome non è distinguibile qui da un daemon in esecuzione senza
+    // una sonda, che `doctor` non esegue — e per il controller da `local-test`
+    // non abilitato.
     check_pipe(
         report,
         "canale amministrativo",
@@ -371,7 +402,7 @@ fn check_pipe<E: std::fmt::Display>(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn check_local_endpoints(_root: &VerifiedRoot, report: &mut Report) {
+fn check_local_endpoints(_root: Option<&VerifiedRoot>, report: &mut Report) {
     report.push(
         "canale amministrativo",
         Level::Note,
@@ -431,5 +462,58 @@ mod tests {
         assert_eq!(report.level(), Level::Failure);
         assert_eq!(report.checks().len(), 4);
         assert_eq!(Level::Note.as_str(), "nota");
+    }
+
+    /// Senza radice il referto apre con la prima esecuzione e nomina comunque
+    /// gli endpoint locali, allo stesso livello di `nota`.
+    #[test]
+    fn an_absent_root_is_a_first_run_note_that_still_names_the_local_endpoints() {
+        let report = diagnose_absent_root();
+        assert_eq!(report.level(), Level::Note, "{report:?}");
+        let checks = report.checks();
+        assert_eq!(checks[0].name, "radice");
+        assert_eq!(checks[0].level, Level::Note);
+        assert_eq!(checks[0].detail, "assente, prima esecuzione");
+
+        // Su Windows i nomi delle pipe derivano dal SID del token, non dalla
+        // radice: sono gli stessi del referto completo.
+        #[cfg(target_os = "windows")]
+        for (name, endpoint) in [
+            (
+                "canale amministrativo",
+                crate::admin::status_endpoint().expect("nome della pipe amministrativa"),
+            ),
+            (
+                "endpoint del controller",
+                crate::controller::controller_endpoint().expect("nome della pipe del controller"),
+            ),
+        ] {
+            let check = checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap_or_else(|| panic!("manca la riga {name}: {checks:?}"));
+            assert_eq!(check.level, Level::Note);
+            assert!(
+                check.detail.contains(&endpoint.display().to_string()),
+                "{name}: {}",
+                check.detail
+            );
+        }
+
+        // Su macOS e Linux i socket vivono nella radice: senza radice sono
+        // assenti, ed è una nota.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        for name in [
+            crate::admin::EndpointKind::Admin.socket_file(),
+            crate::admin::EndpointKind::Controller.socket_file(),
+        ] {
+            let check = checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap_or_else(|| panic!("manca la riga {name}: {checks:?}"));
+            assert_eq!(check.level, Level::Note);
+            assert_eq!(check.detail, "assente");
+        }
+        assert_eq!(checks.len(), 3, "{checks:?}");
     }
 }
