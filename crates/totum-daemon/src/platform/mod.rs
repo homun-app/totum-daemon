@@ -231,13 +231,16 @@ pub fn prepare_root(nominal: &Path) -> Result<VerifiedRoot, PlatformError> {
 
 /// Verifica una radice di stato esistente senza creare nulla.
 ///
-/// È la scoperta in sola lettura usata dal client `totum status`: la radice e
-/// gli antenati devono essere già conformi alla politica di
-/// [`prepare_root`], compreso il rifiuto di collegamenti e la modalità 0700
-/// della radice, ma nessun componente viene creato, nessuna ACL viene riparata
-/// e `state.lock` non viene aperto. `Ok(None)` è l'assenza osservata del solo
-/// componente finale: una radice più in alto mancante o non sicura produce un
-/// errore, mai una creazione.
+/// È la scoperta in sola lettura dei comandi che leggono lo stato — `totum
+/// doctor`, `controllers`, `policy` e `agents` sui tre sistemi — e, su macOS e
+/// Linux, di `totum status` e del client dell'endpoint del controller, che
+/// dalla radice ricavano il socket. La radice e gli antenati devono essere già
+/// conformi alla politica di [`prepare_root`], compreso il rifiuto di
+/// collegamenti e reparse point e, su Unix, la modalità 0700 della radice, ma
+/// nessun componente viene creato, nessuna ACL viene riparata e `state.lock`
+/// non viene aperto. `Ok(None)` è l'assenza osservata della radice, cioè di un
+/// componente del suo percorso: la scoperta non la crea mai. Un componente
+/// esistente ma non sicuro produce un errore.
 ///
 /// L'esecuzione elevata non viene rifiutata: la funzione non scrive e non
 /// modifica lo stato.
@@ -246,7 +249,11 @@ pub fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, Platfo
     {
         unix::open_root_readonly(nominal)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::open_root_readonly(nominal)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = nominal;
         Ok(None)

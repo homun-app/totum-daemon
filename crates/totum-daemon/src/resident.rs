@@ -30,7 +30,9 @@
 //!   thread dell'hub non fa mai attesa attiva.
 //!
 //! Dal M3.2 (AD-032) il thread dell'hub serve anche l'endpoint del controller
-//! di prova ([`crate::controller`]), che gli arriva soltanto per canale:
+//! di prova ([`crate::controller`]), che gli arriva soltanto per canale — su
+//! socket di dominio Unix a macOS e Linux, su named pipe a Windows dal M3.3
+//! (AD-033), con lo stesso giro:
 //!
 //! - l'attesa fra due giri senza lavoro è l'attesa delle richieste
 //!   dell'endpoint, così una richiesta non aspetta mai la fine di un sonno;
@@ -51,12 +53,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::sync::mpsc;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::controller;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::controller_registry::{self, ControllerGrants};
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
@@ -168,12 +170,17 @@ pub enum ResidentError {
         detail: String,
     },
     /// Il thread che serve l'endpoint del controller non è stato creato
-    /// (M3.2).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// (M3.2, M3.3).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     ControllerThread {
         /// Errore di sistema.
         detail: String,
     },
+    /// L'endpoint del controller non è stato avviato: un'istanza della pipe
+    /// non è stata creata oppure il thread che la serve non è partito (M3.3,
+    /// Windows).
+    #[cfg(target_os = "windows")]
+    Controller(crate::admin::AdminError),
 }
 
 impl fmt::Display for ResidentError {
@@ -201,11 +208,18 @@ impl fmt::Display for ResidentError {
             Self::Thread { detail } => {
                 write!(formatter, "thread dell'hub non creato: {detail}")
             }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             Self::ControllerThread { detail } => {
                 write!(
                     formatter,
                     "thread dell'endpoint del controller non creato: {detail}"
+                )
+            }
+            #[cfg(target_os = "windows")]
+            Self::Controller(error) => {
+                write!(
+                    formatter,
+                    "avvio dell'endpoint del controller fallito: {error}"
                 )
             }
         }
@@ -220,8 +234,10 @@ impl std::error::Error for ResidentError {
             Self::Host(error) => Some(error),
             Self::InvalidIdentifier(error) => Some(error),
             Self::AlreadyStarted | Self::Thread { .. } | Self::UnsupportedAdapter { .. } => None,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             Self::ControllerThread { .. } => None,
+            #[cfg(target_os = "windows")]
+            Self::Controller(error) => Some(error),
         }
     }
 }
@@ -696,13 +712,13 @@ fn supervise(supervisor: &mut Supervisor, mut requests: Requests) {
 }
 
 /// Richieste dell'endpoint del controller in attesa del thread dell'hub e il
-/// servizio che le evade (M3.2, AD-032).
+/// servizio che le evade (M3.2, AD-032; M3.3, AD-033).
 ///
 /// [`Requests::serve`] attende fino a `wait` la prima richiesta, poi serve
 /// quel giro e fino a [`REQUEST_BATCH`] richieste già in coda, senza attendere
 /// la fine di un'attesa: una richiesta non aspetta mai il giro successivo. Vero
 /// se ha servito qualcosa. `Err` soltanto quando l'hub va bloccato.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct Requests {
     inbox: mpsc::Receiver<controller::Request>,
     service: controller::Service,
@@ -711,7 +727,7 @@ struct Requests {
     connected: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Requests {
     fn new(inbox: mpsc::Receiver<controller::Request>) -> Self {
         Self {
@@ -755,10 +771,10 @@ impl Requests {
 
 /// Sui sistemi senza endpoint del controller nessuna richiesta arriva e
 /// l'attesa di un giro senza lavoro è un sonno.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 struct Requests;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl Requests {
     fn serve(&mut self, _hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
         if !wait.is_zero() {
@@ -789,19 +805,20 @@ const PANIC_DETAIL: &str = "il thread dell'hub è terminato per un panico";
 
 /// Hub residente avviato: il thread che lo supervisiona, la cella del
 /// riepilogo che il canale amministrativo legge e, se `local-test` era
-/// abilitato all'avvio, l'endpoint del controller con il thread che lo serve.
+/// abilitato all'avvio, l'endpoint del controller con il thread che lo serve
+/// — su macOS e Linux il percorso del socket, su Windows il nome della pipe.
 #[derive(Debug)]
 pub struct Resident {
     summary: SummaryCell,
     thread: thread::JoinHandle<()>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<Serving>,
 }
 
-/// Endpoint del controller in ascolto, con il suo percorso e il thread che
-/// accetta le connessioni. Il listener appartiene a quel thread: se il ciclo
+/// Endpoint del controller in ascolto, con il suo indirizzo e il thread che
+/// serve le connessioni. Il listener appartiene a quel thread: se il ciclo
 /// termina, l'endpoint viene rilasciato con esso.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Debug)]
 struct Serving {
     path: std::path::PathBuf,
@@ -820,9 +837,10 @@ impl Resident {
         !self.thread.is_finished()
     }
 
-    /// Percorso dell'endpoint del controller creato all'avvio (M3.2), `None`
-    /// quando `local-test` non era abilitato.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// Indirizzo dell'endpoint del controller creato all'avvio (M3.2): il
+    /// percorso del socket su macOS e Linux, il nome della pipe su Windows;
+    /// `None` quando `local-test` non era abilitato o non era integro.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn controller_endpoint(&self) -> Option<&std::path::Path> {
         self.controller
             .as_ref()
@@ -831,7 +849,7 @@ impl Resident {
 
     /// Vero finché il thread che accetta le connessioni del controller sta
     /// girando (M3.2): `None` senza endpoint del controller.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn is_serving_controller(&self) -> Option<bool> {
         self.controller
             .as_ref()
@@ -847,14 +865,16 @@ impl Resident {
 /// con gli adapter ancora `starting` a generazione zero e infine parte il
 /// thread dell'hub. La prontezza del daemon non attende gli adapter.
 ///
-/// Se lo [`Startup`] ha creato l'endpoint del controller (M3.2), l'hub riceve
-/// qui la registrazione di `local-test` con i suoi grant fissi — prima che il
-/// thread parta, perché da quel momento l'hub ha un solo proprietario
+/// Se lo [`Startup`] ha creato l'endpoint del controller (M3.2, M3.3), l'hub
+/// riceve qui la registrazione di `local-test` con i suoi grant fissi — prima
+/// che il thread parta, perché da quel momento l'hub ha un solo proprietario
 /// (AD-029) — e il thread dell'hub attende le richieste dell'endpoint al posto
-/// di dormire fra un giro e l'altro. Il thread che accetta le connessioni del
-/// controller parte per ultimo: una connessione accettata prima che il thread
-/// dell'hub giri attende sul canale, e l'hub bloccato chiude tutte le
-/// connessioni.
+/// di dormire fra un giro e l'altro, sui tre sistemi. Il thread che serve
+/// l'endpoint del controller parte per ultimo — su macOS e Linux accetta le
+/// connessioni del socket, su Windows crea le istanze della pipe e le tiene —:
+/// una connessione accettata prima che il thread dell'hub giri attende sul
+/// canale, e l'hub bloccato chiude tutte le connessioni. Se il servizio non
+/// parte, l'avvio è non riuscito prima della prontezza.
 ///
 /// L'hub usa la policy prudente di AD-019: non legge `policy.json`. Dal M3.2
 /// il controller di prova decide, ma la policy locale dell'amministrazione
@@ -862,7 +882,7 @@ impl Resident {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
     let adapters = configured_adapters(startup.verified_root())?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = startup.take_controller();
     let journal = startup
         .take_journal()
@@ -870,7 +890,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     let mut hub =
         Hub::open(journal, adapters, HubOptions::default()).map_err(ResidentError::Hub)?;
     hub.mark_detached_unknown().map_err(ResidentError::Hub)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if controller.is_some() {
         hub.register_controller(
             controller_registry::LOCAL_TEST_ID,
@@ -881,11 +901,11 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     let summary = startup.hub_summary();
     let mut supervisor = Supervisor::new(hub, summary.clone());
     supervisor.publish();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let (handle, requests) = mailbox();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let inbox = Requests::new(requests);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let inbox = Requests;
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
@@ -893,16 +913,11 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         .map_err(|error| ResidentError::Thread {
             detail: error.to_string(),
         })?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = match controller {
         Some(listener) => {
             let path = listener.endpoint_path().to_path_buf();
-            let thread = thread::Builder::new()
-                .name("totum-controller".to_owned())
-                .spawn(move || listener.serve(handle))
-                .map_err(|error| ResidentError::ControllerThread {
-                    detail: error.to_string(),
-                })?;
+            let thread = serve_controller(listener, handle)?;
             Some(Serving { path, thread })
         }
         None => None,
@@ -910,14 +925,41 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     Ok(Resident {
         summary,
         thread,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller,
     })
 }
 
+/// Avvia il servizio dell'endpoint del controller e restituisce il thread che
+/// lo tiene in ascolto (M3.2, M3.3).
+///
+/// Su macOS e Linux è il thread che accetta le connessioni del socket; su
+/// Windows il listener crea qui le istanze della pipe e il thread restituito
+/// trattiene i thread che le servono, quindi il nome resta in ascolto finché
+/// vive. Un errore qui è un avvio non riuscito, prima della prontezza.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn serve_controller(
+    listener: controller::Listener,
+    hub: controller::HubHandle,
+) -> Result<thread::JoinHandle<()>, ResidentError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        thread::Builder::new()
+            .name("totum-controller".to_owned())
+            .spawn(move || listener.serve(hub))
+            .map_err(|error| ResidentError::ControllerThread {
+                detail: error.to_string(),
+            })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        listener.start(hub).map_err(ResidentError::Controller)
+    }
+}
+
 /// Canale dall'endpoint del controller al thread dell'hub (M3.2): il lato che
 /// il listener tiene e quello che il thread dell'hub attende.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn mailbox() -> (controller::HubHandle, mpsc::Receiver<controller::Request>) {
     let (sender, receiver) = mpsc::sync_channel(controller::REQUEST_BATCH);
     (controller::HubHandle::new(sender), receiver)

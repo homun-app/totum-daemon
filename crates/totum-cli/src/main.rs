@@ -1,4 +1,4 @@
-//! CLI locale di Totum (D1, D5.1, D10, M3.1, M3.2).
+//! CLI locale di Totum (D1, D5.1, D10, M3.1, M3.2, M3.3).
 //!
 //! `status` interroga il canale amministrativo di macOS, Linux e Windows e,
 //! quando il rapporto lo porta, stampa il riepilogo dell'hub residente (M2.3).
@@ -11,7 +11,8 @@
 //! e `disable` attivano e disattivano il controller di prova locale, con nome
 //! e grant fissi (M3.1). `watch`, `decide` e `reply` parlano con l'endpoint
 //! del controller di prova attraverso il client della libreria del daemon
-//! (M3.2): la CLI non acquisisce una dipendenza dai documenti JSON.
+//! (M3.2; su Windows con la named pipe di M3.3): la CLI non acquisisce una
+//! dipendenza dai documenti JSON.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -33,10 +34,7 @@ use totum_daemon::admin::{AdapterSummaryState, HubSummary, HubSummaryState, Iden
 
 mod surface;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use surface::unavailable;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use surface::{decide, reply, watch};
 
 const USAGE: &str = "Uso: totum <comando> [opzioni]
@@ -49,7 +47,7 @@ Comandi:
   controllers revoke <id>
   controllers local-test enable [--confirm]
   controllers local-test disable
-  watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux)
+  watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux, Windows)
   decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]
   reply <sessione> <richiesta> <testo> [--confirm]
   policy                        mostra la policy
@@ -95,22 +93,22 @@ fn main() -> ExitCode {
         return controllers(rest);
     }
     if command == OsStr::new("watch") {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         return watch(rest);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        return unavailable("watch");
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        return unsupported("watch");
     }
     if command == OsStr::new("decide") {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         return decide(rest);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        return unavailable("decide");
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        return unsupported("decide");
     }
     if command == OsStr::new("reply") {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         return reply(rest);
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        return unavailable("reply");
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        return unsupported("reply");
     }
     if command == OsStr::new("policy") {
         return policy(rest);
@@ -139,8 +137,15 @@ fn usage(args: &[OsString]) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// I comandi del controller di prova su un sistema senza endpoint locale.
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn unsupported(command: &str) -> ExitCode {
+    eprintln!("totum: {command} non disponibile su questa piattaforma");
+    ExitCode::from(3)
+}
+
 /// Argomenti come testo, nella forma in cui l'utente li ha scritti.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn strings(args: &[OsString]) -> Vec<String> {
     args.iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -655,15 +660,20 @@ fn doctor_command() -> ExitCode {
         Ok(path) => path,
         Err(error) => return fail(error),
     };
-    let root = match platform::open_root_readonly(&nominal) {
-        Ok(Some(root)) => root,
-        Ok(None) => {
-            println!("! radice: assente, prima esecuzione");
-            return ExitCode::SUCCESS;
-        }
+    let report = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => doctor::diagnose(&root),
+        // Senza radice di stato il referto non si ferma alla radice assente:
+        // nomina anche gli endpoint locali, che su Windows derivano dal SID
+        // del token e non dalla radice.
+        Ok(None) => doctor::diagnose_absent_root(),
         Err(error) => return fail(error),
     };
-    let report = doctor::diagnose(&root);
+    print_report(&report)
+}
+
+/// Stampa il referto sullo standard output, un controllo per riga, ed esce
+/// con 1 se almeno un controllo è in errore.
+fn print_report(report: &doctor::Report) -> ExitCode {
     for check in report.checks() {
         println!(
             "[{}] {}: {}",

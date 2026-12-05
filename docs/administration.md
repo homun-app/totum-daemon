@@ -2,13 +2,15 @@
 
 **Ambito: D10, 3 dicembre 2026, decisione AD-022; controller di prova
 `local-test` dal 4 dicembre 2026 (M3.1) e suo endpoint dal 5 dicembre 2026
-(M3.2, AD-032).** Descrive il registro dei controller schema 2, la policy
+(M3.2, AD-032; su Windows M3.3, AD-033).** Descrive il registro dei controller schema 2, la policy
 locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
 pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
 pairing, chiavi, un'identità crittografica dei controller o un canale
-operativo di rete: restano fuori perimetro. L'endpoint locale di prova,
-`controller.sock`, è descritto in [m3-controller.md](m3-controller.md): qui
-sta soltanto la regola del registro che lo accende.
+operativo di rete: restano fuori perimetro. L'endpoint locale di prova —
+`controller.sock` su macOS e Linux, la named pipe
+`\\.\pipe\totum-controller-<SID>` su Windows — è descritto in
+[m3-controller.md](m3-controller.md): qui sta soltanto la regola del registro
+che lo accende.
 
 Le operazioni sono locali e per account. Le letture non acquisiscono il lock e
 funzionano anche mentre il daemon residente è in esecuzione; le modifiche
@@ -56,8 +58,9 @@ riservata `local-test`:
   `high`, tipi `approval` e `input`, sola destinazione `hub`, che con la
   copertura gerarchica di AD-031 copre tutto ciò che l'hub pubblica. Dal M3.2
   la connessione dallo stesso account verificato parla come `local-test`
-  sull'endpoint `controller.sock`, che esiste soltanto se la voce è attiva e
-  integra. Non ci sono chiavi né identità crittografica: non è un pairing.
+  sull'endpoint del controller, che esiste soltanto se la voce è attiva e
+  integra: `controller.sock` su macOS e Linux, la named pipe del controller su
+  Windows (M3.3). Non ci sono chiavi né identità crittografica: non è un pairing.
 - **Abilitazione.** `totum controllers local-test enable [--confirm]`. Se la
   voce manca viene creata attiva alla revisione 1; se esiste revocata torna
   attiva con nome e grant fissi e la sua revisione avanza; se è già attiva e
@@ -91,9 +94,10 @@ riservata `local-test`:
   altra voce revocata.
 - **Endpoint (M3.2).** Il daemon legge il registro una sola volta, prima
   della prontezza: con la voce `local-test` attiva e integra registra il
-  controller nell'hub e crea `controller.sock` nella radice di stato, con
-  le protezioni e l'evidenza del canale amministrativo; in ogni altro caso
-  non crea nulla. Abilitare, disabilitare o riparare la voce richiede
+  controller nell'hub e crea l'endpoint del controller — `controller.sock`
+  nella radice di stato, con le protezioni e l'evidenza del canale
+  amministrativo, su macOS e Linux; la named pipe con la DACL del canale
+  amministrativo su Windows —; in ogni altro caso non crea nulla. Abilitare, disabilitare o riparare la voce richiede
   quindi il riavvio del daemon, coerente con la regola di D10 che le
   modifiche vogliono il daemon fermo.
 - **Regola di D10.** Come ogni modifica, anche queste richiedono il daemon
@@ -197,7 +201,7 @@ non esiste un nuovo tentativo automatico.
 | `totum controllers revoke <id>` | revoca una voce senza conferma |
 | `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
 | `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |
-| `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint `controller.sock` (M3.2): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
+| `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint del controller, `controller.sock` o la named pipe di Windows (M3.2, M3.3): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
 | `totum policy` | mostra azioni e minimi |
 | `totum policy --action <impronta> --class <classe> [--confirm]` | assegna una classe all'impronta |
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |
@@ -220,17 +224,30 @@ meccanismo riporta `Unavailable`.
 ## `totum doctor`
 
 Il referto elenca, nell'ordine, radice e protezioni, identità e registro,
-configurazione, log, journal, canale amministrativo, avvio automatico e
-archivio delle chiavi. Ogni controllo ha un livello: `ok`, `nota`, `attenzione`
-o `errore`. Il comando esce con 1 se almeno un controllo è in errore, altrimenti
-con 0.
+configurazione, log, journal, canale amministrativo, endpoint del controller,
+avvio automatico e archivio delle chiavi. Ogni controllo ha un livello: `ok`,
+`nota`, `attenzione` o `errore`. Il comando esce con 1 se almeno un controllo è
+in errore, altrimenti con 0.
 
 - Su Unix verifica il modo della radice (0700) e dei file di stato (`state.lock`,
   `identity.json`, `controllers.json`, `journal.redb`) a 0600. Su Windows le ACL
   effettive restano verificate dalle primitive di `platform` e il referto
   dichiara che la lettura dei permessi POSIX non è applicabile.
 - Non acquisisce il lock, non crea file, non applica retention e non cancella
-  nulla: può essere eseguito mentre il daemon è in esecuzione.
+  nulla: può essere eseguito mentre il daemon è in esecuzione, sui tre sistemi.
+  La radice è aperta in sola lettura (`platform::open_root_readonly`): deve
+  essere già conforme alla politica del daemon e un componente non sicuro è un
+  errore, mai un'assenza.
+- La riga `radice` riporta il percorso nella forma con cui il daemon apre la
+  radice e la annuncia nella riga di prontezza (`VerifiedRoot::path`), senza
+  riscriverlo né canonicalizzarlo: su Windows è il percorso nominale
+  ricostruito dai suoi componenti, con i separatori di sistema e senza
+  prefisso verbatim; su macOS e Linux è il percorso canonicalizzato del
+  prefisso esistente seguito dai componenti creati.
+- Senza radice di stato — la prima esecuzione — il referto è `[nota] radice:
+  assente, prima esecuzione` seguito dagli endpoint locali, anche loro `nota`:
+  su Windows le due named pipe, che derivano dal SID del token e non dalla
+  radice; su macOS e Linux i due socket, assenti perché nella radice vivono.
 - `journal.redb`, `state.lock` o i file di identità assenti sono una `nota` di
   prima esecuzione, non un errore.
 - Sopra i tetti dei log il livello è `attenzione`, senza cancellazioni.

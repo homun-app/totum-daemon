@@ -331,6 +331,7 @@ try {
         '--test', 'platform_windows',
         '--test', 'startup',
         '--test', 'admin_windows',
+        '--test', 'm3_3_windows',
         '--no-run', '--locked', '--message-format=json'
     ) -WorkingDirectory $source -TimeoutSeconds 900
     if ($compile.ExitCode -ne 0) {
@@ -338,7 +339,7 @@ try {
         throw 'compilazione delle prove fallita'
     }
 
-    $wanted = @('totum_daemon', 'config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows')
+    $wanted = @('totum_daemon', 'config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows', 'm3_3_windows')
     $testArtifacts = @{}
     foreach ($line in Get-Content -LiteralPath $compile.StdOut) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -398,6 +399,14 @@ try {
     if ($build.ExitCode -ne 0) {
         Show-Output -Result $build
         throw 'compilazione del binario del daemon fallita'
+    }
+    # Le prove di M3.3 copiano l'adapter di riferimento accanto al daemon.
+    $buildAdapter = Invoke-Captured -Label 'build-reference-adapter' -FilePath $cargo -Arguments @(
+        'build', '-p', 'totum-reference-adapter', '--bin', 'totum-reference-adapter', '--locked'
+    ) -WorkingDirectory $source -TimeoutSeconds 900
+    if ($buildAdapter.ExitCode -ne 0) {
+        Show-Output -Result $buildAdapter
+        throw 'compilazione dell''adapter di riferimento fallita'
     }
     $daemon = Join-Path $source 'target\debug\totum-daemon.exe'
     if (-not (Test-Path -LiteralPath $daemon -PathType Leaf)) {
@@ -484,10 +493,10 @@ try {
 
     Write-Phase 'Prove di stato con token non elevato'
     $failures = [System.Collections.Generic.List[string]]::new()
-    foreach ($suite in @('config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows', 'totum_daemon', 'status_windows')) {
+    foreach ($suite in @('config', 'identity', 'journal', 'lock', 'platform_windows', 'startup', 'admin_windows', 'm3_3_windows', 'totum_daemon', 'status_windows')) {
         Write-Phase "Esecuzione $suite"
         $arguments = @('--skip', 'real_backend', '--nocapture', '--format', 'pretty', '--color', 'never')
-        if ($suite -eq 'startup') {
+        if ($suite -eq 'startup' -or $suite -eq 'm3_3_windows') {
             # Su Windows l'endpoint amministrativo e' per account: due daemon
             # dello stesso account non possono essere vivi insieme, quindi la
             # suite che ne avvia molti esegue una prova per volta.

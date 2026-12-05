@@ -1,26 +1,26 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; su macOS e Linux, se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller `controller.sock`. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
 
 ## Invocazioni
 
 | Invocazione | Effetto | Codice |
 | --- | --- | --- |
 | `totum-daemon --version` | stampa `totum-daemon` e la versione del pacchetto; nessun accesso allo stato | 0 |
-| `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e, su macOS e Linux, l'endpoint amministrativo e — con `local-test` attivo e con i grant fissi — l'endpoint del controller, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
+| `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e l'endpoint amministrativo e — con `local-test` attivo e con i grant fissi — l'endpoint del controller, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
 | `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione, stato dell'identità e riepilogo dell'hub; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
 | `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum watch [--json] [--once]` | sessioni e richieste del controller di prova: lo snapshot e poi lo stream dal vivo (M3.2, macOS e Linux) | 0; 2 uso errato; 3 daemon non raggiungibile o `local-test` non abilitato |
-| `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, macOS e Linux) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
-| `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, macOS e Linux) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
+| `totum watch [--json] [--once]` | sessioni e richieste del controller di prova: lo snapshot e poi lo stream dal vivo (M3.2, M3.3) | 0; 2 uso errato; 3 daemon non raggiungibile o `local-test` non abilitato |
+| `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
+| `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
 
-Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione. `watch`, `decide` e `reply` su Windows escono con 3 e con la diagnosi «non ancora disponibile su Windows».
+Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
 
 ## Ordine di avvio
 
@@ -34,10 +34,10 @@ Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toc
 6. riclassificazione della coerenza di identità e registro;
 7. apertura di `config::Store` con la coerenza aggiornata: prima esecuzione a revisione 0, caricamento normale, recupero dal backup o migrazione in avanti;
 8. apertura del journal `journal.redb`, con prima esecuzione, recupero del bootstrap interrotto, ripristino del motore o migrazione dello schema;
-9. su macOS e Linux, creazione e protezione di `admin.sock` nella stessa radice, con recupero del solo residuo proprio; l'evidenza `admin.sock.evidence` viene scritta subito dopo il `bind` e rimossa insieme al socket;
-10. su macOS e Linux, lettura di `controllers.json` una sola volta (M3.2): se la voce `local-test` è attiva con nome e grant fissi, creazione e protezione di `controller.sock` con le stesse primitive e la stessa evidenza `controller.sock.evidence`; altrimenti nessun endpoint del controller, e una voce attiva ma alterata è soltanto segnalata su standard error. Un registro illeggibile o un endpoint del controller non creato fermano l'avvio con codice 1;
+9. creazione e protezione dell'endpoint amministrativo: su macOS e Linux `admin.sock` nella stessa radice, con recupero del solo residuo proprio e con l'evidenza `admin.sock.evidence` scritta subito dopo il `bind` e rimossa insieme al socket; su Windows la prima istanza della named pipe `\\.\pipe\totum-admin-<SID>`, esclusiva e con la DACL protetta dell'account (D5.3);
+10. lettura di `controllers.json` una sola volta (M3.2, M3.3): se la voce `local-test` è attiva con nome e grant fissi, creazione e protezione dell'endpoint del controller con le stesse primitive — `controller.sock` e la sua evidenza `controller.sock.evidence` su macOS e Linux, la prima istanza della named pipe `\\.\pipe\totum-controller-<SID>` su Windows —; altrimenti nessun endpoint del controller, e una voce attiva ma alterata è soltanto segnalata su standard error. Un registro illeggibile o un endpoint del controller non creato fermano l'avvio con codice 1;
 11. lettura di `adapters.json` con il lettore di D10, una sola volta: un file assente non configura alcun adapter, un file illeggibile, malformato o con un adapter non ammesso ferma l'avvio con codice 1 e un messaggio che nomina il file;
-12. apertura dell'hub sul journal, registrazione di `local-test` nell'hub se l'endpoint del controller esiste, passaggio a `unknown` delle sessioni non concluse di una vita precedente, primo riepilogo pubblicato e avvio del thread dell'hub, che supervisiona gli adapter e serve le richieste dell'endpoint del controller: un adapter che non parte non impedisce la prontezza;
+12. apertura dell'hub sul journal, registrazione di `local-test` nell'hub se l'endpoint del controller esiste, passaggio a `unknown` delle sessioni non concluse di una vita precedente, primo riepilogo pubblicato, avvio del thread dell'hub, che supervisiona gli adapter e serve le richieste dell'endpoint del controller sui tre sistemi, e del servizio dell'endpoint del controller — su Windows con la creazione delle altre istanze della pipe, che se fallisce ferma l'avvio con codice 1 —: un adapter che non parte non impedisce la prontezza;
 13. prontezza, senza attendere gli adapter.
 
 Nessun documento viene letto o scritto prima dei controlli di percorso, elevazione, ancoraggio e lock. Un rifiuto non è mai seguito dalle scritture dei passi successivi e non produce la prontezza. Lo `Store`, la radice bloccata e gli endpoint restano vivi per tutta la durata del processo; il journal appartiene all'hub residente, che lo trattiene sul thread dell'hub.
@@ -73,14 +73,23 @@ totum-daemon 0.1.0 pronto: radice di stato ...; endpoint amministrativo .../admi
 
 Un file regolare, un collegamento, un proprietario o una modalità diversi, un altro processo in ascolto, una sonda ambigua, un socket senza evidenza, un'evidenza non valida o un'identità discordante producono un rifiuto con codice 1 e nessuna rimozione. Un'evidenza rimasta senza socket viene rimossa solo dopo la stessa lettura protetta, il limite di 128 byte e la convalida del formato: un contenuto illeggibile o estraneo resta al suo posto e blocca l'avvio, mentre un'evidenza orfana valida consente il riavvio. I dettagli e i limiti sono in [admin.md](admin.md).
 
-### Endpoint del controller (M3.2)
+### Endpoint del controller (M3.2, M3.3)
 
-Su macOS e Linux, se la voce `local-test` del registro è attiva con nome e grant fissi, l'avvio crea `controller.sock` e la sua evidenza nella stessa radice, subito dopo `admin.sock`, e lo dichiara prima della riga di prontezza:
+Se la voce `local-test` del registro è attiva con nome e grant fissi, l'avvio crea l'endpoint del controller e lo dichiara prima della riga di prontezza. Su macOS e Linux è `controller.sock` con la sua evidenza, nella stessa radice e subito dopo `admin.sock`:
 
 ```text
 totum-daemon: endpoint del controller /Users/esempio/Library/Application Support/Totum/controller.sock (al massimo 4 connessioni contemporanee); controller local-test attivo
 totum-daemon 0.1.0 pronto: radice di stato ...; endpoint amministrativo .../admin.sock (al massimo 8 connessioni contemporanee); nessun listener di rete
 ```
+
+Su Windows (M3.3) è la named pipe `\\.\pipe\totum-controller-<SID>`, con lo stesso formato di riga; la riga di prontezza nomina la pipe amministrativa:
+
+```text
+totum-daemon: endpoint del controller \\.\pipe\totum-controller-S-1-5-21-… (al massimo 4 connessioni contemporanee); controller local-test attivo
+totum-daemon 0.1.0 pronto: radice di stato C:\Users\esempio\AppData\Local\Totum; endpoint amministrativo \\.\pipe\totum-admin-S-1-5-21-… (al massimo 8 connessioni contemporanee); nessun listener di rete
+```
+
+Sui tre sistemi una voce `local-test` attiva ma con nome o grant diversi da quelli fissi non crea l'endpoint ed è segnalata con la stessa riga. Su Windows un nome della pipe già occupato — un altro daemon dello stesso account con `local-test` attivo — ferma l'avvio con codice 1, senza prontezza e senza rimuovere nulla, come per la pipe amministrativa. Il resto di questa sezione vale per i socket di macOS e Linux.
 
 Il residuo di un arresto non ordinato si recupera con la stessa regola dell'endpoint amministrativo, ciascuno con la propria evidenza:
 
@@ -300,25 +309,58 @@ che il daemon sia attivo o che partirà. Su un sistema senza systemd lo stato è
 
 ```text
 $ totum doctor
+[ok] radice: /Users/<utente>/Library/Application Support/Totum
 [ok] radice: modo: 700
 [ok] state.lock: modo: 600
 [ok] identity.json: modo: 600
 [ok] controllers.json: modo: 600
 [ok] journal.redb: modo: 600
 [nota] admin.sock: assente
+[nota] controller.sock: assente
 [nota] log: 0 file, 0 byte
 [nota] avvio automatico: non registrato
 [nota] archivio: nessun archivio delle chiavi in D10: la verifica appartiene a D11
 ```
 
 Il referto non acquisisce il lock e non scrive nulla: può essere eseguito
-mentre il daemon è in esecuzione. Un controllo in `errore` produce uscita 1. La
-descrizione completa dei formati, delle conferme e degli eventi è in
-[administration.md](administration.md).
+mentre il daemon è in esecuzione, anche su Windows, dove dal 5 dicembre 2026 la
+radice è aperta in sola lettura come su macOS e Linux. `controller.sock` è
+assente quando `local-test` non è abilitato e, di norma, a daemon fermo; su
+Windows al posto delle due voci dei socket compaiono `[nota] canale
+amministrativo: named pipe \\.\pipe\totum-admin-S-1-5-21-… derivata dal SID;
+nessuna sonda e nessuna creazione` e `[nota] endpoint del controller: named pipe
+\\.\pipe\totum-controller-S-1-5-21-… derivata dal SID; nessuna sonda e nessuna
+creazione`, entrambe senza aprire la pipe. Un controllo in `errore` produce
+uscita 1. La descrizione completa dei formati, delle conferme e degli eventi è
+in [administration.md](administration.md).
 
-### Controller di prova: `watch`, `decide` e `reply` (M3.2)
+La riga `radice` nomina il percorso così come lo nomina il daemon nella riga di
+prontezza, che è la forma con cui il daemon apre la radice: su Windows è il
+percorso nominale ricostruito dai suoi componenti — separatori di sistema,
+nessun prefisso verbatim, per esempio `C:\Users\<utente>\AppData\Local\Totum` —;
+su macOS e Linux è il percorso canonicalizzato. `doctor` non lo riscrive.
 
-I tre comandi parlano con l'endpoint del controller, che esiste soltanto con `local-test` attivo e con i grant fissi e un daemon in esecuzione. Usano il client della libreria del daemon: la CLI non acquisisce una dipendenza dai documenti JSON. Con l'adapter di riferimento in modalità `requests` e una policy conservativa, che porta ogni richiesta a `high`:
+Senza radice di stato — la prima esecuzione — il referto si riduce alla riga
+della radice e agli endpoint locali, tutti `nota`, ed esce con 0:
+
+```text
+$ totum doctor
+[nota] radice: assente, prima esecuzione
+[nota] admin.sock: assente
+[nota] controller.sock: assente
+```
+
+Su Windows le ultime due righe sono quelle delle due named pipe, identiche a
+quelle del referto completo: i nomi derivano dal SID del token e non dalla
+radice, quindi `totum doctor` li nomina fin dalla prima esecuzione. Fino al 5
+dicembre 2026 la riga della radice era `! radice: assente, prima esecuzione`,
+da sola, e su Windows `doctor`, `controllers`, `policy` e `agents` dichiaravano
+lo stato assente anche con il daemon in esecuzione, perché l'apertura in sola
+lettura della radice esisteva soltanto per Unix.
+
+### Controller di prova: `watch`, `decide` e `reply` (M3.2, M3.3)
+
+I tre comandi parlano con l'endpoint del controller, che esiste soltanto con `local-test` attivo e con i grant fissi e un daemon in esecuzione. Usano il client della libreria del daemon: la CLI non acquisisce una dipendenza dai documenti JSON. Hanno gli stessi messaggi e codici di uscita su macOS, Linux e Windows: cambia il trasporto, socket di dominio Unix o named pipe. Con l'adapter di riferimento in modalità `requests` e una policy conservativa, che porta ogni richiesta a `high`:
 
 ```text
 $ totum watch --once
@@ -353,6 +395,10 @@ totum: endpoint del controller assente o non in ascolto (/Users/esempio/Library/
 
 L'abilitazione e la disabilitazione richiedono che il daemon sia fermo, e l'endpoint nasce o sparisce al riavvio successivo.
 
+Su Windows la diagnosi nomina la pipe: `totum: endpoint del controller assente o non in ascolto (\\.\pipe\totum-controller-S-1-5-21-…): il daemon non è in esecuzione oppure local-test non è abilitato; …`. Come `totum status`, anche i tre comandi verificano il processo server prima di inviare qualunque cosa — SID corrente e immagine `totum-daemon.exe` accanto a `totum` ([windows-pipe.md](windows-pipe.md)) —; un server che non corrisponde è un endpoint non raggiungibile, con uscita 3 e la diagnosi `processo server dell'endpoint del controller non verificato: …; risposta rifiutata`. Se tutte e quattro le istanze della pipe sono connesse, il client vede la pipe occupata (`tutte le istanze sono occupate`): al primo collegamento `watch`, `decide` e `reply` escono con 3, e nelle riconnessioni `watch` riprova per la finestra di riconnessione.
+
+L'adapter di riferimento, su Windows, non può essere avvolto in uno script che passi la modalità: `totum-reference-adapter-<modalità>` (con o senza `.exe`) è la modalità indicata dal nome, `totum-reference-adapter` senza suffisso resta `normal` e un suffisso sconosciuto esce con 2 prima dell'hello. Un argomento esplicito prevale sul nome. Per abilitarlo in modalità `requests` si copia il binario come `totum-reference-adapter-requests.exe` e si dà quel percorso a `totum agents --enable-adapter`.
+
 ## Standard output e standard error
 
 - `totum-daemon --version` scrive la versione su standard output e nulla su standard error.
@@ -379,7 +425,7 @@ L'abilitazione e la disabilitazione richiedono che il daemon sia fermo, e l'endp
 | 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
 | 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
-| 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione o server che non dà una conversazione valida; su Windows il comando non è ancora disponibile |
+| 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione, server che non dà una conversazione valida oppure — su Windows — processo server non verificato |
 | 4 | `decide` e `reply`: esito sconosciuto — `outcomeUnknown`, oppure nessun esito entro dieci secondi o una connessione caduta dopo l'invio. Il comando non si ripete |
 
 Una terminazione per segnale non produce un codice di uscita del processo: è il segnale a essere riportato dal sistema.
@@ -390,7 +436,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 
 ## Ciò che questi comandi non fanno
 
-- `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice e, con `local-test` attivo e con i grant fissi, il socket locale `controller.sock` nella stessa radice; su Windows soltanto la named pipe locale derivata dal SID. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
+- `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice e, con `local-test` attivo e con i grant fissi, il socket locale `controller.sock` nella stessa radice; su Windows soltanto le named pipe locali derivate dal SID, quella amministrativa e, con `local-test` attivo e con i grant fissi, quella del controller. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
 - `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter di prodotto e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.

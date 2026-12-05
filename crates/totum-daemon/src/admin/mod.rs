@@ -11,7 +11,10 @@
 //! Da M3.2 le primitive dell'endpoint su socket di dominio Unix — creazione
 //! protetta, evidenza, recupero del residuo e cornice — sono comuni all'endpoint
 //! del controller di prova ([`crate::controller`]) e si specializzano sulla
-//! tipologia [`EndpointKind`]: il codice non è duplicato.
+//! tipologia [`EndpointKind`]: il codice non è duplicato. Da M3.3 (AD-033) lo
+//! stesso vale per il backend Windows su named pipe, che si specializza sul
+//! prefisso del nome e sul limite delle istanze: cornice, handle sovrapposto,
+//! autenticazione dei due estremi e creazione delle istanze sono condivisi.
 //!
 //! Regole:
 //!
@@ -60,6 +63,40 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
+// Il backend Windows su named pipe (D5.3) è condiviso, dal M3.3, con
+// l'endpoint del controller: stessa cornice, stesso handle sovrapposto, stesse
+// verifiche dei due estremi. Con gli stessi percorsi del backend Unix
+// ([`frame`], [`Lead`]) il codice che li usa non distingue la piattaforma.
+#[cfg(windows)]
+pub(crate) use windows::frame;
+#[cfg(windows)]
+pub(crate) use windows::pipe;
+#[cfg(windows)]
+pub(crate) use windows::{
+    PipeEndpoint, authenticate_client, expected_daemon_path, pipe_connect_error, pipe_name,
+    verify_server,
+};
+// Il rilevatore d'impersonazione serve alle prove del controller, che stanno
+// in un altro modulo: esiste soltanto nelle build di prova.
+#[cfg(all(windows, test))]
+pub(crate) use windows::is_impersonating;
+
+/// Esito dell'attesa del primo byte di un frame.
+///
+/// Una connessione di `watch` resta muta per ore: il primo byte si attende
+/// senza scadenza — o entro la pazienza del client — e soltanto da lì parte la
+/// scadenza entro cui il frame iniziato deve completarsi.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Lead {
+    /// Il primo byte è arrivato.
+    Byte(u8),
+    /// Il peer ha chiuso la connessione.
+    Closed,
+    /// Con una pazienza, nessun byte è arrivato entro quel tempo: la
+    /// connessione resta aperta e il frame non è iniziato.
+    Silent,
+}
+
 #[cfg(unix)]
 pub use client::{query_status, status_endpoint};
 pub use error::AdminError;
@@ -104,13 +141,14 @@ pub const CONTROLLER_SOCKET_FILE: &str = "controller.sock";
 /// `totum-controller-sock`: le due evidenze non sono intercambiabili.
 pub const CONTROLLER_EVIDENCE_FILE: &str = "controller.sock.evidence";
 
-/// Tipologia di endpoint locale su socket di dominio Unix.
+/// Tipologia di endpoint locale del daemon.
 ///
-/// Ogni tipologia ha il proprio socket, la propria evidenza e il proprio slot
+/// Ogni tipologia ha il proprio endpoint, la propria evidenza e il proprio slot
 /// della radice: due listener della stessa tipologia sulla stessa radice sono
 /// esclusi, mentre l'endpoint amministrativo e quello del controller
 /// coesistono. Il tipo esiste su ogni piattaforma perché le diagnosi
-/// ([`AdminError`]) lo portano; i socket esistono soltanto su macOS e Linux.
+/// ([`AdminError`]) lo portano; su macOS e Linux ogni tipologia ha il suo
+/// socket di dominio Unix, su Windows il proprio nome di named pipe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EndpointKind {
     /// Il canale amministrativo, `admin.sock` (D5.1, D5.2).
@@ -151,6 +189,17 @@ impl EndpointKind {
         match self {
             Self::Admin => "totum-admin-sock",
             Self::Controller => "totum-controller-sock",
+        }
+    }
+
+    /// Prefisso del nome della named pipe (Windows): il nome completo è il
+    /// prefisso seguito dal SID dell'account, e i due endpoint hanno namespace
+    /// distinti.
+    #[cfg(windows)]
+    pub(crate) const fn pipe_prefix(self) -> &'static str {
+        match self {
+            Self::Admin => r"\\.\pipe\totum-admin-",
+            Self::Controller => r"\\.\pipe\totum-controller-",
         }
     }
 

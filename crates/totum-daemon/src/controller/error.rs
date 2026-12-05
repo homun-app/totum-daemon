@@ -1,9 +1,9 @@
-//! Errori del client dell'endpoint del controller (M3.2, AD-032).
+//! Errori del client dell'endpoint del controller (M3.2, M3.3; AD-032, AD-033).
 //!
 //! Ogni variante è una diagnosi redatta: nessuna include byte di un frame o
 //! contenuto di un documento. Gli UID sono identificativi di account, non
-//! segreti. [`ControllerError::exit_code`] fissa il codice di uscita della CLI
-//! per ogni variante.
+//! segreti. [`ControllerError::exit`] fissa il codice di uscita della CLI per
+//! ogni variante.
 
 use std::error::Error;
 use std::fmt;
@@ -31,6 +31,11 @@ pub enum ControllerError {
     ForeignServer { expected: u32, actual: u32 },
     /// Le credenziali del server non sono leggibili.
     PeerUnavailable { detail: String },
+    /// Il processo server non è verificabile o non è il daemon atteso
+    /// (Windows): SID diverso dal proprio o immagine diversa da
+    /// `totum-daemon.exe` accanto a `totum`. È un endpoint non raggiungibile e
+    /// non si riprova: la risposta è rifiutata.
+    UnverifiedServer { detail: String },
     /// Guasto di cornice o di trasporto del canale condiviso.
     Channel(AdminError),
     /// Il daemon ha chiuso la connessione.
@@ -78,6 +83,10 @@ impl fmt::Display for ControllerError {
             Self::PeerUnavailable { detail } => {
                 write!(f, "credenziali del server non disponibili: {detail}")
             }
+            Self::UnverifiedServer { detail } => write!(
+                f,
+                "processo server dell'endpoint del controller non verificato: {detail}; risposta rifiutata"
+            ),
             Self::Channel(error) => write!(
                 f,
                 "scambio con l'endpoint del controller non riuscito: {error}"
@@ -122,6 +131,13 @@ impl From<AdminError> for ControllerError {
                 Self::ForeignServer { expected, actual }
             }
             AdminError::PeerUnavailable { detail } => Self::PeerUnavailable { detail },
+            // Il processo server non verificato e l'endpoint assente o non
+            // connettabile hanno una diagnosi propria anche quando arrivano
+            // dal backend della pipe (Windows), con gli stessi codici di uscita
+            // del socket.
+            AdminError::UnverifiedServer { detail } => Self::UnverifiedServer { detail },
+            AdminError::EndpointAbsent { endpoint, .. } => Self::EndpointAbsent { endpoint },
+            AdminError::Connect { endpoint, detail } => Self::Connect { endpoint, detail },
             other => Self::Channel(other),
         }
     }
@@ -194,6 +210,9 @@ impl ControllerError {
             | Self::Protocol(_)
             | Self::Unexpected { .. } => Exit::Unreachable,
             Self::ForeignServer { .. } | Self::PeerUnavailable { .. } => Exit::Refused,
+            // Una discrepanza del processo server è un endpoint non
+            // raggiungibile (AD-033): non si riprova e l'uscita è 3.
+            Self::UnverifiedServer { .. } => Exit::Unreachable,
             Self::InvalidMessage(_) | Self::Encode(_) | Self::Invalid(_) => Exit::Usage,
         }
     }
@@ -326,5 +345,50 @@ mod tests {
         ] {
             assert_eq!(exit.code(), code);
         }
+    }
+
+    #[test]
+    fn an_unverified_server_is_unreachable_and_is_not_a_connection_to_retry() {
+        let error = ControllerError::UnverifiedServer {
+            detail: "percorso immagine del server C:\\Altro\\falso.exe".to_owned(),
+        };
+        assert_eq!(error.exit(), Exit::Unreachable, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("processo server dell'endpoint del controller non verificato: "),
+            "{text}"
+        );
+        assert!(text.ends_with("; risposta rifiutata"), "{text}");
+
+        // Lo stesso rifiuto, arrivando dal backend della pipe, conserva la
+        // diagnosi e l'uscita.
+        let from_channel: ControllerError = AdminError::UnverifiedServer {
+            detail: "PID del processo server non disponibile".to_owned(),
+        }
+        .into();
+        assert!(matches!(
+            from_channel,
+            ControllerError::UnverifiedServer { .. }
+        ));
+        assert_eq!(from_channel.exit(), Exit::Unreachable);
+        assert_eq!(
+            from_channel.to_string(),
+            "processo server dell'endpoint del controller non verificato: PID del processo server non disponibile; risposta rifiutata"
+        );
+
+        // L'endpoint assente e la pipe occupata, come li classifica il backend
+        // della pipe, sono le diagnosi del client e non errori di canale.
+        let absent: ControllerError = AdminError::EndpointAbsent {
+            kind: crate::admin::EndpointKind::Controller,
+            endpoint: PathBuf::from(r"\\.\pipe\totum-controller-S-1-5-18"),
+        }
+        .into();
+        assert!(matches!(absent, ControllerError::EndpointAbsent { .. }));
+        let busy: ControllerError = AdminError::Connect {
+            endpoint: PathBuf::from(r"\\.\pipe\totum-controller-S-1-5-18"),
+            detail: "tutte le istanze sono occupate".to_owned(),
+        }
+        .into();
+        assert!(matches!(busy, ControllerError::Connect { .. }));
     }
 }

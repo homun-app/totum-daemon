@@ -200,6 +200,35 @@ pub(super) fn prepare_root(nominal: &Path) -> Result<VerifiedRoot, PlatformError
     prepare_root_with(nominal, is_elevated)
 }
 
+/// Apre in sola lettura una radice di stato esistente e già conforme.
+///
+/// È la variante non mutante di [`prepare_root`], con la stessa semantica di
+/// Unix: [`walk_existing`] verifica gli antenati esistenti — nessun reparse
+/// point, proprietario l'utente o un principale di sistema, nessuna voce che
+/// conceda ad altri di sostituire la voce successiva — e la radice passa lo
+/// stesso [`check_object`] della preparazione: proprietario, DACL protetta e un
+/// solo controllo completo per il SID dell'utente. Nulla viene creato o
+/// riparato e `state.lock` non viene aperto; l'esecuzione elevata non viene
+/// rifiutata, perché nulla viene scritto. Se nel percorso manca un componente
+/// l'esito è `Ok(None)`: un'assenza non diventa mai una radice nuova.
+pub(super) fn open_root_readonly(nominal: &Path) -> Result<Option<VerifiedRoot>, PlatformError> {
+    validate_nominal(nominal)?;
+    let user = UserSid::current()?;
+    let (path, missing) = walk_existing(nominal, &user)?;
+    if !missing.is_empty() {
+        return Ok(None);
+    }
+    let sddl = format!("D:P(A;;FA;;;{})", user.string);
+    let handle = open_directory(&path)?;
+    check_object(&handle, &path, &user, ObjectKind::Directory)?;
+    Ok(Some(VerifiedRoot {
+        handle,
+        path,
+        user,
+        sddl,
+    }))
+}
+
 /// Come [`prepare_root`], con rilevamento dell'elevazione iniettabile nei test.
 pub(super) fn prepare_root_with(
     nominal: &Path,
@@ -243,6 +272,17 @@ pub struct VerifiedRoot {
 
 impl VerifiedRoot {
     /// Percorso usato per la diagnostica e per i ricontrolli.
+    ///
+    /// È il percorso nominale ricostruito dai suoi componenti da
+    /// `walk_existing`, ed è la forma con cui il daemon apre e annuncia la
+    /// radice e con cui `totum doctor` la riporta: i separatori di sistema al
+    /// posto di qualunque barra del percorso nominale, nessun prefisso
+    /// verbatim — `walk_existing` ammette soltanto volumi locali — e le
+    /// maiuscole del percorso nominale, non quelle del file system. Un
+    /// `PathBuf` ottenuto con `join` conserva invece le barre dei percorsi
+    /// aggiunti: due forme che indicano la stessa radice hanno anche lo stesso
+    /// valore come `Path`, che confronta per componenti, ma non lo stesso
+    /// testo.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1379,6 +1419,75 @@ mod tests {
             ],
             "il suffisso deve contenere ogni componente mancante una sola volta"
         );
+    }
+
+    /// La radice verificata nomina il percorso nominale nella forma del daemon:
+    /// ricostruito dai suoi componenti, con i separatori di sistema e senza
+    /// prefisso verbatim. Un `PathBuf` costruito con `join` conserva le barre
+    /// dei percorsi aggiunti: le due forme hanno lo stesso valore come `Path`,
+    /// che confronta per componenti, ma non lo stesso testo.
+    #[test]
+    fn the_verified_path_is_the_nominal_path_in_the_daemon_form() {
+        let base = scratch("win-form");
+        // Un percorso nominale con separatori misti, come quelli che `join`
+        // produce.
+        let nominal = base.join("a/b/Totum");
+        let mixed = nominal.to_string_lossy().into_owned();
+        assert!(
+            mixed.contains('/'),
+            "il percorso di prova ha separatori misti: {mixed}"
+        );
+
+        let root = prepare_root_with(&nominal, || Ok(false)).expect("radice creata");
+        let form = root.path().to_string_lossy().into_owned();
+        assert_eq!(form, daemon_form(&nominal));
+        assert!(
+            !form.contains('/'),
+            "soltanto separatori di sistema: {form}"
+        );
+        assert!(
+            !form.starts_with("\\\\?\\"),
+            "nessun prefisso verbatim: {form}"
+        );
+        assert_eq!(
+            root.path(),
+            nominal.as_path(),
+            "le due forme indicano la stessa radice"
+        );
+
+        // L'apertura in sola lettura nomina la radice allo stesso modo.
+        let opened = open_root_readonly(&nominal)
+            .expect("apertura in sola lettura")
+            .expect("la radice conforme si apre");
+        assert_eq!(opened.path().to_string_lossy(), form);
+    }
+
+    /// La forma del daemon: ogni componente del percorso, separato dal
+    /// separatore di sistema.
+    fn daemon_form(path: &Path) -> String {
+        let mut text = String::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => {
+                    assert!(
+                        matches!(prefix.kind(), Prefix::Disk(_)),
+                        "soltanto volumi locali: {prefix:?}"
+                    );
+                    text.push_str(&prefix.as_os_str().to_string_lossy());
+                }
+                Component::RootDir => text.push('\\'),
+                Component::Normal(name) => {
+                    if !text.ends_with('\\') {
+                        text.push('\\');
+                    }
+                    text.push_str(&name.to_string_lossy());
+                }
+                Component::CurDir | Component::ParentDir => {
+                    panic!("componente non ammesso: {}", path.display())
+                }
+            }
+        }
+        text
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Comandi del controller di prova (M3.2, AD-032): `watch`, `decide` e `reply`.
+//! Comandi del controller di prova (M3.2, M3.3; AD-032, AD-033): `watch`,
+//! `decide` e `reply`.
 //!
 //! I tre comandi sono il primo client della superficie B e usano il client
 //! della libreria del daemon ([`totum_daemon::controller`]): qui ci sono
@@ -17,19 +18,11 @@
 //!   attendono l'esito con la ricevuta e, se non è definitiva, con le
 //!   consultazioni.
 //!
-//! Su Windows l'endpoint del controller arriva con M3.3: i tre comandi escono
-//! con 3 e lo dicono.
+//! I tre comandi sono gli stessi sui tre sistemi: cambia soltanto il
+//! trasporto usato dal client della libreria, socket di dominio Unix su macOS
+//! e Linux e named pipe su Windows (M3.3).
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use std::process::ExitCode;
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn unavailable(command: &str) -> ExitCode {
-    eprintln!("totum: {command} non ancora disponibile su Windows");
-    ExitCode::from(3)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod local {
     use std::ffi::OsString;
     use std::io::Write;
@@ -498,5 +491,5 @@ mod local {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use local::{decide, reply, watch};

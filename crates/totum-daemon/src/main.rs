@@ -7,7 +7,7 @@ use totum_daemon::journal::{self, Publication};
 use totum_daemon::platform;
 use totum_daemon::startup::{self, Startup};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::controller_registry;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::resident;
@@ -53,7 +53,7 @@ fn run_daemon() -> ExitCode {
             }
         };
         report(&startup);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         announce_controller(&resident);
         announce(&startup);
         serve(startup, resident)
@@ -83,10 +83,11 @@ fn announce(startup: &Startup) {
     );
 }
 
-/// Dichiara l'endpoint del controller (M3.2), prima della prontezza: esiste
-/// soltanto se `local-test` era attivo con i grant fissi all'avvio, e in quel
-/// caso è già in ascolto.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Dichiara l'endpoint del controller (M3.2, M3.3), prima della prontezza:
+/// esiste soltanto se `local-test` era attivo con i grant fissi all'avvio, e
+/// in quel caso è già in ascolto — `controller.sock` su macOS e Linux, la
+/// named pipe `\\.\pipe\totum-controller-<SID>` su Windows.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn announce_controller(resident: &resident::Resident) {
     if let Some(endpoint) = resident.controller_endpoint() {
         eprintln!(
@@ -150,7 +151,7 @@ fn start() -> Result<Startup, String> {
 /// un'operazione riuscita e non viene ritentato.
 fn report(startup: &Startup) {
     // M3.2: una voce `local-test` attiva ma alterata conta come non abilitata.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if startup.local_test() == controller_registry::LocalTest::Altered {
         eprintln!(
             "totum-daemon: controller {}: grant diversi da quelli fissi nel registro; l'endpoint del controller non è creato; ripristina la voce con `totum controllers {} enable --confirm` e riavvia il daemon",

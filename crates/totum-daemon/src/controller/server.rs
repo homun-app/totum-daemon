@@ -1,33 +1,34 @@
-//! Listener dell'endpoint del controller (M3.2, AD-032).
+//! Listener dell'endpoint del controller su socket di dominio Unix (M3.2,
+//! AD-032).
 //!
-//! Il listener accetta connessioni sul socket `controller.sock` e serve
-//! soltanto la conversazione della superficie B descritta in
-//! [`super`]. Al più [`MAX_CONTROLLER_CONNECTIONS`] connessioni sono servite
-//! contemporaneamente; le eccedenti sono chiuse subito, senza risposta. Ogni
-//! connessione ha due thread: uno legge i frame del client e li passa al
-//! thread dell'hub con [`HubHandle`], l'altro scrive sulla connessione i frame
-//! che l'hub accoda sul canale in uscita. Nessuno dei due tocca l'hub.
+//! Il listener accetta connessioni sul socket `controller.sock` e affida ogni
+//! connessione al servizio di [`super::connection`], che è lo stesso della
+//! named pipe di Windows (M3.3): qui sta soltanto ciò che è proprio del socket,
+//! cioè l'accettazione, la verifica dell'UID del peer e il limite delle
+//! connessioni. Ogni connessione ha due thread che non toccano l'hub.
 //!
 //! Il primo messaggio deve essere `streamOpen`; poi `streamOpen`,
 //! `commandSubmit` e `commandLookup`. Un frame vuoto, oltre il limite,
 //! troncato, un documento che il contratto rifiuta o un messaggio che la
 //! conversazione non ammette chiudono la connessione senza risposta. Un frame
-//! iniziato deve completarsi entro [`EXCHANGE_TIMEOUT`]; l'attesa del primo
+//! iniziato deve completarsi entro
+//! [`EXCHANGE_TIMEOUT`](crate::admin::EXCHANGE_TIMEOUT); l'attesa del primo
 //! byte non ha scadenza, perché una connessione di `watch` resta muta per
 //! ore.
 //!
-//! Una connessione oltre il limite è chiusa in scrittura appena accettata e
-//! non viene mai letta: il client legge il fine connessione e nessuna risposta.
-//! Il suo socket resta aperto in lettura, senza che nessuno lo legga, per
-//! al più [`REFUSED_CAPACITY`] connessioni, così un client che ha già scritto
-//! il primo messaggio non trova un socket già chiuso — che gli darebbe un
-//! errore di scrittura al posto del fine connessione — e non occupa thread.
+//! Al più [`MAX_CONTROLLER_CONNECTIONS`] connessioni sono servite
+//! contemporaneamente. Una connessione oltre il limite è chiusa in scrittura
+//! appena accettata e non viene mai letta: il client legge il fine connessione
+//! e nessuna risposta. Il suo socket resta aperto in lettura, senza che nessuno
+//! lo legga, per al più [`REFUSED_CAPACITY`] connessioni, così un client che ha
+//! già scritto il primo messaggio non trova un socket già chiuso — che gli
+//! darebbe un errore di scrittura al posto del fine connessione — e non occupa
+//! thread.
 //!
-//! Chiudere la connessione, da una parte o dall'altra, vuol dire tre cose:
-//! `disconnect` sullo stream, chiusura del socket — con `shutdown`, che
-//! sveglia l'altro thread anche se attende — e rilascio del canale in uscita.
 //! Un client di un altro account o con credenziali illeggibili chiude solo la
-//! propria connessione e occupa nessuno slot.
+//! propria connessione e occupa nessuno slot: la radice 0700 rende comunque
+//! l'endpoint irraggiungibile dagli altri account, e l'UID del peer è verificato
+//! qui, all'accettazione, prima che la connessione occupi uno slot.
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -37,38 +38,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
-use std::time::Instant;
 
-use totum_contract::decode;
-use totum_contract::message::{Body, ControllerMessage};
-
-use crate::admin::frame::{self, Lead};
+use crate::admin::AdminError;
 use crate::admin::server::require_same_account;
-use crate::admin::{AdminError, EXCHANGE_TIMEOUT};
 use crate::platform::{self, SharedRoot};
 
+use super::connection::{Held, HubHandle, serve};
 use super::endpoint::Endpoint;
-use super::service::{ConnId, Request};
-use super::{ACCEPT_BACKOFF, Frame, MAX_CONTROLLER_CONNECTIONS, OUTBOUND_CAPACITY, WRITE_TIMEOUT};
-
-/// Canale verso il thread dell'hub, condiviso fra il listener e i thread che
-/// leggono le connessioni. È l'unico modo in cui l'endpoint parla con l'hub.
-#[derive(Clone, Debug)]
-pub(crate) struct HubHandle(Arc<SyncSender<Request>>);
-
-impl HubHandle {
-    pub(crate) fn new(requests: SyncSender<Request>) -> Self {
-        Self(Arc::new(requests))
-    }
-
-    /// Consegna una richiesta al thread dell'hub, attendendo soltanto che il
-    /// canale abbia spazio. Falso se l'hub non c'è più.
-    fn send(&self, request: Request) -> bool {
-        self.0.send(request).is_ok()
-    }
-}
+use super::service::ConnId;
+use super::transport::UnixIo;
+use super::{ACCEPT_BACKOFF, MAX_CONTROLLER_CONNECTIONS};
 
 /// Endpoint del controller in ascolto.
 #[derive(Debug)]
@@ -170,11 +150,24 @@ impl Listener {
             return Ok(Some(stream));
         }
         live.fetch_add(1, Ordering::AcqRel);
-        let slot = Arc::new(Slot(Arc::clone(live)));
+        // Lo slot passa a `serve`: lo tiene il thread che legge e, in copia,
+        // quello che scrive, ed è libero soltanto quando entrambi sono
+        // terminati — anche se il thread che legge esce per primo, perché il
+        // client ha chiuso, mentre quello che scrive attende ancora l'hub.
+        let slot: Held = Arc::new(Slot(Arc::clone(live)));
+        // Senza il secondo descrittore del socket la connessione non ha chi
+        // scriva: si chiude, e lo slot torna con il guard.
+        let Ok(link) = UnixIo::pair(stream) else {
+            return Ok(None);
+        };
+        let link = Arc::new(link);
         let hub = hub.clone();
         thread::Builder::new()
             .name("totum-controller-io".to_owned())
-            .spawn(move || connection(stream, conn, hub, slot))
+            .spawn(move || {
+                let peer = Arc::clone(&link);
+                let _ = serve(link, conn, hub, slot, Box::new(move || peer.verify_peer()));
+            })
             .map(|_| None)
     }
 }
@@ -192,116 +185,19 @@ impl Drop for Slot {
     }
 }
 
-/// Servizio di una connessione: avvia il thread che scrive e, sul thread
-/// corrente, legge. Lo slot resta occupato finché vivono entrambi.
-fn connection(stream: UnixStream, conn: ConnId, hub: HubHandle, slot: Arc<Slot>) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let (outbound, inbound) = sync_channel::<Frame>(OUTBOUND_CAPACITY);
-    let writer_slot = Arc::clone(&slot);
-    let written = thread::Builder::new()
-        .name("totum-controller-io".to_owned())
-        .spawn(move || {
-            let _writer_slot = writer_slot;
-            write_loop(&mut writer, &inbound);
-        });
-    if written.is_err() {
-        let _ = stream.shutdown(Shutdown::Both);
-        return;
-    }
-    read_loop(stream, conn, hub, Some(outbound));
-}
-
-/// Scrive sulla connessione i frame che l'hub accoda, nell'ordine. Un frame
-/// che il client non riceve entro [`WRITE_TIMEOUT`] è un consumatore lento e
-/// chiude la connessione. Quando l'hub rilascia il canale, la connessione è
-/// chiusa: `shutdown` sveglia anche il thread che legge.
-fn write_loop(writer: &mut UnixStream, inbound: &Receiver<Frame>) {
-    for frame in inbound {
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        if frame::write_document(writer, &frame, deadline).is_err() {
-            break;
-        }
-    }
-    let _ = writer.shutdown(Shutdown::Both);
-}
-
-/// Legge i frame del client e li passa all'hub, poi chiude la connessione da
-/// entrambi i lati e lo dice all'hub.
-fn read_loop(
-    mut stream: UnixStream,
-    conn: ConnId,
-    hub: HubHandle,
-    mut outbound: Option<SyncSender<Frame>>,
-) {
-    let mut opened = false;
-    loop {
-        // Il primo byte non ha scadenza; il frame iniziato sì.
-        let lead = match frame::await_first_byte(&mut stream, None) {
-            Ok(Lead::Byte(first)) => first,
-            Ok(Lead::Closed | Lead::Silent) => break,
-            Err(_) => break,
-        };
-        let document = match frame::read_document_after(
-            &mut stream,
-            lead,
-            Instant::now() + EXCHANGE_TIMEOUT,
-        ) {
-            Ok(document) => document,
-            Err(_) => break,
-        };
-        let message = match decode(&document) {
-            Ok(message) => message,
-            Err(_) => break,
-        };
-        let request = match (opened, message.body) {
-            (false, Body::Controller(ControllerMessage::StreamOpen(open))) => {
-                // Il canale in uscita passa all'hub con il primo messaggio e
-                // qui viene rilasciato: quando l'hub lo rilascia, la
-                // connessione si chiude.
-                let Some(link) = outbound.take() else {
-                    break;
-                };
-                opened = true;
-                Request::Open {
-                    conn,
-                    link,
-                    open,
-                    request: message.envelope.message_id,
-                }
-            }
-            (true, Body::Controller(ControllerMessage::StreamOpen(open))) => Request::Stream {
-                conn,
-                open,
-                request: message.envelope.message_id,
-            },
-            (true, Body::Controller(ControllerMessage::CommandSubmit(submit))) => {
-                Request::Submit { conn, submit }
-            }
-            (true, Body::Controller(ControllerMessage::CommandLookup(lookup))) => {
-                Request::Lookup { conn, lookup }
-            }
-            // Un documento che la conversazione non ammette.
-            _ => break,
-        };
-        if !hub.send(request) {
-            break;
-        }
-    }
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = hub.send(Request::Disconnect { conn });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::{EXCHANGE_TIMEOUT, frame};
+    use crate::controller::service::Request;
     use crate::platform;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Duration;
+    use std::time::Instant;
 
     const STREAM_OPEN: &[u8] =
         br#"{"surface":"controller","version":{"major":1,"minor":0},"id":"cli.open.1","type":"streamOpen"}"#;
@@ -419,5 +315,118 @@ mod tests {
             .expect("il socket oltre il limite accetta la scrittura");
         let mut byte = [0u8; 1];
         assert_eq!(extra.read(&mut byte).expect("fine connessione"), 0);
+    }
+
+    /// Lo slot di una connessione resta occupato finché vive anche uno solo dei
+    /// suoi due thread. Il client chiude e il thread che legge termina, ma
+    /// quello che scrive attende ancora l'hub: qui l'hub è la prova, che riceve
+    /// le richieste senza servirle e trattiene il canale in uscita della prima
+    /// connessione.
+    #[test]
+    fn a_slot_is_held_while_either_thread_of_the_connection_is_alive() {
+        if skip_if_elevated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        let verified = platform::prepare_root(&scratch.0.join("state")).expect("radice verificata");
+        let locked = platform::lock(verified).expect("lock della radice");
+        let listener = Listener::bind(&locked.share()).expect("listener");
+        let path = listener.endpoint_path().to_path_buf();
+        let (sender, receiver) = sync_channel(super::super::REQUEST_BATCH);
+        thread::spawn(move || listener.serve(HubHandle::new(sender)));
+        let patience = Duration::from_secs(5);
+
+        // La prima connessione apre lo stream: l'hub riceve l'apertura e qui
+        // la prova ne trattiene il canale in uscita, così il thread che scrive
+        // non termina.
+        let mut first = connect(&path);
+        frame::write_document(&mut first, STREAM_OPEN, Instant::now() + EXCHANGE_TIMEOUT)
+            .expect("streamOpen scritto");
+        let Request::Open { link: held, .. } = receiver
+            .recv_timeout(patience)
+            .expect("l'apertura arriva all'hub")
+        else {
+            panic!("attesa una richiesta di apertura");
+        };
+
+        // Il client chiude: il thread che legge termina e lo dice all'hub;
+        // quello che scrive resta, perché il canale in uscita è ancora trattenuto.
+        drop(first);
+        assert!(
+            matches!(
+                receiver
+                    .recv_timeout(patience)
+                    .expect("la chiusura arriva all'hub"),
+                Request::Disconnect { .. }
+            ),
+            "il thread che legge conclude con la disconnessione"
+        );
+        // Il thread esce subito dopo averlo detto all'hub.
+        thread::sleep(Duration::from_millis(100));
+
+        // Gli altri tre slot: tre connessioni i cui client restano aperti e i
+        // cui canali in uscita restano qui, così restano vivi entrambi i
+        // thread di ognuna.
+        let mut clients = Vec::new();
+        let mut links = Vec::new();
+        for _ in 1..MAX_CONTROLLER_CONNECTIONS {
+            let mut stream = connect(&path);
+            frame::write_document(&mut stream, STREAM_OPEN, Instant::now() + EXCHANGE_TIMEOUT)
+                .expect("streamOpen scritto");
+            let Request::Open { link, .. } = receiver
+                .recv_timeout(patience)
+                .expect("l'apertura arriva all'hub")
+            else {
+                panic!("attesa una richiesta di apertura");
+            };
+            links.push(link);
+            clients.push(stream);
+        }
+
+        // Gli slot sono quattro e uno è ancora della prima connessione: la
+        // quinta è chiusa in scrittura e mai letta.
+        let mut extra = connect(&path);
+        frame::write_document(&mut extra, STREAM_OPEN, Instant::now() + EXCHANGE_TIMEOUT)
+            .expect("il socket oltre il limite accetta la scrittura");
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            extra.read(&mut byte).expect("fine connessione"),
+            0,
+            "lo slot della prima connessione è ancora occupato dal thread che scrive"
+        );
+
+        // L'hub rilascia il canale della prima connessione: il thread che
+        // scrive termina e lo slot torna libero. Una connessione è servita
+        // quando la sua apertura arriva all'hub; prima di allora è rifiutata.
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut again = connect(&path);
+            frame::write_document(&mut again, STREAM_OPEN, Instant::now() + EXCHANGE_TIMEOUT)
+                .expect("streamOpen scritto");
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(Request::Open { link, .. }) => {
+                    drop(link);
+                    drop(again);
+                    break;
+                }
+                // La chiusura di una connessione di prova non è un'apertura.
+                Ok(Request::Disconnect { .. }) => {}
+                Ok(other) => panic!("richiesta inattesa: {other:?}"),
+                // Nessuna richiesta entro mezzo secondo: la connessione è
+                // rifiutata, oppure la sua apertura è in ritardo e arriverà a
+                // un giro successivo.
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => panic!("il canale dell'hub si è chiuso"),
+            }
+            drop(again);
+            assert!(
+                Instant::now() < deadline,
+                "lo slot non torna libero dopo la fine del thread che scrive"
+            );
+        }
+        drop(clients);
+        drop(links);
+        drop(extra);
     }
 }

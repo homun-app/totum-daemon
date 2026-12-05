@@ -6,6 +6,10 @@
 //! parte e pretende il proprio SID e `totum-daemon.exe` accanto al binario in
 //! esecuzione. Qualunque discrepanza produce [`AdminError::UnverifiedServer`],
 //! mai una risposta valida.
+//!
+//! Dal M3.3 l'apertura della pipe, la classificazione dei suoi errori e la
+//! verifica del processo server sono condivise con il client dell'endpoint del
+//! controller ([`crate::controller`]), che le usa senza duplicarle.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -13,6 +17,7 @@ use std::ptr;
 use std::time::Instant;
 
 use totum_contract::StatusReport;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY};
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -26,11 +31,12 @@ use crate::platform;
 use super::AdminError;
 use super::name;
 use super::pipe::{self, Pipe};
+use crate::admin::EndpointKind;
 
 /// Nome della pipe, derivato dal SID del token senza creare nulla.
 pub fn status_endpoint() -> Result<PathBuf, AdminError> {
     let sid = platform::current_user_sid().map_err(AdminError::Platform)?;
-    Ok(PathBuf::from(name::pipe_name(&sid)?))
+    Ok(PathBuf::from(name::pipe_name(EndpointKind::Admin, &sid)?))
 }
 
 /// Interroga il daemon dopo aver verificato il processo server.
@@ -40,7 +46,11 @@ pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
 }
 
 /// Percorso atteso del daemon: `totum-daemon.exe` accanto al binario `totum`.
-fn expected_daemon_path() -> Result<PathBuf, AdminError> {
+///
+/// Vale per ogni client della CLI: anche `watch`, `decide` e `reply`
+/// pretendono che il processo server dell'endpoint del controller sia il
+/// daemon installato accanto a loro.
+pub(crate) fn expected_daemon_path() -> Result<PathBuf, AdminError> {
     let current = std::env::current_exe().map_err(|error| AdminError::UnverifiedServer {
         detail: format!("percorso del binario corrente non leggibile: {error}"),
     })?;
@@ -60,7 +70,8 @@ pub(super) fn query_status_at(
     endpoint: &Path,
     expected_daemon: &Path,
 ) -> Result<StatusReport, AdminError> {
-    let pipe = Pipe::open(endpoint.as_os_str()).map_err(|error| connect_error(endpoint, &error))?;
+    let pipe = Pipe::open(endpoint.as_os_str())
+        .map_err(|error| pipe_connect_error(EndpointKind::Admin, endpoint, &error))?;
     verify_server(&pipe, expected_daemon)?;
     let request = request()?;
     let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
@@ -70,23 +81,31 @@ pub(super) fn query_status_at(
     interpret(&document, &request.envelope)
 }
 
-fn connect_error(endpoint: &Path, error: &std::io::Error) -> AdminError {
+/// Errore dell'apertura di una pipe da parte di un client, per la tipologia
+/// di endpoint a cui la pipe appartiene.
+///
+/// Un nome che non esiste è un endpoint assente — il daemon non è in esecuzione
+/// oppure, per il controller, `local-test` non è abilitato —; un nome le cui
+/// istanze sono tutte connesse è una pipe occupata; ogni altro caso è un
+/// errore di connessione con la diagnosi di sistema.
+pub(crate) fn pipe_connect_error(
+    kind: EndpointKind,
+    endpoint: &Path,
+    error: &std::io::Error,
+) -> AdminError {
     match error.raw_os_error() {
         Some(code)
-            if code == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32
-                || code == windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32 =>
+            if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_PATH_NOT_FOUND as i32 =>
         {
             AdminError::EndpointAbsent {
-                kind: crate::admin::EndpointKind::Admin,
+                kind,
                 endpoint: endpoint.to_path_buf(),
             }
         }
-        Some(code) if code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32 => {
-            AdminError::Connect {
-                endpoint: endpoint.to_path_buf(),
-                detail: "tutte le istanze sono occupate".to_owned(),
-            }
-        }
+        Some(code) if code == ERROR_PIPE_BUSY as i32 => AdminError::Connect {
+            endpoint: endpoint.to_path_buf(),
+            detail: "tutte le istanze sono occupate".to_owned(),
+        },
         _ => AdminError::Connect {
             endpoint: endpoint.to_path_buf(),
             detail: error.to_string(),
@@ -95,7 +114,11 @@ fn connect_error(endpoint: &Path, error: &std::io::Error) -> AdminError {
 }
 
 /// Verifica SID e percorso immagine del processo server.
-fn verify_server(pipe: &Pipe, expected_daemon: &Path) -> Result<(), AdminError> {
+///
+/// Il PID è letto dall'istanza connessa con `GetNamedPipeServerProcessId`; fra
+/// quella lettura e l'apertura del processo il PID potrebbe essere riassegnato,
+/// ed è per questo che SID e percorso immagine restano obbligatori.
+pub(crate) fn verify_server(pipe: &Pipe, expected_daemon: &Path) -> Result<(), AdminError> {
     let mut pid = 0u32;
     // SAFETY: l'handle è un'istanza connessa.
     if unsafe { GetNamedPipeServerProcessId(pipe.raw(), &mut pid) } == 0 || pid == 0 {
@@ -202,7 +225,52 @@ mod tests {
     fn the_endpoint_is_the_pipe_name_for_the_current_sid() {
         let endpoint = status_endpoint().expect("SID del processo leggibile");
         let text = endpoint.display().to_string();
-        assert!(text.starts_with(name::PIPE_PREFIX), "{text}");
-        assert!(text.len() > name::PIPE_PREFIX.len());
+        assert!(
+            text.starts_with(EndpointKind::Admin.pipe_prefix()),
+            "{text}"
+        );
+        assert!(text.len() > EndpointKind::Admin.pipe_prefix().len());
+    }
+
+    #[test]
+    fn the_expected_daemon_sits_beside_the_running_binary() {
+        let expected = expected_daemon_path().expect("binario corrente");
+        let current = std::env::current_exe().expect("percorso della prova");
+        assert_eq!(
+            expected,
+            current
+                .parent()
+                .expect("directory")
+                .join("totum-daemon.exe")
+        );
+    }
+
+    #[test]
+    fn connect_errors_distinguish_absence_and_busy_pipes() {
+        let endpoint = Path::new(r"\\.\pipe\totum-prova");
+        let absent = pipe_connect_error(
+            EndpointKind::Controller,
+            endpoint,
+            &std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND as i32),
+        );
+        assert!(matches!(
+            absent,
+            AdminError::EndpointAbsent {
+                kind: EndpointKind::Controller,
+                ..
+            }
+        ));
+        let busy = pipe_connect_error(
+            EndpointKind::Controller,
+            endpoint,
+            &std::io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32),
+        );
+        assert!(matches!(busy, AdminError::Connect { .. }));
+        let other = pipe_connect_error(
+            EndpointKind::Controller,
+            endpoint,
+            &std::io::Error::from_raw_os_error(5),
+        );
+        assert!(matches!(other, AdminError::Connect { .. }));
     }
 }

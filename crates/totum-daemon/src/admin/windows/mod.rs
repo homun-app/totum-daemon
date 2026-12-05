@@ -1,4 +1,10 @@
-//! Backend Windows del canale amministrativo (D5.3): named pipe per account.
+//! Backend Windows degli endpoint locali: named pipe per account.
+//!
+//! Dal M3.3 il backend serve due endpoint, il canale amministrativo (D5.3) e
+//! l'endpoint del controller di prova (AD-033), e si specializza sulla
+//! tipologia ([`super::EndpointKind`]): cambiano il prefisso del nome e il
+//! limite delle istanze; nome, DACL, istanze, cornice e verifiche dei due
+//! estremi sono gli stessi e non sono duplicati.
 //!
 //! Il nome deriva dal SID del token, la DACL è esplicita e protetta su ogni
 //! istanza e la prima creazione usa `FILE_FLAG_FIRST_PIPE_INSTANCE`. Non
@@ -11,9 +17,10 @@
 //! Unix.
 
 mod client;
-mod frame;
+mod endpoint;
+pub(crate) mod frame;
 mod name;
-mod pipe;
+pub(crate) mod pipe;
 mod security;
 mod server;
 
@@ -22,7 +29,13 @@ mod tests;
 
 pub(super) use super::error::AdminError;
 
+pub(crate) use client::{expected_daemon_path, pipe_connect_error, verify_server};
 pub use client::{query_status, status_endpoint};
+pub(crate) use endpoint::PipeEndpoint;
+pub(crate) use name::pipe_name;
+pub(crate) use security::authenticate_client;
+#[cfg(test)]
+pub(crate) use security::is_impersonating;
 pub use server::Listener;
 
 fn timeout() -> AdminError {

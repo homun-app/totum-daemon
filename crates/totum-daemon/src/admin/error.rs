@@ -93,6 +93,10 @@ pub enum AdminError {
         expected: String,
         actual: Option<String>,
     },
+    /// La revoca dell'impersonazione del client è fallita (Windows): il thread
+    /// è rimasto nel contesto del client, la connessione è chiusa e l'istanza
+    /// ritirata.
+    ImpersonationKept { detail: String },
     /// Il server appartiene a un account diverso da quello del client.
     ForeignServer { expected: u32, actual: u32 },
     /// Il processo server non è verificabile o non è il daemon atteso (Windows).
@@ -244,6 +248,10 @@ impl fmt::Display for AdminError {
                 f,
                 "client di un altro account rifiutato: atteso SID {expected}, osservato {}",
                 actual.as_deref().unwrap_or("non leggibile")
+            ),
+            Self::ImpersonationKept { detail } => write!(
+                f,
+                "revoca dell'impersonazione del client fallita: {detail}; la connessione è chiusa e l'istanza ritirata"
             ),
             Self::ForeignServer { expected, actual } => write!(
                 f,
