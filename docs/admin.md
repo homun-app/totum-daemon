@@ -40,6 +40,16 @@ totum-admin-sock v1 <dispositivo> <inode>
 
 L'evidenza è persistente ma non segreta: un processo dello stesso account può leggerla e riscriverla. Serve a distinguere la provenienza nel modello di minaccia dichiarato di D5.1 (altri account, software che non coopera, residui di processi terminati), non a resistere a un attaccante dello stesso account, che resta fuori perimetro.
 
+### Condivisione con l'endpoint del controller (M3.2)
+
+Dal 5 dicembre 2026 le primitive di questa pagina — creazione protetta, evidenza, sonda e recupero del residuo, cornice dei frame — sono comuni ai due socket locali del daemon e si specializzano sulla tipologia (`admin::EndpointKind`), invece di essere duplicate: il canale amministrativo e l'endpoint del controller di prova ([m3-controller.md](m3-controller.md)) coesistono nella stessa radice, ciascuno con il proprio slot, il proprio socket, la propria evidenza e la propria etichetta nelle diagnosi. L'evidenza del controller ha lo stesso formato e un magico proprio:
+
+```text
+totum-controller-sock v1 <dispositivo> <inode>
+```
+
+Così l'evidenza di un socket non può dichiarare la creazione dell'altro: una voce `controller.sock` con accanto l'evidenza di `admin.sock` è di provenienza ignota e l'avvio fallisce senza rimozioni, come un socket senza evidenza. La cornice ha imparato a leggere in due tempi — il primo byte senza scadenza, il resto entro i 5 secondi — perché una connessione di `watch` resta muta per ore; per il canale amministrativo, che legge l'intero frame entro la scadenza dello scambio, nulla cambia. Il limite delle connessioni servite è proprio di ciascun canale: 8 per l'amministrativo, 4 per il controller.
+
 ## Framing
 
 Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito da un documento JSON UTF-8 del crate `totum-contract`. Il prefisso è trasporto, non envelope: non aggiunge campi al contratto.

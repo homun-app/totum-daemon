@@ -18,7 +18,7 @@ const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const VALID_FIXTURES: [&str; 36] = [
+const VALID_FIXTURES: [&str; 38] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
@@ -45,6 +45,8 @@ const VALID_FIXTURES: [&str; 36] = [
     "valid/request-update.json",
     "valid/command-submit.json",
     "valid/command-receipt.json",
+    "valid/command-receipt-rejected-confirmation-required.json",
+    "valid/command-receipt-rejected-permission-denied.json",
     "valid/command-lookup.json",
     "valid/command-lookup-result.json",
     "valid/stream-open.json",
@@ -463,6 +465,42 @@ fn controller_fixtures_decode_with_expected_values() {
             }
         }
         other => panic!("expected a command lookup result, found {other:?}"),
+    }
+}
+
+#[test]
+fn authorization_refusal_fixtures_decode_with_the_expected_codes() {
+    // I due codici con cui l'hub rifiuta una decisione per autorizzazione
+    // (M3.2, AD-032): la conferma mancante è riprovabile, il resto no.
+    let message = decode_fixture("valid/command-receipt-rejected-confirmation-required.json");
+    assert_eq!(message.envelope.message_type, MessageType::CommandReceipt);
+    assert_eq!(message.envelope.correlation_id, None);
+    match controller(&message) {
+        ControllerMessage::CommandReceipt(receipt) => {
+            assert_eq!(receipt.command_id.as_str(), "command-4");
+            assert_eq!(receipt.state, CommandState::Rejected);
+            assert!(receipt.outcome.is_none());
+            let error = receipt.error.as_ref().expect("errore del rifiuto");
+            assert_eq!(error.code, ErrorCode::ConfirmationRequired);
+            assert_eq!(error.code.wire_name(), "confirmationRequired");
+            assert!(error.retryable);
+            assert_eq!(error.detail.as_deref(), Some("confirmationRequired"));
+        }
+        other => panic!("expected a command receipt, found {other:?}"),
+    }
+
+    let message = decode_fixture("valid/command-receipt-rejected-permission-denied.json");
+    match controller(&message) {
+        ControllerMessage::CommandReceipt(receipt) => {
+            assert_eq!(receipt.command_id.as_str(), "command-5");
+            assert_eq!(receipt.state, CommandState::Rejected);
+            let error = receipt.error.as_ref().expect("errore del rifiuto");
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(error.code.wire_name(), "permissionDenied");
+            assert!(!error.retryable);
+            assert_eq!(error.detail.as_deref(), Some("sessionNotGranted"));
+        }
+        other => panic!("expected a command receipt, found {other:?}"),
     }
 }
 

@@ -192,6 +192,34 @@ pub enum ErrorCode {
     AlreadyResolved,
     RateLimited,
     AdapterFailure,
+    /// L'hub ha rifiutato la decisione perché la sua classe effettiva è
+    /// `high` e il controller non ha confermato esplicitamente (M3.2,
+    /// AD-032). È riprovabile: lo stesso comando con `confirmed` vero passa.
+    ConfirmationRequired,
+    /// L'hub ha rifiutato la decisione per autorizzazione: sessione o tipo
+    /// fuori dai grant, classe oltre il massimo concesso, decisioni remote
+    /// sospese o provenienza non verificata (M3.2, AD-032). Non è riprovabile
+    /// con lo stesso comando.
+    PermissionDenied,
+}
+
+impl ErrorCode {
+    /// Nome con cui il codice viaggia sul filo.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ProtocolIncompatible => "protocolIncompatible",
+            Self::InvalidPayload => "invalidPayload",
+            Self::UnsupportedCapability => "unsupportedCapability",
+            Self::TargetUnavailable => "targetUnavailable",
+            Self::StaleRevision => "staleRevision",
+            Self::RequestExpired => "requestExpired",
+            Self::AlreadyResolved => "alreadyResolved",
+            Self::RateLimited => "rateLimited",
+            Self::AdapterFailure => "adapterFailure",
+            Self::ConfirmationRequired => "confirmationRequired",
+            Self::PermissionDenied => "permissionDenied",
+        }
+    }
 }
 
 /// Errore applicativo strutturato. `detail` è un dettaglio redatto dal
@@ -250,3 +278,33 @@ impl fmt::Display for ProtocolError {
 }
 
 impl std::error::Error for ProtocolError {}
+
+#[cfg(test)]
+mod error_code_tests {
+    use super::ErrorCode;
+
+    #[test]
+    fn the_wire_names_are_the_serialized_ones() {
+        // I nomi sono scritti a mano perché la CLI li stampa senza
+        // serializzare: devono coincidere con quelli della codifica.
+        for code in [
+            ErrorCode::ProtocolIncompatible,
+            ErrorCode::InvalidPayload,
+            ErrorCode::UnsupportedCapability,
+            ErrorCode::TargetUnavailable,
+            ErrorCode::StaleRevision,
+            ErrorCode::RequestExpired,
+            ErrorCode::AlreadyResolved,
+            ErrorCode::RateLimited,
+            ErrorCode::AdapterFailure,
+            ErrorCode::ConfirmationRequired,
+            ErrorCode::PermissionDenied,
+        ] {
+            assert_eq!(
+                serde_json::to_value(code).expect("codice serializzabile"),
+                serde_json::json!(code.wire_name()),
+                "{code:?}"
+            );
+        }
+    }
+}

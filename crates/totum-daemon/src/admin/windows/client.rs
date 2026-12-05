@@ -77,6 +77,7 @@ fn connect_error(endpoint: &Path, error: &std::io::Error) -> AdminError {
                 || code == windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND as i32 =>
         {
             AdminError::EndpointAbsent {
+                kind: crate::admin::EndpointKind::Admin,
                 endpoint: endpoint.to_path_buf(),
             }
         }

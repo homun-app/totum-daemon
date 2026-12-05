@@ -29,6 +29,13 @@ e in `message` sono messaggi completi — `sessionUpdate` oppure `requestUpdate`
 con il loro envelope — e soltanto quelli. Anche queste fixture sono
 nell'elenco `VALID_FIXTURES` di `fixtures.rs`.
 
+Da M3.2, due ricevute `rejected` con cui l'hub rifiuta una decisione per
+autorizzazione (AD-032): `command-receipt-rejected-confirmation-required.json`,
+con il codice `confirmationRequired`, riprovabile, e
+`command-receipt-rejected-permission-denied.json`, con il codice
+`permissionDenied`, non riprovabile. Il `detail` è il solo nome della variante
+del rifiuto. Sono nell'elenco `VALID_FIXTURES` di `fixtures.rs`.
+
 ## `invalid/`
 
 Input che la decodifica deve rifiutare senza panico: superficie e tipo

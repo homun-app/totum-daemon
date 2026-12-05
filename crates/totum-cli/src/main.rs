@@ -1,4 +1,4 @@
-//! CLI locale di Totum (D1, D5.1, D10, M3.1).
+//! CLI locale di Totum (D1, D5.1, D10, M3.1, M3.2).
 //!
 //! `status` interroga il canale amministrativo di macOS, Linux e Windows e,
 //! quando il rapporto lo porta, stampa il riepilogo dell'hub residente (M2.3).
@@ -9,7 +9,9 @@
 //! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
 //! ampliano capacità richiedono `--confirm`. `controllers local-test enable`
 //! e `disable` attivano e disattivano il controller di prova locale, con nome
-//! e grant fissi (M3.1).
+//! e grant fissi (M3.1). `watch`, `decide` e `reply` parlano con l'endpoint
+//! del controller di prova attraverso il client della libreria del daemon
+//! (M3.2): la CLI non acquisisce una dipendenza dai documenti JSON.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -29,6 +31,14 @@ use totum_daemon::platform;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::admin::{AdapterSummaryState, HubSummary, HubSummaryState, IdentityState};
 
+mod surface;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use surface::unavailable;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use surface::{decide, reply, watch};
+
 const USAGE: &str = "Uso: totum <comando> [opzioni]
 
 Comandi:
@@ -39,6 +49,9 @@ Comandi:
   controllers revoke <id>
   controllers local-test enable [--confirm]
   controllers local-test disable
+  watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux)
+  decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]
+  reply <sessione> <richiesta> <testo> [--confirm]
   policy                        mostra la policy
   policy --action <impronta> --class <low|medium|high> [--confirm]
   policy --minimum <approval|input> --class <low|medium|high> [--confirm]
@@ -48,7 +61,9 @@ Comandi:
   doctor                        controlli locali in sola lettura
   --version
 
-Le modifiche richiedono che il daemon non sia in esecuzione.";
+Le modifiche richiedono che il daemon non sia in esecuzione.
+watch, decide e reply richiedono `totum controllers local-test enable --confirm`
+e un daemon in esecuzione.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -79,6 +94,24 @@ fn main() -> ExitCode {
     if command == OsStr::new("controllers") {
         return controllers(rest);
     }
+    if command == OsStr::new("watch") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return watch(rest);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return unavailable("watch");
+    }
+    if command == OsStr::new("decide") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return decide(rest);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return unavailable("decide");
+    }
+    if command == OsStr::new("reply") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return reply(rest);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return unavailable("reply");
+    }
     if command == OsStr::new("policy") {
         return policy(rest);
     }
@@ -104,6 +137,14 @@ fn usage(args: &[OsString]) -> ExitCode {
     eprintln!("totum: comando o argomenti non supportati: {command}");
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+/// Argomenti come testo, nella forma in cui l'utente li ha scritti.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn strings(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 fn fail(message: impl std::fmt::Display) -> ExitCode {
@@ -351,8 +392,20 @@ fn list_controllers() -> ExitCode {
                         .iter()
                         .map(|kind| request_kind_name(*kind))
                         .collect();
+                    // M3.2: una voce `local-test` attiva ma con nome o grant
+                    // diversi da quelli fissi — si ottiene soltanto scrivendo
+                    // il file a mano — non abilita l'endpoint del controller
+                    // finché `enable --confirm` non la ripristina.
+                    let altered = controller_registry::is_local_test(&controller.id)
+                        && controller.state == controller_registry::ControllerState::Active
+                        && !controller.has_fixed_local_test_grants();
+                    let suffix = if altered {
+                        " (grant diversi da quelli fissi: riabilita con --confirm)"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "{} {:?} {} rev={} maxClass={} kinds={} destinations={}",
+                        "{} {:?} {} rev={} maxClass={} kinds={} destinations={}{suffix}",
                         controller.id,
                         controller.name,
                         controller.state.as_str(),

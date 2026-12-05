@@ -92,8 +92,8 @@ use crate::lifecycle::{AdapterLifecycle, DiscoveryOutcome, LifecycleError};
 use crate::registry::{Registry, RegistryError, SessionRecord, TotumSessionId};
 use crate::requests::{self, Decision, RequestError, RequestEvent, RequestKey, Requests};
 use crate::streaming::{
-    self, Destination, HubStream, Poll, Resume, Snapshot, StreamError, StreamEvent, StreamEventId,
-    StreamId,
+    self, Destination, Heartbeat, HubStream, Poll, Resume, Snapshot, StreamError, StreamEvent,
+    StreamEventId, StreamId,
 };
 
 /// Capability effettiva con cui una sessione può far aprire una richiesta di
@@ -251,7 +251,7 @@ impl From<command_dispatch::DispatchError> for HubError {
 /// da un documento che il contratto non ha codificato, o di cui non accetta
 /// l'identificatore: in tutti questi casi lo stato in memoria è già mutato e
 /// non coincide più con il journal.
-fn involves_a_write(error: &HubError) -> bool {
+pub(crate) fn involves_a_write(error: &HubError) -> bool {
     matches!(
         error,
         HubError::Journal(_)
@@ -628,14 +628,33 @@ impl Hub {
     }
 
     /// Stato corrente di un comando, dopo una disconnessione avvenuta fra
-    /// invio e ack.
-    ///
-    /// In M2.2 la consultazione non conosce il chiamante. Il comando registrato
-    /// conserva il controller che l'ha inviato, ma solo `submit` lo verifica:
-    /// restringere anche la consultazione al chiamante spetta all'endpoint della
-    /// superficie B (M3).
+    /// invio e ack. È la consultazione senza chiamante, usata dalle prove.
     pub fn lookup(&self, command: &CommandId) -> CommandLookupResult {
         self.commands.lookup(command)
+    }
+
+    /// Stato corrente di un comando, ristretto al controller che lo ha
+    /// registrato (M3.2): l'endpoint della superficie B consulta a nome di un
+    /// controller, e la ricevuta di un comando appartiene soltanto a chi lo ha
+    /// inviato. Per ogni altro controller l'esito è `notFound`.
+    pub fn lookup_for(&self, controller: &str, command: &CommandId) -> CommandLookupResult {
+        self.commands.lookup_for(controller, command)
+    }
+
+    /// Chiude uno stream perché la sua connessione è terminata, da una parte o
+    /// dall'altra (M3.2). Il cursore resta valido: un client che riconnette lo
+    /// può ripresentare. È un'operazione di memoria e non scrive nel journal.
+    pub fn disconnect(&mut self, stream: StreamId) -> Result<(), HubError> {
+        self.streams.disconnect(stream).map_err(HubError::from)
+    }
+
+    /// Battito di uno stream aperto (M3.2): ripete l'ultimo cursore consegnato
+    /// e dichiara se restano eventi visibili oltre, senza emettere token nuovi
+    /// e senza consegnare nulla.
+    pub fn heartbeat(&mut self, stream: StreamId) -> Result<Heartbeat, HubError> {
+        self.streams
+            .heartbeat(&self.journal, stream)
+            .map_err(HubError::from)
     }
 
     /// Registra un controller con i suoi grant. Dai grant ricava le

@@ -370,9 +370,12 @@ impl Administration {
     ///
     /// L'abilitazione è un ampliamento e richiede [`Confirmation::Confirmed`]:
     /// senza, nulla cambia e nessun evento viene pubblicato. Una voce già
-    /// attiva non cambia nulla, anche senza conferma. È l'unico controller che
-    /// può tornare attivo dopo una revoca; il cambio pubblica
-    /// `controllerChanged` con il tipo `enabled`.
+    /// attiva e integra — nome e grant fissi — non cambia nulla, anche senza
+    /// conferma. Una voce attiva ma alterata, con nome o grant diversi da
+    /// quelli fissi (M3.2), è ripristinata ai valori fissi: è un cambio, richiede
+    /// la conferma e pubblica `controllerChanged` con il tipo `enabled`, come
+    /// la creazione e il ritorno da una revoca. È l'unico controller che può
+    /// tornare attivo dopo una revoca.
     pub fn enable_local_test(
         &self,
         confirmation: Confirmation,

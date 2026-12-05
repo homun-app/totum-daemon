@@ -26,6 +26,12 @@
 //! [`Registry::disable_local_test`]. È l'unico controller che può tornare
 //! attivo dopo una revoca, perché la sua identità è l'account stesso e non
 //! esiste una chiave da revocare; per ogni altro la revoca resta definitiva.
+//!
+//! M3.2 stabilisce quando la voce abilita davvero il daemon:
+//! [`Registry::local_test`] distingue una voce assente, disabilitata, alterata
+//! — attiva con nome o grant diversi da quelli fissi, cosa che si ottiene
+//! soltanto scrivendo il file a mano — e abilitata. Una voce alterata conta
+//! come non abilitata e `enable_local_test` la ripristina ai valori fissi.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -171,6 +177,29 @@ impl Controller {
         }
         Ok(())
     }
+
+    /// Vero se la voce porta il nome e i grant fissi del controller di prova
+    /// locale (M3.2). Ha senso soltanto per la voce `local-test`: per ogni
+    /// altra voce è falso, perché il nome fisso è quello della voce di prova.
+    pub fn has_fixed_local_test_grants(&self) -> bool {
+        self.name == LOCAL_TEST_NAME && self.grants == ControllerGrants::local_test()
+    }
+}
+
+/// Stato della voce del controller di prova locale rispetto ai valori fissi
+/// (M3.2). Il daemon crea l'endpoint del controller soltanto per
+/// [`LocalTest::Enabled`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalTest {
+    /// La voce non esiste.
+    Absent,
+    /// La voce è revocata: il controller è disabilitato.
+    Disabled,
+    /// La voce è attiva ma con nome o grant diversi da quelli fissi, che si
+    /// ottiene soltanto scrivendo il file a mano: conta come non abilitata.
+    Altered,
+    /// La voce è attiva con nome e grant fissi: il controller è abilitato.
+    Enabled,
 }
 
 /// Registro dei controller con la revisione complessiva.
@@ -210,6 +239,16 @@ impl Registry {
         self.controllers
             .iter()
             .find(|controller| controller.id == id)
+    }
+
+    /// Stato della voce del controller di prova locale (M3.2).
+    pub fn local_test(&self) -> LocalTest {
+        match self.get(LOCAL_TEST_ID) {
+            None => LocalTest::Absent,
+            Some(controller) if controller.state != ControllerState::Active => LocalTest::Disabled,
+            Some(controller) if controller.has_fixed_local_test_grants() => LocalTest::Enabled,
+            Some(_) => LocalTest::Altered,
+        }
     }
 
     /// Aggiunge una voce; errore se l'identificativo esiste già.
@@ -341,14 +380,13 @@ impl Registry {
     ///
     /// Se la voce manca, la crea attiva; se è revocata, la riporta attiva con
     /// nome e grant fissi; in entrambi i casi la revisione della voce e quella
-    /// del registro avanzano. Se è già attiva non cambia nulla. Una voce attiva
-    /// con grant diversi da quelli fissi — si ottiene soltanto modificando il
-    /// file a mano — resta com'è.
+    /// del registro avanzano. Se è già attiva **e integra** — nome e grant
+    /// fissi — non cambia nulla. Una voce attiva con nome o grant diversi da
+    /// quelli fissi, che si ottiene soltanto modificando il file a mano, conta
+    /// come non abilitata dal daemon (M3.2): `enable` la ripristina ai valori
+    /// fissi con una revisione nuova.
     pub fn enable_local_test(&mut self) -> Result<Change, RegistryError> {
-        let active = self.controllers.iter().any(|controller| {
-            controller.id == LOCAL_TEST_ID && controller.state == ControllerState::Active
-        });
-        if active {
+        if self.local_test() == LocalTest::Enabled {
             return Ok(unchanged(
                 LOCAL_TEST_ID,
                 ChangeKind::Enabled,
@@ -1012,5 +1050,84 @@ mod tests {
             panic!("registro non riconosciuto");
         };
         assert_eq!(parsed, registry);
+    }
+
+    #[test]
+    fn an_altered_active_local_test_counts_as_not_enabled_until_repaired() {
+        // M3.2: una voce attiva con nome o grant diversi da quelli fissi si
+        // ottiene soltanto scrivendo il file a mano. Il daemon non si fida del
+        // file: la voce conta come non abilitata e `enable` la ripristina con
+        // una revisione nuova.
+        let mut registry = Registry::empty();
+        assert_eq!(registry.local_test(), LocalTest::Absent);
+        registry.enable_local_test().expect("abilitazione");
+        assert_eq!(registry.local_test(), LocalTest::Enabled);
+        let intact = registry.enable_local_test().expect("voce integra");
+        assert!(!intact.changed);
+        assert_eq!(registry.grant_revision(), 1);
+
+        let document = String::from_utf8(serialize(&registry).expect("serializzazione"))
+            .expect("registro UTF-8");
+        for (position, from, to) in [
+            ("grant", "\"maxClass\":\"high\"", "\"maxClass\":\"low\""),
+            ("nome", "Prova locale", "Drift"),
+            (
+                "tipi",
+                "\"kinds\":[\"approval\",\"input\"]",
+                "\"kinds\":[\"approval\"]",
+            ),
+            (
+                "destinazioni",
+                "\"destinations\":[{\"kind\":\"hub\"}]",
+                "\"destinations\":[]",
+            ),
+        ] {
+            assert!(document.contains(from), "{position}: {document}");
+            let altered_text = document.replace(from, to);
+            let Parsed::Registered(altered) = parse(altered_text.as_bytes()) else {
+                panic!("il registro alterato ({position}) resta leggibile: {altered_text}");
+            };
+            assert_eq!(
+                altered.local_test(),
+                LocalTest::Altered,
+                "una voce attiva alterata ({position}) non è abilitata"
+            );
+
+            let mut repaired = altered;
+            let change = repaired.enable_local_test().expect("riparazione");
+            assert!(change.changed, "{position}: la riparazione è un cambio");
+            assert_eq!(change.kind, ChangeKind::Enabled);
+            assert_eq!(change.grant_revision, 2, "{position}: revisione nuova");
+            assert_eq!(repaired.local_test(), LocalTest::Enabled, "{position}");
+            let controller = repaired.get(LOCAL_TEST_ID).expect("voce");
+            assert_eq!(controller.name, LOCAL_TEST_NAME);
+            assert_eq!(controller.grants, ControllerGrants::local_test());
+            assert_eq!(controller.revision, 2);
+            // Nome e grant tornano quelli fissi; le revisioni sono nuove.
+            let restored = document
+                .replace("\"grantRevision\":1,", "\"grantRevision\":2,")
+                .replace("\"revision\":1,", "\"revision\":2,");
+            assert_ne!(restored, document, "{position}");
+            assert_eq!(
+                String::from_utf8(serialize(&repaired).expect("serializzazione"))
+                    .expect("registro UTF-8"),
+                restored,
+                "{position}: la voce riparata è quella integrale, a revisione nuova"
+            );
+        }
+
+        // Una voce revocata è disabilitata anche se alterata.
+        let mut revoked = Registry::empty();
+        revoked.enable_local_test().expect("abilitazione");
+        revoked.disable_local_test().expect("disabilitazione");
+        assert_eq!(revoked.local_test(), LocalTest::Disabled);
+        if let Some(controller) = revoked
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == LOCAL_TEST_ID)
+        {
+            controller.name = "Drift".to_owned();
+        }
+        assert_eq!(revoked.local_test(), LocalTest::Disabled);
     }
 }

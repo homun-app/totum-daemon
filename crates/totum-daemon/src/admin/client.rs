@@ -18,7 +18,7 @@ use crate::platform;
 
 use super::error::AdminError;
 use super::protocol::{interpret, request};
-use super::{EXCHANGE_TIMEOUT, SOCKET_FILE};
+use super::{EXCHANGE_TIMEOUT, EndpointKind, SOCKET_FILE};
 
 /// Percorso dell'endpoint amministrativo, ricavato senza scrivere nulla.
 ///
@@ -55,6 +55,7 @@ pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
 fn connect_error(endpoint: &Path, error: &io::Error) -> AdminError {
     match error.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => AdminError::EndpointAbsent {
+            kind: EndpointKind::Admin,
             endpoint: endpoint.to_path_buf(),
         },
         _ => AdminError::Connect {
@@ -65,7 +66,7 @@ fn connect_error(endpoint: &Path, error: &io::Error) -> AdminError {
 }
 
 /// Confronta l'account del server con quello del client.
-pub(super) fn require_server_account(
+pub(crate) fn require_server_account(
     peer: io::Result<u32>,
     expected: u32,
 ) -> Result<(), AdminError> {

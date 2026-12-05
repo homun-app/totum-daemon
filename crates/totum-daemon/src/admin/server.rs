@@ -45,7 +45,7 @@ impl Listener {
         identity: &crate::identity::Identity,
     ) -> Result<Self, AdminError> {
         Ok(Self {
-            bound: Bound::bind(root)?,
+            bound: Bound::bind(root, super::EndpointKind::Admin)?,
             live: Arc::new(AtomicUsize::new(0)),
             status: Status::new(identity),
         })
@@ -156,8 +156,9 @@ fn handle(mut stream: UnixStream, status: Status) {
 /// Confronta l'account del peer con quello atteso.
 ///
 /// È separato dalla lettura nativa per poter provare i due rifiuti senza
-/// privilegi; con due account reali la prova è quella dell'harness TB-08.
-pub(super) fn require_same_account(
+/// privilegi; con due account reali la prova è quella dell'harness TB-08. Lo
+/// stesso controllo è usato dall'endpoint del controller (M3.2).
+pub(crate) fn require_same_account(
     peer: std::io::Result<u32>,
     expected: u32,
 ) -> Result<(), AdminError> {

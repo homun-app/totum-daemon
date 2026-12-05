@@ -13,13 +13,21 @@ use totum_contract::{DecodeError, EncodeError};
 
 use crate::platform::PlatformError;
 
+use super::EndpointKind;
+
 /// Guasto della scoperta, della connessione o dello scambio locale.
+///
+/// Le varianti che riguardano la creazione o l'assenza di un endpoint portano
+/// la sua [`EndpointKind`], da cui dipende l'etichetta della diagnosi.
 #[derive(Debug)]
 pub enum AdminError {
     /// La radice di stato per account non esiste.
     StateAbsent { root: PathBuf },
-    /// L'endpoint amministrativo non esiste o non è in ascolto.
-    EndpointAbsent { endpoint: PathBuf },
+    /// L'endpoint non esiste o non è in ascolto.
+    EndpointAbsent {
+        kind: EndpointKind,
+        endpoint: PathBuf,
+    },
     /// Il percorso dell'endpoint supera il limite di `sun_path`.
     PathTooLong {
         endpoint: PathBuf,
@@ -39,7 +47,11 @@ pub enum AdminError {
     /// La pipe non è stata creata.
     PipeCreate { endpoint: PathBuf, detail: String },
     /// La voce presente non è un socket proprio con protezioni attese.
-    UnexpectedEndpoint { endpoint: PathBuf, detail: String },
+    UnexpectedEndpoint {
+        kind: EndpointKind,
+        endpoint: PathBuf,
+        detail: String,
+    },
     /// Il socket è stato creato ma la protezione non è stata confermata.
     InsecureEndpoint { endpoint: PathBuf, detail: String },
     /// Un altro processo è in ascolto: nessuna rimozione e nessun avvio.
@@ -47,13 +59,29 @@ pub enum AdminError {
     /// L'endpoint residuo non è decidibile senza un rischio.
     AmbiguousEndpoint { endpoint: PathBuf, detail: String },
     /// Manca un'evidenza valida della creazione del socket da parte di Totum.
-    UnprovenEndpoint { endpoint: PathBuf, detail: String },
+    UnprovenEndpoint {
+        kind: EndpointKind,
+        endpoint: PathBuf,
+        detail: String,
+    },
     /// L'evidenza non coincide con l'identità della voce presente.
-    EvidenceMismatch { endpoint: PathBuf, detail: String },
+    EvidenceMismatch {
+        kind: EndpointKind,
+        endpoint: PathBuf,
+        detail: String,
+    },
     /// Il nome dell'evidenza è occupato da un oggetto non riconosciuto.
-    UnexpectedEvidence { path: PathBuf, detail: String },
+    UnexpectedEvidence {
+        kind: EndpointKind,
+        path: PathBuf,
+        detail: String,
+    },
     /// L'evidenza non è stata persistita dopo la creazione del socket.
-    EvidenceWrite { endpoint: PathBuf, detail: String },
+    EvidenceWrite {
+        kind: EndpointKind,
+        endpoint: PathBuf,
+        detail: String,
+    },
     /// La connessione è fallita per un motivo diverso dall'assenza.
     Connect { endpoint: PathBuf, detail: String },
     /// Le credenziali del peer non sono leggibili.
@@ -103,9 +131,10 @@ impl fmt::Display for AdminError {
                 "radice di stato assente ({}): il daemon non è in esecuzione",
                 root.display()
             ),
-            Self::EndpointAbsent { endpoint } => write!(
+            Self::EndpointAbsent { kind, endpoint } => write!(
                 f,
-                "endpoint amministrativo assente o non in ascolto ({}): il daemon non è in esecuzione",
+                "endpoint {} assente o non in ascolto ({}): il daemon non è in esecuzione",
+                kind.label(),
                 endpoint.display()
             ),
             Self::PathTooLong {
@@ -138,9 +167,14 @@ impl fmt::Display for AdminError {
                 "creazione della pipe {} fallita: {detail}",
                 endpoint.display()
             ),
-            Self::UnexpectedEndpoint { endpoint, detail } => write!(
+            Self::UnexpectedEndpoint {
+                kind,
+                endpoint,
+                detail,
+            } => write!(
                 f,
-                "endpoint amministrativo inatteso ({}): {detail}; nessuna rimozione",
+                "endpoint {} inatteso ({}): {detail}; nessuna rimozione",
+                kind.label(),
                 endpoint.display()
             ),
             Self::InsecureEndpoint { endpoint, detail } => write!(
@@ -158,24 +192,40 @@ impl fmt::Display for AdminError {
                 "endpoint esistente non recuperabile con certezza ({}): {detail}; nessuna rimozione",
                 endpoint.display()
             ),
-            Self::UnprovenEndpoint { endpoint, detail } => write!(
+            Self::UnprovenEndpoint {
+                kind,
+                endpoint,
+                detail,
+            } => write!(
                 f,
-                "endpoint amministrativo di provenienza ignota ({}): {detail}; nessuna rimozione",
+                "endpoint {} di provenienza ignota ({}): {detail}; nessuna rimozione",
+                kind.label(),
                 endpoint.display()
             ),
-            Self::EvidenceMismatch { endpoint, detail } => write!(
+            Self::EvidenceMismatch {
+                kind,
+                endpoint,
+                detail,
+            } => write!(
                 f,
-                "identità dell'endpoint amministrativo discordante dall'evidenza ({}): {detail}; nessuna rimozione",
+                "identità dell'endpoint {} discordante dall'evidenza ({}): {detail}; nessuna rimozione",
+                kind.label(),
                 endpoint.display()
             ),
-            Self::UnexpectedEvidence { path, detail } => write!(
+            Self::UnexpectedEvidence { kind, path, detail } => write!(
                 f,
-                "evidenza dell'endpoint amministrativo inattesa ({}): {detail}; nessuna rimozione",
+                "evidenza dell'endpoint {} inattesa ({}): {detail}; nessuna rimozione",
+                kind.label(),
                 path.display()
             ),
-            Self::EvidenceWrite { endpoint, detail } => write!(
+            Self::EvidenceWrite {
+                kind,
+                endpoint,
+                detail,
+            } => write!(
                 f,
-                "evidenza dell'endpoint amministrativo non persistita ({}): {detail}; l'endpoint resta e non viene rimosso",
+                "evidenza dell'endpoint {} non persistita ({}): {detail}; l'endpoint resta e non viene rimosso",
+                kind.label(),
                 endpoint.display()
             ),
             Self::Connect { endpoint, detail } => write!(

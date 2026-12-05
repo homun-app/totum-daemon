@@ -1,0 +1,13 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-receipt-permission",
+  "type": "commandReceipt",
+  "commandId": "command-5",
+  "state": "rejected",
+  "error": {
+    "code": "permissionDenied",
+    "retryable": false,
+    "detail": "sessionNotGranted"
+  }
+}

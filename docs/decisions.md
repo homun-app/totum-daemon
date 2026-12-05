@@ -1166,3 +1166,30 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Limiti.** Il progetto è l'identificativo dichiarato dall'adapter, quello che la vista `sessionUpdate` pubblica già. Due adapter che dichiarano lo stesso `projectId` sono coperti dallo stesso grant di progetto finché non esisteranno identificativi Totum per i progetti. In M3 nessun controller usa grant di progetto.
 
 **Revisione.** Quando esisteranno identificativi Totum per i progetti, o il primo controller con grant di progetto.
+
+## AD-032 — Endpoint locale del controller (M3.2)
+
+**Data:** 5 dicembre 2026. **Stato:** accettata, attuata con M3.2 il 5 dicembre 2026; scelte e scostamenti nell'[esito dell'implementazione](m3-controller.md#esito-dellimplementazione-5-dicembre-2026). **Ambito:** modulo `controller`, `resident`, `startup`, CLI; estende AD-015, AD-023 e AD-029. Specifica in [m3-controller.md](m3-controller.md#m32--endpoint-del-controller-e-cli-macos-e-linux).
+
+**Problema.** La superficie B esiste come libreria (D8, D9, M3.1) ma nessun processo la serve. M3 deve farla usare dalla CLI sullo stesso account, senza aprire una superficie che resti in ascolto quando nessun controller è abilitato e senza che un client lento rallenti l'hub.
+
+**Decisione.**
+
+- **Endpoint condizionato.** `controller.sock` esiste soltanto se `local-test` è attivo, con nome e grant fissi, nel registro letto all'avvio. Una voce alterata a mano non abilita nulla.
+- **Stesso modello di sicurezza del canale amministrativo:** socket nella radice 0700, evidenza persistita, verifica dell'UID del peer da entrambe le parti, cornice e limiti invariati. L'identità è dell'account: ogni processo dello stesso account parla come `local-test`.
+- **Proprietario unico dell'hub (AD-029).** Le connessioni parlano con il thread dell'hub soltanto per canali. Il canale in uscita di ogni connessione è limitato: se è pieno, l'hub chiude lo stream e la connessione, e il client riprende con il cursore. Il giro attende le richieste con `recv_timeout` invece di dormire.
+- **Rifiuti dell'autorizzazione come ricevute.** Due codici nuovi del contratto: `confirmationRequired`, riprovabile, e `permissionDenied`, non riprovabile. La versione del contratto resta 1.0 (AD-027).
+- **macOS e Linux prima di Windows.** La named pipe del controller arriva con M3.3, con l'autenticazione di AD-024.
+
+**Alternative scartate.**
+
+- **Servire il controller sul canale amministrativo.** Mescola una superficie a richiesta e risposta di cinque secondi con stream che durano ore, e non permette di chiudere la superficie B quando `local-test` è spento.
+- **Endpoint sempre presente, rifiuto alla connessione.** Lascia una superficie in ascolto senza controller abilitato.
+- **Accodare senza limite verso un client lento.** Fa crescere la memoria del daemon al ritmo del journal; disconnettere e riprendere con il cursore è il comportamento previsto da D9.
+- **Mappare i rifiuti su `invalidPayload`.** Nasconde al controller se deve confermare o se non ha il permesso.
+
+**Conseguenze.** Abilitare o disabilitare `local-test` richiede il riavvio del daemon, coerente con il rifiuto delle modifiche al registro a daemon in esecuzione. La CLI diventa il primo client reale della superficie B.
+
+**Attuazione (M3.2, 5 dicembre 2026).** L'endpoint è una tipologia del canale amministrativo (`admin::EndpointKind`), non una copia: stesse primitive di creazione, evidenza, sonda e recupero, con evidenza dal magico proprio, così quella di un socket non dichiara la creazione dell'altro. Il thread dell'hub attende le richieste con `recv_timeout` al posto del sonno, serve al più 64 richieste per giro e per ogni stream aperto accoda le consegne di `poll` a lotti di 32 e, dopo 10 secondi di silenzio, un battito. Una connessione oltre il limite di 4 è chiusa in scrittura appena accettata. Un rifiuto dell'autorizzazione è una ricevuta `rejected` con `confirmationRequired` oppure `permissionDenied` e il solo nome della variante come dettaglio; ogni altro errore dell'hub su un comando chiude la connessione, salvo quello che coinvolge una scrittura e blocca l'hub. Gli eventi dell'amministrazione, che hanno destinazione `hub` ma non sono documenti della superficie B, non si consegnano. `commandLookup` è ristretto al controller che ha registrato il comando. Dettagli e limiti in [m3-controller.md](m3-controller.md).
+
+**Revisione.** Con M3.3 (Windows) e con il primo controller remoto, che porterà un'identità del controller distinta dall'account.
