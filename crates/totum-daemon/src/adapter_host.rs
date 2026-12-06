@@ -23,12 +23,13 @@
 //! - un'operazione distingue accettazione e esito; se il canale cade dopo
 //!   l'accettazione l'esito è [`HostError::OutcomeUnknown`] e non viene
 //!   ritentato;
-//! - i messaggi che l'adapter produce da sé — `sessionEvent`, `requestRaised` e
-//!   `requestResolved` — sono consegnati da [`AdapterHost::next_adapter_event`]
-//!   nell'ordine di arrivo e senza perderli, anche quando arrivano mentre
-//!   l'host attende la risposta a una discovery, a un'operazione o a un ping
-//!   (M2.2). L'host non interpreta le richieste: la provenienza e le decisioni
-//!   appartengono all'hub;
+//! - i messaggi che l'adapter produce da sé — `sessionEvent`, `requestRaised`
+//!   e `requestResolved`, e dal M5.1 anche `discoveryHint` — sono consegnati
+//!   da [`AdapterHost::next_adapter_event`] nell'ordine di arrivo e senza
+//!   perderli, anche quando arrivano mentre l'host attende la risposta a una
+//!   discovery, a un'operazione o a un ping (M2.2). L'host non interpreta le
+//!   richieste né gli avvisi: la provenienza e le decisioni appartengono
+//!   all'hub, e la discovery da rifare a chi lo supervisiona (M5.1);
 //! - l'attesa di una risposta o di un evento dura fino al limite richiesto: la
 //!   fetta di lettura serve a ricontrollare standard error e scadenza, non a
 //!   interrompere l'attesa, e [`HostError::Timeout`] porta il limite richiesto;
@@ -65,9 +66,9 @@ use totum_contract::ids::{
 };
 use totum_contract::message::{AdapterMessage, Body, Message};
 use totum_contract::surface_c::{
-    AdapterHello, Attach, Detach, Discover, DiscoveryResult, Health, Operation, OperationBody,
-    OperationOutcome, Ping, Pong, RequestRaised, RequestResolved, SessionEvent, Shutdown,
-    ShutdownReason,
+    AdapterHello, Attach, Detach, Discover, DiscoveryHint, DiscoveryResult, Health, Operation,
+    OperationBody, OperationOutcome, Ping, Pong, RequestRaised, RequestResolved, SessionEvent,
+    Shutdown, ShutdownReason,
 };
 use totum_contract::version::ADAPTER_SURFACE_VERSION;
 
@@ -120,12 +121,18 @@ pub enum OperationResolution {
 /// Messaggio che l'adapter produce da sé e l'host consegna nell'ordine di
 /// arrivo (M2.2): un evento di sessione, oppure la richiesta del runtime che
 /// si apre o si chiude. Gli ultimi due non sono interpretati dall'host: la
-/// provenienza si verifica nell'hub.
+/// provenienza si verifica nell'hub. Dal M5.1 anche l'avviso con cui l'adapter
+/// chiede una discovery presto: l'host lo consegna e basta, perché la
+/// decisione di rifarla non è sua.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdapterEvent {
     Session(SessionEvent),
     RequestRaised(RequestRaised),
     RequestResolved(RequestResolved),
+    /// Avviso di discovery (M5.1): le capability o l'elenco di alcune
+    /// sessioni sono cambiati. `sessionIds` è informativo e nessuno lo
+    /// verifica.
+    DiscoveryHint(DiscoveryHint),
 }
 
 /// Configurazione dell'host.
@@ -592,10 +599,11 @@ impl AdapterHost {
     /// Legge il prossimo evento delle sessioni attaccate, attendendo al più
     /// `timeout`.
     ///
-    /// Il comportamento è quello di D6: `requestRaised` e `requestResolved`
-    /// restano per questo metodo un messaggio inatteso e mettono la generazione
-    /// in quarantena. Chi legge anche le richieste del runtime usa
-    /// [`Self::next_adapter_event`], di cui condivide l'attesa.
+    /// Il comportamento è quello di D6: `requestRaised`, `requestResolved` e
+    /// `discoveryHint` restano per questo metodo un messaggio inatteso e
+    /// mettono la generazione in quarantena. Chi legge anche le richieste del
+    /// runtime e gli avvisi di discovery usa [`Self::next_adapter_event`], di
+    /// cui condivide l'attesa.
     pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, HostError> {
         match self.next_adapter_event(timeout)? {
             AdapterEvent::Session(event) => Ok(event),
@@ -616,9 +624,9 @@ impl AdapterHost {
     /// o un ping vengono esauriti per prima dalla coda interna. Gli eventi di
     /// sessione passano dalla validazione contestuale di D6: una sessione non
     /// collegata o una revisione regressiva mettono la generazione in
-    /// quarantena. Le richieste del runtime non sono interpretate. Un
-    /// aggiornamento di salute non è un evento: aggiorna l'ultimo stato ricevuto
-    /// e la lettura continua.
+    /// quarantena. Le richieste del runtime e gli avvisi di discovery (M5.1)
+    /// non sono interpretati. Un aggiornamento di salute non è un evento:
+    /// aggiorna l'ultimo stato ricevuto e la lettura continua.
     ///
     /// L'attesa dura fino a `timeout`: una fetta di lettura che scade senza
     /// messaggi non la interrompe, e solo alla scadenza complessiva l'esito è
@@ -650,11 +658,12 @@ impl AdapterHost {
     }
 
     /// Interpreta un messaggio dell'adapter letto mentre l'host attendeva
-    /// altro. Eventi di sessione e richieste del runtime diventano il prossimo
-    /// evento da consegnare, nell'ordine di arrivo; la salute aggiorna l'ultimo
-    /// stato ricevuto e non è un evento; ogni altro tipo è inatteso e viene
-    /// nominato da `expected`. Un tipo inatteso non mette qui la generazione in
-    /// quarantena: lo decide chi ha chiesto la lettura.
+    /// altro. Eventi di sessione, richieste del runtime e avvisi di discovery
+    /// (M5.1) diventano il prossimo evento da consegnare, nell'ordine di
+    /// arrivo; la salute aggiorna l'ultimo stato ricevuto e non è un evento;
+    /// ogni altro tipo è inatteso e viene nominato da `expected`. Un tipo
+    /// inatteso non mette qui la generazione in quarantena: lo decide chi ha
+    /// chiesto la lettura.
     fn interpret(
         &mut self,
         message: AdapterMessage,
@@ -664,6 +673,7 @@ impl AdapterHost {
             AdapterMessage::SessionEvent(event) => self.record_session_event(event)?,
             AdapterMessage::RequestRaised(raised) => AdapterEvent::RequestRaised(raised),
             AdapterMessage::RequestResolved(resolved) => AdapterEvent::RequestResolved(resolved),
+            AdapterMessage::DiscoveryHint(hint) => AdapterEvent::DiscoveryHint(hint),
             AdapterMessage::Health(health) => {
                 self.last_health = Some(health);
                 return Ok(None);
@@ -1219,10 +1229,109 @@ fn capability_for(operation: &OperationBody) -> Option<&'static str> {
     }
 }
 
+/// Lato di prova di un adapter senza processo (vedi [`fake_adapter`]): scrive
+/// gli avvisi di discovery al posto dell'adapter e conta le discovery che
+/// l'hub gli ha chiesto.
+#[cfg(test)]
+pub(crate) struct FakePeer {
+    feed: Sender<Inbound>,
+    discoveries: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl FakePeer {
+    /// Scrive un avviso di discovery per la sessione indicata, come farebbe
+    /// l'adapter: l'host lo consegna al prossimo giro di lettura.
+    pub(crate) fn hint(&self, session: &str) {
+        let hint = DiscoveryHint {
+            session_ids: vec![session.parse().expect("sessione sintetica")],
+        };
+        self.feed
+            .send(Inbound::Message(AdapterMessage::DiscoveryHint(hint)))
+            .expect("coda dell'adapter di prova aperta");
+    }
+
+    /// Discovery che l'hub ha chiesto all'adapter finora.
+    pub(crate) fn discoveries(&self) -> usize {
+        self.discoveries.load(Ordering::SeqCst)
+    }
+}
+
+/// Host pronto senza processo, che dichiara l'istanza data, e il lato che
+/// recita l'adapter ([`FakePeer`]): per le prove del crate — hub e supervisore
+/// — che hanno bisogno di un adapter già pronto senza avviare un binario.
+///
+/// L'hello è già ricevuto e la generazione è la prima. Al posto del processo,
+/// un thread risponde a ogni discovery con uno snapshot senza sessioni e a
+/// ogni ping con il pong, contando le discovery; termina quando l'host viene
+/// rilasciato.
+#[cfg(test)]
+pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
+    let config = HostConfig::new(
+        std::env::temp_dir().join("nessun-adapter"),
+        ProductId::new("reference").expect("prodotto sintetico"),
+        TechnicalSurfaceId::new("synthetic").expect("superficie sintetica"),
+    )
+    .expect("percorso assoluto");
+    let (feed, inbound) = channel();
+    let (outbound, jobs) = sync_channel::<Outbound>(MAX_QUEUED_FRAMES);
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let answering = feed.clone();
+    let counted = Arc::clone(&discoveries);
+    thread::spawn(move || {
+        for job in jobs {
+            let answer = totum_contract::decode(&job.document)
+                .ok()
+                .map(|message| message.body)
+                .and_then(|body| match body {
+                    Body::Adapter(AdapterMessage::Discover(discover)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Some(AdapterMessage::DiscoveryResult(DiscoveryResult {
+                            discovery_id: discover.discovery_id,
+                            runtimes: Vec::new(),
+                            projects: Vec::new(),
+                            sessions: Vec::new(),
+                        }))
+                    }
+                    Body::Adapter(AdapterMessage::Ping(ping)) => {
+                        Some(AdapterMessage::Pong(Pong { nonce: ping.nonce }))
+                    }
+                    _ => None,
+                });
+            // La risposta entra in coda prima della conferma della scrittura:
+            // l'host la trova già in attesa quando l'invio restituisce.
+            if let Some(answer) = answer {
+                let _ = answering.send(Inbound::Message(answer));
+            }
+            let _ = job.ack.send(Ok(()));
+        }
+    });
+    let mut host = AdapterHost::new(config);
+    host.state = HostState::Ready;
+    host.generation = 1;
+    host.hello = Some(AdapterHello {
+        adapter_instance_id: instance.parse().expect("istanza sintetica"),
+        product_id: "reference".parse().expect("prodotto sintetico"),
+        technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+        adapter_version: "0.1.0".to_owned(),
+        supported_protocol: totum_contract::ADAPTER_SUPPORTED_RANGE,
+        declared_capabilities: Vec::new(),
+    });
+    host.inbound = Some(inbound);
+    host.outbound = Some(outbound);
+    (host, FakePeer { feed, discoveries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use totum_contract::surface_c::{HealthState, SessionEventKind, SessionState};
+    use totum_contract::ids::RequestId;
+    use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass, StructuredAction};
+    use totum_contract::surface_c::{
+        ConversationRef, ExecutionRef, HealthState, OperationAccepted, OperationOutcome,
+        OperationResult, ProjectDescriptor, RequestRaised, RuntimeInstance, RuntimeState,
+        SessionDescriptor, SessionEventKind, SessionMode, SessionState,
+    };
 
     /// Host pronto la cui coda in arrivo è alimentata direttamente dalla prova:
     /// nessun processo, così un'attesa che scade è osservabile senza dipendere
@@ -1366,5 +1475,224 @@ mod tests {
             "un sondaggio non attende: {:?}",
             started.elapsed()
         );
+    }
+
+    // --- avvisi di discovery (M5.1) ------------------------------------------
+
+    /// Host pronto la cui coda in uscita è servita da un thread che conferma
+    /// ogni frame, sempre senza processo: così la prova può attendere una
+    /// discovery, un'operazione o un ping con la coda in arrivo alimentata a
+    /// mano. L'arresto dell'host chiude la coda e il thread termina.
+    fn with_outbound(host: &mut AdapterHost) -> JoinHandle<()> {
+        let (sender, receiver) = sync_channel(MAX_QUEUED_FRAMES);
+        host.outbound = Some(sender);
+        thread::spawn(move || {
+            for job in receiver {
+                let _ = job.ack.send(Ok(()));
+            }
+        })
+    }
+
+    fn session_id(value: &str) -> SessionId {
+        value.parse().expect("identificatore sintetico")
+    }
+
+    fn discovery_hint(session_ids: &[&str]) -> AdapterMessage {
+        AdapterMessage::DiscoveryHint(DiscoveryHint {
+            session_ids: session_ids.iter().map(|id| session_id(id)).collect(),
+        })
+    }
+
+    fn raised(request: &str) -> AdapterMessage {
+        AdapterMessage::RequestRaised(RequestRaised {
+            session_id: session_id("sess.one"),
+            session_revision: 1,
+            request_id: request.parse().expect("richiesta sintetica"),
+            kind: RequestKind::Approval,
+            action: StructuredAction {
+                description: "Run the synthetic test command".to_owned(),
+                digest: ActionDigest::new("0123456789abcdef").expect("impronta sintetica"),
+            },
+            explanation: None,
+            expires_at_unix_ms: None,
+            reported_risk: Some(RiskClass::Low),
+        })
+    }
+
+    /// Risultato di discovery con una sola sessione, che dichiara `readStatus`.
+    fn one_session_discovery(discovery: &DiscoveryId) -> AdapterMessage {
+        let capability = "readStatus".parse().expect("capability sintetica");
+        AdapterMessage::DiscoveryResult(DiscoveryResult {
+            discovery_id: discovery.clone(),
+            runtimes: vec![RuntimeInstance {
+                runtime_id: "rt.one".parse().expect("runtime sintetico"),
+                product_id: "reference".parse().expect("prodotto sintetico"),
+                technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+                runtime_version: "0.1.0".to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: Vec::new(),
+            }],
+            projects: vec![ProjectDescriptor {
+                project_id: "proj.one".parse().expect("progetto sintetico"),
+                label: None,
+            }],
+            sessions: vec![SessionDescriptor {
+                session_id: session_id("sess.one"),
+                project_id: "proj.one".parse().expect("progetto sintetico"),
+                runtime_id: "rt.one".parse().expect("runtime sintetico"),
+                mode: SessionMode::Observed,
+                state: SessionState::Working,
+                conversation: ConversationRef {
+                    conversation_id: "conv.one".parse().expect("conversazione sintetica"),
+                },
+                execution: ExecutionRef {
+                    execution_id: "exec.one".parse().expect("esecuzione sintetica"),
+                },
+                declared_capabilities: vec![capability],
+                unavailable_capabilities: Vec::new(),
+            }],
+        })
+    }
+
+    #[test]
+    fn a_hint_that_arrives_while_an_operation_is_pending_is_delivered_after_it() {
+        let (mut host, sender) = queued_host();
+        let acks = with_outbound(&mut host);
+        host.attached.insert("sess.one".to_owned());
+        host.session_capabilities.insert(
+            "sess.one".to_owned(),
+            HashSet::from(["decideApproval".to_owned()]),
+        );
+        let operation: OperationId = "op.one".parse().expect("operazione");
+        let request: RequestId = "req.one".parse().expect("richiesta");
+
+        // L'avviso arriva mentre l'host attende l'operazione: prima
+        // dell'accettazione e dell'esito, e prima di una richiesta del runtime
+        // che lo segue.
+        for message in [
+            discovery_hint(&["sess.one"]),
+            AdapterMessage::OperationAccepted(OperationAccepted {
+                operation_id: operation.clone(),
+            }),
+            AdapterMessage::OperationResult(OperationResult {
+                operation_id: operation.clone(),
+                outcome: OperationOutcome::Succeeded { summary: None },
+            }),
+            raised("req.one"),
+        ] {
+            sender.send(Inbound::Message(message)).expect("coda aperta");
+        }
+
+        // L'operazione e il suo esito non ne risentono.
+        let resolution = host
+            .operation(
+                &session_id("sess.one"),
+                operation.clone(),
+                OperationBody::Approve {
+                    request_id: request.clone(),
+                    request_revision: 1,
+                },
+            )
+            .expect("operazione");
+        assert_eq!(resolution, OperationResolution::Accepted);
+        assert!(matches!(
+            host.operation_result(&operation).expect("esito"),
+            OperationOutcome::Succeeded { .. }
+        ));
+
+        // L'avviso è il prossimo evento, e prima della richiesta che lo
+        // seguiva: l'ordine di arrivo è conservato.
+        let hint = host
+            .next_adapter_event(Duration::ZERO)
+            .expect("avviso parcheggiato");
+        assert_eq!(
+            hint,
+            AdapterEvent::DiscoveryHint(DiscoveryHint {
+                session_ids: vec![session_id("sess.one")]
+            })
+        );
+        assert!(matches!(
+            host.next_adapter_event(Duration::ZERO),
+            Ok(AdapterEvent::RequestRaised(event)) if event.request_id == request
+        ));
+        assert!(matches!(
+            host.next_adapter_event(Duration::ZERO),
+            Err(HostError::Timeout { limit, .. }) if limit == Duration::ZERO
+        ));
+        assert_eq!(host.state(), HostState::Ready, "un avviso non è un guasto");
+
+        host.stop().expect("arresto");
+        acks.join().expect("thread delle conferme terminato");
+    }
+
+    #[test]
+    fn a_hint_that_arrives_while_a_discovery_or_a_ping_is_pending_is_not_lost() {
+        let (mut host, sender) = queued_host();
+        let acks = with_outbound(&mut host);
+        host.recognized.insert("readStatus".to_owned());
+        let discovery: DiscoveryId = "disc.one".parse().expect("discovery");
+
+        // Un avviso prima del risultato di discovery e un altro prima del pong.
+        for message in [
+            discovery_hint(&["sess.one"]),
+            one_session_discovery(&discovery),
+            discovery_hint(&["sess.one", "sess.two"]),
+            AdapterMessage::Pong(Pong { nonce: 7 }),
+        ] {
+            sender.send(Inbound::Message(message)).expect("coda aperta");
+        }
+
+        assert_eq!(
+            host.discover(discovery).expect("discovery").sessions.len(),
+            1
+        );
+        host.ping(7).expect("pong");
+
+        // I due avvisi, nell'ordine di arrivo, poi nulla.
+        let first = host
+            .next_adapter_event(Duration::ZERO)
+            .expect("primo avviso parcheggiato");
+        assert_eq!(
+            first,
+            AdapterEvent::DiscoveryHint(DiscoveryHint {
+                session_ids: vec![session_id("sess.one")]
+            })
+        );
+        let second = host
+            .next_adapter_event(Duration::ZERO)
+            .expect("secondo avviso parcheggiato");
+        assert_eq!(
+            second,
+            AdapterEvent::DiscoveryHint(DiscoveryHint {
+                session_ids: vec![session_id("sess.one"), session_id("sess.two")]
+            })
+        );
+        assert!(matches!(
+            host.next_adapter_event(Duration::ZERO),
+            Err(HostError::Timeout { limit, .. }) if limit == Duration::ZERO
+        ));
+        assert_eq!(host.state(), HostState::Ready);
+
+        host.stop().expect("arresto");
+        acks.join().expect("thread delle conferme terminato");
+    }
+
+    #[test]
+    fn next_event_still_treats_a_hint_as_an_unexpected_message() {
+        // La lettura di D6 consegna soltanto eventi di sessione: per lei un
+        // avviso è un messaggio inatteso, come una richiesta del runtime.
+        let (mut host, sender) = queued_host();
+        host.attached.insert("sess.one".to_owned());
+        sender
+            .send(Inbound::Message(discovery_hint(&["sess.one"])))
+            .expect("coda aperta");
+        assert!(matches!(
+            host.next_event(Duration::from_secs(1)),
+            Err(HostError::UnexpectedMessage {
+                expected: "sessionEvent",
+                ..
+            })
+        ));
+        assert_eq!(host.state(), HostState::Quarantined);
     }
 }

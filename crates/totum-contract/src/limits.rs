@@ -48,6 +48,9 @@ pub const MAX_DISCOVERED_PROJECTS: usize = 256;
 /// Numero massimo di sessioni in un risultato di discovery.
 pub const MAX_DISCOVERED_SESSIONS: usize = 512;
 
+/// Numero massimo di sessioni nominate da un avviso di discovery (M5.1).
+pub const MAX_HINTED_SESSIONS: usize = 256;
+
 /// Numero massimo di adapter nel riepilogo dell'hub di uno `statusReport`.
 pub const MAX_SUMMARY_ADAPTERS: usize = 16;
 

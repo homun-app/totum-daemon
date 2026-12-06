@@ -57,6 +57,22 @@
 //!   una sessione nata fuori da Totum viene vista senza riavviarlo; una
 //!   discovery che non cambia il catalogo non si journala e non pubblica viste;
 //!
+//! Regole dell'avviso di discovery (M5.1, AD-034):
+//!
+//! - un `discoveryHint` dell'adapter lo segna come «da riscoprire» e nulla
+//!   altro: non modifica il catalogo, non si journala, non si pubblica e non
+//!   cambia la sospensione; `sessionIds` è informativo e nessuno lo verifica;
+//! - `pump` non rifà la discovery da sé, così la sua durata resta limitata dal
+//!   budget: chi possiede l'hub legge gli adapter segnati con
+//!   [`Hub::is_hinted`] e decide quando rifarla — il supervisore del daemon
+//!   residente al più una volta al secondo per adapter, al più una per giro
+//!   fra tutti gli adapter e, se la precedente è stata lunga, a distanza di
+//!   dieci volte la sua durata dalla sua fine;
+//! - la discovery di un adapter segnato — all'avvio, a intervallo o per un
+//!   altro avviso — azzera il segno; un avviso arrivato mentre quella
+//!   discovery era in corso lo rialza, perché annuncia un cambiamento
+//!   successivo al suo snapshot.
+//!
 //! Il modulo non apre canali e non parla il protocollo dei controller; il
 //! thread che lo usa in modo esclusivo è nel modulo `resident`.
 
@@ -342,6 +358,9 @@ pub struct Hub {
     /// viene abbandonato senza [`Hub::close`], i processi vengono terminati
     /// prima che il journal rilasci la radice.
     adapters: BTreeMap<String, AdapterLifecycle>,
+    /// Adapter che hanno ricevuto un avviso di discovery dopo la loro ultima
+    /// discovery (M5.1), per nome: la discovery di quell'adapter li rimuove.
+    hinted: BTreeSet<String>,
     /// Controller registrati con il grant di autorizzazione.
     grants: BTreeMap<String, Grant>,
     /// Ammissioni in memoria delle richieste ancora decidibili. Si perdono
@@ -424,6 +443,7 @@ impl Hub {
 
         Ok(Self {
             adapters: slots,
+            hinted: BTreeSet::new(),
             grants: BTreeMap::new(),
             admissions: BTreeMap::new(),
             registry,
@@ -470,6 +490,11 @@ impl Hub {
     /// un ping ciò che i collegamenti hanno prodotto e pubblica le viste
     /// cambiate. Restituisce quante sessioni ha collegato. Una discovery che
     /// l'adapter non serve è una perdita, come un avvio fallito.
+    ///
+    /// È anche la risposta dell'hub a un avviso di discovery (M5.1): la
+    /// discovery azzera il segno dell'adapter, e un avviso che l'adapter ha
+    /// scritto dopo il risultato — prima del pong che chiude la barriera —
+    /// viene letto dalla lettura finale e lo rialza.
     pub fn rediscover(&mut self, name: &str) -> Result<usize, HubError> {
         self.require_healthy()?;
         match self.reconnect(name) {
@@ -546,6 +571,10 @@ impl Hub {
     /// applicato: un messaggio che il catalogo rifiuta e che fa perdere
     /// l'adapter non conta.
     ///
+    /// Un avviso di discovery (M5.1) conta come applicato, perché segna
+    /// l'adapter, ma `pump` non rifà da sé la discovery: la sua durata resta
+    /// limitata dal budget, e rifarla spetta a chi possiede l'hub.
+    ///
     /// Un adapter la cui lettura fallisce, o che il catalogo rifiuta, viene
     /// perso durante il giro: la lettura prosegue con gli altri adapter e
     /// l'esito resta `Ok`. Solo una scrittura fallita la interrompe.
@@ -589,6 +618,27 @@ impl Hub {
     /// Nomi degli adapter configurati, in ordine di nome.
     pub fn adapter_names(&self) -> impl Iterator<Item = &str> {
         self.adapters.keys().map(String::as_str)
+    }
+
+    /// Vero se l'adapter configurato ha ricevuto un avviso di discovery (M5.1)
+    /// dopo la sua ultima discovery: fino alla discovery successiva —
+    /// [`Hub::rediscover`], quella periodica o il nuovo avvio dopo una perdita
+    /// — c'è motivo di rifarla. L'avviso non concede nulla: si limita a
+    /// accorciare l'attesa di una discovery che decide da sé il catalogo. Un
+    /// nome non configurato non è mai segnato.
+    pub fn is_hinted(&self, name: &str) -> bool {
+        self.hinted.contains(name)
+    }
+
+    /// Adapter configurati che hanno ricevuto un avviso di discovery dopo la
+    /// loro ultima discovery (M5.1), in ordine di nome. È una lettura: il
+    /// segno si toglie la discovery dell'adapter, non questa chiamata, così
+    /// chi la legge e non può ancora rifarla non perde l'avviso.
+    pub fn hinted_adapters(&self) -> impl Iterator<Item = &str> {
+        self.adapters
+            .keys()
+            .filter(|name| self.hinted.contains(*name))
+            .map(String::as_str)
     }
 
     /// Sospensione attiva delle decisioni remote di un adapter, per istanza.
@@ -1151,15 +1201,20 @@ impl Hub {
 
     /// Esegue una discovery. Lo snapshot si journala soltanto se cambia il
     /// catalogo (M2.3, AD-030): una discovery identica alla precedente non
-    /// scrive nulla.
+    /// scrive nulla. La discovery è anche la risposta all'avviso di discovery
+    /// (M5.1): il segno si toglie qui, prima che lo snapshot venga chiesto,
+    /// così un avviso scritto dall'adapter durante la discovery resta
+    /// pendente e produce una discovery successiva.
     fn discover(&mut self, name: &str) -> Result<DiscoveryOutcome, HubError> {
         let Self {
             journal,
             registry,
             adapters,
+            hinted,
             fault,
             ..
         } = self;
+        hinted.remove(name);
         let lifecycle = adapters.get_mut(name).ok_or(HubError::UnknownAdapter)?;
         lifecycle
             .discover(registry, journal)
@@ -1211,7 +1266,8 @@ impl Hub {
     /// Un adapter la cui lettura fallisce, o il cui messaggio è rifiutato dal
     /// catalogo con un errore contestuale, viene perso durante il giro: gli
     /// altri adapter continuano a essere letti e la lettura resta `Ok`. Le
-    /// viste pubblicate dalla perdita si sommano a quelle della lettura.
+    /// viste pubblicate dalla perdita si sommano a quelle della lettura. Un
+    /// avviso di discovery (M5.1) è applicato quando segna il suo adapter.
     fn drain(&mut self, names: &[String], deadline: Option<Instant>) -> Result<Drained, HubError> {
         let mut drained = Drained::default();
         let mut active: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1223,7 +1279,7 @@ impl Hub {
                 match self.next_event_of(name) {
                     Ok(Some((event, instance))) => {
                         read = true;
-                        match self.apply_event(&instance, event, &mut drained.views) {
+                        match self.apply_event(name, &instance, event, &mut drained.views) {
                             Ok(()) => drained.applied += 1,
                             Err(error) if is_adapter_fault(&error) => fault = true,
                             Err(error) => return Err(error),
@@ -1249,9 +1305,12 @@ impl Hub {
         Ok(drained)
     }
 
-    /// Applica all'hub un messaggio letto da un adapter.
+    /// Applica all'hub un messaggio letto da un adapter: `name` è l'adapter
+    /// configurato e `instance` l'identità che ha dichiarato nell'hello, a cui
+    /// appartengono le sessioni del catalogo.
     fn apply_event(
         &mut self,
+        name: &str,
         instance: &str,
         event: AdapterEvent,
         views: &mut BTreeSet<TotumSessionId>,
@@ -1264,6 +1323,12 @@ impl Hub {
             }
             AdapterEvent::RequestRaised(raised) => self.raise_request(instance, raised)?,
             AdapterEvent::RequestResolved(resolved) => self.resolve_request(instance, resolved)?,
+            // L'avviso segna l'adapter e basta: il catalogo, il journal, gli
+            // stream e la sospensione restano come sono, e `sessionIds` non
+            // viene confrontato con nulla.
+            AdapterEvent::DiscoveryHint(_) => {
+                self.hinted.insert(name.to_owned());
+            }
         }
         Ok(())
     }
@@ -1647,6 +1712,24 @@ impl Hub {
         };
         let published = streaming::publish(&mut self.journal, &event);
         self.committed(published.map(|_| ()))
+    }
+}
+
+#[cfg(test)]
+impl Hub {
+    /// Aggiunge un adapter il cui ciclo di vita è già avviato, senza processo:
+    /// per le prove del crate che supervisionano adapter pronti senza avviare
+    /// un binario.
+    pub(crate) fn add_started_adapter(
+        &mut self,
+        name: String,
+        lifecycle: AdapterLifecycle,
+    ) -> Result<(), HubError> {
+        if self.adapters.contains_key(&name) {
+            return Err(HubError::DuplicateAdapter { name });
+        }
+        self.adapters.insert(name, lifecycle);
+        Ok(())
     }
 }
 

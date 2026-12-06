@@ -203,6 +203,7 @@ L'host consegna, nell'ordine di arrivo e senza perderli, `sessionEvent`, `reques
 
   Con provenienza verificata, la richiesta si apre in `Requests` con l'**id Totum** della sessione, si journala e si pubblica. Una richiesta con chiave già nota non si riapre: se è ancora decidibile e l'hub non ne ha l'ammissione in memoria (caso della riapertura), viene ammessa di nuovo, senza eventi nuovi nel journal; altrimenti si ignora;
 - **`requestResolved`**: con le stesse verifiche di provenienza, chiude la richiesta con `resolve_by_runtime`, journala e pubblica;
+- **`discoveryHint`** (M5.1, AD-034): segna l'adapter come «da riscoprire» e basta — non modifica il catalogo, non si journala, non si pubblica e non cambia la sospensione — e `pump` non rifà la discovery da sé, così la sua durata resta limitata dal budget; chi possiede l'hub legge gli adapter segnati e decide quando rifarla. Nel daemon residente il supervisore la rifà entro un secondo dall'arrivo, al più una volta al secondo per adapter, al più una per giro fra tutti gli adapter e, dopo una discovery lunga, a distanza di dieci volte la sua durata: [m5-1-discovery-hint.md](m5-1-discovery-hint.md);
 - scaduti i messaggi, chiama `Requests::expire` con l'ora corrente e journala e pubblica le scadenze.
 
 `requests::RuntimeResolution` del daemon viene sostituito dal tipo del contratto `RequestResolution`, con gli stessi valori wire e quindi senza cambiare il journal (rilievo della revisione di M2.1).
