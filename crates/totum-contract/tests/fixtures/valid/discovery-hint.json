@@ -1,0 +1,12 @@
+{
+  "surface": "adapter",
+  "version": {
+    "major": 1,
+    "minor": 0
+  },
+  "id": "fixture-discovery-hint",
+  "type": "discoveryHint",
+  "sessionIds": [
+    "session-1"
+  ]
+}

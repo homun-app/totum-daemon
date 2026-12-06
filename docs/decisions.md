@@ -1214,3 +1214,22 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Attuazione (M3.3, 5 dicembre 2026).** Il backend Windows di `admin` si generalizza senza duplicazione: `EndpointKind::pipe_prefix` distingue i due nomi, `PipeEndpoint` apre il nome per account con la prima istanza esclusiva e cede al servizio le istanze fino al limite della tipologia — 8 per il canale amministrativo, 4 per il controller —, e autenticazione del client, apertura e verifica del processo server sono le stesse funzioni per i due endpoint. Il servizio di una connessione è lo stesso del socket (`controller::connection`) e il trasporto è l'unico punto che distingue la piattaforma (`controller::transport`): su Windows l'istanza sovrapposta è condivisa dal thread che legge e da quello che scrive, con una struttura `OVERLAPPED` e un evento per operazione. La chiusura di un lato annulla con `CancelIoEx` l'operazione in attesa dell'altro, così la lettura senza scadenza non resta appesa; la scadenza di 5 secondi vale per frame iniziati e per ogni scrittura, e un'operazione annullata non ha trasferito nulla. L'istanza è scollegata e riusata soltanto quando anche il thread che scrive è terminato. Il client rifiuta un processo server che non è `totum-daemon.exe` accanto a `totum` con un errore proprio, `UnverifiedServer`, che vale come endpoint non raggiungibile (uscita 3) e non si riprova. Il thread dell'hub attende le richieste al posto di dormire anche su Windows. `totum doctor` mostra l'endpoint del controller sui tre sistemi senza aprirlo. L'adapter di riferimento deduce la modalità dal nome dell'eseguibile quando non riceve argomenti. Nessuna dipendenza nuova e nessuna feature nuova di `windows-sys`. Le prove di accettazione sono eseguite dal job `windows-non-elevated` con token non elevato dal commit `88fe973` del 5 dicembre 2026, insieme alle prove unitarie del backend e dell'endpoint; l'esito della prima esecuzione e la revisione sono nell'[esito dell'implementazione](m3-controller.md#esito-dellimplementazione-m33-5-dicembre-2026).
 
 **Revisione.** Con l'harness TB-08 esteso all'endpoint del controller e con il primo controller remoto.
+
+## AD-034 — Avviso di discovery dall'adapter (M5.1)
+
+**Data:** 6 dicembre 2026. **Stato:** accettata, da attuare con M5.1. **Ambito:** contratto della superficie C, host, hub, `resident`, adapter di riferimento. Specifica in [m5-1-discovery-hint.md](m5-1-discovery-hint.md).
+
+**Contesto.** L'hub verifica la provenienza di `requestRaised` sul proprio catalogo, che si aggiorna soltanto con le discovery, ripetute ogni 30 secondi dal daemon residente. Un adapter che scopre una sessione pronta alle approvazioni dopo l'ultima discovery deve trattenere la richiesta fino a quella successiva: fino a 30 secondi di ritardo sul controller mentre il runtime attende.
+
+**Alternative valutate.**
+
+- **Accorciare l'intervallo della discovery.** Riduce il ritardo senza eliminarlo e moltiplica il lavoro di ogni adapter anche quando nulla cambia. Rifiutata.
+- **Rifare la discovery dopo ogni `requestRaised` non verificata, invece di sospendere.** Indebolisce AD-019: una richiesta non verificata smetterebbe di essere una violazione e diventerebbe un modo per forzare discovery. Rifiutata.
+- **Capability dichiarate nell'evento di sessione.** Sposta nel `sessionEvent` una parte della discovery e obbliga il catalogo a due fonti di capability. Rifiutata.
+- **Avviso esplicito dell'adapter che chiede una discovery presto, con la provenienza invariata.** Scelta.
+
+**Decisione.** Messaggio `discoveryHint` della superficie C, con gli identificativi del runtime delle sessioni cambiate, informativi. L'hub rifà la discovery dell'intero adapter entro un secondo, al più una volta al secondo per adapter, fondendo gli avvisi ravvicinati. L'avviso non concede capability, non si journala e non si pubblica; la verifica della provenienza resta quella di M2.2. Versione del contratto invariata (AD-027, AD-028).
+
+**Conseguenze.** Il ritardo di una richiesta su una sessione appena pronta scende da fino a 30 secondi a circa uno. Un adapter ostile può chiedere al più una discovery al secondo, costo limitato e senza effetti sul catalogo oltre a quelli che la discovery stessa produrrebbe. Un adapter che invia l'avviso richiede un hub con M5.1; l'adapter Claude Code lo adotterà in un passo separato.
+
+**Revisione.** Se una discovery completa diventa costosa per adapter con molte sessioni, l'hub potrà usare `sessionIds` per una discovery mirata, con un messaggio della superficie C distinto.
