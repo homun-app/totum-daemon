@@ -21,7 +21,11 @@
 //! - richiesta del runtime (`requestRaised`), la cui classe di rischio
 //!   riportata può essere assente o sconosciuta a questa revisione, e sua
 //!   chiusura decisa dal runtime (`requestResolved`): lo stato `approval` o
-//!   `input` di un evento non porta l'azione né la sua impronta.
+//!   `input` di un evento non porta l'azione né la sua impronta;
+//! - avviso di discovery (`discoveryHint`, M5.1), con cui l'adapter dichiara
+//!   che le capability o l'elenco di alcune sessioni sono cambiati: chiede
+//!   all'hub una discovery presto e non concede nulla, perché le capability
+//!   restano quelle che la successiva discovery dichiara.
 
 use std::collections::HashSet;
 
@@ -711,6 +715,53 @@ impl RequestResolved {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Avviso di discovery dell'adapter (M5.1, AD-034): le capability o l'elenco
+/// di alcune sessioni sono cambiati dopo l'ultima discovery, e l'hub può
+/// rifarla presto.
+///
+/// `session_ids` nomina gli identificativi **del runtime** delle sessioni
+/// cambiate ed è informativo: l'hub rifà la discovery dell'intero adapter e
+/// non verifica gli identificativi — una sessione nuova è proprio uno dei casi
+/// in cui l'adapter manda l'avviso. L'avviso non concede capability, non si
+/// journala e non si pubblica: abbrevia soltanto l'attesa della discovery, e
+/// la verifica di provenienza delle richieste resta quella di sempre.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryHint {
+    pub session_ids: Vec<SessionId>,
+}
+
+impl DiscoveryHint {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            session_ids: reader.take("sessionIds")?,
+        })
+    }
+
+    /// Regole di `sessionIds`: da uno a [`limits::MAX_HINTED_SESSIONS`]
+    /// identificativi, senza ripetizioni. Ogni rifiuto è riportato sul campo
+    /// `sessionIds`: una lista assente è `MissingField`, vuota o con un
+    /// elemento non valido o ripetuto è `InvalidField`, oltre il limite è
+    /// `LimitExceeded`.
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        const FIELD: &str = "sessionIds";
+        limits::check_len(FIELD, self.session_ids.len(), limits::MAX_HINTED_SESSIONS)?;
+        if self.session_ids.is_empty() {
+            return Err(ValidationError::invalid(FIELD, "must not be empty"));
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for session_id in &self.session_ids {
+            if !seen.insert(session_id.as_str()) {
+                return Err(ValidationError::invalid(
+                    FIELD,
+                    "contains a duplicate sessionId",
+                ));
+            }
+        }
         Ok(())
     }
 }

@@ -27,6 +27,12 @@
 //! (`StreamCursor`). Il contratto ne fissa soltanto il formato: li produce
 //! l'hub dall'endpoint di M3.2.
 //!
+//! Dal M5.1 (AD-034) la superficie C ha l'avviso di discovery
+//! (`DiscoveryHint`), con cui l'adapter chiede all'hub di rifarne presto la
+//! discovery. Il contratto ne fissa il formato; l'effetto — rifare la
+//! discovery dell'adapter, al più una volta al secondo — appartiene all'hub,
+//! e la verifica di provenienza delle richieste non cambia.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -66,13 +72,13 @@ pub use surface_b::{
     StructuredAction,
 };
 pub use surface_c::{
-    AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryResult,
-    ErrorMessage, ExecutionRef, Health, HealthState, HubHello, KNOWN_CAPABILITIES, Operation,
-    OperationAccepted, OperationBody, OperationOutcome, OperationRejected, OperationResult, Ping,
-    Pong, ProjectDescriptor, RequestRaised, RequestResolution, RequestResolved, RuntimeInstance,
-    RuntimeState, SessionDescriptor, SessionEvent, SessionEventKind, SessionMode, SessionState,
-    Shutdown, ShutdownReason, UnavailableCapability, UnavailableCapabilityReason,
-    UnknownOutcomeReason, negotiate_adapter_handshake,
+    AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryHint,
+    DiscoveryResult, ErrorMessage, ExecutionRef, Health, HealthState, HubHello, KNOWN_CAPABILITIES,
+    Operation, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
+    OperationResult, Ping, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
+    RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
+    SessionEventKind, SessionMode, SessionState, Shutdown, ShutdownReason, UnavailableCapability,
+    UnavailableCapabilityReason, UnknownOutcomeReason, negotiate_adapter_handshake,
 };
 pub use version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SUPPORTED_RANGE, ADMIN_SURFACE_VERSION,

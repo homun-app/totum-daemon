@@ -54,7 +54,13 @@
 //! che parlano con il thread dell'hub soltanto per canali (AD-032), e il
 //! client che la CLI usa per `totum watch`, `totum decide` e `totum reply`.
 //! M3.3 porta lo stesso endpoint su Windows come named pipe sovrapposta con
-//! l'autenticazione dei due estremi di AD-024 (AD-033).
+//! l'autenticazione dei due estremi di AD-024 (AD-033). M5.1 aggiunge alla
+//! superficie C l'avviso di discovery dell'adapter (`discoveryHint`, AD-034):
+//! [`adapter_host`] lo consegna come gli altri messaggi che l'adapter produce
+//! da sé, [`hub`] si limita a segnare l'adapter — senza toccare catalogo,
+//! journal, stream e sospensione — e [`resident`] ne rifà la discovery entro
+//! il giro, al più una volta al secondo per adapter; la verifica di
+//! provenienza delle richieste non cambia.
 
 pub mod adapter_host;
 pub mod administration;

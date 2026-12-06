@@ -30,8 +30,22 @@
 //! non esiste lo crea, si comporta come `normal` e termina con codice zero
 //! 300 ms dopo aver risposto al primo ping; se il marcatore esiste si comporta
 //! come `normal`. Con lo stesso programma la prima generazione si perde e la
-//! seconda resta in esecuzione. Anche queste non sono opzioni del daemon di
-//! produzione.
+//! seconda resta in esecuzione.
+//!
+//! Le modalità `late-prepared` e `late-prepared-silent` servono alle prove di
+//! M5.1: la discovery dichiara una sola sessione, `sess.late`, che prima del
+//! collegamento non può ricevere né decidere approvazioni e lo dichiara in
+//! `unavailableCapabilities`; al collegamento l'adapter la porta in `approval`
+//! con un evento e, soltanto in `late-prepared`, manda all'hub un
+//! `discoveryHint`. Da allora ogni discovery la dichiara pronta, e subito dopo
+//! il primo risultato che lo fa l'adapter invia una richiesta di approvazione,
+//! una sola volta per processo. Altre due modalità servono alle prove
+//! supplementari dell'hub e del supervisore: in `hint-before-pong` l'adapter
+//! manda tre avvisi prima di ogni pong e ogni discovery successiva alla prima
+//! cambia il catalogo — un adapter che avvisa senza sosta —; `hint-on-operation`
+//! è identica a `requests`, ma prima di rispondere a un'operazione manda un
+//! avviso per una sessione che la discovery non dichiara. Anche queste non
+//! sono opzioni del daemon di produzione.
 //!
 //! Dal M3.3 la modalità si può dichiarare anche col nome dell'eseguibile:
 //! `totum-reference-adapter-<modalità>` (con o senza `.exe`) è la modalità
@@ -58,11 +72,12 @@ use totum_contract::message::{AdapterMessage, AdminMessage, Body, Message};
 use totum_contract::surface_a::GetStatus;
 use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass, StructuredAction};
 use totum_contract::surface_c::{
-    AdapterHello, Attach, CompletionReason, ConversationRef, Discover, DiscoveryResult,
-    ExecutionRef, Operation, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
-    OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution, RequestResolved,
-    RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent, SessionEventKind, SessionMode,
-    SessionState,
+    AdapterHello, Attach, CompletionReason, ConversationRef, Discover, DiscoveryHint,
+    DiscoveryResult, ExecutionRef, Operation, OperationAccepted, OperationBody, OperationOutcome,
+    OperationRejected, OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
+    RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
+    SessionEventKind, SessionMode, SessionState, UnavailableCapability,
+    UnavailableCapabilityReason,
 };
 use totum_contract::version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SURFACE_VERSION, ProtocolRange, Version,
@@ -82,6 +97,23 @@ const DECLARED_CAPABILITIES: &[&str] = &[
 /// Impronta sintetica dell'azione richiesta dal runtime nelle modalità con
 /// richieste: è sempre la stessa e il contratto la tratta come opaca.
 const REQUEST_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Capability dichiarate nell'handshake delle modalità `late-prepared` di
+/// M5.1: la sessione dichiarata può ricevere e decidere approvazioni, ma non
+/// rispondere a input né fermarsi.
+const LATE_DECLARED_CAPABILITIES: &[&str] = &[
+    "discoverSessions",
+    "readStatus",
+    "receiveApproval",
+    "decideApproval",
+];
+
+/// La sola sessione delle modalità `late-prepared` di M5.1.
+const LATE_SESSION: &str = "sess.late";
+
+/// Avvisi che `hint-before-pong` manda prima di ogni pong: più avvisi
+/// ravvicinati devono fondersi, nell'hub, in una sola discovery.
+const HINTS_BEFORE_PONG: usize = 3;
 
 /// Prefisso del nome dell'eseguibile da cui si deduce la modalità (M3.3).
 const PROGRAM_PREFIX: &str = "totum-reference-adapter";
@@ -117,6 +149,10 @@ const MODES: &[&str] = &[
     "garbage",
     "oversized",
     "truncated",
+    "late-prepared",
+    "late-prepared-silent",
+    "hint-before-pong",
+    "hint-on-operation",
 ];
 
 /// Modalità deducibile dal nome dell'eseguibile.
@@ -315,9 +351,10 @@ fn hello(mode: &str) -> AdapterHello {
     }
 }
 
-/// Vero nelle modalità di prova di M2.1, M2.2 e M2.3 in cui l'adapter segnala
-/// le richieste del runtime: `requests`, `local-decision`, `stray-request`,
-/// `failed-delivery` e `stray-event-on-operation`.
+/// Vero nelle modalità di prova di M2.1, M2.2, M2.3 e M5.1 in cui l'adapter
+/// segnala le richieste del runtime: `requests`, `local-decision`,
+/// `stray-request`, `failed-delivery`, `stray-event-on-operation` e
+/// `hint-on-operation`.
 fn raises_requests(mode: &str) -> bool {
     matches!(
         mode,
@@ -326,12 +363,28 @@ fn raises_requests(mode: &str) -> bool {
             | "stray-request"
             | "failed-delivery"
             | "stray-event-on-operation"
+            | "hint-on-operation"
     )
 }
 
+/// Vero nelle modalità `late-prepared` di M5.1, in cui una sola sessione
+/// diventa pronta a ricevere approvazioni soltanto dopo il proprio
+/// collegamento; `late-prepared` lo annuncia all'hub con un `discoveryHint`,
+/// `late-prepared-silent` no.
+fn prepares_late(mode: &str) -> bool {
+    matches!(mode, "late-prepared" | "late-prepared-silent")
+}
+
 /// Capability dichiarate dall'adapter. Nelle modalità con richieste si aggiunge
-/// `receiveInput`; in `normal` l'elenco non cambia.
+/// `receiveInput`; nelle modalità `late-prepared` sono le quattro di
+/// [`LATE_DECLARED_CAPABILITIES`]; in `normal` l'elenco non cambia.
 fn declared_capabilities(mode: &str) -> Vec<CapabilityId> {
+    if prepares_late(mode) {
+        return LATE_DECLARED_CAPABILITIES
+            .iter()
+            .map(|capability| ident::<CapabilityId>(capability))
+            .collect();
+    }
     let mut capabilities: Vec<CapabilityId> = DECLARED_CAPABILITIES
         .iter()
         .map(|capability| ident::<CapabilityId>(capability))
@@ -416,11 +469,22 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
     // Sessioni a cui il runtime ha già rifiutato una decisione: in
     // `failed-delivery` rifiuta soltanto la prima.
     let mut refused: BTreeSet<String> = BTreeSet::new();
+    let mut discoveries = DiscoveryState {
+        served: 0,
+        prepared: false,
+    };
+    // In M5.1 la richiesta di `sess.late` si segnala una sola volta per processo.
+    let mut late_request_sent = false;
     loop {
         let message = peer.receive()?;
         match message {
             AdapterMessage::Discover(discover) => {
-                peer.send(AdapterMessage::DiscoveryResult(discovery(mode, &discover)))?;
+                discoveries.served += 1;
+                peer.send(AdapterMessage::DiscoveryResult(discovery(
+                    mode,
+                    &discover,
+                    &discoveries,
+                )))?;
                 if mode == "event-before-attach" {
                     peer.send(AdapterMessage::SessionEvent(SessionEvent {
                         session_id: ident::<SessionId>("sess.one"),
@@ -430,6 +494,13 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
                             mode: None,
                         },
                     }))?;
+                }
+                // M5.1: la richiesta segue il primo risultato che dichiara le
+                // due capability di `sess.late`. L'hub applica quel risultato
+                // al catalogo prima di leggere i messaggi che lo seguono.
+                if prepares_late(mode) && discoveries.prepared && !late_request_sent {
+                    late_request_sent = true;
+                    raise_late_request(&mut peer)?;
                 }
             }
             AdapterMessage::Attach(attach) => {
@@ -450,6 +521,18 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
                     if raises_requests(mode) {
                         raise_requests(&mut peer, mode, &attach)?;
                     }
+                    // M5.1: dal collegamento di `sess.late` la sessione è
+                    // pronta. L'evento l'ha appena portata in `approval`;
+                    // l'avviso che segue chiede all'hub la discovery che lo
+                    // dichiarerà, così la richiesta potrà essere verificata.
+                    if prepares_late(mode) && attach.session_id.as_str() == LATE_SESSION {
+                        discoveries.prepared = true;
+                        if mode == "late-prepared" {
+                            peer.send(AdapterMessage::DiscoveryHint(discovery_hint(&[
+                                LATE_SESSION,
+                            ])))?;
+                        }
+                    }
                 }
             }
             AdapterMessage::Detach(detach) => {
@@ -459,6 +542,15 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
                 handle_operation(&mut peer, mode, &attached, &mut refused, operation)?;
             }
             AdapterMessage::Ping(ping) => {
+                // In `hint-before-pong` ogni risposta dell'hub — e quindi ogni
+                // discovery, che l'hub chiude con un ping — provoca nuovi
+                // avvisi: scritti prima del pong, l'host li legge di certo
+                // mentre attende la risposta.
+                if mode == "hint-before-pong" {
+                    for _ in 0..HINTS_BEFORE_PONG {
+                        peer.send(AdapterMessage::DiscoveryHint(discovery_hint(&["sess.one"])))?;
+                    }
+                }
                 peer.send(AdapterMessage::Pong(Pong { nonce: ping.nonce }))?;
                 if exit_after_first_ping {
                     std::thread::sleep(EXIT_ONCE_DELAY);
@@ -474,7 +566,19 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
     }
 }
 
-fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
+/// Ciò che le modalità di prova tengono fra una discovery e l'altra.
+struct DiscoveryState {
+    /// Discovery servite in questa generazione, compresa la prima.
+    served: u64,
+    /// Nelle modalità `late-prepared` di M5.1: `sess.late` è stata collegata
+    /// e da ora ogni discovery la dichiara pronta a ricevere approvazioni.
+    prepared: bool,
+}
+
+fn discovery(mode: &str, request: &Discover, state: &DiscoveryState) -> DiscoveryResult {
+    if prepares_late(mode) {
+        return late_discovery(request, state.prepared);
+    }
     DiscoveryResult {
         discovery_id: request.discovery_id.clone(),
         runtimes: vec![
@@ -504,7 +608,15 @@ fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
         projects: vec![
             ProjectDescriptor {
                 project_id: ident::<ProjectId>("proj.one"),
-                label: Some("Synthetic One".to_owned()),
+                // In `hint-before-pong` ogni discovery successiva alla prima
+                // annuncia, con i suoi avvisi, un cambiamento reale: l'etichetta
+                // porta il numero della discovery, così ogni snapshot cambia il
+                // catalogo, si journala e le discovery si contano nel journal.
+                label: Some(if mode == "hint-before-pong" && state.served > 1 {
+                    format!("Synthetic One {}", state.served)
+                } else {
+                    "Synthetic One".to_owned()
+                }),
             },
             ProjectDescriptor {
                 project_id: ident::<ProjectId>("proj.two"),
@@ -559,6 +671,104 @@ fn discovery(mode: &str, request: &Discover) -> DiscoveryResult {
             },
         ],
     }
+}
+
+/// La discovery delle modalità `late-prepared` di M5.1: una sola sessione,
+/// `sess.late`, osservata e non conclusa, sul runtime `rt.late` e nel progetto
+/// `proj.late`. Prima del collegamento l'adapter non può ricevere né decidere
+/// approvazioni per lei e lo dichiara in `unavailableCapabilities`; dal
+/// collegamento la dichiara in `approval`, con le due capability fra quelle
+/// dichiarate e senza voci in `unavailableCapabilities`.
+fn late_discovery(request: &Discover, prepared: bool) -> DiscoveryResult {
+    let (state, declared, unavailable): (
+        SessionState,
+        Vec<CapabilityId>,
+        Vec<UnavailableCapability>,
+    ) = if prepared {
+        (
+            SessionState::Approval,
+            ["readStatus", "receiveApproval", "decideApproval"]
+                .iter()
+                .map(|name| ident::<CapabilityId>(name))
+                .collect(),
+            Vec::new(),
+        )
+    } else {
+        (
+            SessionState::Working,
+            vec![ident::<CapabilityId>("readStatus")],
+            ["receiveApproval", "decideApproval"]
+                .iter()
+                .map(|name| UnavailableCapability {
+                    capability: ident::<CapabilityId>(name),
+                    reason: UnavailableCapabilityReason::SessionNotPrepared,
+                })
+                .collect(),
+        )
+    };
+    DiscoveryResult {
+        discovery_id: request.discovery_id.clone(),
+        runtimes: vec![RuntimeInstance {
+            runtime_id: ident::<RuntimeInstanceId>("rt.late"),
+            product_id: ident::<ProductId>(PRODUCT),
+            technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
+            runtime_version: ADAPTER_VERSION.to_owned(),
+            state: RuntimeState::Available,
+            declared_capabilities: LATE_DECLARED_CAPABILITIES
+                .iter()
+                .map(|name| ident::<CapabilityId>(name))
+                .collect(),
+        }],
+        projects: vec![ProjectDescriptor {
+            project_id: ident::<ProjectId>("proj.late"),
+            label: Some("Synthetic Late".to_owned()),
+        }],
+        sessions: vec![SessionDescriptor {
+            session_id: ident::<SessionId>(LATE_SESSION),
+            project_id: ident::<ProjectId>("proj.late"),
+            runtime_id: ident::<RuntimeInstanceId>("rt.late"),
+            mode: SessionMode::Observed,
+            state,
+            conversation: ConversationRef {
+                conversation_id: ident::<ConversationId>("conv.late"),
+            },
+            execution: ExecutionRef {
+                execution_id: ident::<ExecutionId>("exec.late"),
+            },
+            declared_capabilities: declared,
+            unavailable_capabilities: unavailable,
+        }],
+    }
+}
+
+/// Un avviso di discovery per le sessioni indicate.
+fn discovery_hint(session_ids: &[&str]) -> DiscoveryHint {
+    DiscoveryHint {
+        session_ids: session_ids
+            .iter()
+            .map(|id| ident::<SessionId>(id))
+            .collect(),
+    }
+}
+
+/// Segnala la richiesta di approvazione di `sess.late` (M5.1), subito dopo il
+/// risultato di discovery che ha dichiarato le due capability della sessione:
+/// così l'hub la verifica senza sospendere l'adapter. La revisione è quella
+/// dell'evento del collegamento, che ha portato la sessione in `approval`.
+fn raise_late_request(peer: &mut Peer) -> Result<(), Failure> {
+    peer.send(AdapterMessage::RequestRaised(RequestRaised {
+        session_id: ident::<SessionId>(LATE_SESSION),
+        session_revision: 1,
+        request_id: ident::<RequestId>("req.late.one"),
+        kind: RequestKind::Approval,
+        action: StructuredAction {
+            description: "Run the synthetic late test command".to_owned(),
+            digest: ident::<ActionDigest>(REQUEST_DIGEST),
+        },
+        explanation: None,
+        expires_at_unix_ms: None,
+        reported_risk: Some(RiskClass::Low),
+    }))
 }
 
 /// Capability di `rt.beta`, il runtime di `sess.two` e `sess.three`. Nelle
@@ -631,6 +841,11 @@ fn events_after_attach(mode: &str, attach: &Attach) -> Vec<SessionEvent> {
         // Il collegamento non produce alcun evento (prove dell'hub di M2.2):
         // le sessioni restano allo stato e alla revisione zero della discovery.
         "no-attach-event" => Vec::new(),
+        // M5.1: il collegamento di `sess.late` la porta in `approval`, alla
+        // revisione 1, che sarà quella della richiesta.
+        _ if prepares_late(mode) && attach.session_id.as_str() == LATE_SESSION => {
+            vec![updated(SessionState::Approval, 1)]
+        }
         // La richiesta di approvazione di `sess.one` segue un evento che porta
         // la sessione in `approval`, con la stessa revisione della richiesta.
         _ if raises_requests(mode) && attach.session_id.as_str() == "sess.one" => {
@@ -721,6 +936,15 @@ fn handle_operation(
                 mode: None,
             },
         }))?;
+    }
+    // In `hint-on-operation` (prove dell'hub di M5.1) il runtime, prima di
+    // rispondere all'operazione, avvisa che qualcosa è cambiato in una sessione
+    // che la discovery non dichiara: l'host conserva l'avviso, l'operazione
+    // procede e l'hub non verifica l'identificativo né sospende l'adapter.
+    if mode == "hint-on-operation" {
+        peer.send(AdapterMessage::DiscoveryHint(discovery_hint(&[
+            "sess.ghost",
+        ])))?;
     }
     if !attached.contains(operation.session_id.as_str()) {
         return peer.send(AdapterMessage::OperationRejected(OperationRejected {

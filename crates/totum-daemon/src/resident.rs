@@ -11,6 +11,12 @@
 //!   pronti il cui tentativo è dovuto, azzera i fallimenti consecutivi di chi
 //!   resta pronto da [`STABLE_AFTER`], rifà la discovery di chi è pronto ogni
 //!   [`DISCOVERY_INTERVAL`] e pubblica il riepilogo se qualcosa è cambiato;
+//! - un avviso di discovery dell'adapter (M5.1, AD-034) è servito dal giro
+//!   che lo legge, o da quello subito dopo: l'adapter pronto e segnato rifà
+//!   la discovery appena il limite di una al secondo per adapter
+//!   ([`HINT_DISCOVERY_INTERVAL`]) lo consente, gli avvisi arrivati nel
+//!   frattempo si fondono in quella sola discovery e la discovery fatta per un
+//!   avviso vale anche come periodica;
 //! - il primo avvio di ogni adapter è dovuto subito; dopo un fallimento, o
 //!   dopo una perdita osservata dal giro, il tentativo successivo è dovuto
 //!   dopo [`backoff_delay`], che cresce fino a 60 secondi e non scende mai
@@ -86,6 +92,11 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 
 /// Intervallo fra due discovery di un adapter pronto.
 pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Intervallo minimo fra due discovery dovute agli avvisi di uno stesso
+/// adapter (M5.1): al più una al secondo. Gli avvisi arrivati prima restano
+/// pendenti e si fondono in quella successiva.
+pub const HINT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Attesa più lunga fra due tentativi.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -309,14 +320,21 @@ struct Supervision {
     ready_since: Option<Instant>,
     /// Istante dell'ultima discovery, all'avvio o a intervallo di discovery.
     last_discovery: Option<Instant>,
+    /// Istante dell'ultima discovery che ha servito un avviso di discovery
+    /// (M5.1), da cui si misura il limite di una al secondo. `None` quando
+    /// nessuna è stata fatta in questa generazione: la prima è dovuta subito.
+    last_hint_discovery: Option<Instant>,
 }
 
 impl Supervision {
-    /// Un fallimento o una perdita: conta e riparte l'attesa da qui.
+    /// Un fallimento o una perdita: conta e riparte l'attesa da qui. Il
+    /// limite delle discovery per avviso riparte con la generazione nuova,
+    /// il cui avvio rifà comunque la discovery.
     fn failed(&mut self, now: Instant) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.failed_at = Some(now);
         self.ready_since = None;
+        self.last_hint_discovery = None;
     }
 
     /// Un avvio riuscito: azzera l'attesa e riparte da qui sia la stabilità
@@ -338,6 +356,23 @@ impl Supervision {
         self.failed_at.is_none_or(|failed_at| {
             now.saturating_duration_since(failed_at) >= backoff_delay(self.consecutive_failures)
         })
+    }
+
+    /// Vero se una discovery per un avviso di discovery (M5.1) è dovuta
+    /// all'istante dato: subito quando l'adapter non ne ha avuta una in questa
+    /// generazione, altrimenti quando dall'ultima è trascorso
+    /// [`HINT_DISCOVERY_INTERVAL`]. Anche la durata è satura: un istante
+    /// precedente all'ultima discovery non la rende mai dovuta.
+    fn hint_discovery_due(&self, now: Instant) -> bool {
+        self.last_hint_discovery
+            .is_none_or(|last| now.saturating_duration_since(last) >= HINT_DISCOVERY_INTERVAL)
+    }
+
+    /// Una discovery che ha trovato l'adapter segnato da un avviso (M5.1):
+    /// consuma il limite, qualunque sia stata la scadenza che l'ha fatta
+    /// partire.
+    fn hint_discovery_done(&mut self, now: Instant) {
+        self.last_hint_discovery = Some(now);
     }
 }
 
@@ -414,7 +449,9 @@ impl Supervisor {
     ///    una perdita osservata dal giro conta come un fallimento;
     /// 3. i fallimenti consecutivi tornano a zero quando l'adapter è pronto da
     ///    [`STABLE_AFTER`];
-    /// 4. `rediscover` per ogni adapter pronto ogni [`DISCOVERY_INTERVAL`];
+    /// 4. `rediscover` per ogni adapter pronto ogni [`DISCOVERY_INTERVAL`] e,
+    ///    per un adapter pronto che ha mandato un avviso di discovery (M5.1),
+    ///    appena il limite di una discovery per avviso al secondo lo consente;
     /// 5. se qualcosa è cambiato, pubblicazione del riepilogo.
     ///
     /// Ogni volta che il giro conclude che un adapter non è pronto, la perdita
@@ -530,8 +567,16 @@ fn departed(
     Ok(true)
 }
 
-/// Il giro di un adapter pronto: la discovery a intervalli e l'azzeramento
-/// dei fallimenti dopo [`STABLE_AFTER`].
+/// Il giro di un adapter pronto: la discovery per un avviso (M5.1), quella a
+/// intervalli e l'azzeramento dei fallimenti dopo [`STABLE_AFTER`].
+///
+/// Un avviso pendente è servito appena il limite di una discovery per avviso
+/// al secondo lo consente, e la discovery che lo serve vale anche come
+/// periodica, perché l'intervallo riparte da lì. Se è la scadenza periodica a
+/// far rifare la discovery e l'adapter è comunque segnato, la stessa discovery
+/// serve entrambe e consuma il limite. Gli avvisi arrivati mentre la discovery
+/// era in corso restano nell'hub e trovano il limite già ripartito: si fondono
+/// nella discovery successiva, una sola per secondo per quanti siano.
 fn settle_ready(
     hub: &mut Hub,
     name: &str,
@@ -540,14 +585,19 @@ fn settle_ready(
 ) -> Result<bool, HubError> {
     let since = *supervision.ready_since.get_or_insert(now);
     let stable = now.saturating_duration_since(since) >= STABLE_AFTER;
-    let due = supervision
+    let hinted = hub.is_hinted(name);
+    let for_a_hint = hinted && supervision.hint_discovery_due(now);
+    let periodic = supervision
         .last_discovery
         .is_none_or(|last| now.saturating_duration_since(last) >= DISCOVERY_INTERVAL);
-    if !due {
+    if !for_a_hint && !periodic {
         return Ok(settle_stable(supervision, stable));
     }
     hub.rediscover(name)?;
     supervision.last_discovery = Some(now);
+    if hinted {
+        supervision.hint_discovery_done(now);
+    }
     if hub.adapter_state(name) != Some(HostState::Ready) {
         // La discovery ha perso l'adapter: è un fallimento di questo giro.
         return departed(hub, name, supervision, now);
@@ -1186,6 +1236,43 @@ mod tests {
         assert!(
             Supervision::default().attempt_due(Instant::now()),
             "il primo tentativo è dovuto subito"
+        );
+    }
+
+    #[test]
+    fn a_hint_discovery_is_due_at_once_and_then_once_per_second() {
+        // La prima discovery per avviso è dovuta subito; dalla seconda in poi
+        // una al secondo. Gli avvisi arrivati prima non la anticipano: restano
+        // pendenti nell'hub e si fondono in quella.
+        let mut supervision = Supervision::default();
+        let first = Instant::now();
+        assert!(
+            supervision.hint_discovery_due(first),
+            "la prima discovery per avviso è dovuta subito"
+        );
+        supervision.hint_discovery_done(first);
+        let second = first
+            .checked_add(Duration::from_secs(1))
+            .expect("un secondo dopo");
+        assert!(
+            !supervision.hint_discovery_due(first),
+            "nel secondo successivo nessuna seconda discovery è dovuta"
+        );
+        let just_before = second
+            .checked_sub(Duration::from_millis(1))
+            .expect("un millisecondo prima");
+        assert!(!supervision.hint_discovery_due(just_before));
+        assert!(
+            supervision.hint_discovery_due(second),
+            "trascorso il secondo la discovery è di nuovo dovuta"
+        );
+
+        // Un fallimento riparte il limite con la generazione nuova, il cui
+        // avvio rifà comunque la discovery.
+        supervision.failed(second);
+        assert!(
+            supervision.hint_discovery_due(second),
+            "una generazione nuova non eredita l'attesa"
         );
     }
 
