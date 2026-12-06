@@ -59,8 +59,10 @@
 //! [`adapter_host`] lo consegna come gli altri messaggi che l'adapter produce
 //! da sé, [`hub`] si limita a segnare l'adapter — senza toccare catalogo,
 //! journal, stream e sospensione — e [`resident`] ne rifà la discovery entro
-//! il giro, al più una volta al secondo per adapter; la verifica di
-//! provenienza delle richieste non cambia.
+//! il giro, al più una volta al secondo per adapter e al più una per giro fra
+//! tutti gli adapter, a distanza di dieci volte la durata della discovery
+//! precedente se questa è stata lunga; la verifica di provenienza delle
+//! richieste non cambia.
 
 pub mod adapter_host;
 pub mod administration;

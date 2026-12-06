@@ -65,7 +65,9 @@
 //! - `pump` non rifà la discovery da sé, così la sua durata resta limitata dal
 //!   budget: chi possiede l'hub legge gli adapter segnati con
 //!   [`Hub::is_hinted`] e decide quando rifarla — il supervisore del daemon
-//!   residente entro un secondo, al più una volta al secondo per adapter;
+//!   residente al più una volta al secondo per adapter, al più una per giro
+//!   fra tutti gli adapter e, se la precedente è stata lunga, a distanza di
+//!   dieci volte la sua durata dalla sua fine;
 //! - la discovery di un adapter segnato — all'avvio, a intervallo o per un
 //!   altro avviso — azzera il segno; un avviso arrivato mentre quella
 //!   discovery era in corso lo rialza, perché annuncia un cambiamento
@@ -1710,6 +1712,24 @@ impl Hub {
         };
         let published = streaming::publish(&mut self.journal, &event);
         self.committed(published.map(|_| ()))
+    }
+}
+
+#[cfg(test)]
+impl Hub {
+    /// Aggiunge un adapter il cui ciclo di vita è già avviato, senza processo:
+    /// per le prove del crate che supervisionano adapter pronti senza avviare
+    /// un binario.
+    pub(crate) fn add_started_adapter(
+        &mut self,
+        name: String,
+        lifecycle: AdapterLifecycle,
+    ) -> Result<(), HubError> {
+        if self.adapters.contains_key(&name) {
+            return Err(HubError::DuplicateAdapter { name });
+        }
+        self.adapters.insert(name, lifecycle);
+        Ok(())
     }
 }
 

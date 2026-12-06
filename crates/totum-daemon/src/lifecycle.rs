@@ -232,3 +232,15 @@ impl AdapterLifecycle {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl AdapterLifecycle {
+    /// Ciclo di vita già avviato, come dopo [`AdapterLifecycle::start`], con
+    /// l'identità dell'hello che l'host ha già ricevuto: per le prove del
+    /// crate che hanno un adapter pronto senza processo.
+    pub(crate) fn started(host: AdapterHost) -> Result<Self, LifecycleError> {
+        let mut lifecycle = Self::new(host);
+        lifecycle.remember_identity()?;
+        Ok(lifecycle)
+    }
+}

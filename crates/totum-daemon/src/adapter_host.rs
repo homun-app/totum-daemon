@@ -1229,6 +1229,99 @@ fn capability_for(operation: &OperationBody) -> Option<&'static str> {
     }
 }
 
+/// Lato di prova di un adapter senza processo (vedi [`fake_adapter`]): scrive
+/// gli avvisi di discovery al posto dell'adapter e conta le discovery che
+/// l'hub gli ha chiesto.
+#[cfg(test)]
+pub(crate) struct FakePeer {
+    feed: Sender<Inbound>,
+    discoveries: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl FakePeer {
+    /// Scrive un avviso di discovery per la sessione indicata, come farebbe
+    /// l'adapter: l'host lo consegna al prossimo giro di lettura.
+    pub(crate) fn hint(&self, session: &str) {
+        let hint = DiscoveryHint {
+            session_ids: vec![session.parse().expect("sessione sintetica")],
+        };
+        self.feed
+            .send(Inbound::Message(AdapterMessage::DiscoveryHint(hint)))
+            .expect("coda dell'adapter di prova aperta");
+    }
+
+    /// Discovery che l'hub ha chiesto all'adapter finora.
+    pub(crate) fn discoveries(&self) -> usize {
+        self.discoveries.load(Ordering::SeqCst)
+    }
+}
+
+/// Host pronto senza processo, che dichiara l'istanza data, e il lato che
+/// recita l'adapter ([`FakePeer`]): per le prove del crate — hub e supervisore
+/// — che hanno bisogno di un adapter già pronto senza avviare un binario.
+///
+/// L'hello è già ricevuto e la generazione è la prima. Al posto del processo,
+/// un thread risponde a ogni discovery con uno snapshot senza sessioni e a
+/// ogni ping con il pong, contando le discovery; termina quando l'host viene
+/// rilasciato.
+#[cfg(test)]
+pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
+    let config = HostConfig::new(
+        std::env::temp_dir().join("nessun-adapter"),
+        ProductId::new("reference").expect("prodotto sintetico"),
+        TechnicalSurfaceId::new("synthetic").expect("superficie sintetica"),
+    )
+    .expect("percorso assoluto");
+    let (feed, inbound) = channel();
+    let (outbound, jobs) = sync_channel::<Outbound>(MAX_QUEUED_FRAMES);
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let answering = feed.clone();
+    let counted = Arc::clone(&discoveries);
+    thread::spawn(move || {
+        for job in jobs {
+            let answer = totum_contract::decode(&job.document)
+                .ok()
+                .map(|message| message.body)
+                .and_then(|body| match body {
+                    Body::Adapter(AdapterMessage::Discover(discover)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Some(AdapterMessage::DiscoveryResult(DiscoveryResult {
+                            discovery_id: discover.discovery_id,
+                            runtimes: Vec::new(),
+                            projects: Vec::new(),
+                            sessions: Vec::new(),
+                        }))
+                    }
+                    Body::Adapter(AdapterMessage::Ping(ping)) => {
+                        Some(AdapterMessage::Pong(Pong { nonce: ping.nonce }))
+                    }
+                    _ => None,
+                });
+            // La risposta entra in coda prima della conferma della scrittura:
+            // l'host la trova già in attesa quando l'invio restituisce.
+            if let Some(answer) = answer {
+                let _ = answering.send(Inbound::Message(answer));
+            }
+            let _ = job.ack.send(Ok(()));
+        }
+    });
+    let mut host = AdapterHost::new(config);
+    host.state = HostState::Ready;
+    host.generation = 1;
+    host.hello = Some(AdapterHello {
+        adapter_instance_id: instance.parse().expect("istanza sintetica"),
+        product_id: "reference".parse().expect("prodotto sintetico"),
+        technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+        adapter_version: "0.1.0".to_owned(),
+        supported_protocol: totum_contract::ADAPTER_SUPPORTED_RANGE,
+        declared_capabilities: Vec::new(),
+    });
+    host.inbound = Some(inbound);
+    host.outbound = Some(outbound);
+    (host, FakePeer { feed, discoveries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

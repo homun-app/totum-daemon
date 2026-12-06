@@ -13,10 +13,14 @@
 //!   [`DISCOVERY_INTERVAL`] e pubblica il riepilogo se qualcosa è cambiato;
 //! - un avviso di discovery dell'adapter (M5.1, AD-034) è servito dal giro
 //!   che lo legge, o da quello subito dopo: l'adapter pronto e segnato rifà
-//!   la discovery appena il limite di una al secondo per adapter
-//!   ([`HINT_DISCOVERY_INTERVAL`]) lo consente, gli avvisi arrivati nel
-//!   frattempo si fondono in quella sola discovery e la discovery fatta per un
-//!   avviso vale anche come periodica;
+//!   la discovery appena il limite per adapter lo consente, gli avvisi
+//!   arrivati nel frattempo si fondono in quella sola discovery e la discovery
+//!   fatta per un avviso vale anche come periodica. Dopo una discovery che ha
+//!   servito un avviso l'adapter attende almeno [`HINT_DISCOVERY_INTERVAL`] o,
+//!   se è di più, [`HINT_DISCOVERY_SPACING`] volte la durata della discovery
+//!   dalla sua fine; e ogni giro serve al più una discovery per avviso fra
+//!   tutti gli adapter. La discovery è sincrona sul thread dell'hub, e così un
+//!   adapter lento che avvisa senza sosta non ne occupa che una piccola parte;
 //! - il primo avvio di ogni adapter è dovuto subito; dopo un fallimento, o
 //!   dopo una perdita osservata dal giro, il tentativo successivo è dovuto
 //!   dopo [`backoff_delay`], che cresce fino a 60 secondi e non scende mai
@@ -94,9 +98,17 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Intervallo minimo fra due discovery dovute agli avvisi di uno stesso
-/// adapter (M5.1): al più una al secondo. Gli avvisi arrivati prima restano
-/// pendenti e si fondono in quella successiva.
+/// adapter (M5.1): al più una al secondo, quando la discovery è rapida. Gli
+/// avvisi arrivati prima restano pendenti e si fondono in quella successiva.
 pub const HINT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Quante volte la durata di una discovery per avviso sta, come minimo, fra la
+/// sua fine e la discovery per avviso successiva dello stesso adapter (M5.1),
+/// quando questo tempo supera [`HINT_DISCOVERY_INTERVAL`]. La discovery è
+/// sincrona sul thread dell'hub: così le discovery per avviso di un adapter
+/// occupano al più circa un decimo del thread, qualunque sia la lentezza delle
+/// sue risposte.
+pub const HINT_DISCOVERY_SPACING: u32 = 10;
 
 /// Attesa più lunga fra due tentativi.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -320,10 +332,33 @@ struct Supervision {
     ready_since: Option<Instant>,
     /// Istante dell'ultima discovery, all'avvio o a intervallo di discovery.
     last_discovery: Option<Instant>,
-    /// Istante dell'ultima discovery che ha servito un avviso di discovery
-    /// (M5.1), da cui si misura il limite di una al secondo. `None` quando
-    /// nessuna è stata fatta in questa generazione: la prima è dovuta subito.
-    last_hint_discovery: Option<Instant>,
+    /// Ultima discovery che ha servito un avviso di discovery (M5.1): in quale
+    /// giro è stata fatta e quanto è durata, da cui si misura il limite per
+    /// adapter. `None` quando nessuna è stata fatta in questa generazione: la
+    /// prima è dovuta subito.
+    last_hint_discovery: Option<HintDiscovery>,
+}
+
+/// Ultima discovery di un adapter che ha servito un avviso di discovery
+/// (M5.1).
+#[derive(Debug)]
+struct HintDiscovery {
+    /// Istante del giro in cui è stata fatta.
+    at: Instant,
+    /// Quanto ha occupato il thread dell'hub, dalla richiesta dello snapshot
+    /// al pong che chiude la barriera.
+    lasted: Duration,
+}
+
+impl HintDiscovery {
+    /// Attesa minima prima della discovery per avviso successiva: il maggiore
+    /// fra un secondo dal giro in cui è stata fatta e dieci volte la sua
+    /// durata dalla sua fine, che sono undici dall'inizio. Non va mai in
+    /// overflow: una durata enorme attende per sempre, finché un fallimento
+    /// non riparte il limite con la generazione nuova.
+    fn interval(&self) -> Duration {
+        HINT_DISCOVERY_INTERVAL.max(self.lasted.saturating_mul(HINT_DISCOVERY_SPACING + 1))
+    }
 }
 
 impl Supervision {
@@ -360,21 +395,57 @@ impl Supervision {
 
     /// Vero se una discovery per un avviso di discovery (M5.1) è dovuta
     /// all'istante dato: subito quando l'adapter non ne ha avuta una in questa
-    /// generazione, altrimenti quando dall'ultima è trascorso
-    /// [`HINT_DISCOVERY_INTERVAL`]. Anche la durata è satura: un istante
+    /// generazione, altrimenti quando dall'ultima è trascorso il suo intervallo
+    /// ([`HintDiscovery::interval`]). Anche la durata è satura: un istante
     /// precedente all'ultima discovery non la rende mai dovuta.
     fn hint_discovery_due(&self, now: Instant) -> bool {
         self.last_hint_discovery
-            .is_none_or(|last| now.saturating_duration_since(last) >= HINT_DISCOVERY_INTERVAL)
+            .as_ref()
+            .is_none_or(|last| now.saturating_duration_since(last.at) >= last.interval())
+    }
+
+    /// Da quando l'adapter attende una discovery per avviso (M5.1): dal giro
+    /// dell'ultima, o da quando è pronto se in questa generazione non ne ha
+    /// avute. È ciò che decide, fra più adapter dovuti nello stesso giro,
+    /// quale è servito per primo.
+    fn hint_waiting_since(&self, now: Instant) -> Instant {
+        self.last_hint_discovery
+            .as_ref()
+            .map(|last| last.at)
+            .or(self.ready_since)
+            .unwrap_or(now)
     }
 
     /// Una discovery che ha trovato l'adapter segnato da un avviso (M5.1):
     /// consuma il limite, qualunque sia stata la scadenza che l'ha fatta
-    /// partire.
+    /// partire. `now` è l'istante del giro: da qui l'adapter attende almeno un
+    /// secondo, o di più se la durata — che si dichiara subito dopo con
+    /// [`Self::hint_discovery_lasted`] — lo impone.
     fn hint_discovery_done(&mut self, now: Instant) {
-        self.last_hint_discovery = Some(now);
+        self.last_hint_discovery = Some(HintDiscovery {
+            at: now,
+            lasted: Duration::ZERO,
+        });
+    }
+
+    /// Quanto è durata la discovery per avviso appena registrata con
+    /// [`Self::hint_discovery_done`], da chiamare subito dopo: la successiva
+    /// attende fino a dieci volte la durata dopo la fine di questa, quando
+    /// questo va oltre il secondo già dovuto dal giro. Senza una discovery
+    /// appena registrata non fa nulla.
+    fn hint_discovery_lasted(&mut self, lasted: Duration) {
+        if let Some(last) = self.last_hint_discovery.as_mut() {
+            last.lasted = lasted;
+        }
     }
 }
+
+/// Orologio delle durate del supervisore: l'istante reale, in produzione
+/// [`Instant::now`]. Le discovery sono sincrone sul thread dell'hub e durano
+/// un tempo che l'istante iniettato in [`Supervisor::tick`] non dice: le prove
+/// del crate lo fissano da sé, così la quota delle discovery per avviso (M5.1)
+/// si prova senza attendere davvero.
+type Clock = Box<dyn FnMut() -> Instant + Send>;
 
 /// Supervisore dell'hub residente: ne è l'unico proprietario e tiene, per
 /// ogni adapter configurato, fallimenti consecutivi, istante del prossimo
@@ -385,6 +456,9 @@ pub struct Supervisor {
     /// Prima chiamata fallita, finché il supervisore vive.
     fault: Option<String>,
     summary: SummaryCell,
+    /// Orologio con cui si misura quanto una discovery occupa il thread
+    /// dell'hub (M5.1).
+    clock: Clock,
 }
 
 impl fmt::Debug for Supervisor {
@@ -401,6 +475,12 @@ impl Supervisor {
     /// Supervisore di un hub aperto. Ogni adapter configurato parte con il
     /// primo tentativo dovuto subito; nessun adapter viene avviato qui.
     pub fn new(hub: Hub, summary: SummaryCell) -> Self {
+        Self::with_clock(hub, summary, Box::new(Instant::now))
+    }
+
+    /// Come [`Self::new`], con l'orologio delle durate al posto di
+    /// [`Instant::now`].
+    fn with_clock(hub: Hub, summary: SummaryCell, clock: Clock) -> Self {
         let supervision = hub
             .adapter_names()
             .map(|name| (name.to_owned(), Supervision::default()))
@@ -410,6 +490,7 @@ impl Supervisor {
             supervision,
             fault: None,
             summary,
+            clock,
         }
     }
 
@@ -451,12 +532,19 @@ impl Supervisor {
     ///    [`STABLE_AFTER`];
     /// 4. `rediscover` per ogni adapter pronto ogni [`DISCOVERY_INTERVAL`] e,
     ///    per un adapter pronto che ha mandato un avviso di discovery (M5.1),
-    ///    appena il limite di una discovery per avviso al secondo lo consente;
+    ///    appena il limite per adapter lo consente — e al più una discovery per
+    ///    avviso per giro, fra tutti gli adapter;
     /// 5. se qualcosa è cambiato, pubblicazione del riepilogo.
     ///
     /// Ogni volta che il giro conclude che un adapter non è pronto, la perdita
     /// passa dall'hub al catalogo con [`Hub::mark_lost`], in modo idempotente,
     /// prima di contare il fallimento.
+    ///
+    /// L'istante dato è quello della supervisione: scadenze, intervalli e
+    /// stabilità si misurano da lì. Quanto una discovery occupa davvero il
+    /// thread lo dice invece l'orologio del supervisore: è la sua durata che,
+    /// quando è il caso, allunga l'attesa della discovery per avviso
+    /// successiva.
     ///
     /// Un errore di qualunque chiamata all'hub — lo stato `faulted` o una
     /// scrittura rifiutata — blocca il supervisore: pubblica il riepilogo con
@@ -468,6 +556,7 @@ impl Supervisor {
             supervision,
             fault,
             summary,
+            clock,
         } = self;
         if let Some(detail) = fault {
             return Err(HubError::Faulted {
@@ -477,8 +566,18 @@ impl Supervisor {
         let mut busy = false;
         let round = hub.pump(PUMP_BUDGET).and_then(|applied| {
             busy |= applied > 0;
+            // La discovery per avviso di questo giro, se c'è: una sola, per
+            // tutti gli adapter.
+            let served = hinted_to_serve(hub, supervision, now);
             for (name, supervision) in supervision.iter_mut() {
-                busy |= settle(hub, name, supervision, now)?;
+                busy |= settle(
+                    hub,
+                    name,
+                    supervision,
+                    now,
+                    &mut **clock,
+                    served.as_deref() == Some(name.as_str()),
+                )?;
             }
             Ok(())
         });
@@ -503,6 +602,7 @@ impl Supervisor {
             supervision,
             fault,
             summary,
+            ..
         } = self;
         halt(
             hub,
@@ -517,12 +617,15 @@ impl Supervisor {
 }
 
 /// Un giro di supervisione di un adapter. Restituisce `true` se ha fatto
-/// qualcosa che può cambiare il riepilogo.
+/// qualcosa che può cambiare il riepilogo. `hint_of_the_round` dice se la
+/// discovery per avviso di questo giro (M5.1) spetta a questo adapter.
 fn settle(
     hub: &mut Hub,
     name: &str,
     supervision: &mut Supervision,
     now: Instant,
+    clock: &mut (dyn FnMut() -> Instant + Send),
+    hint_of_the_round: bool,
 ) -> Result<bool, HubError> {
     let ready = hub.adapter_state(name) == Some(HostState::Ready);
 
@@ -533,7 +636,7 @@ fn settle(
         return departed(hub, name, supervision, now);
     }
     if ready {
-        return settle_ready(hub, name, supervision, now);
+        return settle_ready(hub, name, supervision, now, clock, hint_of_the_round);
     }
     if supervision.attempt_due(now) {
         hub.start_adapter(name)?;
@@ -567,36 +670,74 @@ fn departed(
     Ok(true)
 }
 
+/// L'adapter a cui il giro serve la discovery per avviso (M5.1): fra quelli
+/// pronti, segnati e il cui limite è scaduto, quello che aspetta da più
+/// tempo — da quando, lo dice [`Supervision::hint_waiting_since`] — e, a
+/// parità di attesa, il primo per nome. `None` quando nessuno è dovuto.
+///
+/// È la quota del thread dell'hub: la discovery è sincrona, e senza questa
+/// regola tanti adapter che avvisano insieme occuperebbero il thread per
+/// altrettante discovery di seguito, ritardando gli altri adapter e i
+/// controller. Chi resta segnato trova il giro subito dopo, che parte senza
+/// attesa. La discovery periodica non è toccata: resta una per adapter.
+fn hinted_to_serve(
+    hub: &Hub,
+    supervision: &BTreeMap<String, Supervision>,
+    now: Instant,
+) -> Option<String> {
+    supervision
+        .iter()
+        .filter(|(name, _)| {
+            hub.is_hinted(name) && hub.adapter_state(name) == Some(HostState::Ready)
+        })
+        .filter(|(_, state)| state.hint_discovery_due(now))
+        .min_by_key(|(name, state)| (state.hint_waiting_since(now), *name))
+        .map(|(name, _)| name.clone())
+}
+
 /// Il giro di un adapter pronto: la discovery per un avviso (M5.1), quella a
 /// intervalli e l'azzeramento dei fallimenti dopo [`STABLE_AFTER`].
 ///
-/// Un avviso pendente è servito appena il limite di una discovery per avviso
-/// al secondo lo consente, e la discovery che lo serve vale anche come
-/// periodica, perché l'intervallo riparte da lì. Se è la scadenza periodica a
-/// far rifare la discovery e l'adapter è comunque segnato, la stessa discovery
-/// serve entrambe e consuma il limite. Gli avvisi arrivati mentre la discovery
-/// era in corso restano nell'hub e trovano il limite già ripartito: si fondono
-/// nella discovery successiva, una sola per secondo per quanti siano.
+/// `hint_of_the_round` dice se la discovery per avviso di questo giro — al più
+/// una per tutti gli adapter, scelta da [`hinted_to_serve`] — spetta a questo
+/// adapter. Un avviso pendente è servito appena il limite per adapter lo
+/// consente, e la discovery che lo serve vale anche come periodica, perché
+/// l'intervallo riparte da lì. Se è la scadenza periodica a far rifare la
+/// discovery e l'adapter è comunque segnato, la stessa discovery serve
+/// entrambe e consuma il limite.
+///
+/// La discovery è sincrona e dura quanto `rediscover` impiega, dalla richiesta
+/// dello snapshot al pong che chiude la barriera: lo dice l'orologio del
+/// supervisore, e un adapter che risponde lentamente, ma entro i limiti
+/// dell'host, prima della discovery per avviso successiva attende dalla fine
+/// di questa [`HINT_DISCOVERY_SPACING`] volte il tempo che ha occupato. Gli
+/// avvisi arrivati mentre la discovery era in corso restano nell'hub e trovano
+/// il limite già ripartito: si fondono nella successiva, per quanti siano.
 fn settle_ready(
     hub: &mut Hub,
     name: &str,
     supervision: &mut Supervision,
     now: Instant,
+    clock: &mut (dyn FnMut() -> Instant + Send),
+    hint_of_the_round: bool,
 ) -> Result<bool, HubError> {
     let since = *supervision.ready_since.get_or_insert(now);
     let stable = now.saturating_duration_since(since) >= STABLE_AFTER;
     let hinted = hub.is_hinted(name);
-    let for_a_hint = hinted && supervision.hint_discovery_due(now);
+    let for_a_hint = hint_of_the_round && hinted && supervision.hint_discovery_due(now);
     let periodic = supervision
         .last_discovery
         .is_none_or(|last| now.saturating_duration_since(last) >= DISCOVERY_INTERVAL);
     if !for_a_hint && !periodic {
         return Ok(settle_stable(supervision, stable));
     }
+    // Di un adapter segnato si misura quanto la discovery occupa il thread.
+    let began = if hinted { Some(clock()) } else { None };
     hub.rediscover(name)?;
     supervision.last_discovery = Some(now);
-    if hinted {
+    if let Some(began) = began {
         supervision.hint_discovery_done(now);
+        supervision.hint_discovery_lasted(clock().saturating_duration_since(began));
     }
     if hub.adapter_state(name) != Some(HostState::Ready) {
         // La discovery ha perso l'adapter: è un fallimento di questo giro.
@@ -1018,7 +1159,9 @@ fn mailbox() -> (controller::HubHandle, mpsc::Receiver<controller::Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter_host::{FakePeer, fake_adapter};
     use crate::event_normalizer;
+    use crate::lifecycle::AdapterLifecycle;
     use crate::platform;
     use crate::registry::{AdapterIdentity, Registry};
     use std::ffi::OsStr;
@@ -1274,6 +1417,273 @@ mod tests {
             supervision.hint_discovery_due(second),
             "una generazione nuova non eredita l'attesa"
         );
+    }
+
+    // --- quota del thread dell'hub per le discovery per avviso (M5.1) ---------
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const MILLIS: Duration = Duration::from_millis(1);
+    /// Durata di una discovery «lunga»: due secondi.
+    const LONG: Duration = Duration::from_secs(2);
+
+    /// Orologio di prova: ogni lettura avanza di `step`, così una discovery
+    /// «dura» esattamente un passo, qualunque tempo impieghi davvero.
+    fn stepping_clock(step: Duration) -> Clock {
+        let mut reading = Instant::now();
+        Box::new(move || {
+            reading += step;
+            reading
+        })
+    }
+
+    /// Supervisore con gli adapter di prova indicati, per nome, pronti e senza
+    /// processo, e con l'orologio delle durate dato.
+    fn supervised(scratch: &Scratch, names: &[&str], clock: Clock) -> (Supervisor, Vec<FakePeer>) {
+        let mut hub = Hub::open(
+            open_journal(&scratch.root()),
+            Vec::new(),
+            HubOptions::default(),
+        )
+        .expect("hub aperto");
+        let mut peers = Vec::new();
+        for name in names {
+            let (host, peer) = fake_adapter(&format!("ref.{name}"));
+            let lifecycle = AdapterLifecycle::started(host).expect("adapter di prova avviato");
+            hub.add_started_adapter((*name).to_owned(), lifecycle)
+                .expect("adapter di prova installato");
+            peers.push(peer);
+        }
+        let supervisor = Supervisor::with_clock(hub, SummaryCell::new(), clock);
+        (supervisor, peers)
+    }
+
+    fn tick(supervisor: &mut Supervisor, now: Instant) -> Round {
+        supervisor
+            .tick(now)
+            .unwrap_or_else(|error| panic!("giro fallito: {error:?}"))
+    }
+
+    fn hinted(supervisor: &Supervisor, name: &str) -> bool {
+        supervisor.hub().is_hinted(name)
+    }
+
+    fn discoveries(peers: &[FakePeer]) -> Vec<usize> {
+        peers.iter().map(FakePeer::discoveries).collect()
+    }
+
+    #[test]
+    fn the_wait_after_a_hint_discovery_is_a_second_or_ten_durations_after_its_end() {
+        let mut supervision = Supervision::default();
+        let done = Instant::now();
+        supervision.hint_discovery_done(done);
+        for (lasted, wait) in [
+            (Duration::ZERO, SECOND),
+            // Una discovery rapida lascia il limite a un secondo dal giro.
+            (Duration::from_millis(50), SECOND),
+            // Da un decimo di secondo in su vincono dieci volte la durata,
+            // contate dalla fine della discovery.
+            (Duration::from_millis(100), Duration::from_millis(1100)),
+            (Duration::from_millis(101), Duration::from_millis(1111)),
+            (LONG, 22 * SECOND),
+        ] {
+            supervision.hint_discovery_lasted(lasted);
+            assert!(
+                !supervision.hint_discovery_due(done + wait - MILLIS),
+                "durata {lasted:?}: un millisecondo prima della fine dell'attesa la discovery non è dovuta"
+            );
+            assert!(
+                supervision.hint_discovery_due(done + wait),
+                "durata {lasted:?}: trascorsa l'attesa la discovery è dovuta"
+            );
+        }
+
+        // Una durata enorme non va in overflow: la discovery non torna dovuta
+        // finché un fallimento non riparte il limite con la generazione nuova.
+        supervision.hint_discovery_lasted(Duration::MAX);
+        assert!(!supervision.hint_discovery_due(done + 365 * 24 * 3600 * SECOND));
+        supervision.failed(done);
+        assert!(supervision.hint_discovery_due(done));
+
+        // Senza una discovery appena registrata la durata non si aggancia a nulla.
+        let mut orphan = Supervision::default();
+        orphan.hint_discovery_lasted(LONG);
+        assert!(orphan.hint_discovery_due(Instant::now()));
+    }
+
+    #[test]
+    fn an_adapter_waits_for_a_hint_discovery_since_its_last_one_or_since_it_became_ready() {
+        let mut supervision = Supervision::default();
+        let ready = Instant::now();
+        assert_eq!(
+            supervision.hint_waiting_since(ready),
+            ready,
+            "prima di diventare pronto attende da adesso"
+        );
+        supervision.became_ready(ready);
+        assert_eq!(supervision.hint_waiting_since(ready + 5 * SECOND), ready);
+        supervision.hint_discovery_done(ready + SECOND);
+        assert_eq!(
+            supervision.hint_waiting_since(ready + 5 * SECOND),
+            ready + SECOND,
+            "dopo una discovery per avviso l'attesa conta dal suo giro"
+        );
+        supervision.failed(ready + 2 * SECOND);
+        assert_eq!(
+            supervision.hint_waiting_since(ready + 2 * SECOND),
+            ready + 2 * SECOND,
+            "una generazione nuova non eredita l'attesa"
+        );
+    }
+
+    #[test]
+    fn a_long_hint_discovery_postpones_the_next_one_by_ten_times_its_duration() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        // Ogni lettura dell'orologio avanza di due secondi: ogni discovery
+        // «dura» due secondi, qualunque tempo impieghi davvero.
+        let (mut supervisor, peers) = supervised(&scratch, &["reference"], stepping_clock(LONG));
+        let t0 = Instant::now();
+        assert_eq!(tick(&mut supervisor, t0), Round::Busy);
+        assert_eq!(discoveries(&peers), [1]);
+
+        // L'avviso è servito dal giro che lo legge...
+        peers[0].hint("sess.one");
+        let t1 = t0 + SECOND;
+        assert_eq!(tick(&mut supervisor, t1), Round::Busy);
+        assert!(!hinted(&supervisor, "reference"));
+        assert_eq!(discoveries(&peers), [2]);
+
+        // ...ma la discovery è durata due secondi, ed è finita a `t1 + 2 s`:
+        // un secondo dopo la sua fine la successiva non è dovuta, lo è venti
+        // secondi dopo.
+        peers[0].hint("sess.one");
+        assert_eq!(tick(&mut supervisor, t1 + 3 * SECOND), Round::Busy);
+        assert!(hinted(&supervisor, "reference"));
+        assert_eq!(discoveries(&peers), [2]);
+        assert_eq!(
+            tick(&mut supervisor, t1 + 22 * SECOND - MILLIS),
+            Round::Idle
+        );
+        assert_eq!(discoveries(&peers), [2]);
+        assert_eq!(tick(&mut supervisor, t1 + 22 * SECOND), Round::Busy);
+        assert_eq!(discoveries(&peers), [3]);
+        assert!(!hinted(&supervisor, "reference"));
+
+        supervisor.close().expect("hub chiuso");
+    }
+
+    #[test]
+    fn a_periodic_discovery_of_a_hinted_adapter_serves_the_hint_with_the_same_interval() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let (mut supervisor, peers) = supervised(&scratch, &["reference"], stepping_clock(LONG));
+        let t0 = Instant::now();
+        assert_eq!(tick(&mut supervisor, t0), Round::Busy);
+        assert_eq!(discoveries(&peers), [1]);
+
+        // Trenta secondi dopo scade la discovery periodica: trova l'adapter
+        // segnato, serve l'avviso e consuma il limite con la propria durata.
+        peers[0].hint("sess.one");
+        let periodic = t0 + 30 * SECOND;
+        assert_eq!(tick(&mut supervisor, periodic), Round::Busy);
+        assert!(!hinted(&supervisor, "reference"));
+        assert_eq!(discoveries(&peers), [2]);
+
+        peers[0].hint("sess.one");
+        assert_eq!(tick(&mut supervisor, periodic + 3 * SECOND), Round::Busy);
+        assert!(hinted(&supervisor, "reference"));
+        assert_eq!(discoveries(&peers), [2]);
+        assert_eq!(
+            tick(&mut supervisor, periodic + 22 * SECOND - MILLIS),
+            Round::Idle
+        );
+        assert_eq!(tick(&mut supervisor, periodic + 22 * SECOND), Round::Busy);
+        assert_eq!(discoveries(&peers), [3]);
+        assert!(!hinted(&supervisor, "reference"));
+
+        supervisor.close().expect("hub chiuso");
+    }
+
+    #[test]
+    fn two_hinted_adapters_due_in_the_same_round_get_one_discovery_each_in_turn() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let (mut supervisor, peers) =
+            supervised(&scratch, &["alpha", "beta"], Box::new(Instant::now));
+        let t0 = Instant::now();
+        assert_eq!(tick(&mut supervisor, t0), Round::Busy);
+        assert_eq!(discoveries(&peers), [1, 1]);
+
+        // Entrambi avvisano e nessuno dei due ha ancora una discovery per
+        // avviso: sono dovuti nello stesso giro e hanno atteso lo stesso
+        // tempo. Il giro ne serve uno solo — a parità di attesa, il primo per
+        // nome — e l'altro resta segnato.
+        peers[0].hint("sess.one");
+        peers[1].hint("sess.two");
+        let t1 = t0 + SECOND;
+        assert_eq!(tick(&mut supervisor, t1), Round::Busy);
+        assert_eq!(discoveries(&peers), [2, 1]);
+        assert!(!hinted(&supervisor, "alpha"));
+        assert!(hinted(&supervisor, "beta"));
+
+        // Il giro subito dopo serve l'altro, e un terzo non rifà nulla: la
+        // discovery è rapida e il limite resta di un secondo.
+        assert_eq!(tick(&mut supervisor, t1), Round::Busy);
+        assert_eq!(discoveries(&peers), [2, 2]);
+        assert!(!hinted(&supervisor, "alpha"));
+        assert!(!hinted(&supervisor, "beta"));
+        assert_eq!(tick(&mut supervisor, t1), Round::Idle);
+        assert_eq!(discoveries(&peers), [2, 2]);
+
+        supervisor.close().expect("hub chiuso");
+    }
+
+    #[test]
+    fn the_hint_discovery_goes_to_the_adapter_that_has_waited_longest() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let (mut supervisor, peers) =
+            supervised(&scratch, &["alpha", "beta"], Box::new(Instant::now));
+        let t0 = Instant::now();
+        assert_eq!(tick(&mut supervisor, t0), Round::Busy);
+
+        // `beta` avvisa per primo e da solo, `alpha` un secondo dopo: ciascuno
+        // è servito dal giro che legge il proprio avviso.
+        peers[1].hint("sess.two");
+        assert_eq!(tick(&mut supervisor, t0 + SECOND), Round::Busy);
+        assert_eq!(discoveries(&peers), [1, 2]);
+        peers[0].hint("sess.one");
+        assert_eq!(tick(&mut supervisor, t0 + 2 * SECOND), Round::Busy);
+        assert_eq!(discoveries(&peers), [2, 2]);
+
+        // Avvisano di nuovo ed entrambi sono dovuti nello stesso giro: `beta`
+        // è servito per primo, pur venendo dopo per nome, perché attende dalla
+        // sua ultima discovery per avviso, fatta un secondo prima di quella
+        // di `alpha`. `alpha` lo è nel giro successivo.
+        peers[0].hint("sess.one");
+        peers[1].hint("sess.two");
+        let due = t0 + 4 * SECOND;
+        assert_eq!(tick(&mut supervisor, due), Round::Busy);
+        assert_eq!(discoveries(&peers), [2, 3]);
+        assert!(hinted(&supervisor, "alpha"));
+        assert!(!hinted(&supervisor, "beta"));
+        assert_eq!(tick(&mut supervisor, due), Round::Busy);
+        assert_eq!(discoveries(&peers), [3, 3]);
+        assert!(!hinted(&supervisor, "alpha"));
+
+        supervisor.close().expect("hub chiuso");
     }
 
     #[test]
