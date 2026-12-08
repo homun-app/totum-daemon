@@ -1,6 +1,6 @@
 # Host degli adapter e adapter di riferimento (D6)
 
-**Stato: implementazione D6 con P10 aperto, 2 dicembre 2026; dal 4 dicembre 2026 l'host è usato dal daemon residente per l'adapter di riferimento (M2.3, AD-030).** Autorizzazione in [AD-017](decisions.md). L'host è una libreria del crate `totum-daemon`; l'adapter di riferimento è il binario `totum-reference-adapter`. Dal M2.3 il daemon avvia il riferimento se `adapters.json` lo elenca; nessun adapter di prodotto è pubblico e nessun agente reale è contattato.
+**Stato: implementazione D6 con P10 aperto, 2 dicembre 2026; dal 4 dicembre 2026 l'host è usato dal daemon residente per l'adapter di riferimento (M2.3, AD-030).** Autorizzazione in [AD-017](decisions.md). L'host è una libreria del crate `totum-daemon`; l'adapter di riferimento è il binario `totum-reference-adapter`. Dal M2.3 il daemon avvia il riferimento se `adapters.json` lo elenca; dal M7.1 (AD-035) lo schema 2 del file può avviare anche l'adapter di prodotto `claude-code`, con gli argomenti della voce, ma nessun adapter di prodotto è pubblico e nessun agente reale è contattato senza una configurazione esplicita.
 
 ## Perimetro
 

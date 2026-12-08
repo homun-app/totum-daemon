@@ -55,6 +55,7 @@ Comandi:
   policy --minimum <approval|input> --class <low|medium|high> [--confirm]
   agents                        elenca gli adapter configurati
   agents --enable-adapter <percorso> [--confirm]
+  agents enable <nome> --program <percorso> [--product <id>] [--surface <id>] [--arg <valore>]... [--confirm]
   autostart [status|install|remove]
   doctor                        controlli locali in sola lettura
   --version
@@ -540,6 +541,9 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    if words.first().is_some_and(|word| word == "enable") {
+        return agents_enable(&words);
+    }
     let options = match Options::parse(&words) {
         Ok(options) => options,
         Err(message) => return usage_error(message),
@@ -554,16 +558,15 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
                 Journal::open(shared.clone()).map_err(|error| error.to_string())?;
             let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
             let applied = admin
-                .enable_adapter(&program, confirmation, &mut journal)
+                .enable_adapter(
+                    administration::REFERENCE_ADAPTER,
+                    &program,
+                    &[],
+                    confirmation,
+                    &mut journal,
+                )
                 .map_err(|error| error.to_string())?;
-            if applied.change.changed {
-                println!(
-                    "Adapter {} abilitato, revisione {}.",
-                    applied.change.name, applied.change.revision
-                );
-            } else {
-                println!("Adapter {} già configurato.", applied.change.name);
-            }
+            report_adapter(&applied.change);
             Ok(())
         });
     }
@@ -590,10 +593,13 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
             } else {
                 for status in statuses {
                     println!(
-                        "{} {} program={}",
+                        "{} {} program={} product={} surface={} arguments={}",
                         status.name,
                         status.states(),
-                        status.program.as_deref().unwrap_or("-")
+                        status.program.as_deref().unwrap_or("-"),
+                        status.product,
+                        status.surface,
+                        status.argument_count
                     );
                 }
             }
@@ -601,6 +607,73 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => fail(error),
+    }
+}
+
+/// `totum agents enable <nome> --program <percorso> [--product <id>]
+/// [--surface <id>] [--arg <valore>]... [--confirm]` (M7.1).
+///
+/// Prodotto e superficie sono impliciti nel nome e, se indicati, devono
+/// coincidere con quelli della tabella: la voce scritta porta sempre la coppia
+/// dichiarata, che l'adapter deve confermare nell'hello.
+fn agents_enable(words: &[String]) -> ExitCode {
+    let Some(name) = words.get(1).cloned() else {
+        return usage_error(
+            "serve il nome dell'adapter: agents enable <nome> --program <percorso>",
+        );
+    };
+    let options = match Options::parse(&words[2..]) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    if !options.allows_only(&["program", "product", "surface", "arg", "confirm"]) {
+        return usage_error("opzioni non riconosciute per agents enable");
+    }
+    let Some((product, surface)) = administration::declared_identity(&name) else {
+        return usage_error(format!(
+            "adapter {name} non ammesso: esistono soltanto {} e {}",
+            administration::REFERENCE_ADAPTER,
+            administration::CLAUDE_CODE_ADAPTER
+        ));
+    };
+    if let Some(given) = options.value("product")
+        && given != product
+    {
+        return usage_error(format!(
+            "adapter {name} dichiara il prodotto {product}, non {given}"
+        ));
+    }
+    if let Some(given) = options.value("surface")
+        && given != surface
+    {
+        return usage_error(format!(
+            "adapter {name} dichiara la superficie {surface}, non {given}"
+        ));
+    }
+    let Some(program) = options.value("program").cloned() else {
+        return usage_error("manca --program");
+    };
+    let arguments = options.values("arg").to_vec();
+    let confirmation = Confirmation::from_flag(options.flag("confirm"));
+    mutate(move |shared| {
+        let (mut journal, _) = Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+        let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+        let applied = admin
+            .enable_adapter(&name, &program, &arguments, confirmation, &mut journal)
+            .map_err(|error| error.to_string())?;
+        report_adapter(&applied.change);
+        Ok(())
+    })
+}
+
+fn report_adapter(change: &administration::AdapterChange) {
+    if change.changed {
+        println!(
+            "Adapter {} abilitato, revisione {}.",
+            change.name, change.revision
+        );
+    } else {
+        println!("Adapter {} già configurato.", change.name);
     }
 }
 
@@ -820,6 +893,12 @@ impl Options {
 
     fn value(&self, name: &str) -> Option<&String> {
         self.values.get(name).and_then(|values| values.first())
+    }
+
+    /// Valori ripetuti senza divisione: gli argomenti di un adapter sono
+    /// verbatim e possono contenere virgole.
+    fn values(&self, name: &str) -> &[String] {
+        self.values.get(name).map(Vec::as_slice).unwrap_or(&[])
     }
 
     fn list(&self, name: &str) -> Vec<String> {

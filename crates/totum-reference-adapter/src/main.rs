@@ -47,6 +47,12 @@
 //! avviso per una sessione che la discovery non dichiara. Anche queste non
 //! sono opzioni del daemon di produzione.
 //!
+//! La modalità `declared <prodotto> <superficie>` generalizza `foreign-product`
+//! per M7.1: l'hello dichiara i due identificatori ricevuti come argomenti e
+//! per il resto il processo si comporta come `normal`. Serve alla prova
+//! dell'avvio residente di un adapter di prodotto con `adapters.json` schema 2,
+//! senza un adapter di prodotto pubblico: gli argomenti arrivano dal file.
+//!
 //! Dal M3.3 la modalità si può dichiarare anche col nome dell'eseguibile:
 //! `totum-reference-adapter-<modalità>` (con o senza `.exe`) è la modalità
 //! indicata, `totum-reference-adapter` senza suffisso è la predefinita e un
@@ -144,6 +150,7 @@ const MODES: &[&str] = &[
     "exit-once",
     "incompatible-major",
     "foreign-product",
+    "declared",
     "crash-before-hello",
     "admin-message",
     "garbage",
@@ -216,7 +223,21 @@ fn main() {
     } else {
         None
     };
-    match run(&mode, marker.as_deref()) {
+    let declared = if mode == "declared" {
+        match (args.next(), args.next()) {
+            (Some(product), Some(surface)) => Some((product, surface)),
+            _ => {
+                eprintln!("reference adapter: declared richiede prodotto e superficie");
+                process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    let declared = declared
+        .as_ref()
+        .map(|(product, surface)| (product.as_str(), surface.as_str()));
+    match run(&mode, marker.as_deref(), declared) {
         Ok(()) => {}
         Err(error) => {
             eprintln!("reference adapter: {error}");
@@ -225,19 +246,20 @@ fn main() {
     }
 }
 
-fn run(mode: &str, marker: Option<&str>) -> Result<(), Failure> {
+fn run(mode: &str, marker: Option<&str>, declared: Option<(&str, &str)>) -> Result<(), Failure> {
     match mode {
         "exit-once" => {
             let marker = marker.ok_or("exit-once richiede il percorso del marcatore")?;
-            serve("normal", create_marker(marker)?)
+            serve("normal", create_marker(marker)?, declared)
         }
-        "incompatible-major" | "foreign-product" => hello_then_wait(mode),
+        "incompatible-major" | "foreign-product" => hello_then_wait(mode, declared),
+        "declared" => serve("normal", false, declared),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
         "garbage" | "oversized" | "truncated" => emit_hostile_frame(mode),
         // Ogni altra modalità nota parla con l'hub dal primo messaggio, con
         // le varianti di guasto delle prove.
-        other if MODES.contains(&other) => serve(other, false),
+        other if MODES.contains(&other) => serve(other, false, declared),
         other => {
             eprintln!("reference adapter: unknown mode `{other}`");
             process::exit(2);
@@ -330,17 +352,18 @@ impl Peer {
     }
 }
 
-fn hello(mode: &str) -> AdapterHello {
+fn hello(mode: &str, declared: Option<(&str, &str)>) -> AdapterHello {
     let foreign = mode == "foreign-product";
     let incompatible = mode == "incompatible-major";
+    let (product, surface) = match declared {
+        Some((product, surface)) => (product, surface),
+        None if foreign => ("other-product", "other-surface"),
+        None => (PRODUCT, SURFACE),
+    };
     AdapterHello {
         adapter_instance_id: ident::<AdapterInstanceId>("ref.adapter"),
-        product_id: ident::<ProductId>(if foreign { "other-product" } else { PRODUCT }),
-        technical_surface_id: ident::<TechnicalSurfaceId>(if foreign {
-            "other-surface"
-        } else {
-            SURFACE
-        }),
+        product_id: ident::<ProductId>(product),
+        technical_surface_id: ident::<TechnicalSurfaceId>(surface),
         adapter_version: ADAPTER_VERSION.to_owned(),
         supported_protocol: if incompatible {
             ProtocolRange::new(Version::new(2, 0), Version::new(2, 9))
@@ -395,9 +418,9 @@ fn declared_capabilities(mode: &str) -> Vec<CapabilityId> {
     capabilities
 }
 
-fn hello_then_wait(mode: &str) -> Result<(), Failure> {
+fn hello_then_wait(mode: &str, declared: Option<(&str, &str)>) -> Result<(), Failure> {
     let mut peer = Peer::connect();
-    peer.send(AdapterMessage::AdapterHello(hello(mode)))?;
+    peer.send(AdapterMessage::AdapterHello(hello(mode, declared)))?;
     let _ = peer.receive();
     Ok(())
 }
@@ -439,7 +462,11 @@ fn emit_hostile_frame(mode: &str) -> Result<(), Failure> {
 /// `exit_after_first_ping` è la modalità `exit-once` (M2.3): dopo aver
 /// risposto al primo ping l'adapter attende e termina con codice zero, così
 /// l'hub registra la perdita e riavvia la generazione seguente.
-fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
+fn serve(
+    mode: &str,
+    exit_after_first_ping: bool,
+    declared: Option<(&str, &str)>,
+) -> Result<(), Failure> {
     if mode == "silent" {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
@@ -453,7 +480,7 @@ fn serve(mode: &str, exit_after_first_ping: bool) -> Result<(), Failure> {
     }
 
     let mut peer = Peer::connect();
-    let hello = hello(mode);
+    let hello = hello(mode, declared);
     peer.send(AdapterMessage::AdapterHello(hello.clone()))?;
     if mode == "crash-after-hello" {
         process::exit(9);

@@ -48,8 +48,9 @@ mod policy;
 pub use crate::controller_registry::ControllerGrants;
 
 pub use adapters::{
-    ADAPTERS_FILE, ADAPTERS_SCHEMA_VERSION, AdapterChange, AdapterEntry, Adapters, AgentStatus,
-    MAX_PROGRAM_CHARS, REFERENCE_ADAPTER, agents,
+    ADAPTERS_FILE, ADAPTERS_SCHEMA_VERSION, ADAPTERS_SCHEMA_VERSION_PRODUCT, AdapterChange,
+    AdapterEntry, Adapters, AgentStatus, CLAUDE_CODE_ADAPTER, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS,
+    MAX_PROGRAM_CHARS, REFERENCE_ADAPTER, agents, declared_identity,
 };
 pub use policy::{
     AdminPolicy, POLICY_FILE, POLICY_SCHEMA_VERSION, parse_request_kind, parse_risk_class,
@@ -440,18 +441,21 @@ impl Administration {
         })
     }
 
-    /// Abilita l'adapter di riferimento con il percorso indicato.
+    /// Abilita un adapter ammesso con il percorso e gli argomenti indicati.
     ///
     /// L'abilitazione richiede [`Confirmation::Confirmed`]: aggiunge capacità
-    /// osservabile agli altri controller attraverso l'evento pubblicato.
+    /// osservabile agli altri controller attraverso l'evento pubblicato. La
+    /// prima voce diversa dal riferimento porta il documento allo schema 2.
     pub fn enable_adapter(
         &self,
+        name: &str,
         program: &str,
+        arguments: &[String],
         confirmation: Confirmation,
         journal: &mut Journal,
     ) -> Result<AdapterApplied, AdminError> {
         let mut adapters = load_adapters(self.root())?;
-        let change = adapters.enable(REFERENCE_ADAPTER, program)?;
+        let change = adapters.enable(name, program, arguments)?;
         if !change.changed {
             return Ok(AdapterApplied {
                 change,

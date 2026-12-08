@@ -58,6 +58,7 @@
 //! incremento. Il modulo non apre canali e non espone comandi.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -113,11 +114,6 @@ pub const HINT_DISCOVERY_SPACING: u32 = 10;
 /// Attesa più lunga fra due tentativi.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// Prodotto e superficie tecnica dell'adapter di riferimento, l'unico che
-/// `adapters.json` può elencare in D10: sono quelli che dichiara nell'hello.
-const REFERENCE_PRODUCT: &str = "reference";
-const REFERENCE_SURFACE: &str = "synthetic";
-
 /// Attesa prima del tentativo successivo, in base ai fallimenti consecutivi:
 /// zero con nessun fallimento, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da
 /// sette fallimenti in poi. Non va mai in overflow.
@@ -134,30 +130,34 @@ pub fn backoff_delay(consecutive_failures: u32) -> Duration {
 /// nulla; un documento illeggibile, malformato o con un adapter non ammesso è
 /// un errore che nomina il file.
 ///
-/// In D10 l'unico nome ammesso è `reference`, l'adapter sintetico di D6:
-/// prodotto e superficie attesi sono quelli che dichiara nell'hello, senza
-/// argomenti. Il nome è verificato anche qui, voce per voce, e non soltanto
-/// dal lettore di D10: se un incremento futuro ammettesse nel file un adapter
-/// di prodotto, l'hub residente continuerebbe a rifiutarlo finché non sarà
-/// collegato esplicitamente. L'host non entra mai in quarantena, perché la
-/// politica di riavvio appartiene al [`Supervisor`] e non all'host.
+/// I nomi ammessi sono quelli di [`administration::declared_identity`]:
+/// `reference`, l'adapter sintetico di D6, e `claude-code`, l'adapter di
+/// prodotto privato (M7.1). Prodotto e superficie attesi sono quelli dichiarati
+/// dalla tabella e quindi quelli che l'adapter deve dichiarare nell'hello: una
+/// discrepanza ferma la generazione. Gli argomenti della voce sono passati
+/// verbatim. Il nome è verificato anche qui, voce per voce, e non soltanto dal
+/// lettore di D10: se un incremento futuro ammettesse nel file altri adapter,
+/// l'hub residente continuerebbe a rifiutarli finché non sarà collegato
+/// esplicitamente. L'host non entra mai in quarantena, perché la politica di
+/// riavvio appartiene al [`Supervisor`] e non all'host.
 pub fn configured_adapters(root: &VerifiedRoot) -> Result<Vec<HubAdapter>, ResidentError> {
     let adapters = administration::load_adapters(root).map_err(ResidentError::Adapters)?;
     adapters.entries().iter().map(resident_adapter).collect()
 }
 
 fn resident_adapter(entry: &AdapterEntry) -> Result<HubAdapter, ResidentError> {
-    if entry.name != administration::REFERENCE_ADAPTER {
+    let Some((product, surface)) = administration::declared_identity(&entry.name) else {
         return Err(ResidentError::UnsupportedAdapter {
             name: entry.name.clone(),
         });
-    }
+    };
     let mut host = HostConfig::new(
         entry.program.clone(),
-        ProductId::new(REFERENCE_PRODUCT).map_err(ResidentError::InvalidIdentifier)?,
-        TechnicalSurfaceId::new(REFERENCE_SURFACE).map_err(ResidentError::InvalidIdentifier)?,
+        ProductId::new(product).map_err(ResidentError::InvalidIdentifier)?,
+        TechnicalSurfaceId::new(surface).map_err(ResidentError::InvalidIdentifier)?,
     )
     .map_err(ResidentError::Host)?;
+    host.arguments = entry.arguments.iter().map(OsString::from).collect();
     host.quarantine = false;
     Ok(HubAdapter {
         name: entry.name.clone(),
@@ -179,8 +179,7 @@ pub enum ResidentError {
     /// Un identificatore della configurazione non ha il formato del contratto.
     InvalidIdentifier(totum_contract::ids::InvalidValue),
     /// Una voce di `adapters.json` nomina un adapter che l'hub residente non
-    /// avvia: in questo incremento esiste soltanto `reference`, l'adapter
-    /// sintetico di D6.
+    /// avvia: oggi soltanto `reference` e `claude-code` sono ammessi.
     UnsupportedAdapter {
         /// Nome dell'adapter non ammesso.
         name: String,
@@ -221,9 +220,10 @@ impl fmt::Display for ResidentError {
             }
             Self::UnsupportedAdapter { name } => write!(
                 formatter,
-                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}`",
+                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}` e `{}`",
                 administration::ADAPTERS_FILE,
-                administration::REFERENCE_ADAPTER
+                administration::REFERENCE_ADAPTER,
+                administration::CLAUDE_CODE_ADAPTER
             ),
             Self::AlreadyStarted => {
                 formatter.write_str("l'hub residente è già stato avviato su questo stato")
@@ -1687,10 +1687,13 @@ mod tests {
     }
 
     #[test]
-    fn an_adapter_other_than_the_reference_is_refused_before_its_program_is_read() {
+    fn an_adapter_outside_the_declared_identities_is_refused_before_its_program_is_read() {
         let foreign = AdapterEntry {
             name: "other".to_owned(),
             program: "/nonexistent/adapter".to_owned(),
+            product: "other".to_owned(),
+            surface: "other".to_owned(),
+            arguments: Vec::new(),
             revision: 1,
         };
         let error = resident_adapter(&foreign)
@@ -1711,7 +1714,11 @@ mod tests {
         );
         assert!(
             message.contains(administration::REFERENCE_ADAPTER),
-            "il messaggio nomina l'unico ammesso: {message}"
+            "il messaggio nomina i nomi ammessi: {message}"
+        );
+        assert!(
+            message.contains(administration::CLAUDE_CODE_ADAPTER),
+            "il messaggio nomina i nomi ammessi: {message}"
         );
 
         // La voce di riferimento è ammessa con il programma della voce e senza
@@ -1724,6 +1731,9 @@ mod tests {
         let reference = AdapterEntry {
             name: administration::REFERENCE_ADAPTER.to_owned(),
             program: program.clone(),
+            product: "reference".to_owned(),
+            surface: "synthetic".to_owned(),
+            arguments: Vec::new(),
             revision: 1,
         };
         let adapter = resident_adapter(&reference).expect("la voce di riferimento è ammessa");
@@ -1767,6 +1777,68 @@ mod tests {
         assert!(
             message.contains("other"),
             "la diagnosi nomina l'adapter: {message}"
+        );
+    }
+
+    #[test]
+    fn a_schema_2_file_starts_a_product_adapter_with_its_arguments() {
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let root = platform::prepare_root(&scratch.root()).expect("radice verificata");
+        let program = std::env::current_exe().expect("eseguibile della prova");
+        let arguments = [
+            "--claude".to_owned(),
+            std::env::temp_dir()
+                .join("claude con uno spazio")
+                .to_string_lossy()
+                .into_owned(),
+            "--observe-root".to_owned(),
+            std::env::temp_dir()
+                .join("progetto")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let document = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "adapters": [{
+                "name": "claude-code",
+                "program": program.to_string_lossy(),
+                "product": "claude-code",
+                "surface": "cli",
+                "arguments": arguments,
+                "revision": 1
+            }]
+        }))
+        .expect("documento JSON");
+        let mut file = root
+            .create_file(OsStr::new(administration::ADAPTERS_FILE))
+            .expect("adapters.json creato");
+        file.write_all(&document).expect("documento scritto");
+        drop(file);
+
+        let adapters = configured_adapters(&root).expect("schema 2 valido");
+        assert_eq!(adapters.len(), 1);
+        let adapter = &adapters[0];
+        assert_eq!(adapter.name, administration::CLAUDE_CODE_ADAPTER);
+        assert!(!adapter.host.quarantine, "nessuna quarantena nel daemon");
+        assert_eq!(adapter.host.executable, program);
+        assert_eq!(
+            adapter.host.product_id.to_string(),
+            "claude-code",
+            "il prodotto atteso è quello dichiarato dall'adapter"
+        );
+        assert_eq!(
+            adapter.host.technical_surface_id.to_string(),
+            "cli",
+            "la superficie attesa è quella dichiarata dall'adapter"
+        );
+        assert_eq!(
+            adapter.host.arguments,
+            arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            "gli argomenti passano verbatim, spazi compresi"
         );
     }
 
