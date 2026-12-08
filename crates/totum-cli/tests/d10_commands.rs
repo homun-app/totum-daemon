@@ -339,6 +339,8 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
         "--claude",
         "--arg",
         "/opt/totum test/claude",
+        "--arg",
+        "a,b",
         "--confirm",
     ];
     let output = scratch.run(&enable);
@@ -353,8 +355,8 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
     );
     assert!(document.contains("\"surface\":\"cli\""), "{document}");
     assert!(
-        document.contains("\"arguments\":[\"--claude\",\"/opt/totum test/claude\"]"),
-        "gli argomenti passano verbatim: {document}"
+        document.contains("\"arguments\":[\"--claude\",\"/opt/totum test/claude\",\"a,b\"]"),
+        "gli argomenti passano verbatim, virgole comprese: {document}"
     );
 
     let output = scratch.run(&["agents"]);
@@ -363,7 +365,7 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
         "claude-code configured",
         "product=claude-code",
         "surface=cli",
-        "arguments=2",
+        "arguments=3",
     ] {
         assert!(listing.contains(needle), "{needle} assente: {listing}");
     }

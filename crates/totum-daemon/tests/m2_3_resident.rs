@@ -5,13 +5,14 @@
 //!
 //! Richiedono la build del workspace (`cargo test --workspace`): usano `totum`
 //! e `totum-reference-adapter` compilati accanto a `totum-daemon`.
-//! L'host avvia l'adapter con l'ambiente vuoto e `adapters.json` non porta
-//! argomenti: dove serve una modalità o un guasto, il programma dell'adapter
-//! è uno script `/bin/sh` scritto dalla prova, con percorsi assoluti e soli
-//! comandi interni della shell ed `exec`.
+//! L'host avvia l'adapter con l'ambiente vuoto; lo schema 1 di `adapters.json`
+//! non porta argomenti, mentre lo schema 2 (M7.1) li passa verbatim. Dove
+//! serve una modalità o un guasto, il programma dell'adapter è uno script
+//! `/bin/sh` scritto dalla prova, con percorsi assoluti e soli comandi interni
+//! della shell ed `exec`.
 //!
-//! L'implementatore non modifica questo file; una prova che sembra sbagliata
-//! si segnala nella PR.
+//! Le prove di M7.1 aggiungono casi in fondo al file; una prova che sembra
+//! sbagliata si segnala nella PR.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
