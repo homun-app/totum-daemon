@@ -1,6 +1,6 @@
 # Evidenze CI e correzioni dell'harness
 
-Stato al 3 dicembre 2026. D3/P10 restano aperti; una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4, D5.1, D5.2 e D5.3 hanno evidenze di CI nei run citati sotto.
+Stato al 9 dicembre 2026. D3 è chiuso secondo AD-026; restano fuori copertura i confini elencati nelle sezioni sotto. Una suite compilata, avviata o andata in timeout non equivale a una suite superata. D4, D5.1, D5.2, D5.3 e M7.1 hanno evidenze di CI nei run citati sotto.
 
 ## Esecuzioni osservate
 
@@ -138,3 +138,11 @@ Il [run 47310998754](https://github.com/homun-app/totum-daemon/actions/runs/4731
 | `tb08-windows` | 30 | 12 operazioni negate con `0x80070005`, ciascuna dopo il controllo positivo; secondo daemon rifiutato; stato invariato e daemon del primo account vivo | 6 casi: `R`, `DC`, `WDAC`, gruppo, modifica ereditabile su un antenato diretta e tramite gruppo | 0 |
 
 In ogni caso T19 il daemon rifiuta l'avvio con la voce e torna pronto quando la voce è rimossa. Con questo run **D3 è chiuso** secondo AD-026: T3 e T20 sono verificati sui tre sistemi, T19 nei casi costruibili su macOS e Windows. T15, l'avvio reale al login, passa alla fase di installer e distribuzione; restano fuori copertura la sessione grafica (FileVault, TCC, dominio `launchd` per utente, profilo interattivo) e l'isolamento del canale amministrativo fra due account reali su Windows.
+
+## Adapter di prodotto schema 2 (M7.1) verificato in CI
+
+Il [run 48174784523](https://github.com/homun-app/totum-daemon/actions/runs/48174784523) sul commit `0493d2a` del branch `fabio/m7-1-adapters-schema-2` (PR [#19](https://github.com/homun-app/totum-daemon/pull/19)) ha superato tutti i **14 job** al terzo tentativo. La modifica è `adapters.json` schema 2 (AD-035): le voci portano `product`, `surface`, `arguments` e `revision`, lo schema 1 resta invariato per il solo `reference`, e la CLI espone `totum agents enable <nome> --program <percorso> --arg <valore>…` con gli argomenti passati verbatim all'host. Le suite del workspace eseguono le nuove prove di `administration` (schema 2, identità dichiarata coerente, argomenti verbatim, documento schema 1 invariato), della CLI (`agents enable` per `claude-code`, virgole comprese, rifiuti con uscita 2) e di `m2_3_resident` (adapter di prodotto avviato con i propri argomenti e argv registrato verbatim). I controlli locali precedenti al push erano verdi: `fmt`, `clippy -D warnings`, `build --locked` e l'intero workspace con `test --locked` (65 suite).
+
+Il primo tentativo dello stesso run si è chiuso come fallito senza alcuna prova eseguita: `rust (macos-latest)` e `SIGTERM e stato del processo (macos-latest)` sono rimasti in coda circa quindici minuti e sono stati **annullati per capacità dei runner macOS arm64** (il run porta l'annotazione della capacità), con zero passi. `gh run rerun --failed` non riavvia i job annullati; il rerun completo (tentativo 3) ha eseguito gli stessi quattordici job e li ha superati tutti, macOS compreso. Nessun timeout, ritentativo o prova è stato allentato: la correzione del commit `0493d2a`, oltre al rerun, raccoglie i due rilievi minori della revisione indipendente DeepSeek (prova con virgola dentro `--arg` e commento di intestazione aggiornato in `m2_3_resident`), già superati nel passaggio successivo di revisione sul delta.
+
+La PR #19 non è ancora unita: il merge resta del proprietario. Dopo il merge va registrato il run `push` su `main` con il commit di squash, come per gli incrementi precedenti.
