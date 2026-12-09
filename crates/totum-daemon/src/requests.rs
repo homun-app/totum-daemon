@@ -226,6 +226,15 @@ impl RequestRecord {
             RequestState::Pending | RequestState::DeliveryFailed
         )
     }
+
+    /// La richiesta è arrivata a una conclusione: non è decidibile e nessuna
+    /// transizione la riapre.
+    pub fn is_concluded(&self) -> bool {
+        matches!(
+            self.state,
+            RequestState::Applied | RequestState::OutcomeUnknown | RequestState::Expired
+        )
+    }
 }
 
 /// Rifiuto del ciclo di vita. Non è un errore applicativo del protocollo.
@@ -673,7 +682,13 @@ impl Requests {
                     .records
                     .get_mut(&key)
                     .ok_or(RequestError::UnknownRequest)?;
-                if record.state != RequestState::Decided {
+                // Ogni richiesta non conclusa può diventare incerta: una
+                // aperta e mai decisa (C4) o una consegna fallita non hanno
+                // più una strada, e la riconciliazione all'avvio lo registra.
+                if !matches!(
+                    record.state,
+                    RequestState::Pending | RequestState::Decided | RequestState::DeliveryFailed
+                ) {
                     return Err(RequestError::InvalidTransition {
                         state: record.state,
                         event: event.name(),
@@ -748,6 +763,19 @@ mod tests {
             risk_basis: totum_contract::surface_b::RiskBasis::Absent,
             reported_risk: None,
         }
+    }
+
+    fn named(request_id: &str, expires: Option<u64>) -> RequestDescriptor {
+        let mut descriptor = descriptor(RequestKind::Approval, 1, expires);
+        descriptor.request_id = request_id.parse().expect("richiesta");
+        descriptor
+    }
+
+    fn named_key(request_id: &str) -> RequestKey {
+        RequestKey::new(
+            "session-1".parse().expect("sessione"),
+            request_id.parse().expect("richiesta"),
+        )
     }
 
     fn approve() -> Decision {
@@ -1064,6 +1092,139 @@ mod tests {
         another.session_id = other.session_id.clone();
         journaled.push(live.open(another).expect("apertura"));
         journaled.extend(live.expire(100));
+
+        let mut replayed = Requests::new();
+        for event in &journaled {
+            let payload = encode(event).expect("codifica");
+            match decode(&payload).expect("decodifica") {
+                Decoded::Event(event) => replayed.apply(&event).expect("replay"),
+                Decoded::Foreign => panic!("un evento proprio è stato ignorato"),
+            }
+        }
+        assert_eq!(replayed, live);
+    }
+
+    fn uncertain(request_id: &str) -> RequestEvent {
+        let key = named_key(request_id);
+        RequestEvent::OutcomeUnknown {
+            session_id: key.session_id,
+            request_id: key.request_id,
+        }
+    }
+
+    #[test]
+    fn an_uncertain_outcome_closes_a_pending_or_delivery_failed_request() {
+        let mut pending = Requests::new();
+        pending
+            .open(named("request-pending", None))
+            .expect("apertura");
+        pending
+            .apply(&uncertain("request-pending"))
+            .expect("chiusura");
+        assert_eq!(
+            pending
+                .get(&named_key("request-pending"))
+                .expect("nota")
+                .state(),
+            RequestState::OutcomeUnknown
+        );
+
+        let mut failed = Requests::new();
+        failed
+            .open(named("request-failed", None))
+            .expect("apertura");
+        failed
+            .decide(&named_key("request-failed"), 1, approve())
+            .expect("decisione");
+        failed
+            .mark_delivery_failed(&named_key("request-failed"))
+            .expect("consegna fallita");
+        failed
+            .apply(&uncertain("request-failed"))
+            .expect("chiusura");
+        assert_eq!(
+            failed
+                .get(&named_key("request-failed"))
+                .expect("nota")
+                .state(),
+            RequestState::OutcomeUnknown
+        );
+
+        // Una richiesta già conclusa non diventa incerta.
+        let mut applied = Requests::new();
+        applied
+            .open(named("request-applied", None))
+            .expect("apertura");
+        applied
+            .decide(&named_key("request-applied"), 1, approve())
+            .expect("decisione");
+        applied
+            .mark_applied(&named_key("request-applied"))
+            .expect("applicata");
+        assert!(matches!(
+            applied.apply(&uncertain("request-applied")),
+            Err(RequestError::InvalidTransition {
+                state: RequestState::Applied,
+                ..
+            })
+        ));
+        let mut expired = Requests::new();
+        expired
+            .open(named("request-expired", Some(1_000)))
+            .expect("apertura");
+        expired.expire(2_000);
+        assert!(matches!(
+            expired.apply(&uncertain("request-expired")),
+            Err(RequestError::InvalidTransition {
+                state: RequestState::Expired,
+                ..
+            })
+        ));
+        let mut uncertain = Requests::new();
+        uncertain
+            .open(named("request-uncertain", None))
+            .expect("apertura");
+        uncertain
+            .apply(&self::uncertain("request-uncertain"))
+            .expect("chiusura");
+        assert!(matches!(
+            uncertain.apply(&self::uncertain("request-uncertain")),
+            Err(RequestError::InvalidTransition {
+                state: RequestState::OutcomeUnknown,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn replay_rebuilds_a_restarted_uncertain_outcome() {
+        let mut live = Requests::new();
+        let mut journaled = vec![
+            live.open(named("request-pending", None)).expect("apertura"),
+            live.open(named("request-decided", None)).expect("apertura"),
+        ];
+        journaled.push(
+            live.decide(&named_key("request-decided"), 1, approve())
+                .expect("decisione"),
+        );
+        for request_id in ["request-pending", "request-decided"] {
+            journaled.push(
+                live.mark_outcome_unknown(&named_key(request_id))
+                    .expect("chiusura"),
+            );
+        }
+        assert_eq!(
+            live.get(&named_key("request-pending"))
+                .expect("nota")
+                .state(),
+            RequestState::OutcomeUnknown
+        );
+        assert_eq!(
+            live.get(&named_key("request-decided"))
+                .expect("nota")
+                .state(),
+            RequestState::OutcomeUnknown
+        );
 
         let mut replayed = Requests::new();
         for event in &journaled {

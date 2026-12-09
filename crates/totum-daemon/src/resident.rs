@@ -459,6 +459,9 @@ pub struct Supervisor {
     /// Orologio con cui si misura quanto una discovery occupa il thread
     /// dell'hub (M5.1).
     clock: Clock,
+    /// Se la riconciliazione delle richieste all'avvio (C4, AD-037) è già
+    /// avvenuta: si fa una sola volta, al primo giro completato.
+    requests_reconciled: bool,
 }
 
 impl fmt::Debug for Supervisor {
@@ -491,6 +494,7 @@ impl Supervisor {
             fault: None,
             summary,
             clock,
+            requests_reconciled: false,
         }
     }
 
@@ -534,7 +538,11 @@ impl Supervisor {
     ///    per un adapter pronto che ha mandato un avviso di discovery (M5.1),
     ///    appena il limite per adapter lo consente — e al più una discovery per
     ///    avviso per giro, fra tutti gli adapter;
-    /// 5. se qualcosa è cambiato, pubblicazione del riepilogo.
+    /// 5. al primo giro completato, la riconciliazione delle richieste rimaste
+    ///    senza ammissione (C4, AD-037): ogni adapter configurato ha ormai
+    ///    tentato l'avvio e quelli pronti hanno rimesso le proprie, quindi le
+    ///    altre sono di una vita precedente e nessuno le potrà più decidere;
+    /// 6. se qualcosa è cambiato, pubblicazione del riepilogo.
     ///
     /// Ogni volta che il giro conclude che un adapter non è pronto, la perdita
     /// passa dall'hub al catalogo con [`Hub::mark_lost`], in modo idempotente,
@@ -557,6 +565,7 @@ impl Supervisor {
             fault,
             summary,
             clock,
+            requests_reconciled,
         } = self;
         if let Some(detail) = fault {
             return Err(HubError::Faulted {
@@ -578,6 +587,13 @@ impl Supervisor {
                     &mut **clock,
                     served.as_deref() == Some(name.as_str()),
                 )?;
+            }
+            if !*requests_reconciled {
+                // Primo giro completato: ogni adapter configurato ha tentato
+                // l'avvio e quelli pronti hanno rimesso le proprie richieste,
+                // che restano decidibili. Le altre non hanno più una strada.
+                busy |= hub.reconcile_requests()? > 0;
+                *requests_reconciled = true;
             }
             Ok(())
         });
