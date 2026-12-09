@@ -36,8 +36,8 @@ use crate::ids::{
 use crate::limits;
 use crate::message::Message;
 use crate::surface_c::{
-    CompletionReason, OperationOutcome, SessionMode, SessionState, UnavailableCapability,
-    validate_capabilities, validate_unavailable_capabilities,
+    CompletionReason, ConversationRef, ExecutionRef, OperationOutcome, SessionMode, SessionState,
+    UnavailableCapability, validate_capabilities, validate_unavailable_capabilities,
 };
 use crate::wire::PayloadReader;
 
@@ -65,15 +65,20 @@ pub enum RiskBasis {
     Absent,
 }
 
-/// Vista di una sessione del catalogo destinata al controller (M2.2).
+/// Vista di una sessione del catalogo destinata al controller (M2.2, C3).
 ///
-/// Porta soltanto identificatori Totum: l'identificatore del runtime, la
-/// conversazione e l'esecuzione non lasciano l'hub. `revision` è la revisione
-/// Totum del catalogo, `capabilities` sono le capability effettive e
-/// `unavailableCapabilities` seguono le stesse regole della sessione dichiarata
-/// nella discovery (AD-027): nessun duplicato, nessuna voce anche efficace,
-/// motivi chiusi e lista vuota non scritta. `ended` compare soltanto per una
-/// sessione conclusa.
+/// `sessionId` è l'identificatore Totum della sessione; `conversation` ed
+/// `execution` sono i riferimenti opachi al runtime, con i tipi della
+/// discovery (AD-038): le due esecuzioni di una conversazione condividono
+/// `conversationId` e differiscono per `executionId`, che l'adapter compone
+/// dai dati del processo. I riferimenti mancano soltanto nei documenti
+/// journalati prima di C3: l'hub li scrive per ogni vista nuova. Transcript e
+/// prompt non entrano nel contratto. `revision` è la revisione Totum del
+/// catalogo, `capabilities` sono le capability effettive e
+/// `unavailableCapabilities` seguono le stesse regole della sessione
+/// dichiarata nella discovery (AD-027): nessun duplicato, nessuna voce anche
+/// efficace, motivi chiusi e lista vuota non scritta. `ended` compare
+/// soltanto per una sessione conclusa.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
@@ -86,6 +91,17 @@ pub struct SessionView {
     pub revision: u64,
     pub mode: SessionMode,
     pub state: SessionState,
+    /// Riferimento opaco alla conversazione persistita nel runtime. È
+    /// facoltativo soltanto per leggere i documenti journalati prima di C3:
+    /// l'hub lo scrive per ogni vista nuova.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationRef>,
+    /// Riferimento opaco all'esecuzione viva. Per un adapter che lo compone
+    /// dai dati del processo contiene anche il PID, senza un campo dedicato;
+    /// il contratto non ne impone la forma. Facoltativo con la stessa regola
+    /// di `conversation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionRef>,
     /// Capability effettive del catalogo, anche nessuna.
     pub capabilities: Vec<CapabilityId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -624,6 +624,8 @@ mod tests {
                     revision: 1,
                     mode: SessionMode::Observed,
                     state: SessionState::Working,
+                    conversation: None,
+                    execution: None,
                     capabilities: (0..capabilities)
                         .map(|index| {
                             CapabilityId::new(format!("capability.{index:03}.{}", "x".repeat(110)))

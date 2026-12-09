@@ -196,7 +196,7 @@ Esempio di aggiornamento ([fixture](../crates/totum-contract/tests/fixtures/vali
 
 ### Vista della sessione
 
-`sessionUpdate` (M2.2) è la vista di una sessione del catalogo destinata al controller. Porta soltanto identificatori Totum: l'identificatore del runtime, la conversazione e l'esecuzione non lasciano l'hub. Ogni transizione del catalogo ne pubblica uno ([m2-hub.md](m2-hub.md)).
+`sessionUpdate` (M2.2) è la vista di una sessione del catalogo destinata al controller. Porta l'identificatore Totum della sessione e, dal C3, i due riferimenti opachi alla conversazione e all'esecuzione del runtime (AD-038): le due esecuzioni di una conversazione condividono `conversationId` e differiscono per `executionId`, che per l'adapter Claude Code porta anche il PID. Il transcript, il prompt e l'identificativo del provider come tale non entrano nel contratto. Ogni transizione del catalogo ne pubblica uno ([m2-hub.md](m2-hub.md)).
 
 Esempio ([fixture](../crates/totum-contract/tests/fixtures/valid/session-update.json)):
 
@@ -219,12 +219,20 @@ Esempio ([fixture](../crates/totum-contract/tests/fixtures/valid/session-update.
 }
 ```
 
+La fixture è un documento journalato prima di C3 e non porta i due riferimenti; un documento nuovo li porta sempre. Esempio della sola parte che cambia:
+
+```json
+"conversation": { "conversationId": "conv.shared" },
+"execution": { "executionId": "4242:1796398588002" }
+```
+
 | Campo di `session` | Regola |
 | --- | --- |
 | `sessionId` | obbligatorio: l'identificatore **Totum** della sessione, mai quello del runtime |
 | `productId`, `projectId` | obbligatori: servono al controller per l'identità dell'agente e per il raggruppamento |
 | `revision` | obbligatoria, intero non negativo: la revisione Totum del catalogo, che avanza di uno a ogni cambio applicato alla sessione, qualunque ne sia l'origine (M2.3, AD-030). `0` è lo stato che la discovery ha appena creato, prima di ogni evento della sessione, così una sessione scoperta e ferma resta visibile al controller; un valore negativo è un errore di decodifica della vista |
 | `mode`, `state` | obbligatori, gli stessi valori della sessione dichiarata nella discovery, compreso `unknown` |
+| `conversation`, `execution` | facoltativi (C3, AD-038): i riferimenti opachi già obbligatori nella discovery, `{ "conversationId": … }` e `{ "executionId": … }`. L'hub li scrive in ogni vista nuova; mancano soltanto nei documenti journalati prima di C3, che restano validi. Due esecuzioni di una conversazione condividono `conversationId` e differiscono per `executionId`; un identificatore non valido è un errore sul campo `session` |
 | `capabilities` | obbligatoria, anche vuota: le capability **effettive** del catalogo |
 | `unavailableCapabilities` | facoltativa, con le stesse regole della discovery: nessun duplicato, nessuna voce anche presente in `capabilities` (errore sul campo `unavailableCapabilities`), motivi chiusi; la lista vuota non si scrive |
 | `ended` | facoltativo: il motivo di conclusione di una sessione conclusa ([fixture](../crates/totum-contract/tests/fixtures/valid/session-update-ended.json)) |

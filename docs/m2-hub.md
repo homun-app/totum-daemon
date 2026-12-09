@@ -120,6 +120,8 @@ La vista della sessione per il controller. Esiste **solo sulla superficie `contr
     "revision": 2,
     "mode": "observed",
     "state": "approval",
+    "conversation": { "conversationId": "conv.shared" },
+    "execution": { "executionId": "4242:1796398588002" },
     "capabilities": ["readStatus", "receiveApproval", "decideApproval"],
     "unavailableCapabilities": [{ "capability": "reply", "reason": "notImplemented" }]
   }
@@ -132,6 +134,7 @@ La vista della sessione per il controller. Esiste **solo sulla superficie `contr
 | `productId`, `projectId` | obbligatori; servono al controller per l'identità dell'agente e per il raggruppamento |
 | `revision` | obbligatorio, intero non negativo: la revisione Totum del catalogo. `0` è lo stato che la discovery ha appena creato, prima di ogni evento della sessione: una sessione scoperta e ferma deve comunque essere visibile al controller |
 | `mode`, `state` | obbligatori, gli stessi `SessionMode` e `SessionState` della superficie C, compreso `unknown` |
+| `conversation`, `execution` | facoltativi (C3, AD-038): i riferimenti opachi del runtime, `{ "conversationId": … }` e `{ "executionId": … }`, con i tipi della discovery. L'hub li scrive in ogni vista nuova leggendoli dal catalogo; mancano soltanto nei documenti journalati prima di C3, che restano validi |
 | `capabilities` | obbligatorio, anche vuoto: le capability **effettive** del catalogo |
 | `unavailableCapabilities` | facoltativo, con le stesse regole di AD-027: nessun duplicato, nessuna voce anche in `capabilities` (errore sul campo `unavailableCapabilities`), motivi chiusi. La lista vuota non si scrive |
 | `ended` | facoltativo: il `CompletionReason` di una sessione conclusa |
@@ -140,7 +143,7 @@ La vista della sessione per il controller. Esiste **solo sulla superficie `contr
 
 `requestUpdate` riceve il campo obbligatorio `revision`, accanto a `state`: la revisione corrente del record in `Requests`, maggiore di zero (errore sul campo `revision`). È il valore che il controller rimanda in `requestRevision`: senza, dopo una consegna fallita che porta la richiesta a una revisione nuova, il controller non saprebbe con quale revisione ritentare. Il messaggio non è ancora stato distribuito, quindi si corregge sulla 1.0 come in AD-027; la fixture `valid/request-update.json` è aggiornata.
 
-Un campo sconosciuto di `state`, `mode` o del motivo è un errore di decodifica (sul campo `session` o sul campo interno). Nessun campo del runtime (id del provider, conversazione, esecuzione) entra nel messaggio. La versione resta 1.0, per la stessa ragione di AD-027.
+Un campo sconosciuto di `state`, `mode` o del motivo è un errore di decodifica (sul campo `session` o sul campo interno). Nessun campo del runtime entra nel messaggio tranne i due riferimenti opachi `conversation` ed `execution` (C3, AD-038); l'identificativo del provider come tale, il transcript e il prompt restano fuori. La versione resta 1.0, per la stessa ragione di AD-027.
 
 ### Modulo `hub`
 
@@ -216,7 +219,7 @@ Ogni transizione del catalogo o di una richiesta pubblica **un** evento con `str
 - `destination`: `Destination::Session` con l'id Totum;
 - `event_id`: unico per transizione e stabile (per esempio derivato da sessione, richiesta, stato e revisione); l'id del documento B coincide con l'`event_id`.
 
-Gli id del runtime non compaiono in alcun payload. `start_adapter` pubblica un `sessionUpdate` per ogni sessione che la discovery crea o modifica, **anche a revisione 0**; un evento successivo pubblica la vista nuova.
+Nel `sessionUpdate` compaiono i due riferimenti opachi alla conversazione e all'esecuzione del runtime (C3, AD-038); l'id del provider come tale, il transcript e il prompt restano fuori. `start_adapter` pubblica un `sessionUpdate` per ogni sessione che la discovery crea o modifica, **anche a revisione 0**; un evento successivo pubblica la vista nuova.
 
 ### Controller e decisioni
 
@@ -244,7 +247,7 @@ Identica a `requests`, ma all'`attach` di `sess.one`, dopo il `sessionEvent`, in
 | --- | --- |
 | `m2_2_c01`–`c09` | formato wire di `sessionUpdate`, superficie, validazione, revisione 0 ammessa |
 | `m2_2_c10`–`c12` | `revision` obbligatoria e positiva in `requestUpdate` |
-| `m2_2_h01` | collegamento delle sessioni e `sessionUpdate` con gli id Totum, senza id del runtime |
+| `m2_2_h01` | collegamento delle sessioni e `sessionUpdate` con gli id Totum, senza l'id provider della sessione |
 | `m2_2_h02` | richiesta ammessa con la classificazione dell'hub (`high` per la policy prudente) |
 | `m2_2_h03` | decisione confermata consegnata, `pending → decided → applied`, idempotenza |
 | `m2_2_h04` | `high` senza conferma negata, richiesta ancora decidibile, nessun comando registrato |
@@ -507,7 +510,7 @@ nice -n 19 env CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 cargo test --locked --work
 - [ ] `git diff <base> -- .github Cargo.lock rust-toolchain.toml AGENTS.md crates/totum-daemon/tests/dependency_perimeter.rs` è vuoto.
 - [ ] Nessun lock, `Mutex`, `Rc<RefCell>` o thread nel modulo `hub`.
 - [ ] Il grant si verifica prima di rivelare lo stato di una richiesta.
-- [ ] Nessun id del runtime nei payload degli stream.
+- [ ] Nessun id del runtime nei payload degli stream (nel M2.2; dal C3 valgono i due riferimenti opachi di AD-038).
 - [ ] Una richiesta senza provenienza verificata non si apre, non si journala, non si pubblica.
 - [ ] `RuntimeResolution` sostituito dal tipo del contratto senza cambiare il journal.
 - [ ] Le prove D6–D9 esistenti passano invariate.
