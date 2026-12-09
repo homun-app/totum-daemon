@@ -1424,6 +1424,10 @@ impl Hub {
         let key = RequestKey::new(session_id.clone(), raised.request_id.clone());
 
         if let Some(record) = self.requests.get(&key) {
+            // Una richiesta già conclusa — per esempio riconciliata all'avvio
+            // (C4, AD-037) — resta chiusa: l'ammissione non si ricrea e
+            // l'adapter non riceve un rifiuto esplicito. È il limite
+            // dichiarato dalla specifica di C4.
             if record.is_decidable() && !self.admissions.contains_key(&key) {
                 let descriptor = record.descriptor().clone();
                 self.admissions.insert(

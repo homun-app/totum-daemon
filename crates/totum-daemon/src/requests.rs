@@ -1150,6 +1150,26 @@ mod tests {
             RequestState::OutcomeUnknown
         );
 
+        // Una richiesta decisa e non ancora applicata, quella di una vita
+        // precedente che nessuno ha rimesso.
+        let mut decided = Requests::new();
+        decided
+            .open(named("request-decided", None))
+            .expect("apertura");
+        decided
+            .decide(&named_key("request-decided"), 1, approve())
+            .expect("decisione");
+        decided
+            .apply(&uncertain("request-decided"))
+            .expect("chiusura");
+        assert_eq!(
+            decided
+                .get(&named_key("request-decided"))
+                .expect("nota")
+                .state(),
+            RequestState::OutcomeUnknown
+        );
+
         // Una richiesta già conclusa non diventa incerta.
         let mut applied = Requests::new();
         applied
