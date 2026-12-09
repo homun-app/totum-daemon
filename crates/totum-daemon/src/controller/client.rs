@@ -606,6 +606,8 @@ mod tests {
                     revision,
                     mode: SessionMode::Observed,
                     state,
+                    conversation: None,
+                    execution: None,
                     capabilities: Vec::new(),
                     unavailable_capabilities: Vec::new(),
                     ended: None,

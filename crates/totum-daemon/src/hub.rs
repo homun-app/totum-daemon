@@ -83,14 +83,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
 use totum_contract::error::{EncodeError, ErrorCode, ProtocolError};
 use totum_contract::ids::{
-    CommandId, InvalidValue, MessageId, ProductId, ProjectId, RequestId, SessionId,
+    CommandId, ConversationId, ExecutionId, InvalidValue, MessageId, ProductId, ProjectId,
+    RequestId, SessionId,
 };
 use totum_contract::message::{Body, ControllerMessage, Message};
 use totum_contract::surface_b::{
     CommandBody, CommandLookupResult, CommandReceipt, CommandState, CommandSubmit, RequestKind,
     RequestState, RequestUpdate, SessionUpdate, SessionView,
 };
-use totum_contract::surface_c::{RequestRaised, RequestResolved, SessionEvent};
+use totum_contract::surface_c::{
+    ConversationRef, ExecutionRef, RequestRaised, RequestResolved, SessionEvent,
+};
 use totum_contract::version::ADMIN_SURFACE_VERSION;
 
 use crate::adapter_host::{
@@ -1646,12 +1649,14 @@ impl Hub {
     }
 
     /// Pubblica la vista di una sessione del catalogo come `sessionUpdate`.
-    /// Porta soltanto identificatori Totum: il prodotto è quello del runtime
-    /// che possiede la sessione. Come ogni fallimento di una pubblicazione, che
-    /// arriva dopo l'evento di catalogo già journalato, un identificatore che
-    /// il contratto non accetta blocca l'hub. Il progetto della sessione
-    /// viaggia anche nell'evento (AD-031), così la visibilità non consulta il
-    /// catalogo.
+    /// Porta identificatori Totum e i due riferimenti opachi al runtime
+    /// (AD-038): conversazione ed esecuzione arrivano dal catalogo, dove la
+    /// discovery le rende obbligatorie, e per una vista nuova ci sono sempre.
+    /// Il prodotto è quello del runtime che possiede la sessione. Come ogni
+    /// fallimento di una pubblicazione, che arriva dopo l'evento di catalogo
+    /// già journalato, un identificatore che il contratto non accetta blocca
+    /// l'hub. Il progetto della sessione viaggia anche nell'evento (AD-031),
+    /// così la visibilità non consulta il catalogo.
     fn publish_session_view(&mut self, record: &SessionRecord) -> Result<(), HubError> {
         let record = record.clone();
         let Some(product_id) = self
@@ -1676,6 +1681,14 @@ impl Hub {
             revision: record.revision,
             mode: record.mode,
             state: record.state,
+            conversation: Some(ConversationRef {
+                conversation_id: ConversationId::new(record.conversation_id.as_str())
+                    .map_err(|error| self.unpublished_identifier(error))?,
+            }),
+            execution: Some(ExecutionRef {
+                execution_id: ExecutionId::new(record.execution_id.as_str())
+                    .map_err(|error| self.unpublished_identifier(error))?,
+            }),
             capabilities: record.capabilities.clone(),
             unavailable_capabilities: record.unavailable_capabilities.clone(),
             ended: record.ended,
