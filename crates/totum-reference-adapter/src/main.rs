@@ -83,7 +83,7 @@ use totum_contract::surface_c::{
     OperationRejected, OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
     RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
     SessionEventKind, SessionMode, SessionState, UnavailableCapability,
-    UnavailableCapabilityReason,
+    UnavailableCapabilityReason, UnknownOutcomeReason,
 };
 use totum_contract::version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SURFACE_VERSION, ProtocolRange, Version,
@@ -160,6 +160,7 @@ const MODES: &[&str] = &[
     "late-prepared-silent",
     "hint-before-pong",
     "hint-on-operation",
+    "late-effect",
 ];
 
 /// Modalità deducibile dal nome dell'eseguibile.
@@ -374,10 +375,10 @@ fn hello(mode: &str, declared: Option<(&str, &str)>) -> AdapterHello {
     }
 }
 
-/// Vero nelle modalità di prova di M2.1, M2.2, M2.3 e M5.1 in cui l'adapter
+/// Vero nelle modalità di prova di M2.1, M2.2, M2.3, M5.1 e C2 in cui l'adapter
 /// segnala le richieste del runtime: `requests`, `local-decision`,
-/// `stray-request`, `failed-delivery`, `stray-event-on-operation` e
-/// `hint-on-operation`.
+/// `stray-request`, `failed-delivery`, `stray-event-on-operation`,
+/// `hint-on-operation` e `late-effect`.
 fn raises_requests(mode: &str) -> bool {
     matches!(
         mode,
@@ -387,6 +388,7 @@ fn raises_requests(mode: &str) -> bool {
             | "failed-delivery"
             | "stray-event-on-operation"
             | "hint-on-operation"
+            | "late-effect"
     )
 }
 
@@ -1012,6 +1014,25 @@ fn handle_operation(
         }));
     }
 
+    // In `late-effect` (prove di C2) il runtime accetta la decisione ma non
+    // lascia osservare l'effetto entro la risposta: l'esito dell'operazione è
+    // incerto, e l'effetto si vede soltanto dopo, con `requestResolved`.
+    if mode == "late-effect"
+        && let Some(request_id) = request_of(&operation.operation)
+    {
+        peer.send(AdapterMessage::OperationResult(OperationResult {
+            operation_id: operation.operation_id.clone(),
+            outcome: OperationOutcome::OutcomeUnknown {
+                reason: UnknownOutcomeReason::RuntimeUnobservable,
+            },
+        }))?;
+        return peer.send(AdapterMessage::RequestResolved(RequestResolved {
+            session_id: operation.session_id.clone(),
+            request_id,
+            resolution: RequestResolution::Applied,
+        }));
+    }
+
     peer.send(AdapterMessage::OperationResult(OperationResult {
         operation_id: operation.operation_id,
         outcome: OperationOutcome::Succeeded {
@@ -1025,6 +1046,16 @@ fn capability_for(operation: &OperationBody) -> Option<&'static str> {
         OperationBody::Approve { .. } | OperationBody::Reject { .. } => Some("decideApproval"),
         OperationBody::Reply { .. } => Some("reply"),
         OperationBody::Stop => Some("stop"),
+    }
+}
+
+/// Richiesta a cui l'operazione si riferisce, se ne ha una.
+fn request_of(operation: &OperationBody) -> Option<RequestId> {
+    match operation {
+        OperationBody::Approve { request_id, .. }
+        | OperationBody::Reject { request_id, .. }
+        | OperationBody::Reply { request_id, .. } => Some(request_id.clone()),
+        OperationBody::Stop => None,
     }
 }
 

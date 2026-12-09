@@ -33,6 +33,11 @@ quella corrente è rifiutata con `StaleRevision` e non produce transizioni.
 - Un esito comunicato dal runtime chiude la richiesta anche senza una
   decisione remota: `resolve_by_runtime` accetta una richiesta pendente,
   decisa o con consegna fallita, perché una decisione presa localmente vince.
+- Una richiesta già chiusa con esito incerto passa ad `applied` quando il
+  runtime mostra l'effetto che l'hub non aveva potuto osservare (C2,
+  [c2-observed-outcome.md](c2-observed-outcome.md)). È l'unica chiusura che si
+  corregge: un esito incerto non si ribadisce tale e nessun'altra chiusura si
+  riapre.
 - `expire` chiude solo le richieste ancora decidibili con scadenza raggiunta e
   restituisce gli eventi, in ordine di chiave. Una richiesta già decisa non
   scade.
