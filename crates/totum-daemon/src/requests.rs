@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn an_uncertain_outcome_closes_a_pending_or_delivery_failed_request() {
+    fn an_uncertain_outcome_closes_a_request_that_is_not_concluded() {
         let mut pending = Requests::new();
         pending
             .open(named("request-pending", None))

@@ -197,7 +197,9 @@ fn a_request_the_ready_adapter_re_presented_stays_decidable() {
             "una richiesta rimessa resta decidibile: {request}"
         );
     }
-    // E il giro successivo non la chiude: la riconciliazione non si ripete.
+    // E il giro successivo non la chiude: la richiesta resta decidibile come
+    // dopo il primo. Che una seconda riconciliazione non chiuda nulla è
+    // provato da `c4_p01`, dove un secondo invito restituisce zero.
     tick(&mut second);
     assert_eq!(
         request_state(&second, "sess.two", "req.input.two"),
