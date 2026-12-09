@@ -70,38 +70,219 @@ fn absolute(name: &str) -> String {
 }
 
 #[test]
-fn only_the_reference_adapter_can_be_enabled_with_an_absolute_program() {
+fn only_declared_adapters_can_be_enabled_with_an_absolute_program() {
     let mut adapters = Adapters::empty();
+    assert!(adapters.enable("other", &absolute("adapter"), &[]).is_err());
     assert!(
         adapters
-            .enable("claude-code", &absolute("adapter"))
+            .enable(REFERENCE_ADAPTER, "relative/path", &[])
             .is_err()
     );
-    assert!(adapters.enable(REFERENCE_ADAPTER, "relative/path").is_err());
     assert!(
         adapters
-            .enable(REFERENCE_ADAPTER, &absolute("../adapter"))
+            .enable(REFERENCE_ADAPTER, &absolute("../adapter"), &[])
             .is_err()
+    );
+    assert!(
+        adapters
+            .enable(
+                REFERENCE_ADAPTER,
+                &absolute("reference"),
+                &["--verbose".to_owned()]
+            )
+            .is_err(),
+        "il riferimento non accetta argomenti"
     );
 
     let first = adapters
-        .enable(REFERENCE_ADAPTER, &absolute("reference"))
+        .enable(REFERENCE_ADAPTER, &absolute("reference"), &[])
         .expect("abilitazione");
     assert!(first.changed);
     assert_eq!(first.revision, 1);
+    assert_eq!(adapters.schema_version(), ADAPTERS_SCHEMA_VERSION);
     let same = adapters
-        .enable(REFERENCE_ADAPTER, &absolute("reference"))
+        .enable(REFERENCE_ADAPTER, &absolute("reference"), &[])
         .expect("identica");
     assert!(!same.changed);
     let updated = adapters
-        .enable(REFERENCE_ADAPTER, &absolute("reference2"))
+        .enable(REFERENCE_ADAPTER, &absolute("reference2"), &[])
         .expect("sostituzione");
     assert!(updated.changed);
     assert_eq!(updated.revision, 2);
 
     let bytes = adapters::serialize(&adapters).expect("serializzazione");
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("\"schemaVersion\":1"),
+        "il riferimento resta nello schema 1: {}",
+        String::from_utf8_lossy(&bytes)
+    );
     let parsed = adapters::parse(&bytes).expect("revisione");
     assert_eq!(parsed, adapters);
+}
+
+#[test]
+fn a_product_adapter_advances_the_document_to_schema_2() {
+    let mut adapters = Adapters::empty();
+    let arguments = vec![
+        "--claude".to_owned(),
+        absolute("claude"),
+        "--observe-root".to_owned(),
+        absolute("project"),
+    ];
+    let first = adapters
+        .enable(CLAUDE_CODE_ADAPTER, &absolute("adapter"), &arguments)
+        .expect("abilitazione");
+    assert!(first.changed);
+    assert_eq!(first.revision, 1);
+    assert_eq!(adapters.schema_version(), ADAPTERS_SCHEMA_VERSION_PRODUCT);
+
+    let entry = adapters.get(CLAUDE_CODE_ADAPTER).expect("voce");
+    assert_eq!(
+        (entry.product.as_str(), entry.surface.as_str()),
+        ("claude-code", "cli")
+    );
+    assert_eq!(entry.arguments, arguments);
+
+    let bytes = adapters::serialize(&adapters).expect("serializzazione");
+    let document = String::from_utf8_lossy(&bytes);
+    assert!(document.contains("\"schemaVersion\":2"), "{document}");
+    assert!(
+        document.contains("\"product\":\"claude-code\""),
+        "{document}"
+    );
+    assert!(document.contains("\"surface\":\"cli\""), "{document}");
+    let parsed = adapters::parse(&bytes).expect("revisione");
+    assert_eq!(parsed, adapters);
+
+    let same = adapters
+        .enable(CLAUDE_CODE_ADAPTER, &absolute("adapter"), &arguments)
+        .expect("identica");
+    assert!(!same.changed);
+    assert_eq!(same.revision, 1);
+
+    let mut extended = arguments.clone();
+    extended.push("--extra".to_owned());
+    let second = adapters
+        .enable(CLAUDE_CODE_ADAPTER, &absolute("adapter"), &extended)
+        .expect("argomenti nuovi");
+    assert!(second.changed);
+    assert_eq!(second.revision, 2);
+}
+
+#[test]
+fn adapter_documents_reject_foreign_names_and_incoherent_identities() {
+    use serde_json::json;
+
+    let program = absolute("adapter");
+    let document = |entry: serde_json::Value| {
+        serde_json::to_vec(&json!({"schemaVersion": 2, "adapters": [entry]}))
+            .expect("documento di prova")
+    };
+
+    let error = adapters::parse(&document(json!({
+        "name": "other",
+        "program": program,
+        "product": "other",
+        "surface": "other",
+        "arguments": [],
+        "revision": 1
+    })))
+    .expect_err("nome non ammesso");
+    assert!(error.to_string().contains("other"), "{error}");
+
+    let error = adapters::parse(&document(json!({
+        "name": "claude-code",
+        "program": program,
+        "product": "reference",
+        "surface": "cli",
+        "arguments": [],
+        "revision": 1
+    })))
+    .expect_err("prodotto incoerente");
+    assert!(error.to_string().contains("prodotto"), "{error}");
+
+    let error = adapters::parse(&document(json!({
+        "name": "claude-code",
+        "program": program,
+        "product": "claude-code",
+        "surface": "synthetic",
+        "arguments": [],
+        "revision": 1
+    })))
+    .expect_err("superficie incoerente");
+    assert!(error.to_string().contains("superficie"), "{error}");
+
+    let entry = json!({
+        "name": "reference",
+        "program": program,
+        "product": "reference",
+        "surface": "synthetic",
+        "arguments": ["--verbose"],
+        "revision": 1
+    });
+    let error = adapters::parse(&document(entry.clone())).expect_err("riferimento con argomenti");
+    assert!(error.to_string().contains("argomenti"), "{error}");
+
+    let error = adapters::parse(&document(json!({
+        "name": "claude-code",
+        "program": program,
+        "product": "claude-code",
+        "surface": "cli",
+        "arguments": vec!["--arg"; MAX_ARGUMENTS + 1],
+        "revision": 1
+    })))
+    .expect_err("troppi argomenti");
+    assert!(error.to_string().contains("argomenti"), "{error}");
+
+    let error = adapters::parse(&document(json!({
+        "name": "claude-code",
+        "program": program,
+        "product": "claude-code",
+        "surface": "cli",
+        "arguments": ["x".repeat(MAX_ARGUMENT_BYTES + 1)],
+        "revision": 1
+    })))
+    .expect_err("argomento troppo lungo");
+    assert!(error.to_string().contains("byte"), "{error}");
+
+    let duplicate = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "adapters": [entry.clone(), entry]
+    }))
+    .expect("documento di prova");
+    assert!(adapters::parse(&duplicate).is_err(), "voce duplicata");
+
+    assert!(matches!(
+        adapters::parse(br#"{"schemaVersion":3,"adapters":[]}"#),
+        Err(AdminError::UnsupportedSchema { .. })
+    ));
+}
+
+#[test]
+fn the_schema_1_document_stays_exactly_as_d10_wrote_it() {
+    let program = absolute("reference");
+    let document = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 1,
+        "adapters": [{"name": "reference", "program": program, "revision": 1}]
+    }))
+    .expect("documento di prova");
+    let parsed = adapters::parse(&document).expect("schema 1 valido");
+    assert_eq!(parsed.schema_version(), ADAPTERS_SCHEMA_VERSION);
+    let entry = parsed.get(REFERENCE_ADAPTER).expect("voce");
+    assert_eq!(entry.product, "reference");
+    assert_eq!(entry.surface, "synthetic");
+    assert!(entry.arguments.is_empty());
+
+    assert!(
+        adapters::parse(br#"{"schemaVersion":1,"adapters":[{"name":"claude-code","program":"/nonexistent","revision":1}]}"#)
+            .is_err(),
+        "lo schema 1 ammette soltanto il riferimento"
+    );
+    assert!(
+        adapters::parse(br#"{"schemaVersion":1,"adapters":[{"name":"reference","program":"/nonexistent","product":"reference","revision":1}]}"#)
+            .is_err(),
+        "lo schema 1 non porta campi dello schema 2"
+    );
 }
 
 #[test]
@@ -111,6 +292,7 @@ fn agent_status_never_claims_linked_or_controllable() {
         .enable(
             REFERENCE_ADAPTER,
             &absolute("nonexistent/totum-reference-adapter"),
+            &[],
         )
         .expect("abilitazione");
     let agents = agents(&adapters);

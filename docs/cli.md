@@ -15,7 +15,7 @@
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) o `claude-code` (schema 2, `agents enable`) con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
@@ -44,7 +44,7 @@ Nessun documento viene letto o scritto prima dei controlli di percorso, elevazio
 
 ### Supervisione degli adapter
 
-Gli adapter avviati dal daemon sono quelli elencati in `adapters.json`; oggi il solo ammesso è `reference`, l'adapter sintetico di D6. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
+Gli adapter avviati dal daemon sono quelli elencati in `adapters.json` con un nome ammesso: `reference`, l'adapter sintetico di D6, e dal M7.1 (schema 2) `claude-code`, il cui sorgente resta privato. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
 
 ## Output
 
@@ -288,9 +288,25 @@ totum: conferma esplicita richiesta per l'abilitazione di un adapter
 $ totum agents --enable-adapter /percorso/totum-reference-adapter --confirm
 Adapter reference abilitato, revisione 1.
 $ totum agents
-reference configured program=/percorso/totum-reference-adapter
+reference configured program=/percorso/totum-reference-adapter product=reference surface=synthetic arguments=0
 linked e controllable non sono disponibili in D10.
 ```
+
+```text
+$ totum agents enable claude-code --program /percorso/adapter-claude-code \
+    --product claude-code --surface cli \
+    --arg --claude --arg /percorso/claude \
+    --arg --observe-root --arg /percorso/progetto --confirm
+Adapter claude-code abilitato, revisione 1.
+$ totum agents
+claude-code detected, configured program=/percorso/adapter-claude-code product=claude-code surface=cli arguments=4
+linked e controllable non sono disponibili in D10.
+```
+
+Prodotto e superficie sono impliciti nel nome (`reference` dichiara
+`reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`); se
+indicati devono coincidere, altrimenti il comando esce con 2. Gli argomenti
+sono ripetuti con `--arg` e passano al programma verbatim, virgole comprese.
 
 ```text
 $ totum autostart status
@@ -439,7 +455,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice e, con `local-test` attivo e con i grant fissi, il socket locale `controller.sock` nella stessa radice; su Windows soltanto le named pipe locali derivate dal SID, quella amministrativa e, con `local-test` attivo e con i grant fissi, quella del controller. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
 - `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
 - `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
-- `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter di prodotto e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
+- `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter fuori dai nomi dichiarati e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
 - `totum watch`, `decide` e `reply` non leggono il journal e non modificano lo stato persistito: parlano con l'endpoint del controller, come `status` con quello amministrativo, e non aprono alcun canale di rete. Ogni processo dello stesso account parla come `local-test`: non esiste un controller remoto né una sua identità.
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.

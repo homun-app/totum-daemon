@@ -319,6 +319,90 @@ fn agents_list_and_enable_requires_confirmation() {
 }
 
 #[test]
+fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
+    let scratch = Scratch::new("agents-schema-2");
+    let state = scratch.initialize();
+    let program = scratch.path.join("claude adapter");
+    let program = program.to_str().expect("percorso UTF-8");
+
+    let enable = [
+        "agents",
+        "enable",
+        "claude-code",
+        "--program",
+        program,
+        "--product",
+        "claude-code",
+        "--surface",
+        "cli",
+        "--arg",
+        "--claude",
+        "--arg",
+        "/opt/totum test/claude",
+        "--arg",
+        "a,b",
+        "--confirm",
+    ];
+    let output = scratch.run(&enable);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter claude-code abilitato"));
+
+    let document = fs::read_to_string(state.join("adapters.json")).expect("adapters.json");
+    assert!(document.contains("\"schemaVersion\":2"), "{document}");
+    assert!(
+        document.contains("\"product\":\"claude-code\""),
+        "{document}"
+    );
+    assert!(document.contains("\"surface\":\"cli\""), "{document}");
+    assert!(
+        document.contains("\"arguments\":[\"--claude\",\"/opt/totum test/claude\",\"a,b\"]"),
+        "gli argomenti passano verbatim, virgole comprese: {document}"
+    );
+
+    let output = scratch.run(&["agents"]);
+    let listing = stdout(&output);
+    for needle in [
+        "claude-code configured",
+        "product=claude-code",
+        "surface=cli",
+        "arguments=3",
+    ] {
+        assert!(listing.contains(needle), "{needle} assente: {listing}");
+    }
+
+    // Una voce identica non richiede conferma e non cambia nulla.
+    let output = scratch.run(&enable[..enable.len() - 1]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter claude-code già configurato"));
+
+    // Prodotto o superficie in contraddizione con il nome: uso non valido.
+    let output = scratch.run(&[
+        "agents",
+        "enable",
+        "claude-code",
+        "--program",
+        program,
+        "--product",
+        "reference",
+        "--confirm",
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("prodotto"));
+    let output = scratch.run(&[
+        "agents",
+        "enable",
+        "claude-code",
+        "--program",
+        program,
+        "--surface",
+        "synthetic",
+        "--confirm",
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("superficie"));
+}
+
+#[test]
 fn autostart_status_install_and_remove() {
     let scratch = Scratch::new("autostart");
     scratch.create_state();
@@ -360,6 +444,9 @@ fn unknown_arguments_exit_two_without_touching_state() {
         vec!["controllers", "frobnicate"],
         vec!["policy", "--action", "0123456789abcdef", "--class", "bogus"],
         vec!["agents", "--enable-adapter"],
+        vec!["agents", "enable"],
+        vec!["agents", "enable", "claude-code"],
+        vec!["agents", "enable", "other", "--program", "/opt/adapter"],
         vec!["autostart"],
         vec!["doctor", "extra"],
         vec!["unknown"],

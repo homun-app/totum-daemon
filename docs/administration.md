@@ -2,7 +2,8 @@
 
 **Ambito: D10, 3 dicembre 2026, decisione AD-022; controller di prova
 `local-test` dal 4 dicembre 2026 (M3.1) e suo endpoint dal 5 dicembre 2026
-(M3.2, AD-032; su Windows M3.3, AD-033).** Descrive il registro dei controller schema 2, la policy
+(M3.2, AD-032; su Windows M3.3, AD-033); `adapters.json` schema 2 dal M7.1, 8
+dicembre 2026 (AD-035).** Descrive il registro dei controller schema 2, la policy
 locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
 pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
 pairing, chiavi, un'identità crittografica dei controller o un canale
@@ -123,33 +124,53 @@ tipo di richiesta:
   elencata, un'impronta nuova sotto `high` o un minimo più basso. Un
   inasprimento e una policy identica non lo richiedono.
 
-## Adapter abilitati, schema 1
+## Adapter abilitati, schemi 1 e 2
 
 `adapters.json` elenca soltanto gli adapter che l'amministrazione locale ha
-abilitato:
+abilitato. Lo schema 1, di D10, ammette il solo riferimento sintetico:
 
 ```json
 {"schemaVersion":1,"adapters":[{"name":"reference","program":"/percorso/assoluto/totum-reference-adapter","revision":1}]}
 ```
 
-- In D10 l'unico nome ammesso è `reference`, l'adapter sintetico di D6: nessun
-  adapter di prodotto è pubblico e nessun agente reale viene collegato.
+Lo schema 2 (M7.1, AD-035) aggiunge prodotto, superficie e argomenti a ogni
+voce:
+
+```json
+{"schemaVersion":2,"adapters":[{"name":"claude-code","program":"/percorso/assoluto/adapter-claude-code",
+  "product":"claude-code","surface":"cli",
+  "arguments":["--claude","/percorso/assoluto/claude","--observe-root","/percorso/del/progetto",
+               "--hook-socket","/percorso/assoluto/totum-hook.sock"],"revision":1}]}
+```
+
+- I nomi ammessi sono `reference` (prodotto `reference`, superficie
+  `synthetic`, nessun argomento) e `claude-code` (prodotto `claude-code`,
+  superficie `cli`). Prodotto e superficie di una voce devono coincidere con
+  quelli che l'adapter dichiara nell'`adapterHello`: l'host li confronta
+  all'avvio e un adapter incoerente non diventa pronto.
 - `program` deve essere un percorso assoluto, senza `..` e di al massimo 4096
-  caratteri. La revisione avanza quando il percorso cambia.
+  caratteri. Gli argomenti sono passati verbatim, al più 32, ciascuno di al
+  massimo 4096 byte e senza NUL; i percorsi fra gli argomenti restano
+  responsabilità dell'amministratore. La revisione avanza quando programma o
+  argomenti cambiano; una voce identica non cambia nulla.
+- Lo schema 1 resta valido e non viene riscritto finché si abilita il solo
+  riferimento; la prima voce diversa porta il documento allo schema 2. Uno
+  schema diverso da 1 o 2 è futuro e blocca la lettura con una diagnosi.
 - Abilitare un percorso non dimostra che il programma esista, sia eseguibile o
-  che l'agente sia controllabile. Uno stesso percorso non cambia nulla.
+  che l'agente sia controllabile.
 - L'abilitazione richiede `--confirm` perché aggiunge capacità osservabile
-  attraverso l'evento pubblicato; un percorso identico non la richiede.
+  attraverso l'evento pubblicato; una voce identica non la richiede.
 - `totum agents` distingue `detected` (il percorso è un file regolare) e
-  `configured` (l'adapter è elencato). `linked` e `controllable` restano falsi:
-  i comandi di D10 non collegano controller e non gestiscono sessioni.
+  `configured` (l'adapter è elencato) e mostra prodotto, superficie e numero
+  di argomenti. `linked` e `controllable` restano falsi: i comandi di D10 non
+  collegano controller e non gestiscono sessioni.
 - Dal M2.3 (AD-030) il daemon residente legge il file una sola volta
-  all'avvio, con lo stesso lettore di questo modulo, e avvia l'adapter
-  elencato: un file assente non configura nulla, mentre un file illeggibile,
-  malformato o con un adapter non ammesso ferma l'avvio con codice 1 e un
-  messaggio che nomina `adapters.json`. Una modifica al file ha effetto al
-  riavvio del daemon; nel frattempo lo stato dell'adapter si osserva con
-  `totum status`.
+  all'avvio, con lo stesso lettore di questo modulo, e avvia gli adapter
+  elencati con gli argomenti della voce: un file assente non configura nulla,
+  mentre un file illeggibile, malformato o con un adapter non ammesso ferma
+  l'avvio con codice 1 e un messaggio che nomina `adapters.json`. Una modifica
+  al file ha effetto al riavvio del daemon; nel frattempo lo stato dell'adapter
+  si osserva con `totum status`.
 
 ## Conferme
 
@@ -161,8 +182,8 @@ abilitato:
 | Ampliamento dei grant (classe più alta, destinazioni o tipi nuovi) | richiesta |
 | Inasprimento o conferma della policy | non richiesta |
 | Allentamento della policy | richiesta |
-| Abilitazione o cambio del percorso dell'adapter | richiesta |
-| Percorso dell'adapter identico | non richiesta |
+| Abilitazione o cambio di programma o argomenti dell'adapter | richiesta |
+| Voce dell'adapter identica | non richiesta |
 | Abilitazione del controller di prova `local-test` (M3.1), compresa la riparazione di una voce alterata (M3.2) | richiesta |
 | `local-test` già attivo e con i grant fissi | non richiesta |
 | Disabilitazione di `local-test` (M3.1) | non richiesta |

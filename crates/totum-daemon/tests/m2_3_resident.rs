@@ -5,13 +5,14 @@
 //!
 //! Richiedono la build del workspace (`cargo test --workspace`): usano `totum`
 //! e `totum-reference-adapter` compilati accanto a `totum-daemon`.
-//! L'host avvia l'adapter con l'ambiente vuoto e `adapters.json` non porta
-//! argomenti: dove serve una modalità o un guasto, il programma dell'adapter
-//! è uno script `/bin/sh` scritto dalla prova, con percorsi assoluti e soli
-//! comandi interni della shell ed `exec`.
+//! L'host avvia l'adapter con l'ambiente vuoto; lo schema 1 di `adapters.json`
+//! non porta argomenti, mentre lo schema 2 (M7.1) li passa verbatim. Dove
+//! serve una modalità o un guasto, il programma dell'adapter è uno script
+//! `/bin/sh` scritto dalla prova, con percorsi assoluti e soli comandi interni
+//! della shell ed `exec`.
 //!
-//! L'implementatore non modifica questo file; una prova che sembra sbagliata
-//! si segnala nella PR.
+//! Le prove di M7.1 aggiungono casi in fondo al file; una prova che sembra
+//! sbagliata si segnala nella PR.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -558,5 +559,89 @@ fn m2_3_p07_totum_status_prints_the_summary() {
          Sessioni input: 3\n"
     );
     assert_eq!(stdout, expected);
+    daemon.stop();
+}
+
+/// M7.1: una voce dello schema 2 avvia un adapter di prodotto con gli
+/// argomenti del file, spazi compresi, e il prodotto e la superficie della
+/// voce. Lo script registra gli argomenti ricevuti e poi esegue il riferimento
+/// in modalità `declared`, che li dichiara nell'hello.
+#[test]
+fn m7_1_p01_a_schema_2_adapter_starts_with_verbatim_arguments() {
+    let scratch = Scratch::new("m71p01");
+    let recorded = scratch.file("arguments.txt");
+    let program = scratch.script(
+        "adapter.sh",
+        &format!(
+            "printf '%s\\n' \"$@\" > {}\nexec {} declared claude-code cli",
+            quoted(&recorded),
+            quoted(&reference_adapter())
+        ),
+    );
+
+    let mut first = Running::spawn(&scratch);
+    first.wait_ready();
+    first.stop();
+
+    let arguments = [
+        "--claude",
+        "/opt/totum test/claude",
+        "--observe-root",
+        "/opt/totum test/project",
+    ];
+    let mut command = scratch.totum();
+    command.args([
+        "agents",
+        "enable",
+        "claude-code",
+        "--program",
+        program.to_str().expect("percorso UTF-8"),
+        "--product",
+        "claude-code",
+        "--surface",
+        "cli",
+    ]);
+    for argument in arguments {
+        command.args(["--arg", argument]);
+    }
+    command.arg("--confirm");
+    let output = command.output().expect("totum eseguito");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "enable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    assert!(stdout.contains("Adapter claude-code abilitato"), "{stdout}");
+
+    // La voce elencata porta prodotto, superficie e numero di argomenti.
+    let output = scratch.totum().arg("agents").output().expect("totum");
+    let listing = String::from_utf8(output.stdout).expect("stdout UTF-8");
+    assert!(
+        listing.contains("claude-code detected, configured")
+            && listing.contains("product=claude-code")
+            && listing.contains("surface=cli")
+            && listing.contains("arguments=4"),
+        "{listing}"
+    );
+
+    let mut daemon = Running::spawn(&scratch);
+    daemon.wait_ready();
+    let hub = wait_for_hub(
+        &scratch,
+        "the declared adapter to be ready",
+        |_| {},
+        |hub| hub["adapters"][0]["state"] == json!("ready"),
+    );
+    assert_eq!(hub["adapters"][0]["name"], json!("claude-code"), "{hub}");
+
+    let received = fs::read_to_string(&recorded).expect("argomenti registrati");
+    let expected: String = arguments
+        .iter()
+        .map(|argument| format!("{argument}\n"))
+        .collect();
+    assert_eq!(received, expected, "gli argomenti arrivano verbatim");
+
     daemon.stop();
 }

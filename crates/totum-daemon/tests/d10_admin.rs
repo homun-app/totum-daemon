@@ -261,7 +261,9 @@ fn adapter_enablement_requires_confirmation_and_publishes_adapter_changed() {
     let admin = Administration::open(&shared).expect("amministrazione");
 
     let refused = admin.enable_adapter(
+        administration::REFERENCE_ADAPTER,
         program.to_str().expect("percorso UTF-8"),
+        &[],
         Confirmation::Missing,
         &mut journal,
     );
@@ -273,7 +275,9 @@ fn adapter_enablement_requires_confirmation_and_publishes_adapter_changed() {
 
     let applied = admin
         .enable_adapter(
+            administration::REFERENCE_ADAPTER,
             program.to_str().expect("percorso UTF-8"),
+            &[],
             Confirmation::Confirmed,
             &mut journal,
         )
@@ -283,7 +287,9 @@ fn adapter_enablement_requires_confirmation_and_publishes_adapter_changed() {
 
     let again = admin
         .enable_adapter(
+            administration::REFERENCE_ADAPTER,
             program.to_str().expect("percorso UTF-8"),
+            &[],
             Confirmation::Missing,
             &mut journal,
         )
