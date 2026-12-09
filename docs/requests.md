@@ -41,6 +41,17 @@ quella corrente è rifiutata con `StaleRevision` e non produce transizioni.
 - `expire` chiude solo le richieste ancora decidibili con scadenza raggiunta e
   restituisce gli eventi, in ordine di chiave. Una richiesta già decisa non
   scade.
+- `mark_outcome_unknown` chiude come `outcomeUnknown` una richiesta non
+  conclusa (`pending`, `decided`, `deliveryFailed`) e restituisce l'evento;
+  una richiesta conclusa lo rifiuta. Gli eventi usano l'`outcomeUnknown` già
+  esistente, che `apply` ammette dagli stessi tre stati. È la primitiva con
+  cui l'hub riconcilia all'avvio le richieste che nessun adapter ha rimesso
+  (C4, AD-037): le ammissioni vivono in memoria e un adapter al riavvio è una
+  nuova istanza con nuove sessioni, quindi nessuna richiesta di una vita
+  precedente può più progredire. La riconciliazione non vive qui: è
+  `Hub::reconcile_requests`, che chiude le sole richieste senza ammissione al
+  primo giro di supervisione completato, e `requests` non sa cosa sia
+  un'ammissione.
 
 ## Eventi e journal
 

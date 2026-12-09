@@ -540,6 +540,34 @@ impl Hub {
         Ok(changed)
     }
 
+    /// Chiude come esito incerto le richieste che non sono arrivate a una
+    /// conclusione e non hanno un'ammissione in memoria (C4, AD-037): sono
+    /// quelle di una vita precedente che nessun adapter ha ripresentato.
+    /// Le richieste riammesse da un adapter restano, perché la loro decisione
+    /// è ancora possibile. Il daemon la chiama al primo giro di supervisione
+    /// completato, quando ogni adapter configurato ha tentato l'avvio e quelli
+    /// pronti hanno ripresentato le proprie richieste; journala gli eventi e
+    /// pubblica le viste. Restituisce quante richieste ha chiuso.
+    pub fn reconcile_requests(&mut self) -> Result<usize, HubError> {
+        self.require_healthy()?;
+        let unfinished: Vec<RequestKey> = self
+            .requests
+            .iter()
+            .filter(|(key, record)| !record.is_concluded() && !self.admissions.contains_key(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut closed = 0;
+        for key in unfinished {
+            let event = self
+                .requests
+                .mark_outcome_unknown(&key)
+                .map_err(HubError::Requests)?;
+            self.commit_request(&event)?;
+            closed += 1;
+        }
+        Ok(closed)
+    }
+
     /// Applica al catalogo la perdita di un adapter configurato che non è più
     /// pronto (M2.3): journala `AdapterLost` per la sua istanza, pubblica la
     /// vista di ogni sessione cambiata e restituisce quante sessioni sono
@@ -1396,6 +1424,10 @@ impl Hub {
         let key = RequestKey::new(session_id.clone(), raised.request_id.clone());
 
         if let Some(record) = self.requests.get(&key) {
+            // Una richiesta già conclusa — per esempio riconciliata all'avvio
+            // (C4, AD-037) — resta chiusa: l'ammissione non si ricrea e
+            // l'adapter non riceve un rifiuto esplicito. È il limite
+            // dichiarato dalla specifica di C4.
             if record.is_decidable() && !self.admissions.contains_key(&key) {
                 let descriptor = record.descriptor().clone();
                 self.admissions.insert(
@@ -1858,6 +1890,67 @@ mod tests {
         );
         // Le letture non sono mutazioni e restano possibili.
         hub.snapshot("first").expect("le letture restano ammesse");
+        drop(hub);
+    }
+
+    /// La riconciliazione all'avvio (C4, AD-037) chiude soltanto le richieste
+    /// senza ammissione in memoria: una rimessa da un adapter resta decidibile.
+    #[test]
+    fn the_startup_reconciliation_leaves_the_requests_an_adapter_re_admitted() {
+        let scratch = Scratch::new();
+        let mut hub = hub_on_a_journal(&scratch.root());
+        let session_id: SessionId = "session-1".parse().expect("sessione");
+        let draft = |request_id: &str| RequestDraft {
+            request_id: request_id.parse().expect("richiesta"),
+            session_id: session_id.clone(),
+            project: None,
+            session_revision: 1,
+            kind: RequestKind::Approval,
+            action: totum_contract::surface_b::StructuredAction {
+                description: "Run the project test suite".to_owned(),
+                digest: "0123456789abcdef0123456789abcdef"
+                    .parse()
+                    .expect("impronta"),
+            },
+            explanation: None,
+            expires_at_unix_ms: None,
+            reported_risk: None,
+        };
+        let open = |hub: &mut Hub, request_id: &str, re_admitted: bool| {
+            let admission = hub
+                .authz
+                .admit(
+                    "ref.adapter",
+                    Provenance::Verified,
+                    draft(request_id),
+                    Instant::now(),
+                )
+                .expect("ammessa");
+            let key = RequestKey::new(session_id.clone(), request_id.parse().expect("richiesta"));
+            let event = hub
+                .requests
+                .open(admission.request().clone())
+                .expect("apertura");
+            hub.commit_request(&event).expect("journal");
+            if re_admitted {
+                hub.admissions.insert(key.clone(), admission);
+            }
+            key
+        };
+        let adopted = open(&mut hub, "request-adopted", true);
+        let orphan = open(&mut hub, "request-orphan", false);
+
+        assert_eq!(hub.reconcile_requests().expect("riconciliazione"), 1);
+        assert_eq!(
+            hub.requests.get(&adopted).expect("richiesta").state(),
+            RequestState::Pending,
+            "una richiesta rimessa dall'adapter resta decidibile"
+        );
+        assert_eq!(
+            hub.requests.get(&orphan).expect("richiesta").state(),
+            RequestState::OutcomeUnknown
+        );
+        assert_eq!(hub.reconcile_requests().expect("seconda"), 0);
         drop(hub);
     }
 
