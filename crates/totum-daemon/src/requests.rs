@@ -227,8 +227,9 @@ impl RequestRecord {
         )
     }
 
-    /// La richiesta è arrivata a una conclusione: non è decidibile e nessuna
-    /// transizione la riapre.
+    /// La richiesta non è più decidibile e la riconciliazione non la chiude
+    /// una seconda volta: solo un esito incerto può ancora diventare
+    /// `applied`, quando l'adapter ne osserva l'effetto (C2).
     pub fn is_concluded(&self) -> bool {
         matches!(
             self.state,
