@@ -39,6 +39,7 @@ Il supervisore del daemon residente la chiede alla fine del primo `tick` che con
 | `c4_supervisor.rs::a_ready_adapter_that_did_not_re_present_leaves_the_request_to_the_reconciliation` | Lo stesso adapter, pronto ma in modalità `normal`, non le rimette: il primo giro le chiude come `outcomeUnknown` |
 | `requests::tests::an_uncertain_outcome_closes_a_request_that_is_not_concluded` | `apply` ammette `outcomeUnknown` da `pending`, `decided` e `deliveryFailed`; le richieste concluse rifiutano l'evento con `InvalidTransition` o `AlreadyResolved` secondo lo stato |
 | `requests::tests::replay_rebuilds_a_restarted_uncertain_outcome` | Il replay ricostruisce lo stato `outcomeUnknown` prodotto dalla chiusura |
+| `m7_live.rs::t08_daemon_stopped_with_open_request` (monorepo, dal vivo) | Claude Code 2.1.332 e daemon residente: richiesta aperta, daemon fermato per SIGTERM, decisione presa nel terminale, riavvio; nessun effetto e, dopo il riavvio, lo stream mostra la richiesta `outcomeUnknown`. Lo snapshot di un client nuovo rigioca la storia visibile del journal, quindi la prova attende il documento che segue il `pending` iniziale |
 
 La prova d'integrazione verifica anche che senza la riconciliazione la richiesta `pending` resterebbe decidibile dopo la riapertura: è il difetto che la correzione chiude.
 
