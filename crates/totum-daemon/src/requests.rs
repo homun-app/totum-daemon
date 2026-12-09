@@ -528,6 +528,10 @@ impl Requests {
 
     /// Chiude una richiesta con l'esito comunicato dal runtime. La decisione
     /// presa localmente vince anche su una richiesta ancora pendente.
+    ///
+    /// Una richiesta già chiusa con esito incerto passa ad `applied` quando il
+    /// runtime mostra l'effetto che l'hub non aveva potuto osservare; ogni
+    /// altra chiusura, e un esito incerto ribadito tale, sono rifiutati.
     pub fn resolve_by_runtime(
         &mut self,
         key: &RequestKey,
@@ -687,7 +691,13 @@ impl Requests {
                     .records
                     .get_mut(&key)
                     .ok_or(RequestError::UnknownRequest)?;
-                if !record.is_decidable() && record.state != RequestState::Decided {
+                // Un esito incerto si corregge soltanto in `applied`: il
+                // runtime ha mostrato l'effetto che l'hub non aveva potuto
+                // osservare. Nessun'altra chiusura si riapre, e un esito
+                // incerto non si ribadisce tale.
+                let observed = record.state == RequestState::OutcomeUnknown
+                    && *resolution == RequestResolution::Applied;
+                if !record.is_decidable() && record.state != RequestState::Decided && !observed {
                     return Err(RequestError::AlreadyResolved {
                         state: record.state,
                     });
@@ -946,6 +956,64 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertain_outcome_becomes_applied_when_the_runtime_shows_the_effect() {
+        let mut requests = Requests::new();
+        requests
+            .open(descriptor(RequestKind::Approval, 1, None))
+            .expect("apertura");
+        requests.decide(&key(), 1, approve()).expect("decisione");
+        requests
+            .mark_outcome_unknown(&key())
+            .expect("esito incerto");
+        requests
+            .resolve_by_runtime(&key(), RequestResolution::Applied)
+            .expect("effetto osservato");
+        assert_eq!(
+            requests.get(&key()).expect("richiesta nota").state(),
+            RequestState::Applied
+        );
+
+        // Una volta applicata non si chiude una seconda volta.
+        assert!(matches!(
+            requests.resolve_by_runtime(&key(), RequestResolution::OutcomeUnknown),
+            Err(RequestError::AlreadyResolved {
+                state: RequestState::Applied
+            })
+        ));
+    }
+
+    #[test]
+    fn an_uncertain_outcome_is_not_repeated_and_no_other_closure_reopens() {
+        let mut requests = Requests::new();
+        requests
+            .open(descriptor(RequestKind::Approval, 1, None))
+            .expect("apertura");
+        requests.decide(&key(), 1, approve()).expect("decisione");
+        requests
+            .mark_outcome_unknown(&key())
+            .expect("esito incerto");
+        assert!(matches!(
+            requests.resolve_by_runtime(&key(), RequestResolution::OutcomeUnknown),
+            Err(RequestError::AlreadyResolved {
+                state: RequestState::OutcomeUnknown
+            })
+        ));
+
+        // Una richiesta scaduta non si riapre con un esito del runtime.
+        let mut expired = Requests::new();
+        expired
+            .open(descriptor(RequestKind::Approval, 1, Some(1_000)))
+            .expect("apertura");
+        expired.expire(1_000);
+        assert!(matches!(
+            expired.resolve_by_runtime(&key(), RequestResolution::Applied),
+            Err(RequestError::AlreadyResolved {
+                state: RequestState::Expired
+            })
+        ));
+    }
+
+    #[test]
     fn expiry_closes_only_decidable_requests() {
         let mut requests = Requests::new();
         requests
@@ -1074,5 +1142,32 @@ mod tests {
             }
         }
         assert_eq!(replayed, live);
+    }
+
+    #[test]
+    fn replay_rebuilds_an_uncertain_outcome_that_becomes_applied() {
+        let mut live = Requests::new();
+        let journaled = vec![
+            live.open(descriptor(RequestKind::Approval, 1, None))
+                .expect("apertura"),
+            live.decide(&key(), 1, approve()).expect("decisione"),
+            live.mark_outcome_unknown(&key()).expect("esito incerto"),
+            live.resolve_by_runtime(&key(), RequestResolution::Applied)
+                .expect("effetto osservato"),
+        ];
+
+        let mut replayed = Requests::new();
+        for event in &journaled {
+            let payload = encode(event).expect("codifica");
+            match decode(&payload).expect("decodifica") {
+                Decoded::Event(event) => replayed.apply(&event).expect("replay"),
+                Decoded::Foreign => panic!("un evento proprio è stato ignorato"),
+            }
+        }
+        assert_eq!(replayed, live);
+        assert_eq!(
+            replayed.get(&key()).expect("richiesta nota").state(),
+            RequestState::Applied
+        );
     }
 }
