@@ -1143,4 +1143,31 @@ mod tests {
         }
         assert_eq!(replayed, live);
     }
+
+    #[test]
+    fn replay_rebuilds_an_uncertain_outcome_that_becomes_applied() {
+        let mut live = Requests::new();
+        let journaled = vec![
+            live.open(descriptor(RequestKind::Approval, 1, None))
+                .expect("apertura"),
+            live.decide(&key(), 1, approve()).expect("decisione"),
+            live.mark_outcome_unknown(&key()).expect("esito incerto"),
+            live.resolve_by_runtime(&key(), RequestResolution::Applied)
+                .expect("effetto osservato"),
+        ];
+
+        let mut replayed = Requests::new();
+        for event in &journaled {
+            let payload = encode(event).expect("codifica");
+            match decode(&payload).expect("decodifica") {
+                Decoded::Event(event) => replayed.apply(&event).expect("replay"),
+                Decoded::Foreign => panic!("un evento proprio è stato ignorato"),
+            }
+        }
+        assert_eq!(replayed, live);
+        assert_eq!(
+            replayed.get(&key()).expect("richiesta nota").state(),
+            RequestState::Applied
+        );
+    }
 }

@@ -1,6 +1,6 @@
 # C2 — Esito osservato dopo un esito incerto
 
-**Specifica del 9 dicembre 2026.** Decisione in [AD-036](decisions.md#ad-036--esito-osservato-dopo-un-esito-incerto-c2). Prove di accettazione: [`crates/totum-reference-adapter/tests/c2_observed_outcome.rs`](../crates/totum-reference-adapter/tests/c2_observed_outcome.rs) (1 prova, con la modalità `late-effect` dell'adapter di riferimento) e le prove unitarie di `requests`. L'implementatore non modifica il file di prova; una prova che sembra sbagliata si segnala nella PR.
+**Specifica del 9 dicembre 2026.** Decisione in [AD-036](decisions.md#ad-036--esito-osservato-dopo-un-esito-incerto-c2). Prove di accettazione: [`crates/totum-reference-adapter/tests/c2_observed_outcome.rs`](../crates/totum-reference-adapter/tests/c2_observed_outcome.rs) (1 prova di accettazione, con la modalità `late-effect` dell'adapter di riferimento, più tre prove unitarie di `requests`). L'implementatore non modifica il file di prova; una prova che sembra sbagliata si segnala nella PR.
 
 ## Problema
 
@@ -24,7 +24,7 @@ Una richiesta già chiusa con esito incerto passa ad `applied` quando l'adapter 
 ### Adapter di riferimento: modalità `late-effect`
 
 - `sess.one` solleva la stessa approvazione delle altre modalità con richieste, con la stessa impronta sintetica.
-- All'operazione di `approve` o `reject` l'adapter risponde `operationAccepted` e poi `operationResult` con esito `outcomeUnknown` e motivo `runtimeUnobservable`: il runtime ha accettato la decisione ma non ha lasciato osservare l'effetto.
+- All'operazione di `approve`, `reject` o `reply` — ogni operazione che si riferisce a una richiesta; `stop` non ne ha una e si comporta come nelle altre modalità — l'adapter risponde `operationAccepted` e poi `operationResult` con esito `outcomeUnknown` e motivo `runtimeUnobservable`: il runtime ha accettato la decisione ma non ha lasciato osservare l'effetto.
 - Subito dopo invia `requestResolved` con risoluzione `applied` per la richiesta dell'operazione.
 - Le altre modalità non cambiano. `late-effect` entra nell'elenco delle modalità deducibili dal nome dell'eseguibile.
 
@@ -35,11 +35,12 @@ Una richiesta già chiusa con esito incerto passa ad `applied` quando l'adapter 
 | `c2_p01_an_uncertain_outcome_becomes_applied_when_the_effect_shows_up` | Con `late-effect`: la ricevuta di `approve` è `outcomeUnknown` con motivo `runtimeUnobservable`; la richiesta passa ad `applied`; gli stream pubblicano `pending`, `decided`, `outcomeUnknown`, `applied`; il comando conserva il suo esito e la richiesta resta applicata |
 | `requests::tests::an_uncertain_outcome_becomes_applied_when_the_runtime_shows_the_effect` | La transizione e il rifiuto di una seconda risoluzione su una richiesta applicata |
 | `requests::tests::an_uncertain_outcome_is_not_repeated_and_no_other_closure_reopens` | Un esito incerto non si ribadisce; una richiesta scaduta non si riapre |
+| `requests::tests::replay_rebuilds_an_uncertain_outcome_that_becomes_applied` | Il replay del journal ricostruisce la stessa sequenza `outcomeUnknown` → `applied` dello stato in memoria |
 
-La prova di accettazione fallisce senza la modifica: senza la transizione l'hub ignora il `requestResolved` e la richiesta resta `outcomeUnknown`.
+La prova di accettazione copre `approve`; `reject` e `reply` seguono lo stesso ramo del codice e non hanno una prova propria. La prova di accettazione fallisce senza la modifica: senza la transizione l'hub ignora il `requestResolved` e la richiesta resta `outcomeUnknown`.
 
 ## Limiti
 
 - La metà dell'adapter è fuori da questo repository: l'adapter Claude Code adotterà la regola in un passo separato del monorepo privato, e fino ad allora un hub con C2 si comporta come prima.
 - Un esito incerto resta tale se l'adapter non osserva mai l'effetto: la correzione non trasforma un esito ignoto in un successo, lo aggiorna soltanto quando l'effetto è stato visto.
-- Un `reject` non ha un effetto osservabile in questo runtime: resta un esito incerto anche con C2.
+- Nel runtime reale un `reject` non produce un evento successivo osservabile, quindi lì resta un esito incerto anche con C2; la modalità `late-effect` dell'adapter di riferimento simula invece l'effetto per ogni operazione che ha una richiesta.
