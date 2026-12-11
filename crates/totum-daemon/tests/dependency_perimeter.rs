@@ -24,36 +24,79 @@ const WORKSPACE_PACKAGES: [&str; 4] = [
 /// Dipendenze esterne ammesse: `serde` e `serde_json` per i contratti, la
 /// configurazione e l'identità, più `rustix` su Unix e `windows-sys` su Windows
 /// per il modulo `platform`, `redb` per il journal (AD-014), `sha2` per
-/// l'impronta dell'archivio delle chiavi di D11, con il loro intero albero dal
+/// l'impronta dell'archivio delle chiavi di D11, e l'albero completo della
+/// suite SPAKE2+ e delle primitive del canale provvisorio di D12 P2 (AD-040),
+/// cioè `pakery-core`, `pakery-crypto`, `pakery-spake2plus`, `hmac`, `hkdf`,
+/// `pbkdf2`, `aes-gcm`, `rand_core`, `zeroize` e le loro dipendenze, tutte dal
 /// registro pubblico.
-const APPROVED_DEPENDENCIES: [&str; 28] = [
+const APPROVED_DEPENDENCIES: [&str; 68] = [
+    "aead",
+    "aes",
+    "aes-gcm",
+    "autocfg",
+    "base16ct",
     "bitflags",
     "block-buffer",
     "cfg-if",
+    "cipher",
+    "cmov",
     "const-oid",
+    "cpubits",
     "cpufeatures",
+    "crypto-bigint",
     "crypto-common",
+    "ctr",
+    "ctutils",
+    "der",
     "digest",
+    "elliptic-curve",
     "errno",
+    "ff",
+    "getrandom",
+    "ghash",
+    "group",
+    "hash2curve",
+    "hkdf",
+    "hmac",
     "hybrid-array",
+    "inout",
     "itoa",
     "libc",
     "linux-raw-sys",
     "memchr",
+    "num-traits",
+    "p256",
+    "pakery-core",
+    "pakery-crypto",
+    "pakery-spake2plus",
+    "pbkdf2",
+    "pkg-config",
+    "polyval",
+    "primefield",
+    "primeorder",
     "proc-macro2",
     "quote",
+    "r-efi",
+    "rand_core",
     "redb",
     "rustix",
+    "rustversion",
+    "sec1",
     "serde",
     "serde_core",
     "serde_derive",
     "serde_json",
     "sha2",
+    "subtle",
     "syn",
     "typenum",
     "unicode-ident",
+    "universal-hash",
     "windows-link",
     "windows-sys",
+    "wnaf",
+    "zeroize",
+    "zeroize_derive",
     "zmij",
 ];
 
@@ -72,9 +115,17 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 9] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 18] = [
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
+    ("totum-daemon", "aes_gcm", &["normal"]),
+    ("totum-daemon", "hkdf", &["normal"]),
+    ("totum-daemon", "hmac", &["normal"]),
+    ("totum-daemon", "pakery_core", &["normal"]),
+    ("totum-daemon", "pakery_crypto", &["normal"]),
+    ("totum-daemon", "pakery_spake2plus", &["normal"]),
+    ("totum-daemon", "pbkdf2", &["normal"]),
+    ("totum-daemon", "rand_core", &["normal"]),
     ("totum-daemon", "redb", &["normal"]),
     ("totum-daemon", "rustix", &["normal", "dev"]),
     ("totum-daemon", "serde", &["normal"]),
@@ -82,6 +133,7 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 9] = [
     ("totum-daemon", "sha2", &["normal"]),
     // Il nome dell'edge è quello della dichiarazione Cargo, non del pacchetto.
     ("totum-daemon", "windows_sys", &["normal"]),
+    ("totum-daemon", "zeroize", &["normal"]),
     // Prove di processo dell'adapter di riferimento con documenti JSON scritti
     // a mano (M2.1, AD-028): soltanto sviluppo, crate già approvato.
     ("totum-reference-adapter", "serde_json", &["dev"]),
@@ -89,17 +141,112 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 9] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 17] = [
-    ("redb", &["libc"]),
-    // Albero di `sha2` (D11), come risolto dai metadati: i nomi degli edge
-    // sono quelli della dichiarazione Cargo, quindi con l'underscore.
-    ("sha2", &["cfg_if", "cpufeatures", "digest"]),
-    ("digest", &["block_buffer", "const_oid", "common"]),
-    ("block-buffer", &["hybrid_array"]),
-    ("crypto-common", &["hybrid_array"]),
-    ("hybrid-array", &["typenum"]),
+const EXTERNAL_EDGES: [(&str, &[&str]); 48] = [
+    ("aead", &["common", "inout"]),
+    ("aes", &["cipher", "cpubits", "cpufeatures"]),
+    (
+        "aes-gcm",
+        &["aead", "aes", "cipher", "ctr", "ctutils", "ghash"],
+    ),
+    ("block-buffer", &["hybrid_array", "zeroize"]),
+    ("cipher", &["block_buffer", "common", "inout"]),
     ("cpufeatures", &["libc"]),
+    (
+        "crypto-bigint",
+        &[
+            "cpubits",
+            "ctutils",
+            "hybrid_array",
+            "num_traits",
+            "rand_core",
+            "subtle",
+            "zeroize",
+        ],
+    ),
+    ("crypto-common", &["getrandom", "hybrid_array", "rand_core"]),
+    ("ctr", &["cipher"]),
+    ("ctutils", &["cmov", "subtle"]),
+    ("der", &["const_oid", "zeroize"]),
+    (
+        "digest",
+        &["block_buffer", "common", "const_oid", "ctutils", "zeroize"],
+    ),
+    (
+        "elliptic-curve",
+        &[
+            "array",
+            "base16ct",
+            "bigint",
+            "common",
+            "ff",
+            "group",
+            "rand_core",
+            "sec1",
+            "subtle",
+            "zeroize",
+        ],
+    ),
     ("errno", &["libc", "windows_sys"]),
+    ("ff", &["rand_core", "subtle"]),
+    ("getrandom", &["cfg_if", "libc", "r_efi", "rand_core"]),
+    ("ghash", &["polyval"]),
+    ("group", &["ff", "rand_core", "subtle"]),
+    ("hash2curve", &["digest", "elliptic_curve"]),
+    ("hkdf", &["hmac"]),
+    ("hmac", &["digest"]),
+    ("hybrid-array", &["subtle", "typenum", "zeroize"]),
+    ("inout", &["hybrid_array"]),
+    ("num-traits", &["autocfg"]),
+    (
+        "p256",
+        &[
+            "elliptic_curve",
+            "hash2curve",
+            "primefield",
+            "primeorder",
+            "sha2",
+        ],
+    ),
+    (
+        "pakery-core",
+        &[
+            "pkg_config",
+            "rand_core",
+            "rustversion",
+            "subtle",
+            "zeroize",
+            "zeroize_derive",
+        ],
+    ),
+    (
+        "pakery-crypto",
+        &[
+            "digest",
+            "hkdf",
+            "hmac",
+            "p256",
+            "pakery_core",
+            "pakery_spake2plus",
+            "rand_core",
+            "sha2",
+            "subtle",
+            "zeroize",
+        ],
+    ),
+    (
+        "pakery-spake2plus",
+        &["pakery_core", "rand_core", "subtle", "zeroize"],
+    ),
+    ("pbkdf2", &["digest", "hmac"]),
+    ("polyval", &["cpubits", "cpufeatures", "universal_hash"]),
+    (
+        "primefield",
+        &["bigint", "common", "ff", "rand_core", "subtle", "zeroize"],
+    ),
+    ("primeorder", &["elliptic_curve", "primefield", "wnaf"]),
+    ("redb", &["libc"]),
+    // I nomi degli edge sono quelli della dichiarazione Cargo, quindi con
+    // l'underscore.
     (
         "rustix",
         &[
@@ -112,6 +259,17 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 17] = [
     ),
     ("proc-macro2", &["unicode_ident"]),
     ("quote", &["proc_macro2"]),
+    (
+        "sec1",
+        &[
+            "base16ct",
+            "ctutils",
+            "der",
+            "hybrid_array",
+            "subtle",
+            "zeroize",
+        ],
+    ),
     ("serde", &["serde_core", "serde_derive"]),
     ("serde_core", &["serde_derive"]),
     ("serde_derive", &["proc_macro2", "quote", "syn"]),
@@ -121,6 +279,11 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 17] = [
     ),
     ("syn", &["proc_macro2", "quote", "unicode_ident"]),
     ("windows-sys", &["windows_link"]),
+    ("wnaf", &["array", "ff", "group", "primefield"]),
+    ("zeroize", &["zeroize_derive"]),
+    ("zeroize_derive", &["proc_macro2", "quote", "syn"]),
+    ("sha2", &["cfg_if", "cpufeatures", "digest"]),
+    ("universal-hash", &["common", "ctutils"]),
 ];
 
 const CRATES_IO_SOURCES: [&str; 2] = [

@@ -67,8 +67,22 @@ pub use write::{Commit, Created};
 pub const IDENTITY_FILE: &str = "identity.json";
 /// Nome del contenitore del registro dei controller.
 pub const CONTROLLERS_FILE: &str = "controllers.json";
+/// Lunghezza della chiave pubblica compressa dell'hub.
+pub use archive::HUB_PUBLIC_KEY_BYTES;
 /// Nome del file dell'archivio delle chiavi.
 pub use archive::KEY_ARCHIVE_FILE;
+
+/// Chiave pubblica compressa dell'hub, in sola lettura.
+///
+/// La chiave pubblica serve alla cerimonia di pairing (D12 P3) per il codice
+/// di verifica. Deriva dallo scalare dell'archivio e non è un segreto; il file
+/// assente o inutilizzabile è un errore e non viene ricreato.
+pub fn hub_public_key(
+    root: &VerifiedRoot,
+) -> Result<[u8; archive::HUB_PUBLIC_KEY_BYTES], IdentityError> {
+    let scalar = archive::scalar(root)?;
+    archive::public_key(&scalar)
+}
 /// Versione dello schema di identità scritta da questo incremento.
 pub const IDENTITY_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema di identità scritta da D3, ancora leggibile.

@@ -15,12 +15,25 @@ path = "src/lib.rs"
 # `totum-contract` is the working wire contract used by the local admin channel
 # of D5.1 (AD-015); it is a workspace package, not an external dependency.
 # `sha2` computes the local key fingerprint of D11 (AD-039).
+# D12 P2 (AD-040) aggiunge la suite SPAKE2+ di RFC 9383 (`pakery-core`,
+# `pakery-crypto`, `pakery-spake2plus`), il generatore richiesto dalla
+# cerimonia (`rand_core`), le primitive del canale provvisorio (`hmac`, `hkdf`,
+# `pbkdf2`, `aes-gcm`) e la cancellazione del materiale transitorio (`zeroize`).
 [dependencies]
+aes-gcm = "=0.11.1"
+hkdf = "=0.13.0"
+hmac = "=0.13.0"
+pakery-core = "=0.6.2"
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["std", "p256", "spake2plus"] }
+pakery-spake2plus = "=0.6.2"
+pbkdf2 = "=0.13.0"
+rand_core = { version = "=0.10.1", default-features = false }
 redb = "=5.0.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.3"
 totum-contract = { path = "../totum-contract" }
+zeroize = "=1.9.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "rand"] }

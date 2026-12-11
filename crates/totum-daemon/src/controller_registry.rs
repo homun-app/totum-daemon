@@ -264,6 +264,34 @@ impl Registry {
         Ok(())
     }
 
+    /// Inserisce la voce nata da un pairing: attiva, grant `none` e revisione
+    /// nuova, come ogni altra modifica del registro (D12 P3).
+    ///
+    /// L'identificativo è quello scelto dall'hub nella cerimonia; una voce con
+    /// lo stesso identificativo non viene mai sovrascritta.
+    pub fn insert_paired(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
+        validate_id(id)?;
+        validate_name(name)?;
+        if self.get(id).is_some() {
+            return Err(RegistryError::Duplicate { id: id.to_owned() });
+        }
+        let next_revision = self.next_revision()?;
+        self.insert(Controller {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            state: ControllerState::Active,
+            revision: next_revision,
+            grants: ControllerGrants::none(),
+        })?;
+        self.grant_revision = next_revision;
+        Ok(Change {
+            controller: id.to_owned(),
+            kind: ChangeKind::Paired,
+            grant_revision: next_revision,
+            changed: true,
+        })
+    }
+
     /// Rinomina un controller e avanza la revisione dei grant. Il nome del
     /// controller di prova locale è fisso: [`RegistryError::FixedGrants`].
     pub fn rename(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
@@ -460,6 +488,8 @@ pub enum ChangeKind {
     Revoked,
     /// Controller di prova locale abilitato o riabilitato (M3.1).
     Enabled,
+    /// Controller associato dalla cerimonia di pairing (D12 P3).
+    Paired,
     /// Policy dell'hub cambiata.
     PolicyChanged,
 }
@@ -472,6 +502,7 @@ impl ChangeKind {
             ChangeKind::GrantsChanged => "grantsChanged",
             ChangeKind::Revoked => "revoked",
             ChangeKind::Enabled => "enabled",
+            ChangeKind::Paired => "paired",
             ChangeKind::PolicyChanged => "policyChanged",
         }
     }
