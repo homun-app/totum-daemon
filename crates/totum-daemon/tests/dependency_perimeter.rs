@@ -32,7 +32,7 @@ const WORKSPACE_PACKAGES: [&str; 4] = [
 /// provider `ring`, `rcgen` e `x509-cert` per il certificato dell'hub,
 /// `p256` con la codifica PKCS#8 e le loro dipendenze, tutte dal registro
 /// pubblico.
-const APPROVED_DEPENDENCIES: [&str; 126] = [
+const APPROVED_DEPENDENCIES: [&str; 124] = [
     "aead",
     "aes",
     "aes-gcm",
@@ -95,7 +95,6 @@ const APPROVED_DEPENDENCIES: [&str; 126] = [
     "pakery-crypto",
     "pakery-spake2plus",
     "pbkdf2",
-    "pem-rfc7468",
     "pkcs8",
     "pkg-config",
     "polyval",
@@ -108,7 +107,6 @@ const APPROVED_DEPENDENCIES: [&str; 126] = [
     "rand_core",
     "rcgen",
     "redb",
-    "rfc6979",
     "ring",
     "rusticata-macros",
     "rustix",
@@ -206,7 +204,7 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 22] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
+const EXTERNAL_EDGES: [(&str, &[&str]); 82] = [
     ("aead", &["common", "inout"]),
     ("aes", &["cipher", "cpubits", "cpufeatures"]),
     (
@@ -252,16 +250,7 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
     ("crypto-common", &["getrandom", "hybrid_array", "rand_core"]),
     ("ctr", &["cipher"]),
     ("ctutils", &["cmov", "subtle"]),
-    (
-        "der",
-        &[
-            "const_oid",
-            "der_derive",
-            "flagset",
-            "pem_rfc7468",
-            "zeroize",
-        ],
-    ),
+    ("der", &["const_oid", "der_derive", "flagset", "zeroize"]),
     (
         "der-parser",
         &[
@@ -285,7 +274,6 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
             "der",
             "digest",
             "elliptic_curve",
-            "rfc6979",
             "signature",
             "spki",
             "zeroize",
@@ -301,7 +289,6 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
             "digest",
             "ff",
             "group",
-            "pem_rfc7468",
             "pkcs8",
             "rand_core",
             "sec1",
@@ -369,7 +356,6 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
         &["pakery_core", "rand_core", "subtle", "zeroize"],
     ),
     ("pbkdf2", &["digest", "hmac"]),
-    ("pem-rfc7468", &["base64ct"]),
     ("pkcs8", &["der", "spki"]),
     ("polyval", &["cpubits", "cpufeatures", "universal_hash"]),
     (
@@ -393,7 +379,6 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
         &["pki_types", "ring", "time", "x509_parser", "yasna"],
     ),
     ("redb", &["libc"]),
-    ("rfc6979", &["bigint", "hmac"]),
     (
         "ring",
         &[
@@ -406,14 +391,12 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
         ],
     ),
     ("rusticata-macros", &["nom"]),
-    // I nomi degli edge sono quelli della dichiarazione Cargo, quindi con
-    // l'underscore.
     (
         "rustix",
         &[
             "bitflags",
-            "libc_errno",
             "libc",
+            "libc_errno",
             "linux_raw_sys",
             "windows_sys",
         ],

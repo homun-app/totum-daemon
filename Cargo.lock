@@ -234,7 +234,6 @@ dependencies = [
  "const-oid",
  "der_derive",
  "flagset",
- "pem-rfc7468",
  "zeroize",
 ]
 
@@ -302,7 +301,6 @@ dependencies = [
  "der",
  "digest",
  "elliptic-curve",
- "rfc6979",
  "signature",
  "spki",
  "zeroize",
@@ -321,7 +319,6 @@ dependencies = [
  "ff",
  "group",
  "hybrid-array",
- "pem-rfc7468",
  "pkcs8",
  "rand_core",
  "sec1",
@@ -616,15 +613,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pem-rfc7468"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
-dependencies = [
- "base64ct",
-]
-
-[[package]]
 name = "pkcs8"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -734,16 +722,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "rfc6979"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
-dependencies = [
- "crypto-bigint",
- "hmac",
 ]
 
 [[package]]

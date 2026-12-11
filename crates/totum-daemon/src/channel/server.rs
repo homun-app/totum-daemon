@@ -34,6 +34,8 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HANDSHAKE_RATE_PER_MINUTE: u32 = 30;
 /// Raffica ammessa per indirizzo.
 pub const HANDSHAKE_BURST: u32 = 10;
+/// Secchielli per indirizzo conservati contemporaneamente.
+const MAX_RATE_BUCKETS: usize = 1024;
 
 /// Limiti del listener.
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +108,13 @@ impl Bucket {
             false
         }
     }
+
+    /// Vero se la raffica è già ricaricata: il secchiello equivale a uno nuovo.
+    fn is_full(&self, limits: &Limits, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        let rate = f64::from(limits.rate_per_minute) / 60.0;
+        self.tokens + elapsed * rate >= f64::from(limits.burst)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +148,14 @@ impl Gate {
         let mut state = self.lock();
         if self.limits.rate_per_minute != 0 {
             let limits = self.limits;
+            if !state.buckets.contains_key(&source) && state.buckets.len() >= MAX_RATE_BUCKETS {
+                state
+                    .buckets
+                    .retain(|_, bucket| !bucket.is_full(&limits, now));
+                if state.buckets.len() >= MAX_RATE_BUCKETS {
+                    return None;
+                }
+            }
             let bucket = state
                 .buckets
                 .entry(source)
@@ -325,5 +342,26 @@ impl Session<'_> {
     /// Indirizzo del peer autenticato.
     pub fn peer(&self) -> SocketAddr {
         self.peer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn the_bucket_table_is_bounded_and_reclaims_full_buckets() {
+        let gate = Gate::new(Limits::default());
+        let now = Instant::now();
+        for index in 0..MAX_RATE_BUCKETS {
+            let source = IpAddr::V6(Ipv6Addr::from(index as u128 + 1));
+            assert!(gate.admit(source, now).is_some());
+        }
+        let overflow = IpAddr::V6(Ipv6Addr::from(MAX_RATE_BUCKETS as u128 + 1));
+        assert!(gate.admit(overflow, now).is_none());
+        assert!(gate.admit(IpAddr::V6(Ipv6Addr::from(1u128)), now).is_some());
+        let later = now + Duration::from_secs(20);
+        assert!(gate.admit(overflow, later).is_some());
     }
 }

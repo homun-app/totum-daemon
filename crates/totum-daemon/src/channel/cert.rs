@@ -7,7 +7,8 @@
 //! se è illeggibile o non corrisponde alla chiave corrente viene sostituito
 //! in modo atomico, perché non esiste alcun uso sicuro di un certificato
 //! disallineato. La chiave privata non viene mai scritta in un terzo file:
-//! rimane nell'archivio e in memoria, nel contenitore azzerabile.
+//! rimane nell'archivio e nella copia azzerabile; la configurazione TLS di
+//! rustls ne riceve una propria copia che questo modulo non può azzerare.
 //!
 //! Il certificato ha `keyUsage = digitalSignature`, EKU `serverAuth`, nessun
 //! SAN verificabile e un seriale derivato dalla chiave pubblica. Il certificato
@@ -24,7 +25,7 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate as ParsedCertificate;
-use x509_cert::der::Decode;
+use x509_cert::der::{Decode, Encode};
 use zeroize::Zeroizing;
 
 use crate::identity;
@@ -38,6 +39,10 @@ pub const HUB_CERT_FILE: &str = "hub.crt";
 pub const COMPRESSED_KEY_BYTES: usize = 33;
 /// Lunghezza della chiave pubblica P-256 non compressa in un certificato.
 const UNCOMPRESSED_KEY_BYTES: usize = 65;
+/// Ottetti del valore OID `id-ecPublicKey` (1.2.840.10045.2.1).
+const ID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+/// DER del parametro `prime256v1` (1.2.840.10045.3.1.7).
+const PRIME256V1_PARAMETERS: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
 /// Certificato dell'hub con la chiave privata PKCS#8 in memoria.
 ///
@@ -97,11 +102,20 @@ pub(crate) fn compressed_spki(der: &[u8]) -> Result<[u8; COMPRESSED_KEY_BYTES], 
         ParsedCertificate::from_der(der).map_err(|error| ChannelError::InvalidCertificate {
             detail: format!("DER non interpretabile: {error}"),
         })?;
-    let point = certificate
-        .tbs_certificate()
-        .subject_public_key_info()
-        .subject_public_key
-        .raw_bytes();
+    let spki = certificate.tbs_certificate().subject_public_key_info();
+    let parameters = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|value| value.to_der().ok());
+    if spki.algorithm.oid.as_bytes() != ID_EC_PUBLIC_KEY
+        || parameters.as_deref() != Some(PRIME256V1_PARAMETERS)
+    {
+        return Err(ChannelError::InvalidCertificate {
+            detail: "la chiave pubblica non è una P-256 (id-ecPublicKey/prime256v1)".to_owned(),
+        });
+    }
+    let point = spki.subject_public_key.raw_bytes();
     compress_p256_point(point)
 }
 
