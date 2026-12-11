@@ -143,11 +143,6 @@ pub fn diagnose(root: &VerifiedRoot) -> Report {
     check_journal(root, &mut report);
     check_local_endpoints(Some(root), &mut report);
     check_autostart(&mut report);
-    report.push(
-        "archivio",
-        Level::Note,
-        "nessun archivio delle chiavi in D10: la verifica appartiene a D11",
-    );
     report
 }
 
@@ -244,7 +239,8 @@ fn check_identity_and_config(root: &VerifiedRoot, report: &mut Report) {
     ] {
         let (level, detail) = match observation {
             Observation::Absent => (Level::Note, "assente: prima esecuzione".to_owned()),
-            Observation::Initial => (Level::Ok, "iniziale".to_owned()),
+            Observation::Initial => (Level::Ok, "iniziale (schema 1)".to_owned()),
+            Observation::Initialized => (Level::Ok, "inizializzata".to_owned()),
             Observation::Registered => (Level::Ok, "registro schema 2 presentato".to_owned()),
             Observation::NonInitial { detail } => {
                 (Level::Failure, format!("non iniziale: {detail}"))
@@ -253,6 +249,20 @@ fn check_identity_and_config(root: &VerifiedRoot, report: &mut Report) {
         };
         report.push(name, level, detail);
     }
+    let (level, detail) = match &classification.archive {
+        identity::ArchiveObservation::Absent => {
+            (Level::Note, "assente: prima esecuzione".to_owned())
+        }
+        identity::ArchiveObservation::Valid { fingerprint } => (
+            Level::Ok,
+            format!(
+                "presente, impronta {}; protezione ridotta (file 0600 dell'account, nessun keystore o TPM)",
+                identity::fingerprint_hex(fingerprint)
+            ),
+        ),
+        identity::ArchiveObservation::Unusable(error) => (Level::Failure, error.to_string()),
+    };
+    report.push(identity::KEY_ARCHIVE_FILE, level, detail);
     match config::classify(root, classification.coherence()) {
         Decision::Normal { config, .. } => report.push(
             config::CONFIG_FILE,
@@ -447,11 +457,12 @@ fn check_autostart(report: &mut Report) {
 }
 
 #[cfg(unix)]
-fn state_file_names() -> [&'static str; 4] {
+fn state_file_names() -> [&'static str; 5] {
     [
         "state.lock",
         identity::IDENTITY_FILE,
         identity::CONTROLLERS_FILE,
+        identity::KEY_ARCHIVE_FILE,
         JOURNAL_FILE,
     ]
 }

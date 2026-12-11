@@ -23,11 +23,19 @@ const WORKSPACE_PACKAGES: [&str; 4] = [
 
 /// Dipendenze esterne ammesse: `serde` e `serde_json` per i contratti, la
 /// configurazione e l'identità, più `rustix` su Unix e `windows-sys` su Windows
-/// per il modulo `platform`, `redb` per il journal (AD-014), con il loro intero
-/// albero dal registro pubblico.
-const APPROVED_DEPENDENCIES: [&str; 19] = [
+/// per il modulo `platform`, `redb` per il journal (AD-014), `sha2` per
+/// l'impronta dell'archivio delle chiavi di D11, con il loro intero albero dal
+/// registro pubblico.
+const APPROVED_DEPENDENCIES: [&str; 28] = [
     "bitflags",
+    "block-buffer",
+    "cfg-if",
+    "const-oid",
+    "cpufeatures",
+    "crypto-common",
+    "digest",
     "errno",
+    "hybrid-array",
     "itoa",
     "libc",
     "linux-raw-sys",
@@ -40,7 +48,9 @@ const APPROVED_DEPENDENCIES: [&str; 19] = [
     "serde_core",
     "serde_derive",
     "serde_json",
+    "sha2",
     "syn",
+    "typenum",
     "unicode-ident",
     "windows-link",
     "windows-sys",
@@ -62,13 +72,14 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 8] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 9] = [
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
     ("totum-daemon", "redb", &["normal"]),
     ("totum-daemon", "rustix", &["normal", "dev"]),
     ("totum-daemon", "serde", &["normal"]),
     ("totum-daemon", "serde_json", &["normal"]),
+    ("totum-daemon", "sha2", &["normal"]),
     // Il nome dell'edge è quello della dichiarazione Cargo, non del pacchetto.
     ("totum-daemon", "windows_sys", &["normal"]),
     // Prove di processo dell'adapter di riferimento con documenti JSON scritti
@@ -78,8 +89,16 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 8] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 11] = [
+const EXTERNAL_EDGES: [(&str, &[&str]); 17] = [
     ("redb", &["libc"]),
+    // Albero di `sha2` (D11), come risolto dai metadati: i nomi degli edge
+    // sono quelli della dichiarazione Cargo, quindi con l'underscore.
+    ("sha2", &["cfg_if", "cpufeatures", "digest"]),
+    ("digest", &["block_buffer", "const_oid", "common"]),
+    ("block-buffer", &["hybrid_array"]),
+    ("crypto-common", &["hybrid_array"]),
+    ("hybrid-array", &["typenum"]),
+    ("cpufeatures", &["libc"]),
     ("errno", &["libc", "windows_sys"]),
     (
         "rustix",

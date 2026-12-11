@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use std::os::unix::fs::PermissionsExt;
 
 use super::write::{self, Step, create_temporary_with, fault};
-use super::{CONTROLLERS_FILE, IDENTITY_FILE};
+use super::{CONTROLLERS_FILE, IDENTITY_FILE, KEY_ARCHIVE_FILE};
 use crate::platform::{self, VerifiedRoot};
 use crate::test_support::spawn;
 
@@ -61,8 +61,32 @@ impl Drop for Scratch {
     }
 }
 
-const IDENTITY: &[u8] = b"{\"schemaVersion\":1,\"state\":\"notInitialized\"}\n";
+const IDENTITY_V1: &[u8] = b"{\"schemaVersion\":1,\"state\":\"notInitialized\"}\n";
+const IDENTITY_V2: &[u8] = b"{\"schemaVersion\":2,\"state\":\"initialized\"}\n";
 const CONTROLLERS: &[u8] = b"{\"schemaVersion\":1,\"grantRevision\":0,\"controllers\":[]}\n";
+
+/// Archivio valido generato per la prova: la radice non contiene chiavi fisse.
+fn key_archive() -> Vec<u8> {
+    let scalar = super::archive::generate().expect("entropia disponibile");
+    super::archive::serialize(&scalar).expect("serializzato")
+}
+
+/// Riconosce un documento dell'archivio con una chiave esadecimale minuscola.
+fn is_key_archive(bytes: &[u8]) -> bool {
+    let Ok(document) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    if document["schemaVersion"] != 1 {
+        return false;
+    }
+    let Some(key) = document["hubKey"].as_str() else {
+        return false;
+    };
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 fn write(root: &VerifiedRoot, name: &str, contents: &[u8]) {
     let mut file = root.create_file(OsStr::new(name)).expect("file creabile");
@@ -105,7 +129,7 @@ fn create_missing_publishes_the_exact_document_without_temporaries() {
     let root = scratch.root();
     let directory = root.path().to_path_buf();
 
-    let created = write::create_missing(&root, IDENTITY_FILE, IDENTITY).expect("creato");
+    let created = write::create_missing(&root, IDENTITY_FILE, IDENTITY_V1).expect("creato");
     assert_eq!(created.file_name(), IDENTITY_FILE);
     #[cfg(not(windows))]
     assert!(created.commit().durable());
@@ -114,7 +138,7 @@ fn create_missing_publishes_the_exact_document_without_temporaries() {
         created.commit(),
         write::Commit::CommittedNotDurable { .. }
     ));
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V1);
     assert!(reserved_temporaries(&directory).is_empty());
     assert_eq!(entries(&directory), vec![IDENTITY_FILE.to_owned()]);
 
@@ -136,7 +160,7 @@ fn create_missing_never_replaces_an_existing_destination() {
     let directory = root.path().to_path_buf();
     write(&root, IDENTITY_FILE, b"contenuto precedente");
 
-    let error = write::create_missing(&root, IDENTITY_FILE, IDENTITY).expect_err("rifiutato");
+    let error = write::create_missing(&root, IDENTITY_FILE, IDENTITY_V1).expect_err("rifiutato");
     assert!(matches!(
         error,
         super::IdentityError::AppearedDuringInitialization { .. }
@@ -151,7 +175,7 @@ fn a_destination_appearing_before_publication_is_not_overwritten() {
     let root = scratch.root();
     let directory = root.path().to_path_buf();
 
-    let error = write::create_missing_with(&root, IDENTITY_FILE, IDENTITY, || {
+    let error = write::create_missing_with(&root, IDENTITY_FILE, IDENTITY_V1, || {
         // Simula un altro scrittore che pubblica fra la classificazione e la
         // rinomina: la rinomina senza sostituzione deve perdere.
         let mut file = root
@@ -186,7 +210,7 @@ fn failures_before_publication_leave_no_file_and_no_temporary() {
         let directory = root.path().to_path_buf();
 
         fault::arm(step);
-        let result = write::create_missing(&root, IDENTITY_FILE, IDENTITY);
+        let result = write::create_missing(&root, IDENTITY_FILE, IDENTITY_V1);
         fault::clear();
 
         assert!(result.is_err(), "{step:?}");
@@ -208,7 +232,7 @@ fn a_directory_sync_failure_after_publication_is_reported_as_not_durable() {
     let directory = root.path().to_path_buf();
 
     fault::arm(Step::SyncDirectory);
-    let created = write::create_missing(&root, IDENTITY_FILE, IDENTITY).expect("pubblicato");
+    let created = write::create_missing(&root, IDENTITY_FILE, IDENTITY_V1).expect("pubblicato");
     fault::clear();
 
     assert!(!created.commit().durable());
@@ -216,7 +240,7 @@ fn a_directory_sync_failure_after_publication_is_reported_as_not_durable() {
         created.commit(),
         super::Commit::CommittedNotDurable { .. }
     ));
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V1);
     assert!(reserved_temporaries(&directory).is_empty());
 }
 
@@ -283,6 +307,12 @@ fn crash_child() {
     let root = platform::prepare_root(&base.join("totum")).expect("radice del figlio preparabile");
 
     match scenario.as_str() {
+        "before-archive-publish" => {
+            fault::arm_crash(Step::Publish);
+        }
+        "after-archive-publish" => {
+            fault::arm_crash(Step::SyncDirectory);
+        }
         "before-identity-publish" => {
             fault::arm_crash(Step::Publish);
         }
@@ -371,22 +401,95 @@ fn an_ordinary_exit_is_not_accepted_as_a_crash() {
 }
 
 #[test]
-fn a_crash_before_the_identity_publication_leaves_only_a_discardable_temporary() {
-    let scratch = Scratch::new("crash-before-identity");
-    run_crash_child("before-identity-publish", &scratch.path);
+fn a_crash_before_the_archive_publication_leaves_only_a_discardable_temporary() {
+    let scratch = Scratch::new("crash-before-archive");
+    run_crash_child("before-archive-publish", &scratch.path);
     let directory = scratch.path.join("totum");
 
+    assert!(!directory.join(KEY_ARCHIVE_FILE).exists());
     assert!(!directory.join(IDENTITY_FILE).exists());
     assert!(!directory.join(CONTROLLERS_FILE).exists());
     let temporaries = reserved_temporaries(&directory);
     assert_eq!(temporaries.len(), 1, "{temporaries:?}");
-    assert_eq!(read(&directory, &temporaries[0]), IDENTITY);
+    assert!(is_key_archive(&read(&directory, &temporaries[0])));
 
     let mut locked = platform::lock(scratch.root()).expect("lock del padre");
     let startup = super::initialize(&mut locked).expect("riavvio completato");
     assert_eq!(startup.discarded_temporaries.len(), 1);
-    assert_eq!(startup.created.len(), 2);
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(
+        startup
+            .created
+            .iter()
+            .map(super::Created::file_name)
+            .collect::<Vec<_>>(),
+        vec![KEY_ARCHIVE_FILE, IDENTITY_FILE, CONTROLLERS_FILE],
+        "l'archivio è il primo punto di commit"
+    );
+    assert!(is_key_archive(&read(&directory, KEY_ARCHIVE_FILE)));
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
+    assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
+    assert!(startup.identity.is_initialized());
+    assert!(reserved_temporaries(&directory).is_empty());
+}
+
+#[test]
+fn a_crash_after_the_archive_publication_reuses_the_key_of_the_restart() {
+    let scratch = Scratch::new("crash-after-archive");
+    run_crash_child("after-archive-publish", &scratch.path);
+    let directory = scratch.path.join("totum");
+
+    let keys = read(&directory, KEY_ARCHIVE_FILE);
+    assert!(is_key_archive(&keys));
+    assert!(!directory.join(IDENTITY_FILE).exists());
+    assert!(!directory.join(CONTROLLERS_FILE).exists());
+    assert!(reserved_temporaries(&directory).is_empty());
+
+    let mut locked = platform::lock(scratch.root()).expect("lock del padre");
+    let startup = super::initialize(&mut locked).expect("riavvio completato");
+    assert_eq!(
+        startup
+            .created
+            .iter()
+            .map(super::Created::file_name)
+            .collect::<Vec<_>>(),
+        vec![IDENTITY_FILE, CONTROLLERS_FILE],
+        "la chiave pubblicata non viene rigenerata"
+    );
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), keys);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
+    assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
+}
+
+#[test]
+fn a_crash_before_the_identity_publication_leaves_only_a_discardable_temporary() {
+    let scratch = Scratch::new("crash-before-identity");
+    let root = scratch.root();
+    let keys = key_archive();
+    write(&root, KEY_ARCHIVE_FILE, &keys);
+    drop(root);
+    run_crash_child("before-identity-publish", &scratch.path);
+    let directory = scratch.path.join("totum");
+
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), keys);
+    assert!(!directory.join(IDENTITY_FILE).exists());
+    assert!(!directory.join(CONTROLLERS_FILE).exists());
+    let temporaries = reserved_temporaries(&directory);
+    assert_eq!(temporaries.len(), 1, "{temporaries:?}");
+    assert_eq!(read(&directory, &temporaries[0]), IDENTITY_V2);
+
+    let mut locked = platform::lock(scratch.root()).expect("lock del padre");
+    let startup = super::initialize(&mut locked).expect("riavvio completato");
+    assert_eq!(startup.discarded_temporaries.len(), 1);
+    assert_eq!(
+        startup
+            .created
+            .iter()
+            .map(super::Created::file_name)
+            .collect::<Vec<_>>(),
+        vec![IDENTITY_FILE, CONTROLLERS_FILE]
+    );
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), keys);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
     assert!(reserved_temporaries(&directory).is_empty());
 }
@@ -394,10 +497,15 @@ fn a_crash_before_the_identity_publication_leaves_only_a_discardable_temporary()
 #[test]
 fn a_crash_after_the_identity_publication_is_completed_by_the_restart() {
     let scratch = Scratch::new("crash-after-identity");
+    let root = scratch.root();
+    let keys = key_archive();
+    write(&root, KEY_ARCHIVE_FILE, &keys);
+    drop(root);
     run_crash_child("after-identity-publish", &scratch.path);
     let directory = scratch.path.join("totum");
 
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), keys);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert!(!directory.join(CONTROLLERS_FILE).exists());
     assert!(reserved_temporaries(&directory).is_empty());
 
@@ -410,9 +518,9 @@ fn a_crash_after_the_identity_publication_is_completed_by_the_restart() {
             .map(super::Created::file_name)
             .collect::<Vec<_>>(),
         vec![CONTROLLERS_FILE],
-        "il file già pubblicato non viene riscritto"
+        "i file già pubblicati non vengono riscritti"
     );
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
 }
 
@@ -420,12 +528,14 @@ fn a_crash_after_the_identity_publication_is_completed_by_the_restart() {
 fn a_crash_before_the_controllers_publication_is_completed_by_the_restart() {
     let scratch = Scratch::new("crash-before-controllers");
     let root = scratch.root();
-    write(&root, IDENTITY_FILE, IDENTITY);
+    let keys = key_archive();
+    write(&root, KEY_ARCHIVE_FILE, &keys);
+    write(&root, IDENTITY_FILE, IDENTITY_V2);
     drop(root);
     run_crash_child("before-controllers-publish", &scratch.path);
     let directory = scratch.path.join("totum");
 
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert!(!directory.join(CONTROLLERS_FILE).exists());
     let temporaries = reserved_temporaries(&directory);
     assert_eq!(temporaries.len(), 1, "{temporaries:?}");
@@ -449,18 +559,79 @@ fn a_crash_before_the_controllers_publication_is_completed_by_the_restart() {
 fn a_crash_after_the_controllers_publication_leaves_a_complete_initial_state() {
     let scratch = Scratch::new("crash-after-controllers");
     let root = scratch.root();
-    write(&root, IDENTITY_FILE, IDENTITY);
+    let keys = key_archive();
+    write(&root, KEY_ARCHIVE_FILE, &keys);
+    write(&root, IDENTITY_FILE, IDENTITY_V2);
     drop(root);
     run_crash_child("after-controllers-publish", &scratch.path);
     let directory = scratch.path.join("totum");
 
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
     assert!(reserved_temporaries(&directory).is_empty());
 
     let mut locked = platform::lock(scratch.root()).expect("lock del padre");
     let startup = super::initialize(&mut locked).expect("riavvio completato");
     assert!(startup.created.is_empty(), "nessuna riscrittura");
-    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY);
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), keys);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
     assert_eq!(read(&directory, CONTROLLERS_FILE), CONTROLLERS);
+}
+
+#[test]
+fn replace_atomically_replaces_the_destination_without_temporaries() {
+    let scratch = Scratch::new("replace");
+    let root = scratch.root();
+    let directory = root.path().to_path_buf();
+    write(&root, IDENTITY_FILE, IDENTITY_V1);
+
+    let created = write::replace_atomically(&root, IDENTITY_FILE, IDENTITY_V2).expect("sostituito");
+    assert_eq!(created.file_name(), IDENTITY_FILE);
+    assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V2);
+    assert!(reserved_temporaries(&directory).is_empty());
+    assert_eq!(entries(&directory), vec![IDENTITY_FILE.to_owned()]);
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(directory.join(IDENTITY_FILE))
+            .expect("metadati")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "il file sostituito è del solo proprietario");
+    }
+}
+
+#[test]
+fn replace_atomically_creates_the_destination_when_absent() {
+    let scratch = Scratch::new("replace-absent");
+    let root = scratch.root();
+    let directory = root.path().to_path_buf();
+
+    write::replace_atomically(&root, KEY_ARCHIVE_FILE, b"chiave").expect("creato");
+    assert_eq!(read(&directory, KEY_ARCHIVE_FILE), b"chiave");
+    assert_eq!(entries(&directory), vec![KEY_ARCHIVE_FILE.to_owned()]);
+}
+
+#[test]
+fn a_failed_replace_leaves_the_previous_destination_untouched() {
+    let scratch = Scratch::new("replace-fault");
+    let root = scratch.root();
+    let directory = root.path().to_path_buf();
+    write(&root, IDENTITY_FILE, IDENTITY_V1);
+
+    for step in [
+        Step::CreateTemp,
+        Step::WriteTemp,
+        Step::SyncTemp,
+        Step::Publish,
+    ] {
+        fault::arm(step);
+        let result = write::replace_atomically(&root, IDENTITY_FILE, IDENTITY_V2);
+        fault::clear();
+
+        assert!(result.is_err(), "{step:?}");
+        assert_eq!(read(&directory, IDENTITY_FILE), IDENTITY_V1, "{step:?}");
+        assert!(reserved_temporaries(&directory).is_empty(), "{step:?}");
+    }
 }

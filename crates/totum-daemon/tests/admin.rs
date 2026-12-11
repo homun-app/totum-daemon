@@ -324,7 +324,20 @@ fn the_daemon_reports_its_own_version_and_the_initial_identity() {
 
     let report = admin::query_status(&endpoint).expect("risposta dal daemon");
     assert_eq!(report.hub_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(report.identity, admin::IdentityState::NotInitialized);
+    // D11: la prima esecuzione genera l'archivio delle chiavi, quindi
+    // l'identità è presente già alla prontezza, con un'impronta esadecimale
+    // minuscola di sedici cifre.
+    let admin::IdentityState::Present { fingerprint } = &report.identity else {
+        panic!("attesa un'identità presente, trovato {:?}", report.identity);
+    };
+    assert_eq!(fingerprint.as_str().len(), 16);
+    assert!(
+        fingerprint
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "impronta non esadecimale minuscola: {fingerprint}"
+    );
 
     let stderr_log = running.stderr.clone();
     running.stop();
@@ -445,7 +458,10 @@ fn hostile_frames_close_only_their_connection() {
         );
         assert_daemon_alive(&mut running);
         let report = admin::query_status(&endpoint).expect("il daemon resta utilizzabile");
-        assert_eq!(report.identity, admin::IdentityState::NotInitialized);
+        assert!(matches!(
+            report.identity,
+            admin::IdentityState::Present { .. }
+        ));
     }
     running.stop();
 }

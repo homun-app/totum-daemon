@@ -637,6 +637,25 @@ fn last_timestamp(root: &VerifiedRoot, name: &str) -> Result<Option<u64>, Diagno
         .map(|record| record.timestamp_ms))
 }
 
+/// Rimuove tutti i file di log della radice, senza toccare altro.
+///
+/// Cancella soltanto i nomi riconosciuti da [`log_file_names`] — `daemon.log`
+/// e le generazioni ruotate — in sola scrittura, con le primitive verificate
+/// della radice. Un nome assente fra la classificazione e la rimozione non è un
+/// errore. È usata dall'azzeramento dell'identità (D11): un'identità nuova non
+/// conserva i log della precedente.
+pub fn erase(root: &VerifiedRoot) -> Result<Vec<String>, DiagnosticsError> {
+    let mut removed = Vec::new();
+    for name in log_file_names(root)? {
+        match root.remove_file(OsStr::new(&name)) {
+            Ok(()) => removed.push(name),
+            Err(PlatformError::FileAbsent { .. }) => {}
+            Err(error) => return Err(DiagnosticsError::Platform(error)),
+        }
+    }
+    Ok(removed)
+}
+
 fn collect(root: &VerifiedRoot) -> Result<Vec<StoredRecord>, DiagnosticsError> {
     let mut records = Vec::new();
     for name in log_file_names(root)? {

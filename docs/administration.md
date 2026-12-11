@@ -6,8 +6,9 @@
 dicembre 2026 (AD-035).** Descrive il registro dei controller schema 2, la policy
 locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
 pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
-pairing, chiavi, un'identità crittografica dei controller o un canale
-operativo di rete: restano fuori perimetro. L'endpoint locale di prova —
+pairing, un'identità crittografica dei controller o un canale operativo di
+rete: restano fuori perimetro; l'archivio della chiave dell'hub è in
+[d11-key-archive.md](d11-key-archive.md). L'endpoint locale di prova —
 `controller.sock` su macOS e Linux, la named pipe
 `\\.\pipe\totum-controller-<SID>` su Windows — è descritto in
 [m3-controller.md](m3-controller.md): qui sta soltanto la regola del registro
@@ -251,7 +252,7 @@ avvio automatico e archivio delle chiavi. Ogni controllo ha un livello: `ok`,
 in errore, altrimenti con 0.
 
 - Su Unix verifica il modo della radice (0700) e dei file di stato (`state.lock`,
-  `identity.json`, `controllers.json`, `journal.redb`) a 0600. Su Windows le ACL
+  `identity.json`, `keys.json`, `controllers.json`, `journal.redb`) a 0600. Su Windows le ACL
   effettive restano verificate dalle primitive di `platform` e il referto
   dichiara che la lettura dei permessi POSIX non è applicabile.
 - Non acquisisce il lock, non crea file, non applica retention e non cancella
@@ -272,8 +273,10 @@ in errore, altrimenti con 0.
 - `journal.redb`, `state.lock` o i file di identità assenti sono una `nota` di
   prima esecuzione, non un errore.
 - Sopra i tetti dei log il livello è `attenzione`, senza cancellazioni.
-- L'archivio delle chiavi non esiste in D10: il controllo è una `nota` e la
-  verifica appartiene a D11.
+- Dal D11 il referto include `keys.json`: assente è una `nota` di prima
+  esecuzione, presente riporta l'impronta e dichiara la protezione ridotta
+  (file 0600 dell'account, nessun keystore o TPM), e un archivio inutilizzabile
+  è un `errore`. Il referto non crea, non rigenera e non ripara l'archivio.
 
 ## Limiti
 
@@ -281,8 +284,10 @@ in errore, altrimenti con 0.
   perimetro; il registro può essere letto e modificato, non popolato, salvo il
   controller di prova `local-test` (M3.1), che l'amministrazione crea con nome e
   grant fissi e che non è un controller associato.
-- Nessun comando elimina i log: valgono la retention di AD-021 e la rimozione
-  manuale documentata; la cancellazione legata all'identità arriva con D11.
+- Nessun comando D10 elimina i log: valgono la retention di AD-021 e la
+  rimozione manuale documentata. Dal D11 `totum identity reset --confirm`
+  cancella tutti i file di log insieme alle associazioni dei controller e alla
+  chiave; gli altri comandi non li toccano.
 - Nessun comando abilita adapter di prodotto o gestisce sessioni. L'avvio
   dell'adapter di riferimento, una volta abilitato, appartiene al daemon
   residente (M2.3), non a un comando.

@@ -863,6 +863,51 @@ pub(super) fn sync_file(file: &File, path: &Path) -> Result<(), PlatformError> {
     }
 }
 
+/// Byte casuali della sorgente del kernel: `getrandom(2)` su Linux,
+/// `getentropy(2)` su macOS.
+pub(super) fn random_bytes(buffer: &mut [u8]) -> Result<(), PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut offset = 0;
+        while offset < buffer.len() {
+            match rustix::rand::getrandom(
+                &mut buffer[offset..],
+                rustix::rand::GetRandomFlags::empty(),
+            ) {
+                Ok(0) => {
+                    return Err(PlatformError::entropy(
+                        "getrandom non ha prodotto alcun byte",
+                    ));
+                }
+                Ok(filled) => offset += filled,
+                Err(Errno::INTR) => continue,
+                Err(errno) => {
+                    return Err(PlatformError::entropy(format!("getrandom: {errno}")));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `getentropy` accetta al massimo 256 byte per chiamata.
+        const CHUNK: usize = 256;
+        unsafe extern "C" {
+            fn getentropy(buffer: *mut std::ffi::c_void, length: usize) -> std::ffi::c_int;
+        }
+        for chunk in buffer.chunks_mut(CHUNK) {
+            // SAFETY: il puntatore e la lunghezza appartengono a `chunk`, vivo
+            // per tutta la chiamata; il kernel riempie esattamente `length`
+            // byte oppure fallisce.
+            if unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
+                let error = io::Error::last_os_error();
+                return Err(PlatformError::entropy(format!("getentropy: {error}")));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Errore di rinomina rispetto alla directory ancorata: un temporaneo assente è
 /// un'assenza del file richiesto, ogni altro errore resta di sistema.
 fn rename_error(root: &VerifiedRoot, temp: &OsStr, target: &OsStr, errno: Errno) -> PlatformError {

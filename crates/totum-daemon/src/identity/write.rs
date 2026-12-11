@@ -275,6 +275,38 @@ where
     })
 }
 
+/// Sostituisce atomicamente `name` con i byte indicati.
+///
+/// Usa lo stesso temporaneo protetto di [`create_missing`] e una rinomina che
+/// sostituisce la destinazione: un lettore vede sempre una generazione
+/// completa. Serve alla migrazione di `identity.json` a schema 2 e
+/// all'azzeramento dell'identità (D11); la destinazione può mancare, perché la
+/// sostituzione è anche una creazione.
+pub(super) fn replace_atomically(
+    root: &VerifiedRoot,
+    name: &'static str,
+    bytes: &[u8],
+) -> Result<Created, IdentityError> {
+    root.verify_path().map_err(IdentityError::Protection)?;
+    let (pending, file) = create_temporary(root, Step::CreateTemp)?;
+    fill_temporary(&pending, file, bytes, Step::WriteTemp, Step::SyncTemp)?;
+
+    checkpoint(
+        Step::Publish,
+        "sostituzione del file",
+        &root.path().join(name),
+    )?;
+    if let Err(error) = root.replace_file(pending.name(), OsStr::new(name)) {
+        return Err(IdentityError::write("sostituzione del file", error));
+    }
+    pending.keep();
+
+    Ok(Created {
+        file: name,
+        commit: finish(root),
+    })
+}
+
 /// Rimuove i temporanei del namespace riservato al modulo.
 ///
 /// Il nome non identifica il processo: con la precondizione di un solo

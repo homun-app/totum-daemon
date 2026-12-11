@@ -72,7 +72,7 @@ La decodifica controlla la presenza e l'assenza di `correlationId`; l'uguaglianz
 | `getHubIdentity` | richiesta | nessun campo |
 | `hubIdentityReport` | risposta | `identity` |
 
-`identity` è `{ "state": "notInitialized" }` oppure `{ "state": "present", "fingerprint": "..." }`. Per la prima esecuzione non esiste un valore finto: l'assenza di identità è uno stato esplicito. L'impronta è una stringa esadecimale di lunghezza pari, fra 16 e 128 caratteri: è un formato di lavoro, non una decisione sul futuro schema di identità o sulla crittografia.
+`identity` è `{ "state": "notInitialized" }` oppure `{ "state": "present", "fingerprint": "..." }`. Per la prima esecuzione non esiste un valore finto: l'assenza di identità è uno stato esplicito. Dal D11 il daemon residente crea l'archivio delle chiavi alla prima esecuzione e riporta quindi `present` con l'impronta `SHA-256(k)[..8]`, che identifica la chiave locale ma non è un segreto né una prova di possesso; `notInitialized` resta per un'identità assente o schema 1 senza archivio. L'impronta è una stringa esadecimale di lunghezza pari, fra 16 e 128 caratteri: è un formato di lavoro, non una decisione sul futuro schema di identità o sulla crittografia.
 
 Esempio di risposta ([fixture](../crates/totum-contract/tests/fixtures/valid/admin-status-report.json)):
 

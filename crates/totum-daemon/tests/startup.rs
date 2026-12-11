@@ -24,11 +24,14 @@ use std::time::{Duration, Instant};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use totum_daemon::config::CONFIG_FILE;
-use totum_daemon::identity::{CONTROLLERS_FILE, IDENTITY_FILE};
+use totum_daemon::identity::{CONTROLLERS_FILE, IDENTITY_FILE, KEY_ARCHIVE_FILE};
 use totum_daemon::journal::JOURNAL_FILE;
 use totum_daemon::platform::{self, LOCK_FILE};
 
-const IDENTITY_INITIAL: &[u8] = b"{\"schemaVersion\":1,\"state\":\"notInitialized\"}\n";
+/// `identity.json` schema 2, quello scritto dal D11.
+const IDENTITY_INITIAL: &[u8] = b"{\"schemaVersion\":2,\"state\":\"initialized\"}\n";
+/// Archivio sintetico con uno scalare P-256 valido: non è un segreto.
+const KEY_ARCHIVE: &[u8] = b"{\"schemaVersion\":1,\"hubKey\":\"1111111111111111111111111111111111111111111111111111111111111111\"}\n";
 const CONTROLLERS_INITIAL: &[u8] =
     b"{\"schemaVersion\":1,\"grantRevision\":0,\"controllers\":[]}\n";
 const CONFIG_INITIAL: &[u8] = b"{\"schemaVersion\":1,\"revision\":0}\n";
@@ -123,6 +126,14 @@ impl Scratch {
         drop(file);
         drop(root);
         state.join(name)
+    }
+
+    /// Archivio, identità schema 2 e registro iniziali: l'installazione già
+    /// aperta dal D11, che non richiede scritture di identità.
+    fn write_initial(&self, state: &Path) {
+        self.write_file(state, KEY_ARCHIVE_FILE, KEY_ARCHIVE);
+        self.write_file(state, IDENTITY_FILE, IDENTITY_INITIAL);
+        self.write_file(state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
     }
 }
 
@@ -379,6 +390,14 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         "prima inizializzazione dell'identità:\n{stderr}"
     );
     assert!(
+        stderr.contains("prima esecuzione: creato keys.json"),
+        "prima inizializzazione dell'archivio delle chiavi:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("identità presente, impronta ") && stderr.contains("protezione ridotta"),
+        "l'impronta locale e la protezione ridotta sono dichiarate:\n{stderr}"
+    );
+    assert!(
         stderr.contains("prima esecuzione: creato controllers.json"),
         "prima inizializzazione del registro:\n{stderr}"
     );
@@ -410,11 +429,17 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
     assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
     assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
     assert!(state.join(JOURNAL_FILE).is_file());
+    let archive = read(&state, KEY_ARCHIVE_FILE);
+    assert!(
+        String::from_utf8_lossy(&archive).contains("\"hubKey\""),
+        "l'archivio contiene la chiave dell'hub"
+    );
     let mut expected = vec![
         CONFIG_FILE.to_owned(),
         CONTROLLERS_FILE.to_owned(),
         IDENTITY_FILE.to_owned(),
         JOURNAL_FILE.to_owned(),
+        KEY_ARCHIVE_FILE.to_owned(),
         LOCK_FILE.to_owned(),
     ];
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -490,8 +515,7 @@ fn inodes(directory: &Path) -> Vec<(String, u64)> {
 fn an_interrupted_journal_bootstrap_is_reported_and_recovered() {
     let scratch = Scratch::new("journal-residue");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     scratch.write_file(&state, CONFIG_FILE, CONFIG_INITIAL);
     scratch.write_file(&state, ".journal.4242.0.tmp", b"parziale");
     #[cfg(unix)]
@@ -527,8 +551,7 @@ fn an_interrupted_journal_bootstrap_is_reported_and_recovered() {
 fn a_corrupt_journal_blocks_readiness_with_a_diagnosis() {
     let scratch = Scratch::new("journal-corrupt");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     scratch.write_file(&state, CONFIG_FILE, CONFIG_INITIAL);
     let corrupt = b"non e un journal redb";
     scratch.write_file(&state, JOURNAL_FILE, corrupt);
@@ -572,42 +595,63 @@ fn a_corrupt_journal_blocks_readiness_with_a_diagnosis() {
 
 #[test]
 fn partial_initial_states_are_completed_without_rewriting_present_files() {
-    for (label, present, missing, present_bytes, missing_bytes) in [
-        (
-            "identity-only",
-            IDENTITY_FILE,
-            CONTROLLERS_FILE,
-            IDENTITY_INITIAL,
-            CONTROLLERS_INITIAL,
-        ),
-        (
-            "controllers-only",
-            CONTROLLERS_FILE,
-            IDENTITY_FILE,
-            CONTROLLERS_INITIAL,
-            IDENTITY_INITIAL,
-        ),
-    ] {
-        let scratch = Scratch::new(label);
-        let state = scratch.create_state();
-        let path = scratch.write_file(&state, present, present_bytes);
-        #[cfg(unix)]
-        let before = inode(&path);
-        #[cfg(not(unix))]
-        let _ = path;
+    // Archivio e identità schema 2 presenti: manca soltanto il registro.
+    let scratch = Scratch::new("controllers-missing");
+    let state = scratch.create_state();
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let archive = scratch.write_file(&state, KEY_ARCHIVE_FILE, KEY_ARCHIVE);
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let identity = scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
+    #[cfg(unix)]
+    let before = (inode(&archive), inode(&identity));
 
-        let mut running = Running::spawn(scratch.base(), label);
-        let stderr = running.wait_ready();
-        assert_eq!(read(&state, present), present_bytes);
-        assert_eq!(read(&state, missing), missing_bytes);
-        assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
-        assert!(stderr.contains(&format!("prima esecuzione: creato {missing}")));
-        assert!(!stderr.contains(&format!("prima esecuzione: creato {present}")));
-        #[cfg(unix)]
-        assert_eq!(inode(&path), before, "{present} non viene riscritto");
-        assert_no_temporaries(&state);
-        running.stop();
-    }
+    let mut running = Running::spawn(scratch.base(), "controllers-missing");
+    let stderr = running.wait_ready();
+    assert_eq!(read(&state, KEY_ARCHIVE_FILE), KEY_ARCHIVE);
+    assert_eq!(read(&state, IDENTITY_FILE), IDENTITY_INITIAL);
+    assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
+    assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
+    assert!(stderr.contains("prima esecuzione: creato controllers.json"));
+    assert!(!stderr.contains("prima esecuzione: creato identity.json"));
+    assert!(!stderr.contains("prima esecuzione: creato keys.json"));
+    #[cfg(unix)]
+    assert_eq!(
+        (inode(&archive), inode(&identity)),
+        before,
+        "archivio e identità non vengono riscritti"
+    );
+    assert_no_temporaries(&state);
+    running.stop();
+
+    // Registro presente e identità mancante: archivio e identità sono creati.
+    let scratch = Scratch::new("identity-missing");
+    let state = scratch.create_state();
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let controllers = scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    #[cfg(unix)]
+    let before = inode(&controllers);
+
+    let mut running = Running::spawn(scratch.base(), "identity-missing");
+    let stderr = running.wait_ready();
+    assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
+    assert_eq!(read(&state, IDENTITY_FILE), IDENTITY_INITIAL);
+    assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
+    assert!(stderr.contains("prima esecuzione: creato identity.json"));
+    assert!(stderr.contains("prima esecuzione: creato keys.json"));
+    assert!(!stderr.contains("prima esecuzione: creato controllers.json"));
+    assert!(
+        read(&state, KEY_ARCHIVE_FILE)
+            .windows(b"\"hubKey\"".len())
+            .any(|window| window == b"\"hubKey\"")
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        inode(&controllers),
+        before,
+        "il registro non viene riscritto"
+    );
+    assert_no_temporaries(&state);
+    running.stop();
 }
 
 #[test]
@@ -627,8 +671,7 @@ fn incoherent_state_is_refused_without_creating_identity() {
 fn a_future_schema_is_refused_without_rewriting() {
     let scratch = Scratch::new("future");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     let future = b"{\"schemaVersion\":2,\"revision\":0}\n";
     scratch.write_file(&state, CONFIG_FILE, future);
 
@@ -674,8 +717,7 @@ fn weakened_protections_are_refused_without_repair() {
 fn a_corrupt_main_is_recovered_from_the_backup_at_startup() {
     let scratch = Scratch::new("recover");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     let corrupt = b"{\"schemaVersion\":1,\"revision\":";
     scratch.write_file(&state, CONFIG_FILE, corrupt);
     scratch.write_file(
@@ -719,8 +761,7 @@ fn a_corrupt_main_is_recovered_from_the_backup_at_startup() {
 fn a_corrupt_backup_is_reported_without_repair() {
     let scratch = Scratch::new("corrupt-backup");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     scratch.write_file(&state, CONFIG_FILE, CONFIG_INITIAL);
     scratch.write_file(&state, BACKUP_FILE, CORRUPT_BACKUP);
     let documents = |state: &Path| {
@@ -785,8 +826,7 @@ fn a_valid_or_absent_backup_produces_no_warning() {
     ] {
         let scratch = Scratch::new(label);
         let state = scratch.create_state();
-        scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-        scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+        scratch.write_initial(&state);
         scratch.write_file(&state, CONFIG_FILE, CONFIG_INITIAL);
         if let Some(bytes) = backup {
             scratch.write_file(&state, BACKUP_FILE, bytes);
@@ -812,8 +852,7 @@ fn a_valid_or_absent_backup_produces_no_warning() {
 fn a_previous_schema_is_migrated_at_startup() {
     let scratch = Scratch::new("migrate");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     scratch.write_file(&state, CONFIG_FILE, b"{\"schemaVersion\":0}");
 
     let mut running = Running::spawn(scratch.base(), "migrate");
@@ -843,8 +882,7 @@ fn a_previous_schema_is_migrated_at_startup() {
 fn a_second_instance_is_excluded_and_the_lock_is_reacquired_after_termination() {
     let scratch = Scratch::new("second-instance");
     let state = scratch.create_state();
-    scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
-    scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    scratch.write_initial(&state);
     scratch.write_file(&state, CONFIG_FILE, CONFIG_INITIAL);
 
     let mut first = Running::spawn(scratch.base(), "holder");
@@ -888,8 +926,7 @@ fn a_second_instance_is_excluded_and_the_lock_is_reacquired_after_termination() 
 fn a_second_daemon_refuses_a_root_with_foreign_protections_before_the_lock() {
     let first_home = Scratch::new("foreign-root");
     let root = first_home.create_state();
-    first_home.write_file(&root, IDENTITY_FILE, IDENTITY_INITIAL);
-    first_home.write_file(&root, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
+    first_home.write_initial(&root);
     first_home.write_file(&root, CONFIG_FILE, CONFIG_INITIAL);
 
     let mut daemon = Running::spawn(first_home.base(), "foreign-holder");

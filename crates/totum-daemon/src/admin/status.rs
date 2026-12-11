@@ -9,8 +9,8 @@
 //! dell'hub e il lock non è mai tenuto durante un'operazione di I/O.
 
 use totum_contract::{
-    ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, IdentityState, Message,
-    MessageType, StatusReport,
+    ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, Fingerprint, IdentityState,
+    Message, MessageType, StatusReport,
 };
 
 use crate::identity;
@@ -35,6 +35,10 @@ impl Status {
     pub fn new(identity: &identity::Identity) -> Self {
         let identity = match identity.state() {
             identity::State::NotInitialized => IdentityState::NotInitialized,
+            identity::State::Initialized { fingerprint } => IdentityState::Present {
+                fingerprint: Fingerprint::new(identity::fingerprint_hex(&fingerprint))
+                    .expect("l'impronta locale è di 16 caratteri esadecimali"),
+            },
         };
         Self {
             hub_version: env!("CARGO_PKG_VERSION"),

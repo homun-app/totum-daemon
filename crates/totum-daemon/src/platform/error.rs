@@ -79,6 +79,9 @@ pub enum PlatformError {
     /// È l'esito tipizzato della seconda istanza: nessuna attesa, nessuna
     /// rimozione del file e nessuna interpretazione del suo contenuto.
     AlreadyRunning { path: PathBuf },
+    /// La sorgente di entropia del sistema ha rifiutato la richiesta o non ha
+    /// prodotto alcun byte.
+    Entropy { detail: String },
     /// Errore del sistema operativo.
     Io { path: PathBuf, source: io::Error },
 }
@@ -88,6 +91,12 @@ impl PlatformError {
         PlatformError::Io {
             path: path.into(),
             source: source.into(),
+        }
+    }
+
+    pub(crate) fn entropy(detail: impl Into<String>) -> Self {
+        PlatformError::Entropy {
+            detail: detail.into(),
         }
     }
 
@@ -196,6 +205,12 @@ impl fmt::Display for PlatformError {
                 "un'altra istanza detiene il lock della radice: {}",
                 path.display()
             ),
+            PlatformError::Entropy { detail } => {
+                write!(
+                    f,
+                    "sorgente di entropia del sistema non utilizzabile: {detail}"
+                )
+            }
             PlatformError::Io { path, source } => {
                 write!(f, "errore di sistema su {}: {source}", path.display())
             }

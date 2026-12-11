@@ -14,7 +14,7 @@ fn controllers(text: &str) -> ParsedControllers {
 fn serialization_matches_the_documented_initial_documents() {
     assert_eq!(
         document::serialize_identity().expect("serializzato"),
-        b"{\"schemaVersion\":1,\"state\":\"notInitialized\"}\n".to_vec()
+        b"{\"schemaVersion\":2,\"state\":\"initialized\"}\n".to_vec()
     );
     assert_eq!(
         document::serialize_controllers().expect("serializzato"),
@@ -29,7 +29,7 @@ fn the_serialized_documents_are_read_back_as_initial() {
             std::str::from_utf8(&document::serialize_identity().expect("serializzato"))
                 .expect("utf8")
         ),
-        ParsedIdentity::Initial
+        ParsedIdentity::Initialized
     ));
     assert!(matches!(
         controllers(
@@ -41,7 +41,7 @@ fn the_serialized_documents_are_read_back_as_initial() {
 }
 
 #[test]
-fn identity_accepts_only_the_initial_state() {
+fn identity_accepts_the_v1_initial_state_and_the_v2_initialized_state() {
     assert!(matches!(
         identity(r#"{"schemaVersion":1,"state":"notInitialized"}"#),
         ParsedIdentity::Initial
@@ -49,6 +49,20 @@ fn identity_accepts_only_the_initial_state() {
     assert!(matches!(
         identity(r#"{"schemaVersion":1,"state":"initialized"}"#),
         ParsedIdentity::NonInitial { .. }
+    ));
+    assert!(matches!(
+        identity(r#"{"schemaVersion":2,"state":"initialized"}"#),
+        ParsedIdentity::Initialized
+    ));
+    // Lo schema 2 ammette soltanto `initialized`: l'assenza di chiave non
+    // può fingersi uno stato non inizializzato.
+    assert!(matches!(
+        identity(r#"{"schemaVersion":2,"state":"notInitialized"}"#),
+        ParsedIdentity::Invalid { .. }
+    ));
+    assert!(matches!(
+        identity(r#"{"schemaVersion":2,"state":"other"}"#),
+        ParsedIdentity::Invalid { .. }
     ));
 }
 
@@ -177,8 +191,8 @@ fn truncated_documents_are_refused() {
 #[test]
 fn future_and_unsupported_schemas_are_recognised_in_objects() {
     assert!(matches!(
-        identity(r#"{"schemaVersion":2,"state":"notInitialized"}"#),
-        ParsedIdentity::UnsupportedSchema { schema_version: 2 }
+        identity(r#"{"schemaVersion":3,"state":"initialized"}"#),
+        ParsedIdentity::UnsupportedSchema { schema_version: 3 }
     ));
     assert!(matches!(
         identity(r#"{"schemaVersion":0,"state":"notInitialized"}"#),
