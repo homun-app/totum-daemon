@@ -561,12 +561,14 @@ impl ControllerDescription {
         hex_lower(&digest[..FINGERPRINT_BYTES])
     }
 
-    /// Proposta per la conferma locale, con l'identificativo scelto dall'hub.
+    /// Proposta per la conferma locale, con l'identificativo scelto dall'hub e
+    /// la chiave pubblica che il canale userà per riconoscere il controller.
     pub fn proposal(&self, id: [u8; PAIRING_ID_BYTES]) -> Proposal {
         Proposal {
             id: hex_lower(&id),
             name: self.name.clone(),
             fingerprint: self.fingerprint(),
+            public_key: Some(hex_lower(&self.public_key)),
         }
     }
 }
@@ -785,6 +787,8 @@ mod tests {
         assert!(matches!(error, CeremonyError::State(PairingError::Expired)));
         assert_eq!(window.state(), State::Expired);
 
+        let mut key = [0x11u8; crate::pairing::PUBLIC_KEY_BYTES];
+        key[0] = 0x02;
         let mut proposed = record();
         proposed
             .propose(
@@ -792,7 +796,8 @@ mod tests {
                 Proposal {
                     id: "aa".repeat(PAIRING_ID_BYTES),
                     name: "Telefono".to_owned(),
-                    fingerprint: "bb".repeat(FINGERPRINT_BYTES),
+                    fingerprint: hex_lower(&Sha256::digest(key)[..FINGERPRINT_BYTES]),
+                    public_key: Some(hex_lower(&key)),
                 },
             )
             .expect("proposta");

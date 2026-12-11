@@ -382,6 +382,23 @@ fn the_channel_pairs_a_controller_and_commits_the_association() {
     assert_eq!(controller.grants.max_class, RiskClass::High);
     assert!(controller.grants.destinations.is_empty());
     assert!(controller.grants.kinds.is_empty());
+    // D13 P2: il commit persiste la chiave del controller; credenziale e
+    // primo contatto restano a P3.
+    let expected_key = hex(&public_key(3));
+    assert_eq!(
+        controller.public_key.as_deref(),
+        Some(expected_key.as_str()),
+        "la chiave del pairing è nel registro"
+    );
+    assert!(controller.first_contact.is_none());
+    assert!(controller.relay_credential.is_none());
+    assert_eq!(
+        record
+            .controller()
+            .and_then(|controller| controller.public_key.as_deref()),
+        Some(expected_key.as_str()),
+        "la chiave del pairing è nel record"
+    );
     assert_eq!(outcome.committed.applied.change.controller, controller.id);
     assert_eq!(
         outcome.committed.applied.change.grant_revision,

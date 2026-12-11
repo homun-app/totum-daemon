@@ -358,6 +358,14 @@ impl Session<'_> {
     pub fn peer(&self) -> SocketAddr {
         self.peer
     }
+
+    /// Chiave pubblica compressa presentata dal client, se il certificato è
+    /// P-256. `None` significa certificato assente o chiave non ammessa: la
+    /// sessione non va riconosciuta e il chiamante chiude in silenzio.
+    pub fn peer_spki(&self) -> Option<[u8; super::cert::COMPRESSED_KEY_BYTES]> {
+        let certificate = self.stream.conn.peer_certificates()?.first()?;
+        super::cert::compressed_spki(certificate.as_ref()).ok()
+    }
 }
 
 #[cfg(test)]

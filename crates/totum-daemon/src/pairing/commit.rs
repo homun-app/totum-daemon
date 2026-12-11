@@ -116,7 +116,12 @@ pub fn register(
     let controller = record.controller().ok_or_else(|| CommitError::Mismatch {
         detail: "il record non lega un controller".to_owned(),
     })?;
-    Ok(administration.register_paired(&controller.id, &controller.name, journal)?)
+    Ok(administration.register_paired(
+        &controller.id,
+        &controller.name,
+        controller.public_key.as_deref(),
+        journal,
+    )?)
 }
 
 /// Passo 3: porta il record a `confirmed` e lo persiste.

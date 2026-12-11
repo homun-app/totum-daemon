@@ -41,7 +41,8 @@ pub(super) enum ParsedIdentity {
 /// Esito del parsing di `controllers.json`.
 pub(super) enum ParsedControllers {
     Initial,
-    /// Registro schema 2 valido scritto dall'amministrazione locale (D10).
+    /// Registro valido scritto dall'amministrazione locale (schema 2 da D10,
+    /// schema 3 da D13 P2).
     Registered,
     NonInitial {
         detail: String,
@@ -66,19 +67,6 @@ struct IdentityDocument {
     #[serde(rename = "schemaVersion")]
     _schema_version: u64,
     state: String,
-}
-
-/// Il registro iniziale ha `grantRevision: 0` e un elenco vuoto. L'elenco è
-/// letto come valori JSON perché lo schema delle voci non è definito: una lista
-/// non vuota è un contenuto non iniziale, non un documento interpretabile.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControllersV1 {
-    #[serde(rename = "schemaVersion")]
-    _schema_version: u64,
-    #[serde(rename = "grantRevision")]
-    grant_revision: u64,
-    controllers: Vec<serde_json::Value>,
 }
 
 /// Impone la forma oggetto prima di interpretare lo schema.
@@ -166,56 +154,22 @@ fn parse_identity_v2(bytes: &[u8]) -> ParsedIdentity {
 }
 
 pub(super) fn parse_controllers(bytes: &[u8]) -> ParsedControllers {
-    if !is_object(bytes) {
-        return ParsedControllers::Invalid {
-            detail: "atteso un oggetto JSON in posizione di documento".to_owned(),
-        };
-    }
-    let Some(version) = schema_version(bytes) else {
-        return ParsedControllers::Invalid {
-            detail: "intestazione schemaVersion non valida".to_owned(),
-        };
-    };
-    if version == crate::controller_registry::SCHEMA_VERSION {
-        return match crate::controller_registry::parse(bytes) {
-            crate::controller_registry::Parsed::Registered(_) => ParsedControllers::Registered,
-            crate::controller_registry::Parsed::Invalid { detail } => {
-                ParsedControllers::Invalid { detail }
-            }
-            // `parse` ha già riconosciuto lo schema 2: gli altri esiti non
-            // possono comparire e vengono trattati come documento incoerente.
-            _ => ParsedControllers::Invalid {
-                detail: "schema 2 non interpretabile".to_owned(),
-            },
-        };
-    }
-    if version != CONTROLLERS_SCHEMA_VERSION {
-        return ParsedControllers::UnsupportedSchema {
-            schema_version: version,
-        };
-    }
-    let document: ControllersV1 = match serde_json::from_slice(bytes) {
-        Ok(document) => document,
-        Err(error) => {
-            return ParsedControllers::Invalid {
-                detail: error.to_string(),
-            };
+    // Lo schema delle voci appartiene al registro: la classificazione è la
+    // stessa di `controller_registry::parse`, così ogni versione compresa lì
+    // resta compresa anche qui.
+    match crate::controller_registry::parse(bytes) {
+        crate::controller_registry::Parsed::Initial => ParsedControllers::Initial,
+        crate::controller_registry::Parsed::Registered(_) => ParsedControllers::Registered,
+        crate::controller_registry::Parsed::NonInitialV1 { detail } => {
+            ParsedControllers::NonInitial { detail }
         }
-    };
-    if document.grant_revision != 0 {
-        return ParsedControllers::NonInitial {
-            detail: format!("grantRevision {} diversa da 0", document.grant_revision),
-        };
+        crate::controller_registry::Parsed::UnsupportedSchema { schema_version } => {
+            ParsedControllers::UnsupportedSchema { schema_version }
+        }
+        crate::controller_registry::Parsed::Invalid { detail } => {
+            ParsedControllers::Invalid { detail }
+        }
     }
-    if !document.controllers.is_empty() {
-        return ParsedControllers::NonInitial {
-            detail: format!(
-                "registro con {} voci: in D3 deve essere vuoto",
-                document.controllers.len()
-            ),
-        };
-    }
-    ParsedControllers::Initial
 }
 
 /// Documento iniziale di `identity.json`: schema 2, stato `initialized`.

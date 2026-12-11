@@ -181,6 +181,10 @@ pub enum StartupError {
     /// (M3.2).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     Registry(administration::AdminError),
+    /// Il registro dei controller non è stato portato alla versione corrente
+    /// (D13 P2).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    RegistryUpgrade(administration::AdminError),
     /// L'endpoint del controller non è stato creato o protetto (M3.2; su
     /// Windows, M3.3, la prima istanza della pipe).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -210,6 +214,10 @@ impl fmt::Display for StartupError {
                 write!(f, "lettura di controllers.json fallita: {error}")
             }
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            StartupError::RegistryUpgrade(error) => {
+                write!(f, "migrazione di controllers.json fallita: {error}")
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Controller(error) => {
                 write!(f, "apertura dell'endpoint del controller fallita: {error}")
             }
@@ -228,6 +236,8 @@ impl Error for StartupError {
             StartupError::Admin(error) => Some(error),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Registry(error) => Some(error),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            StartupError::RegistryUpgrade(error) => Some(error),
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             StartupError::Controller(error) => Some(error),
         }
@@ -249,9 +259,11 @@ impl Error for StartupError {
 /// 2. la coerenza viene riclassificata e deve risultare iniziale per entrambi i
 ///    componenti; un contenuto comparso nel frattempo senza rispettare il lock
 ///    è un rifiuto, mai una riscrittura;
-/// 3. l'accesso unico viene condiviso e [`Store::open_shared`] applica la
-///    propria decisione con la coerenza aggiornata, persistendo prima
-///    esecuzione, recupero o migrazione;
+/// 3. l'accesso unico viene condiviso e un `controllers.json` della versione
+///    precedente viene riscritto nella corrente, soltanto in avanti e ancora
+///    sotto il lock (D13 P2); [`Store::open_shared`] applica poi la propria
+///    decisione con la coerenza aggiornata, persistendo prima esecuzione,
+///    recupero o migrazione;
 /// 4. [`Journal::open`] classifica o inizializza il journal sullo stesso
 ///    accesso, prima che il daemon dichiari la prontezza. Un errore bloccante
 ///    produce una diagnosi e nessuna prontezza;
@@ -288,6 +300,12 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         .map_err(StartupError::IdentityVerification)?;
 
     let shared = locked.share();
+
+    // D13 P2: un registro della versione precedente viene riscritto nella
+    // corrente sotto lo stesso lock, prima della configurazione e del journal.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    administration::upgrade_registry(&shared).map_err(StartupError::RegistryUpgrade)?;
+
     let (store, config_startup) =
         Store::open_shared(shared.clone(), coherence).map_err(StartupError::Configuration)?;
     let (journal, journal_startup) =

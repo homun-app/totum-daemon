@@ -2,8 +2,8 @@
 //!
 //! Il pairing associa un controller all'hub con una cerimonia locale
 //! ([`docs/d12-pairing.md`](../../../docs/d12-pairing.md)). Questo modulo
-//! possiede il documento `pairing.json` schema 1, le transizioni ammesse fra
-//! gli stati, la scadenza della finestra e il conteggio dei tentativi; da P2
+//! possiede il documento `pairing.json`, le transizioni ammesse fra gli stati,
+//! la scadenza della finestra e il conteggio dei tentativi; da P2
 //! [`ceremony`] aggiunge la cerimonia SPAKE2+ con il canale provvisorio e il
 //! codice di verifica, sempre come libreria e senza trasporto, e da P3
 //! [`commit`] scrive l'associazione nel registro con l'esito servito e
@@ -12,9 +12,9 @@
 //! Regole:
 //!
 //! - un record assente significa nessun pairing; un nuovo pairing è ammesso
-//!   soltanto da assente o da uno stato terminale (`confirmed`, `expired`,
-//!   `cancelled`); con `open`, `proposed` o `committing` il rifiuto è
-//!   `notOpen`;
+//!   soltanto da assente o da uno stato terminale (`confirmed`, `closed`,
+//!   `expired`, `cancelled`); con `open`, `proposed` o `committing` il rifiuto
+//!   è `notOpen`;
 //! - la finestra dura [`TTL_MS`] e la scadenza è persistita: una challenge
 //!   scaduta non torna valida dopo un riavvio. La scadenza è valutata nella
 //!   stessa chiamata che decide la transizione, prima di applicarla;
@@ -26,6 +26,13 @@
 //!   persistito e non si azzera;
 //! - lo stato terminale di una seconda conferma o di un annullamento è
 //!   `alreadyResolved` con lo stato corrente, non un errore di trasporto;
+//! - dal passo P2 di D13 il record è schema 2: la proposta porta la chiave
+//!   pubblica compressa del controller (33 byte, 66 esadecimali minuscoli), da
+//!   cui deriva l'impronta, e lo stato `closed` è terminale come `confirmed`.
+//!   La transizione a `closed` arriva in P3, quando la prima consegna è
+//!   persistita; qui lo stato è riconosciuto e convalidato;
+//! - il documento schema 1 di D12 resta leggibile: la proposta senza chiave è
+//!   accettata in lettura e ogni scrittura passa allo schema 2;
 //! - il modulo non genera chiavi, non deriva chiavi e non verifica MAC. Le
 //!   transizioni ricevono l'istante corrente dal chiamante e non leggono
 //!   orologi impliciti.
@@ -39,6 +46,7 @@ use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::controller_registry::MAX_NAME_CHARS;
 use crate::platform::{self, PlatformError};
@@ -52,8 +60,10 @@ pub use store::{Durability, load, save};
 
 /// Nome del file del record nella radice di stato.
 pub const PAIRING_FILE: &str = "pairing.json";
-/// Versione dello schema scritta da D12.
-pub const SCHEMA_VERSION: u64 = 1;
+/// Versione dello schema scritta dal passo P2 di D13.
+pub const SCHEMA_VERSION: u64 = 2;
+/// Versione dello schema 1 scritto da D12, ancora leggibile.
+const STORED_V1_SCHEMA_VERSION: u64 = 1;
 /// Limite di lettura del documento.
 pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 /// Durata della finestra di pairing: 120 secondi.
@@ -68,6 +78,9 @@ pub const CHALLENGE_BYTES: usize = 32;
 pub const SALT_BYTES: usize = 16;
 /// Lunghezza dell'impronta del controller in byte (16 esadecimali minuscoli).
 pub const FINGERPRINT_BYTES: usize = 8;
+/// Lunghezza della chiave pubblica compressa del controller in byte (66
+/// esadecimali minuscoli).
+pub const PUBLIC_KEY_BYTES: usize = 33;
 /// Lunghezza della nonce dell'esito in byte.
 pub const OUTCOME_NONCE_BYTES: usize = 16;
 /// Lunghezza del MAC dell'esito in byte.
@@ -85,6 +98,8 @@ pub enum State {
     Committing,
     /// Associazione scritta, esito servito con nonce e MAC.
     Confirmed,
+    /// Prima consegna sul canale persistita: stato terminale raggiunto in P3.
+    Closed,
     /// Finestra scaduta senza commit.
     Expired,
     /// Annullamento locale o tentativi esauriti.
@@ -99,14 +114,18 @@ impl State {
             State::Proposed => "proposed",
             State::Committing => "committing",
             State::Confirmed => "confirmed",
+            State::Closed => "closed",
             State::Expired => "expired",
             State::Cancelled => "cancelled",
         }
     }
 
-    /// Vero per `confirmed`, `expired` e `cancelled`.
+    /// Vero per `confirmed`, `closed`, `expired` e `cancelled`.
     pub fn is_terminal(self) -> bool {
-        matches!(self, State::Confirmed | State::Expired | State::Cancelled)
+        matches!(
+            self,
+            State::Confirmed | State::Closed | State::Expired | State::Cancelled
+        )
     }
 }
 
@@ -126,10 +145,19 @@ pub struct Proposal {
     pub name: String,
     /// Impronta della chiave pubblica del controller.
     pub fingerprint: String,
+    /// Chiave pubblica compressa del controller (33 byte, esadecimali
+    /// minuscoli), assente soltanto nei documenti schema 1 ereditati da D12.
+    /// Da qui il canale riconosce il controller e verifica la prova di
+    /// possesso (D13 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 impl Proposal {
-    /// Verifica identificativo, nome e impronta.
+    /// Verifica identificativo, nome, impronta e, quando presente, chiave
+    /// pubblica. Una proposta senza chiave resta leggibile soltanto per i
+    /// documenti schema 1: [`Record::propose`] la rifiuta per le finestre
+    /// nuove.
     pub fn validate(&self) -> Result<(), PairingError> {
         if !is_hex(&self.id, PAIRING_ID_BYTES) {
             return Err(PairingError::Invalid {
@@ -159,6 +187,29 @@ impl Proposal {
                     FINGERPRINT_BYTES * 2
                 ),
             });
+        }
+        if let Some(public_key) = &self.public_key {
+            if !is_hex(public_key, PUBLIC_KEY_BYTES) {
+                return Err(PairingError::Invalid {
+                    detail: format!(
+                        "chiave pubblica {:?} fuori dal formato di {} cifre esadecimali minuscole",
+                        public_key,
+                        PUBLIC_KEY_BYTES * 2
+                    ),
+                });
+            }
+            if !matches!(&public_key[..2], "02" | "03") {
+                return Err(PairingError::Invalid {
+                    detail: "chiave pubblica senza prefisso 02 o 03 della forma compressa"
+                        .to_owned(),
+                });
+            }
+            let digest = Sha256::digest(hex_bytes(public_key));
+            if hex_lower(&digest[..FINGERPRINT_BYTES]) != self.fingerprint {
+                return Err(PairingError::Invalid {
+                    detail: "impronta incoerente con la chiave pubblica".to_owned(),
+                });
+            }
         }
         Ok(())
     }
@@ -328,6 +379,11 @@ impl Record {
             state => return Err(PairingError::NotOpen { state }),
         }
         proposal.validate()?;
+        if proposal.public_key.is_none() {
+            return Err(PairingError::Invalid {
+                detail: "proposta senza chiave pubblica del controller".to_owned(),
+            });
+        }
         self.controller = Some(proposal);
         self.state = State::Proposed;
         Ok(())
@@ -466,7 +522,7 @@ impl Record {
                     });
                 }
             }
-            State::Committing | State::Confirmed => {
+            State::Committing | State::Confirmed | State::Closed => {
                 if self.controller.is_none() || self.outcome.is_none() {
                     return Err(PairingError::Invalid {
                         detail: format!("{} senza controller o esito", self.state),
@@ -489,7 +545,7 @@ impl Record {
 #[derive(Debug)]
 pub(crate) enum Parsed {
     /// Record convalidato.
-    Record(Record),
+    Record(Box<Record>),
     /// Versione non compresa.
     UnsupportedSchema { schema_version: u64 },
     /// Documento inutilizzabile.
@@ -519,6 +575,58 @@ struct Document {
     outcome: Option<Outcome>,
 }
 
+/// Forma esatta dello schema 1 scritto da D12: la proposta non ha chiave e lo
+/// stato `closed` non esiste. Un documento v1 con campi della versione
+/// successiva è un rifiuto, non una migrazione implicita.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentV1 {
+    #[serde(rename = "schemaVersion")]
+    _schema_version: u64,
+    #[serde(rename = "pairingId")]
+    pairing_id: String,
+    state: StateV1,
+    challenge: String,
+    salt: String,
+    #[serde(rename = "expiresAtMs")]
+    expires_at_ms: u64,
+    attempts: u32,
+    controller: Option<ProposalV1>,
+    outcome: Option<Outcome>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StateV1 {
+    Open,
+    Proposed,
+    Committing,
+    Confirmed,
+    Expired,
+    Cancelled,
+}
+
+impl From<StateV1> for State {
+    fn from(state: StateV1) -> Self {
+        match state {
+            StateV1::Open => State::Open,
+            StateV1::Proposed => State::Proposed,
+            StateV1::Committing => State::Committing,
+            StateV1::Confirmed => State::Confirmed,
+            StateV1::Expired => State::Expired,
+            StateV1::Cancelled => State::Cancelled,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProposalV1 {
+    id: String,
+    name: String,
+    fingerprint: String,
+}
+
 /// Interpreta un documento del record senza toccare il file system.
 pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     let header: Header = match serde_json::from_slice(bytes) {
@@ -529,11 +637,41 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
             };
         }
     };
-    if header.schema_version != SCHEMA_VERSION {
-        return Parsed::UnsupportedSchema {
-            schema_version: header.schema_version,
-        };
+    match header.schema_version {
+        STORED_V1_SCHEMA_VERSION => parse_v1(bytes),
+        SCHEMA_VERSION => parse_current(bytes),
+        schema_version => Parsed::UnsupportedSchema { schema_version },
     }
+}
+
+fn parse_v1(bytes: &[u8]) -> Parsed {
+    let document: DocumentV1 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    let record = Record {
+        pairing_id: document.pairing_id,
+        state: document.state.into(),
+        challenge: document.challenge,
+        salt: document.salt,
+        expires_at_ms: document.expires_at_ms,
+        attempts: document.attempts,
+        controller: document.controller.map(|proposal| Proposal {
+            id: proposal.id,
+            name: proposal.name,
+            fingerprint: proposal.fingerprint,
+            public_key: None,
+        }),
+        outcome: document.outcome,
+    };
+    validated(record)
+}
+
+fn parse_current(bytes: &[u8]) -> Parsed {
     let document: Document = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
@@ -552,8 +690,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
         controller: document.controller,
         outcome: document.outcome,
     };
+    validated(record)
+}
+
+fn validated(record: Record) -> Parsed {
     match record.validate() {
-        Ok(()) => Parsed::Record(record),
+        Ok(()) => Parsed::Record(Box::new(record)),
         Err(error) => Parsed::Invalid {
             detail: error.to_string(),
         },
@@ -598,6 +740,18 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Decodifica un valore già verificato con [`is_hex`].
+fn hex_bytes(value: &str) -> Vec<u8> {
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).expect("esadecimale ASCII");
+            u8::from_str_radix(text, 16).expect("esadecimale valido")
+        })
+        .collect()
 }
 
 /// Rifiuto della macchina degli stati o del documento.
@@ -720,11 +874,23 @@ mod tests {
         .expect("record di prova")
     }
 
+    fn proposal_key() -> String {
+        let mut key = [0x11u8; PUBLIC_KEY_BYTES];
+        key[0] = 0x02;
+        hex_lower(&key)
+    }
+
+    fn fingerprint(public_key: &str) -> String {
+        hex_lower(&Sha256::digest(hex_bytes(public_key))[..FINGERPRINT_BYTES])
+    }
+
     fn proposal() -> Proposal {
+        let public_key = proposal_key();
         Proposal {
             id: "aa".repeat(PAIRING_ID_BYTES),
             name: "Telefono".to_owned(),
-            fingerprint: "bb".repeat(FINGERPRINT_BYTES),
+            fingerprint: fingerprint(&public_key),
+            public_key: Some(public_key),
         }
     }
 
@@ -895,18 +1061,91 @@ mod tests {
         let bytes = serialize(&record).expect("serializzazione");
         assert!(bytes.ends_with(b"\n"));
         match parse(&bytes) {
-            Parsed::Record(parsed) => assert_eq!(parsed, record),
+            Parsed::Record(parsed) => assert_eq!(*parsed, record),
             other => panic!("record atteso, trovato {other:?}"),
         }
     }
 
     #[test]
     fn parse_refuses_a_future_schema() {
-        let bytes = br#"{"schemaVersion":2,"pairingId":"11","state":"open","challenge":"22","salt":"33","expiresAtMs":1,"attempts":0,"controller":null,"outcome":null}"#;
+        let bytes = br#"{"schemaVersion":3,"pairingId":"11","state":"open","challenge":"22","salt":"33","expiresAtMs":1,"attempts":0,"controller":null,"outcome":null}"#;
         assert!(matches!(
             parse(bytes),
-            Parsed::UnsupportedSchema { schema_version: 2 }
+            Parsed::UnsupportedSchema { schema_version: 3 }
         ));
+    }
+
+    #[test]
+    fn a_v1_record_is_read_without_a_key_and_written_as_schema_two() {
+        let v1 = br#"{"schemaVersion":1,"pairingId":"11111111111111111111111111111111","state":"proposed","challenge":"2222222222222222222222222222222222222222222222222222222222222222","salt":"33333333333333333333333333333333","expiresAtMs":121000,"attempts":0,"controller":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Telefono","fingerprint":"bbbbbbbbbbbbbbbb"},"outcome":null}"#;
+        let Parsed::Record(record) = parse(v1) else {
+            panic!("record v1 non riconosciuto");
+        };
+        let controller = record.controller().expect("controller");
+        assert!(controller.public_key.is_none());
+        assert_eq!(record.state(), State::Proposed);
+        let bytes = serialize(&record).expect("serializzazione");
+        let document = String::from_utf8(bytes).expect("UTF-8");
+        assert!(document.contains("\"schemaVersion\":2"), "{document}");
+        assert!(document.contains("\"state\":\"proposed\""), "{document}");
+        assert!(!document.contains("publicKey"), "{document}");
+    }
+
+    #[test]
+    fn a_v1_document_cannot_smuggle_schema_two_fields() {
+        let v1 = br#"{"schemaVersion":1,"pairingId":"11111111111111111111111111111111","state":"proposed","challenge":"2222222222222222222222222222222222222222222222222222222222222222","salt":"33333333333333333333333333333333","expiresAtMs":121000,"attempts":0,"controller":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Telefono","fingerprint":"bbbbbbbbbbbbbbbb","publicKey":"02"},"outcome":null}"#;
+        assert!(matches!(parse(v1), Parsed::Invalid { .. }));
+        let closed = br#"{"schemaVersion":1,"pairingId":"11111111111111111111111111111111","state":"closed","challenge":"2222222222222222222222222222222222222222222222222222222222222222","salt":"33333333333333333333333333333333","expiresAtMs":121000,"attempts":0,"controller":null,"outcome":null}"#;
+        assert!(matches!(parse(closed), Parsed::Invalid { .. }));
+    }
+
+    #[test]
+    fn a_new_proposal_requires_a_coherent_public_key() {
+        let mut keyless = proposal();
+        keyless.public_key = None;
+        let mut record = started(1_000);
+        let error = record.propose(1_100, keyless).unwrap_err();
+        assert!(matches!(error, PairingError::Invalid { .. }));
+        assert_eq!(record.state(), State::Open);
+
+        let mut wrong = proposal();
+        wrong.fingerprint = "bb".repeat(FINGERPRINT_BYTES);
+        let error = record.propose(1_100, wrong).unwrap_err();
+        assert!(matches!(error, PairingError::Invalid { .. }));
+
+        let mut malformed = proposal();
+        malformed.public_key = Some(format!("04{}", "11".repeat(PUBLIC_KEY_BYTES - 1)));
+        let error = record.propose(1_100, malformed).unwrap_err();
+        assert!(matches!(error, PairingError::Invalid { .. }));
+    }
+
+    #[test]
+    fn closed_is_terminal_and_round_trips() {
+        let mut record = started(1_000);
+        record.propose(1_001, proposal()).expect("proposta");
+        record.begin_commit(1_002, outcome()).expect("commit");
+        record.confirm().expect("conferma");
+        let document = String::from_utf8(serialize(&record).expect("serializzazione"))
+            .expect("UTF-8")
+            .replace("\"state\":\"confirmed\"", "\"state\":\"closed\"");
+        let Parsed::Record(closed) = parse(document.as_bytes()) else {
+            panic!("record chiuso non riconosciuto");
+        };
+        assert_eq!(closed.state(), State::Closed);
+        assert!(closed.state().is_terminal());
+        closed.validate().expect("record chiuso valido");
+        let mut closed = closed;
+        assert!(matches!(
+            closed.cancel(2_000),
+            Err(PairingError::AlreadyResolved {
+                state: State::Closed
+            })
+        ));
+        let bytes = serialize(&closed).expect("serializzazione");
+        let Parsed::Record(parsed) = parse(&bytes) else {
+            panic!("record chiuso non riletto");
+        };
+        assert_eq!(parsed, closed);
     }
 
     #[test]

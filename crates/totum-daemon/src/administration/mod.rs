@@ -112,6 +112,15 @@ pub struct RegistryApplied {
     pub event_seq: Option<u64>,
 }
 
+/// Esito dell'aggiornamento in avanti del registro.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegistryUpgrade {
+    /// Vero quando il documento è stato riscritto nella versione corrente.
+    pub migrated: bool,
+    /// Durabilità della riscrittura; assente quando nulla è cambiato.
+    pub durability: Option<Durability>,
+}
+
 /// Esito di una modifica della policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolicyApplied {
@@ -363,21 +372,24 @@ impl Administration {
     /// La voce entra attiva con [`ControllerGrants::none()`]: nessuna
     /// destinazione, nessun tipo e classe massima `high` finché il ruolo
     /// predefinito non sarà deciso. Una voce già presente con lo stesso nome,
-    /// attiva e con grant `none` è un inserimento già avvenuto e non cambia
-    /// nulla; una voce diversa con lo stesso identificativo è un conflitto e
-    /// non viene toccata. Non richiede conferma: la conferma della cerimonia
-    /// è già avvenuta e i grant non ampliano nulla.
+    /// attiva, con grant `none` e con la stessa chiave pubblica è un
+    /// inserimento già avvenuto e non cambia nulla; una voce diversa con lo
+    /// stesso identificativo è un conflitto e non viene toccata. Non richiede
+    /// conferma: la conferma della cerimonia è già avvenuta e i grant non
+    /// ampliano nulla.
     pub(crate) fn register_paired(
         &self,
         id: &str,
         name: &str,
+        public_key: Option<&str>,
         journal: &mut Journal,
     ) -> Result<RegistryApplied, AdminError> {
         let mut registry = load_registry(self.root())?;
         if let Some(existing) = registry.get(id) {
             let intact = existing.state == crate::controller_registry::ControllerState::Active
                 && existing.name == name
-                && existing.grants == ControllerGrants::none();
+                && existing.grants == ControllerGrants::none()
+                && existing.public_key.as_deref() == public_key;
             if intact {
                 return Ok(RegistryApplied {
                     change: Change {
@@ -394,7 +406,7 @@ impl Administration {
                 id: id.to_owned(),
             }));
         }
-        let change = registry.insert_paired(id, name)?;
+        let change = registry.insert_paired(id, name, public_key)?;
         self.commit_registry(registry, change, journal)
     }
 
@@ -585,6 +597,36 @@ pub fn load_registry(root: &VerifiedRoot) -> Result<Registry, AdminError> {
             Err(AdminError::Registry(RegistryError::Invalid { detail }))
         }
     }
+}
+
+/// Porta `controllers.json` alla versione corrente, soltanto in avanti.
+///
+/// Riscrive il documento soltanto quando conserva la versione immediatamente
+/// precedente; un registro assente o iniziale resta com'è e una versione
+/// futura resta un rifiuto alla lettura. L'accesso condiviso trattiene il
+/// lock della radice e nessun evento di journal viene pubblicato: la
+/// migrazione non cambia contenuti.
+pub fn upgrade_registry(shared: &SharedRoot) -> Result<RegistryUpgrade, AdminError> {
+    let root = shared.verified_root();
+    let unchanged = RegistryUpgrade {
+        migrated: false,
+        durability: None,
+    };
+    let Some(bytes) = read_document(root, controller_registry::CONTROLLERS_FILE)? else {
+        return Ok(unchanged);
+    };
+    if controller_registry::stored_version(&bytes)
+        != Some(controller_registry::PREVIOUS_SCHEMA_VERSION)
+    {
+        return Ok(unchanged);
+    }
+    let registry = load_registry(root)?;
+    let bytes = controller_registry::serialize(&registry)?;
+    let durability = write_document(root, controller_registry::CONTROLLERS_FILE, &bytes)?;
+    Ok(RegistryUpgrade {
+        migrated: true,
+        durability: Some(durability),
+    })
 }
 
 /// Policy corrente da una radice verificata; assente è conservativa.

@@ -49,7 +49,7 @@ pub fn load(root: &VerifiedRoot) -> Result<Option<Record>, PairingError> {
         });
     }
     match parse(&buffer) {
-        Parsed::Record(record) => Ok(Some(record)),
+        Parsed::Record(record) => Ok(Some(*record)),
         Parsed::UnsupportedSchema { schema_version } => {
             Err(PairingError::UnsupportedSchema { schema_version })
         }

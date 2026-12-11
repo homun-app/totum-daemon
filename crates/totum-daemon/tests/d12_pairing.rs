@@ -13,11 +13,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use sha2::{Digest, Sha256};
 use totum_daemon::pairing::{
     self, Durability, FINGERPRINT_BYTES, MAX_DOCUMENT_BYTES, OUTCOME_MAC_BYTES,
     OUTCOME_NONCE_BYTES, Outcome, PAIRING_ID_BYTES, PairingError, Proposal, Record, State, TTL_MS,
 };
 use totum_daemon::platform::{self, VerifiedRoot};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
 struct Scratch(PathBuf);
 
@@ -52,11 +57,18 @@ impl Drop for Scratch {
     }
 }
 
+fn controller_key() -> [u8; 33] {
+    let mut key = [0x11u8; 33];
+    key[0] = 0x02;
+    key
+}
+
 fn proposal() -> Proposal {
     Proposal {
         id: "aa".repeat(PAIRING_ID_BYTES),
         name: "Telefono".to_owned(),
-        fingerprint: "bb".repeat(FINGERPRINT_BYTES),
+        fingerprint: hex(&Sha256::digest(controller_key())[..FINGERPRINT_BYTES]),
+        public_key: Some(hex(&controller_key())),
     }
 }
 
@@ -187,12 +199,12 @@ fn an_unusable_document_is_refused() {
     let mut file = root
         .create_file(OsStr::new(pairing::PAIRING_FILE))
         .expect("file di prova");
-    file.write_all(br#"{"schemaVersion":2}"#)
+    file.write_all(br#"{"schemaVersion":3}"#)
         .expect("scrittura");
     drop(file);
     assert!(matches!(
         pairing::load(&root).unwrap_err(),
-        PairingError::UnsupportedSchema { schema_version: 2 }
+        PairingError::UnsupportedSchema { schema_version: 3 }
     ));
 }
 

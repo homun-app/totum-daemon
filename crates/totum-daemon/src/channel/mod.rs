@@ -30,13 +30,15 @@ use serde::{Deserialize, Serialize};
 use crate::identity::IdentityError;
 use crate::platform::{DirectorySync, PlatformError, SharedRoot, VerifiedRoot, sync_file};
 
+pub mod access;
 pub mod cert;
 pub mod server;
 pub mod tls;
 
+pub use access::{Recognition, recognize};
 pub use cert::{HUB_CERT_FILE, HubCertificate};
 pub use server::{Limits, Server};
-pub use tls::PinnedClientVerifier;
+pub use tls::{AnyP256ClientVerifier, PinnedClientVerifier};
 
 /// Nome del documento di configurazione dell'ascolto.
 pub const CHANNEL_FILE: &str = "channel.json";

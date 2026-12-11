@@ -16,7 +16,7 @@ use pakery_core::crypto::CpaceGroup;
 use pakery_crypto::Spake2PlusP256;
 use pakery_spake2plus::{Prover, ProverState, Spake2PlusCiphersuite};
 use serde_json::json;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use totum_daemon::pairing::ceremony::{
     self, CeremonyError, CodeChoice, LONG_CODE_CHARS, PlatformRng, SHORT_CODE_DIGITS,
 };
@@ -401,13 +401,15 @@ fn the_window_controls_the_ceremony() {
     assert_eq!(expired.state(), State::Expired);
 
     let mut proposed = Record::start(NOW).expect("finestra");
+    let key = public_key(7);
     proposed
         .propose(
             NOW + 1,
             totum_daemon::pairing::Proposal {
                 id: "aa".repeat(PAIRING_ID_BYTES),
                 name: "Telefono".to_owned(),
-                fingerprint: "bb".repeat(8),
+                fingerprint: hex(&Sha256::digest(&key)[..8]),
+                public_key: Some(hex(&key)),
             },
         )
         .expect("proposta");
