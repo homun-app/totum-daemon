@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033); archivio delle chiavi e azzeramento dell'identità dall'11 dicembre 2026 (D11, AD-039).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033); archivio delle chiavi e azzeramento dell'identità dall'11 dicembre 2026 (D11, AD-039); trasporto del canale del controller dall'11 dicembre 2026 (D13 P1, AD-041).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete, installer, pairing operativo, prova di possesso e servizio di sistema non esistono: nessun comando li simula. Il canale del controller ha in D13 P1 soltanto la configurazione dell'ascolto e il trasporto come libreria; il daemon residente non legge `channel.json` e non apre alcuna porta. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente; da D13 P1 `totum channel` legge, accende e spegne la configurazione dell'ascolto, che vale dal prossimo avvio.
 
 ## Invocazioni
 
@@ -14,6 +14,9 @@
 | `totum identity reset --confirm` | azzera l'identità sotto il lock esclusivo: registro vuoto, nuova epoca del journal, log cancellati, chiave nuova (D11) | 0 se applicato; 1 se rifiutato (conferma, lock occupato, identità mai inizializzata, stato inutilizzabile); 2 per uso non valido |
 | `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum pair [cancel|recover --pairing-id <hex> --nonce <hex>]` | avvia una finestra di pairing e guida la cerimonia sul canale di prova stdio, con la conferma locale dalla console; `cancel` annulla una finestra aperta e `recover` serve l'esito in sola lettura (D12) | 0 se confermato, annullato o servito; 1 se rifiutato, scaduto o in errore; 2 per uso non valido |
+| `totum channel [status]` | mostra la configurazione dell'ascolto del canale, in sola lettura e senza creare la radice (D13 P1) | 0; 1 se il documento è inutilizzabile; 2 per uso non valido |
+| `totum channel enable --confirm [--port <n>]` | accende l'ascolto sotto il lock esclusivo, con porta 1024–65535 e valore corrente conservato se `--port` manca (D13 P1) | 0 se applicato; 1 se rifiutato; 2 per uso non valido |
+| `totum channel disable` | spegne l'ascolto sotto il lock esclusivo, conservando la porta (D13 P1) | 0 se applicato; 1 se rifiutato; 2 per uso non valido |
 | `totum watch [--json] [--once]` | sessioni e richieste del controller di prova: lo snapshot e poi lo stream dal vivo (M3.2, M3.3) | 0; 2 uso errato; 3 daemon non raggiungibile o `local-test` non abilitato |
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
@@ -462,6 +465,7 @@ L'adapter di riferimento, su Windows, non può essere avvolto in uno script che 
 - Un uso non valido non scrive nulla su standard output: il messaggio e l'uso vanno su standard error.
 - Il processo residente non legge lo standard input.
 - I comandi di D10 scrivono l'esito o il referto su standard output; le diagnosi di rifiuto vanno su standard error. `doctor` scrive il referto su standard output anche quando contiene controlli in errore, e in quel caso esce con 1.
+- `totum channel` scrive su standard output la configurazione letta o applicata; i rifiuti e le diagnosi vanno su standard error. Lo stato stampa una sola riga.
 - `totum watch` scrive le righe dello snapshot e delle consegne su standard output, svuotato a ogni riga; con `--json` soltanto i messaggi ricevuti, uno per riga, e nient'altro. Le cadute della connessione e le riconnessioni sono segnalate su standard error. `totum decide` e `totum reply` scrivono su standard output soltanto la riga dell'esito; i rifiuti decisi prima di inviare e le diagnosi vanno su standard error.
 
 ### Pairing (D12)
@@ -478,6 +482,25 @@ $ totum pair recover --pairing-id <hex> --nonce <hex>
 
 La conferma locale non passa dai flussi JSON: `totum pair` la chiede sulla console del terminale (`/dev/tty` su Unix, `CONIN$`/`CONOUT$` su Windows), elencando nome, identificativo e impronta del controller e il codice di verifica. Senza una risposta affermativa il record passa a `cancelled` e nessuna associazione viene scritta.
 
+### Canale del controller (D13 P1)
+
+```text
+$ totum channel
+Canale del controller: spento (channel.json assente)
+$ totum channel enable
+totum: channel enable configura l'ascolto sulla rete locale: serve --confirm
+$ echo $?
+2
+$ totum channel enable --confirm --port 8443
+Canale del controller: acceso, porta 8443; ascolto dal prossimo avvio.
+$ totum channel status
+Canale del controller: acceso, porta 8443
+$ totum channel disable
+Canale del controller: spento dal prossimo avvio.
+```
+
+Lo stato è in sola lettura, non richiede il lock e non crea la radice; su una radice assente stampa `Canale del controller: non configurato (radice di stato assente)`. L'accensione e lo spegnimento scrivono `channel.json` sotto il lock esclusivo e sono quindi rifiutati con uscita 1 mentre il daemon è in esecuzione. La configurazione vale dal prossimo avvio, e in D13 P1 il daemon non la legge: nessuna porta viene aperta. Un documento con schema futuro, campi sconosciuti, tipi errati o porta fuori intervallo è un rifiuto sia per la lettura sia per la modifica, e il file non viene né riparato né sostituito. Se il file non esiste, `enable --confirm` usa la porta 7777; se esiste, `--port` mancante conserva la porta corrente. Formato, certificato e trasporto sono in [controller-channel.md](controller-channel.md).
+
 ## Terminazione
 
 `totum-daemon` non installa gestori di segnale e non stampa un messaggio di arresto.
@@ -492,7 +515,7 @@ La conferma locale non passa dai flussi JSON: `totum pair` la chiede sulla conso
 | Codice | Significato |
 | --- | --- |
 | 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 o `channel enable|disable` rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. Anche `totum channel [status]` esce con 1 per un `channel.json` inutilizzabile. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 | 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione, server che non dà una conversazione valida oppure — su Windows — processo server non verificato |
 | 4 | `decide` e `reply`: esito sconosciuto — `outcomeUnknown`, oppure nessun esito entro dieci secondi o una connessione caduta dopo l'invio. Il comando non si ripete |
@@ -513,5 +536,6 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
 - `totum identity status` è in sola lettura e non crea la radice; `totum identity reset --confirm` è l'unico comando D11 che scrive, revoca le associazioni, cancella i log e sostituisce la chiave, e richiede il lock esclusivo, quindi il daemon fermo. Rotazione e prova di possesso non hanno comandi; il pairing ha i soli `totum pair`, `pair cancel` e `pair recover`.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
+- `totum channel` legge o scrive soltanto `channel.json` nella radice dell'account: non apre porte, non genera il certificato dell'hub e non collega il canale al daemon. In D13 P1 il binario residente ignora la configurazione; l'ascolto, il pairing di rete e la prova di possesso arrivano con i passi successivi.
 - Il trasporto cifrato verso il controller, la prova di possesso e l'identità crittografica dei controller non hanno comandi; il pairing ha soltanto `totum pair` sul canale di prova stdio, senza rete, e non vengono aggiunti comandi per funzionalità future.
 - I percorsi reali dell'account non vanno usati nelle prove: il percorso operativo si verifica soltanto con radici temporanee.

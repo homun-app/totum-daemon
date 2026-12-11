@@ -89,6 +89,7 @@ pub mod adapter_host;
 pub mod administration;
 pub mod authz;
 pub mod autostart;
+pub mod channel;
 pub mod command_dispatch;
 pub mod config;
 pub mod controller_registry;

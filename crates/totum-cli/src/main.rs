@@ -24,6 +24,7 @@ use totum_daemon::administration::{
     parse_risk_class, request_kind_name, risk_class_name,
 };
 use totum_daemon::autostart::Autostart;
+use totum_daemon::channel;
 use totum_daemon::controller_registry::{self, Registry};
 use totum_daemon::doctor;
 use totum_daemon::identity;
@@ -61,6 +62,10 @@ Comandi:
   autostart [status|install|remove]
   identity [status]             identità dell'hub: impronta e archivio (sola lettura)
   identity reset --confirm      revoca le associazioni e sostituisce la chiave dell'hub
+  channel [status]              canale del controller: ascolto configurato (sola lettura)
+  channel enable --confirm [--port <n>]
+                                configura l'ascolto TLS del canale (dal prossimo avvio)
+  channel disable               spegne l'ascolto del canale del controller
   pair                          associa un controller di prova dal canale locale (stdio)
   pair recover --pairing-id <hex> --nonce <hex>
                                 esito di un pairing confermato (sola lettura)
@@ -70,6 +75,7 @@ Comandi:
 
 Le modifiche richiedono che il daemon non sia in esecuzione.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
+channel enable richiede --confirm: configura l'ascolto del canale sulla rete locale.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
 e un daemon in esecuzione. pair parla il canale di prova su stdin/stdout e
 chiede la conferma locale sul terminale: senza terminale l'associazione è
@@ -133,6 +139,9 @@ fn main() -> ExitCode {
     }
     if command == OsStr::new("identity") {
         return identity_command(rest);
+    }
+    if command == OsStr::new("channel") {
+        return channel_command(rest);
     }
     if command == OsStr::new("pair") {
         return pair(rest);
@@ -880,6 +889,111 @@ fn identity_reset(confirmed: bool) -> ExitCode {
         }
         Err(error) => fail(error),
     }
+}
+
+/// `totum channel [status]`, `channel enable --confirm [--port N]` e
+/// `channel disable` (D13 P1).
+///
+/// Lo stato è in sola lettura e non crea la radice; l'accensione e lo
+/// spegnimento richiedono il lock esclusivo e quindi un daemon fermo.
+/// L'accensione richiede `--confirm` perché espone l'ascolto sulla rete
+/// locale; la configurazione vale dal prossimo avvio del daemon.
+fn channel_command(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match words.as_slice() {
+        [] => channel_status(),
+        [word] if word == "status" => channel_status(),
+        [word, flags @ ..] if word == "enable" => {
+            let options = match Options::parse(flags) {
+                Ok(options) => options,
+                Err(message) => return usage_error(message),
+            };
+            if !options.allows_only(&["confirm", "port"]) {
+                return usage_error("opzioni non riconosciute per channel enable");
+            }
+            if !options.flag("confirm") {
+                return usage_error(
+                    "channel enable configura l'ascolto sulla rete locale: serve --confirm",
+                );
+            }
+            let port = match options.value("port") {
+                None => None,
+                Some(text) => match text.parse::<u16>() {
+                    Ok(port) => Some(port),
+                    Err(_) => return usage_error(format!("porta non valida: {text}")),
+                },
+            };
+            channel_change(port, true)
+        }
+        [word, flags @ ..] if word == "disable" => {
+            let options = match Options::parse(flags) {
+                Ok(options) => options,
+                Err(message) => return usage_error(message),
+            };
+            if !options.is_empty() {
+                return usage_error("opzioni non riconosciute per channel disable");
+            }
+            channel_change(None, false)
+        }
+        _ => usage_error("azione sconosciuta: usare status, enable --confirm oppure disable"),
+    }
+}
+
+/// Stato dell'ascolto senza creare né modificare nulla.
+fn channel_status() -> ExitCode {
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("Canale del controller: non configurato (radice di stato assente)");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    match channel::load(&root) {
+        Ok(None) => println!(
+            "Canale del controller: spento ({} assente)",
+            channel::CHANNEL_FILE
+        ),
+        Ok(Some(settings)) if settings.enabled() => {
+            println!("Canale del controller: acceso, porta {}", settings.port());
+        }
+        Ok(Some(settings)) => {
+            println!("Canale del controller: spento, porta {}", settings.port());
+        }
+        Err(error) => return fail(error),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Scrive la configurazione dell'ascolto sotto il lock esclusivo.
+fn channel_change(port: Option<u16>, enabled: bool) -> ExitCode {
+    mutate(|shared| {
+        let existing = channel::load_shared(&shared).map_err(|error| error.to_string())?;
+        let port = port
+            .or_else(|| existing.map(|settings| settings.port()))
+            .unwrap_or(channel::DEFAULT_PORT);
+        let settings = channel::Settings::new(enabled, port).map_err(|error| error.to_string())?;
+        let commit = channel::save(&shared, &settings).map_err(|error| error.to_string())?;
+        if settings.enabled() {
+            println!(
+                "Canale del controller: acceso, porta {}; ascolto dal prossimo avvio.",
+                settings.port()
+            );
+        } else {
+            println!("Canale del controller: spento dal prossimo avvio.");
+        }
+        if !commit.durable() {
+            println!("Durabilità della voce di directory non confermata.");
+        }
+        Ok(())
+    })
 }
 
 fn doctor_command() -> ExitCode {
