@@ -1,6 +1,6 @@
 # Pairing dell'hub con un controller (D12)
 
-Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza) implementato**. La cerimonia SPAKE2+ (P2), il commit dell'associazione con il registro e `totum pair` (P3) sono i passi successivi dello stesso incremento. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
+Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza) e P2 (cerimonia SPAKE2+) implementati**. Il commit dell'associazione con il registro e `totum pair` (P3) è il passo successivo dello stesso incremento. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
 
 ## Perimetro e punto di stop
 
@@ -18,7 +18,7 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 | Passo | Contenuto | Stato |
 | --- | --- | --- |
 | P1 | record `pairing.json` schema 1, macchina degli stati, scadenza, tentativi, persistenza atomica | implementato |
-| P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | da autorizzare |
+| P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | implementato |
 | P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | da autorizzare |
 
 P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà. Il registro PAKE del verifier (`w0`, `L`) non è un campo del file: `pakery-spake2plus` lo rappresenta come scalare e punto, e P2 lo ricalcola deterministicamente dal codice e dal `salt` persistiti, sia all'apertura sia dopo un riavvio. La protezione non cambia: chi legge il file legge già la challenge, equivalente per la finestra di pairing, e il confine resta quello dell'account.
@@ -96,9 +96,26 @@ Parametri fissati dallo spike e da ADR-022, da attuare nel passo P2:
 - esito e recupero senza cifratura né segreti: pairing ID, nonce, stato e MAC; una risposta a una richiesta di recupero deve riportare il pairing ID e la nonce di quella richiesta ed è respinta prima di qualunque transizione se riferita a una richiesta diversa;
 - nessuna associazione senza la conferma locale esplicita; un intermediario che conosce il codice produce due codici di verifica diversi e la richiesta di conferma mostra il nome e l'impronta dell'attaccante.
 
-Lo spike persisteva il registro PAKE (`w0`, `L`) nel file di pairing. Il daemon non aggiunge quei campi: `pakery-spake2plus` riceve `w0` e `L` all'inizio dello scambio, ma entrambi derivano in modo deterministico dal codice rafforzato con PBKDF2 e dal `salt`; `challenge` contiene già il materiale da cui il codice lungo e quello corto si calcolano. Ricalcolare il verifier all'apertura e dopo un riavvio produce lo stesso risultato senza persistere altro materiale, e nessun esito lo conserva. Il QR trasporta il codice lungo e l'inserimento manuale il codice corto (security.md, cerimonia): i due codici sono password diverse dello stesso protocollo, quindi P2 deriva il verifier di ciascuno e sceglie quello che la conferma del client convalida; un verifier che non conferma è un tentativo fallito contato, come nello spike.
+Lo spike persisteva il registro PAKE (`w0`, `L`) nel file di pairing. Il daemon non aggiunge quei campi: `pakery-spake2plus` riceve `w0` e `L` all'inizio dello scambio, ma entrambi derivano in modo deterministico dal codice rafforzato con PBKDF2 e dal `salt`; `challenge` contiene già il materiale da cui il codice lungo e quello corto si calcolano. Ricalcolare il verifier all'apertura e dopo un riavvio produce lo stesso risultato senza persistere altro materiale, e nessun esito lo conserva. Il QR trasporta il codice lungo e l'inserimento manuale il codice corto (security.md, cerimonia): i due codici sono password diverse dello stesso protocollo. `ProverState` di `pakery-spake2plus` non è clonabile, quindi un client non può tentare due `shareP` sulla stessa finestra: il controller dichiara con `CodeChoice` quale codice ha usato e l'hub deriva soltanto quel verifier. La dichiarazione rivela il tipo del codice, non il codice; un verifier che non conferma è un tentativo fallito contato, come nello spike.
 
-Le dipendenze nuove ammesse da P2 sono `pakery-spake2plus` 0.6.2 e, per le primitive, `hmac` 0.13.0, `hkdf` 0.13.0, `pbkdf2` 0.13.0 e `aes-gcm` 0.11.1, compatibili con `sha2` 0.11 e `digest` 0.11 già presenti. Nessun'altra crate entra senza una decisione registrata; il test del perimetro delle dipendenze viene aggiornato, non disattivato.
+Le dipendenze nuove ammesse da P2 sono `pakery-spake2plus` 0.6.2 e, per le primitive, `hmac` 0.13.0, `hkdf` 0.13.0, `pbkdf2` 0.13.0 e `aes-gcm` 0.11.1, compatibili con `sha2` 0.11 e `digest` 0.11 già presenti; completano il grafo `pakery-core` e `pakery-crypto` 0.6.2 (suite P-256 e `CpaceGroup`), `rand_core` 0.10.1 per il generatore richiesto dai crate e `zeroize` 1.9.1 per cancellare il materiale transitorio. Nessun'altra crate entra senza una decisione registrata; il test del perimetro delle dipendenze è aggiornato, non disattivato, e ammette il grafo esatto risolto da `cargo metadata`.
+
+## Attuazione di P2
+
+Il modulo `pairing::ceremony` è una libreria senza trasporto: il ruolo dell'hub è il `Verifier` di SPAKE2+ e il controller è il `Prover`, simulato dai test. Il confine è esplicito:
+
+- `codes(&Record)` deriva i due codici dalla challenge: il lungo è la challenge in esadecimale minuscolo (`LONG_CODE_CHARS` = 64, per il QR), il breve è di 6 cifre e vale `HMAC-SHA256(challenge, "totum-e2/v1/pairing/short-code")[..8]` interpretato in big-endian modulo 10⁶.
+- `password_scalars(code, salt)` compone l'ingresso come RFC 9383 §3.2 — lunghezze a 8 byte little-endian e le identità fisse `totum-controller` e `totum-hub` — e applica PBKDF2-HMAC-SHA256 con 1000 iterazioni e il sale del record; le due metà da 40 byte dell'uscita (80 byte in totale) sono ridotte con `scalar_from_wide_bytes` dopo il riempimento a 64 byte. Il verifier `(w0, L)` si ricalcola da qui e non viene mai persistito.
+- `start(&mut Record, now, choice, shareP)` verifica la scadenza e lo stato `open`, deriva il solo verifier del codice dichiarato e restituisce `shareV` e `confirmV`. Una conferma che non verifica produce `CeremonyError::ConfirmationFailed`; il conteggio dei tentativi resta al chiamante con `Record::refuse`.
+- `Waiting::finish(confirmP)` deriva dal segreto condiviso, con HKDF-SHA256 senza sale e le etichette `totum-e2/v1/pairing-channel/aead-key`, `totum-e2/v1/recovery/mac-key` e `totum-e2/v1/verify/mac-key`, la chiave AES-256-GCM del canale, quella di recupero di P3 e quella del codice di verifica.
+- La `Session` cifra e decifra il canale provvisorio (nonce di 12 byte in testa e AAD uguale al contesto `totum-e2/v1/pairing;id=<pairingId>`), apre la descrizione del controller — schema 1, nome stampabile fino a 64 caratteri, chiave pubblica P-256 compressa di 33 byte verificata sul gruppo e non identità — e produce il codice di verifica di 8 cifre con il troncamento dinamico di RFC 4226 §5.3.
+- Il codice di verifica lega `chiave pubblica hub ‖ chiave pubblica controller ‖ K_shared`. È una deviazione da E2, che usava il digest del transcript: `pakery-spake2plus` non espone il transcript, e `K_shared` lo impegna per costruzione. Un cambio di una delle due chiavi cambia il codice.
+
+Il generatore della cerimonia (`PlatformRng`) riempie un buffer di 512 byte da `platform::random_bytes` e implementa `Rng`/`TryCryptoRng` con errore `Infallible`, come richiedono `Prover::start` e `Verifier::start`; esaurire il buffer è un errore di programmazione e interrompe con un panic, ammesso dal contratto di `rand_core` per i generatori infallibili. Nessuna chiave privata, `K_shared` o password PAKE viene scritta su file.
+
+## Prove (P2)
+
+Le prove d'integrazione in `crates/totum-daemon/tests/d12_ceremony.rs` usano un controller simulato con `pakery_spake2plus::Prover` e ripetono **in modo indipendente** le etichette HKDF e il troncamento RFC 4226, così un'etichetta o un limite cambiato nel modulo rompe la prova. Coprono: cerimonia completa con il codice lungo e con il breve; codice sbagliato e conferma alterata rifiutati e conteggiati con `Record::refuse`; canale che rifiuta messaggi alterati e sessioni di un'altra finestra; payload non canonico (schema futuro, nome vuoto, carattere di controllo, nome oltre 64 caratteri, chiave di 32 byte, esadecimale non valido, codifica non SEC1, campo sconosciuto) rifiutato come `Payload`; codice di verifica uguale sui due lati e diverso quando cambia una delle due chiavi pubbliche; impronta e proposta del controller; scadenza e stato non aperto rifiutati da `start`. Le 5 prove di libreria coprono codici, determinismo e separazione di dominio della password, materiale malformato, contesto legato al pairing e il confine di stato di `start`.
 
 ## Prove (P1)
 
@@ -107,5 +124,6 @@ Le prove d'integrazione in `crates/totum-daemon/tests/d12_pairing.rs` usano radi
 ## Limiti noti
 
 - Il record terminale resta nel file finché un nuovo pairing lo sostituisce: non esiste ancora una retention configurabile, perché il pairing non è collegato al journal né alla diagnostica.
-- P1 non offre comandi: né il daemon residente né `totum` leggono o scrivono `pairing.json`. Il collegamento al binario, la supervisione del processo e la conferma interattiva appartengono a P3.
+- P1 e P2 non offrono comandi: né il daemon residente né `totum` leggono o scrivono `pairing.json`. Il collegamento al binario, la supervisione del processo e la conferma interattiva appartengono a P3.
+- In P2 la descrizione del controller viaggia nel canale provvisorio ma non è ancora legata a un'associazione: `ControllerDescription::proposal` produce la `Proposal` che P3 inserirà nel registro, e fino ad allora nessuna voce viene scritta.
 - Senza canale (D13) la cerimonia è provata in libreria con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.

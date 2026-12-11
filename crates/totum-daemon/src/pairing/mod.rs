@@ -2,11 +2,12 @@
 //!
 //! Il pairing associa un controller all'hub con una cerimonia locale
 //! ([`docs/d12-pairing.md`](../../../docs/d12-pairing.md)). Questo modulo
-//! possiede soltanto la parte non crittografica: il documento `pairing.json`
-//! schema 1, le transizioni ammesse fra gli stati, la scadenza della finestra e
-//! il conteggio dei tentativi. La cerimonia SPAKE2+ (P2) e il commit
-//! dell'associazione nel registro (P3) si appoggiano a queste stesse
-//! transizioni e allo stesso formato.
+//! possiede il documento `pairing.json` schema 1, le transizioni ammesse fra
+//! gli stati, la scadenza della finestra e il conteggio dei tentativi; da P2
+//! [`ceremony`] aggiunge la cerimonia SPAKE2+ con il canale provvisorio e il
+//! codice di verifica, sempre come libreria e senza trasporto. Il commit
+//! dell'associazione nel registro (P3) si appoggia a queste stesse transizioni
+//! e allo stesso formato.
 //!
 //! Regole:
 //!
@@ -42,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::controller_registry::MAX_NAME_CHARS;
 use crate::platform::{self, PlatformError};
 
+pub mod ceremony;
 mod store;
 
 pub use store::{Durability, load, save};

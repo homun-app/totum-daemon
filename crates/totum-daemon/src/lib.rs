@@ -71,7 +71,14 @@
 //! il lock esclusivo e con conferma esplicita (AD-039). La protezione resta
 //! ridotta — file 0600 dell'account, nessun keystore o TPM — e la chiave non
 //! firma ancora nulla: trasporto cifrato e prova di possesso appartengono a
-//! D12 e D13.
+//! D12 e D13. D12 P1 aggiunge [`pairing`]: il record persistito
+//! `pairing.json` con la macchina degli stati, la finestra di 120 secondi,
+//! al più 5 tentativi falliti e il commit ordinato di P3 (AD-040). D12 P2
+//! aggiunge [`pairing::ceremony`]: codici lungo e breve, rafforzamento
+//! PBKDF2, SPAKE2+ di RFC 9383 con `pakery-spake2plus`, canale provvisorio
+//! AES-256-GCM, descrizione del controller e codice di verifica di 8 cifre;
+//! è una libreria senza trasporto, comando o collegamento al daemon
+//! residente, e il commit dell'associazione resta a P3.
 
 pub mod adapter_host;
 pub mod administration;
