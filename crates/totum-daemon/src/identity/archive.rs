@@ -244,6 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_and_unknown_fields_are_refused() {
+        let key = "11".repeat(32);
+        let other = "22".repeat(32);
+        for text in [
+            format!(r#"{{"schemaVersion":1,"hubKey":"{key}","hubKey":"{other}"}}"#),
+            format!(r#"{{"schemaVersion":1,"schemaVersion":1,"hubKey":"{key}"}}"#),
+            format!(r#"{{"schemaVersion":1,"hubKey":"{key}","extra":true}}"#),
+        ] {
+            assert!(
+                parse(text.as_bytes(), Path::new("keys.json")).is_err(),
+                "documento accettato: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn generated_keys_are_valid_and_round_trip() {
         let scalar = generate().expect("entropia disponibile");
         assert!(is_scalar(&scalar));
