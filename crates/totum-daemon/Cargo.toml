@@ -24,7 +24,10 @@ path = "src/lib.rs"
 # 0.14.12 costruisce il certificato dell'hub e la PKI sintetica delle prove;
 # `x509-cert` 0.3.1 estrae lo SPKI del certificato del controller; `p256`
 # 0.14.0 (già nell'albero di D12) converte lo scalare dell'archivio in PKCS#8,
-# con le sole feature `arithmetic`, `pkcs8` e `std`.
+# con le sole feature `arithmetic`, `pkcs8` e `std`. `socket2` 0.6.6 serve al
+# listener per fissare `IPV6_V6ONLY=0` prima del bind: su Windows il socket
+# IPv6 è solo-IPv6 per impostazione predefinita e i client IPv4 resterebbero
+# irraggiungibili.
 [dependencies]
 aes-gcm = "=0.11.1"
 hkdf = "=0.13.0"
@@ -41,6 +44,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "r
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.3"
+socket2 = { version = "=0.6.6", default-features = false }
 totum-contract = { path = "../totum-contract" }
 x509-cert = { version = "=0.3.1", default-features = false, features = ["std"] }
 zeroize = "=1.9.1"

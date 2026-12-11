@@ -96,13 +96,12 @@ connessioni; il verificatore si descrive senza materiale nei rapporti di debug.
 ## Listener e limiti
 
 `Server::bind` apre l'ascolto su tutte le interfacce, preferendo un socket IPv6
-che, dove la piattaforma lo prevede (macOS e Linux per impostazione predefinita),
-accetta anche IPv4 mappato, e ripiegando su `0.0.0.0` se IPv6 non è disponibile.
-Una piattaforma con socket IPv6 solo-IPv6 di default non viene riconosciuta come
-tale: fissare `IPV6_V6ONLY` esplicitamente è un limite noto da chiudere in P5.
-Una porta occupata è un errore esplicito all'avvio: la collisione si verifica,
-non si nasconde. I limiti del modello si applicano prima e durante
-l'handshake:
+con `IPV6_V6ONLY=0` impostato esplicitamente prima del bind, che accetta anche
+IPv4 mappato, e ripiegando su `0.0.0.0` se IPv6 non è disponibile. Il valore
+esplicito è necessario: su Windows il socket IPv6 è solo-IPv6 per impostazione
+predefinita e senza di esso i client IPv4 non raggiungerebbero il daemon. Una
+porta occupata è un errore esplicito all'avvio: la collisione si verifica, non
+si nasconde. I limiti del modello si applicano prima e durante l'handshake:
 
 | Limite | Valore |
 | --- | --- |
@@ -146,8 +145,10 @@ e non può parlare altro che il flusso applicativo del passo P4.
 Le prove di libreria sono 19 (18 in `crates/totum-daemon/src/channel/tests.rs` e
 una in `server.rs` per il tetto dei secchielli): documento canonico e rifiuti
 rigorosi per schema futuro, campi sconosciuti, duplicati, porte fuori intervallo
-e documenti oltre il limite; assenza del documento; round-trip sotto il lock;
-certificato persistito e riusato identico; Key Usage, Extended Key Usage e CN;
+e documenti oltre il limite; assenza del documento; round-trip sotto il lock,
+con la durabilità attesa per piattaforma (su Windows il commit riesce ma la
+voce di directory non è sincronizzabile); certificato persistito e riusato
+identico; Key Usage, Extended Key Usage e CN;
 sostituzione di un certificato corrotto e di uno di un'altra chiave; handshake
 in memoria accettato con il controller fissato; rifiuto per chiave diversa,
 certificato assente e certificato dell'hub alterato; testo in chiaro e HTTP
@@ -179,7 +180,9 @@ Le dipendenze nuove, tutte dal registro pubblico e con versione esatta, sono:
 - `rcgen` 0.14.12 per la generazione del certificato;
 - `x509-cert` 0.3.1 per leggere lo SPKI di un DER;
 - `p256` 0.14.0 senza feature predefinite, con le sole `arithmetic`, `pkcs8` e
-  `std`, già presente per il pairing, per la conversione dello scalare.
+  `std`, già presente per il pairing, per la conversione dello scalare;
+- `socket2` 0.6.6, senza feature, per fissare `IPV6_V6ONLY=0` prima del bind
+  del listener: `std` non espone l'opzione.
 
 Il loro albero — `ring`, `rustls-pki-types`, `rustls-webpki`, `ecdsa`, `pkcs8`,
 `spki`, `x509-parser`, `time`, `nom` e le crate di supporto — è ammesso dal test
@@ -198,5 +201,4 @@ del perimetro con i grafi esatti di `cargo metadata`.
   e nei riavvii.
 - P2 porta le associazioni agli schemi 2 e 3 del registro; P3 il primo
   collegamento con `welcome`/`welcomeAck` e la credenziale; P4 la superficie B;
-  P5 l'ascolto controllato sulla rete locale con TB-09 e TB-16 estese e con il
-  bind esplicito di `IPV6_V6ONLY`.
+  P5 l'ascolto controllato sulla rete locale con TB-09 e TB-16 estese.

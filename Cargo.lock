@@ -895,6 +895,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72eb374a00caee87801f0a1743c2bd95da0118975f115310ed9a40e5c269f589"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1049,6 +1059,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "totum-contract",
  "windows-sys 0.61.2",
  "x509-cert",

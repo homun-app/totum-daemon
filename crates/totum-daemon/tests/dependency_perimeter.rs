@@ -32,7 +32,7 @@ const WORKSPACE_PACKAGES: [&str; 4] = [
 /// provider `ring`, `rcgen` e `x509-cert` per il certificato dell'hub,
 /// `p256` con la codifica PKCS#8 e le loro dipendenze, tutte dal registro
 /// pubblico.
-const APPROVED_DEPENDENCIES: [&str; 124] = [
+const APPROVED_DEPENDENCIES: [&str; 125] = [
     "aead",
     "aes",
     "aes-gcm",
@@ -123,6 +123,7 @@ const APPROVED_DEPENDENCIES: [&str; 124] = [
     "sha2",
     "shlex",
     "signature",
+    "socket2",
     "spki",
     "subtle",
     "syn",
@@ -174,7 +175,7 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 22] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 23] = [
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
     ("totum-daemon", "aes_gcm", &["normal"]),
@@ -193,6 +194,8 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 22] = [
     ("totum-daemon", "serde", &["normal"]),
     ("totum-daemon", "serde_json", &["normal"]),
     ("totum-daemon", "sha2", &["normal"]),
+    // Bind IPv6 dual-stack esplicito del listener del canale (D13 P1).
+    ("totum-daemon", "socket2", &["normal"]),
     // Il nome dell'edge è quello della dichiarazione Cargo, non del pacchetto.
     ("totum-daemon", "windows_sys", &["normal"]),
     ("totum-daemon", "x509_cert", &["normal"]),
@@ -204,7 +207,7 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 22] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 82] = [
+const EXTERNAL_EDGES: [(&str, &[&str]); 83] = [
     ("aead", &["common", "inout"]),
     ("aes", &["cipher", "cpubits", "cpufeatures"]),
     (
@@ -435,6 +438,7 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 82] = [
     ("serdect", &["base16ct", "serde"]),
     ("sha2", &["cfg_if", "cpufeatures", "digest"]),
     ("signature", &["digest", "rand_core"]),
+    ("socket2", &["libc", "windows_sys"]),
     ("spki", &["base64ct", "der"]),
     ("syn", &["proc_macro2", "quote", "unicode_ident"]),
     ("synstructure", &["proc_macro2", "quote", "syn"]),

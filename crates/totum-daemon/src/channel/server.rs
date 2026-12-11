@@ -14,11 +14,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::ChannelError;
 
@@ -232,24 +233,25 @@ impl fmt::Debug for Server {
 impl Server {
     /// Apre l'ascolto su tutte le interfacce.
     ///
-    /// La preferenza è un socket IPv6 dual-stack (`[::]`), che sulle
-    /// piattaforme supportate accetta anche IPv4 mappato; se IPv6 non è
-    /// disponibile si ripiega su `0.0.0.0`. Una porta occupata è un errore
-    /// esplicito: la collisione si verifica all'avvio, non si nasconde.
+    /// La preferenza è un socket IPv6 con `IPV6_V6ONLY=0` impostato
+    /// esplicitamente, che accetta anche IPv4 mappato — su Windows il valore
+    /// predefinito è il contrario —; se IPv6 non è disponibile si ripiega su
+    /// `0.0.0.0`. Una porta occupata è un errore esplicito: la collisione si
+    /// verifica all'avvio, non si nasconde.
     pub fn bind(
         port: u16,
         config: Arc<ServerConfig>,
         limits: Limits,
     ) -> Result<Self, ChannelError> {
-        let listener =
-            match TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
-                Ok(listener) => listener,
-                Err(ipv6_error) => TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
-                    .map_err(|_| ChannelError::Bind {
-                        port,
-                        source: ipv6_error,
-                    })?,
-            };
+        let listener = match dual_stack_listener(port) {
+            Ok(listener) => listener,
+            Err(ipv6_error) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|_| {
+                ChannelError::Bind {
+                    port,
+                    source: ipv6_error,
+                }
+            })?,
+        };
         Ok(Self {
             listener,
             config,
@@ -300,6 +302,19 @@ impl Server {
             _admission: admission,
         }))
     }
+}
+
+/// Crea il listener IPv6 dual-stack prima del bind.
+///
+/// `socket2` è necessario perché `std` non espone `IPV6_V6ONLY`: senza il
+/// valore esplicito un host Windows resterebbe raggiungibile soltanto via
+/// IPv6. Il backlog coincide con quello usato da `std`.
+fn dual_stack_listener(port: u16) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(false)?;
+    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+    socket.listen(128)?;
+    Ok(TcpListener::from(socket))
 }
 
 /// Connessione autenticata.

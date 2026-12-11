@@ -179,7 +179,9 @@ fn the_settings_round_trip_through_the_verified_root() {
         .expect("radice bloccata")
         .share();
     let commit = super::save(&shared, &settings).expect("salvataggio");
-    assert!(commit.durable());
+    // Su Windows la voce di directory non è sincronizzabile: il commit è
+    // riuscito ma la durabilità non è confermata.
+    assert_eq!(commit.durable(), cfg!(unix));
     assert_eq!(
         super::load(shared.verified_root()).expect("lettura"),
         Some(settings)
