@@ -83,6 +83,18 @@ pub fn hub_public_key(
     let scalar = archive::scalar(root)?;
     archive::public_key(&scalar)
 }
+
+/// Scalare dell'hub per la costruzione del certificato del canale (D13).
+///
+/// Il materiale è restituito solo all'interno del crate, in un contenitore
+/// azzerato all'uscita, e non può essere raggiunto dalla CLI né dai contratti.
+/// Il file assente o inutilizzabile è un errore e non viene rigenerato.
+pub(crate) fn hub_key_scalar(
+    root: &VerifiedRoot,
+) -> Result<zeroize::Zeroizing<[u8; archive::HUB_KEY_BYTES]>, IdentityError> {
+    archive::scalar(root).map(zeroize::Zeroizing::new)
+}
+
 /// Versione dello schema di identità scritta da questo incremento.
 pub const IDENTITY_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema di identità scritta da D3, ancora leggibile.

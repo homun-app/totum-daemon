@@ -19,6 +19,11 @@ path = "src/lib.rs"
 # `pakery-crypto`, `pakery-spake2plus`), il generatore richiesto dalla
 # cerimonia (`rand_core`), le primitive del canale provvisorio (`hmac`, `hkdf`,
 # `pbkdf2`, `aes-gcm`) e la cancellazione del materiale transitorio (`zeroize`).
+# D13 P1 (AD-041) aggiunge il trasporto del canale del controller: `rustls`
+# 0.23.46 con provider `ring`, TLS 1.3 soltanto, senza `aws-lc-rs`; `rcgen`
+# 0.14.12 costruisce il certificato dell'hub e la PKI sintetica delle prove;
+# `x509-cert` 0.3.1 estrae lo SPKI del certificato del controller; `p256`
+# 0.14.0 (già nell'albero di D12) converte lo scalare dell'archivio in PKCS#8.
 [dependencies]
 aes-gcm = "=0.11.1"
 hkdf = "=0.13.0"
@@ -26,13 +31,17 @@ hmac = "=0.13.0"
 pakery-core = "=0.6.2"
 pakery-crypto = { version = "=0.6.2", default-features = false, features = ["std", "p256", "spake2plus"] }
 pakery-spake2plus = "=0.6.2"
+p256 = { version = "=0.14.0", features = ["pkcs8"] }
 pbkdf2 = "=0.13.0"
 rand_core = { version = "=0.10.1", default-features = false }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "ring"] }
 redb = "=5.0.0"
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11.3"
 totum-contract = { path = "../totum-contract" }
+x509-cert = { version = "=0.3.1", default-features = false, features = ["std"] }
 zeroize = "=1.9.1"
 
 [target.'cfg(unix)'.dependencies]
