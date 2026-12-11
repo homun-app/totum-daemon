@@ -265,10 +265,19 @@ fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
-        let expected = format!(
-            "Daemon: raggiungibile\nVersione del daemon: {version}\nIdentità: non inizializzata\nHub: attivo\nSessioni: 0, concluse 0\n"
+        // D11: la prima esecuzione genera la chiave, quindi l'impronta è
+        // presente ma casuale.
+        let prefix = format!(
+            "Daemon: raggiungibile\nVersione del daemon: {version}\nIdentità: presente, impronta "
         );
-        assert_eq!(stdout, expected, "la risposta è quella del daemon reale");
+        let rest = stdout
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("intestazione inattesa:\n{stdout}"));
+        let (fingerprint, tail) = rest
+            .split_once('\n')
+            .unwrap_or_else(|| panic!("impronta senza fine riga:\n{stdout}"));
+        assert_eq!(fingerprint.len(), 16, "impronta: {fingerprint}");
+        assert_eq!(tail, "Hub: attivo\nSessioni: 0, concluse 0\n");
         assert!(output.stderr.is_empty(), "stderr vuoto");
     }
     assert_eq!(

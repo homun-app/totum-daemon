@@ -598,7 +598,9 @@ fn partial_initial_states_are_completed_without_rewriting_present_files() {
     // Archivio e identità schema 2 presenti: manca soltanto il registro.
     let scratch = Scratch::new("controllers-missing");
     let state = scratch.create_state();
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let archive = scratch.write_file(&state, KEY_ARCHIVE_FILE, KEY_ARCHIVE);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let identity = scratch.write_file(&state, IDENTITY_FILE, IDENTITY_INITIAL);
     #[cfg(unix)]
     let before = (inode(&archive), inode(&identity));
@@ -624,6 +626,7 @@ fn partial_initial_states_are_completed_without_rewriting_present_files() {
     // Registro presente e identità mancante: archivio e identità sono creati.
     let scratch = Scratch::new("identity-missing");
     let state = scratch.create_state();
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let controllers = scratch.write_file(&state, CONTROLLERS_FILE, CONTROLLERS_INITIAL);
     #[cfg(unix)]
     let before = inode(&controllers);

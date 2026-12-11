@@ -874,12 +874,12 @@ pub(super) fn random_bytes(buffer: &mut [u8]) -> Result<(), PlatformError> {
                 &mut buffer[offset..],
                 rustix::rand::GetRandomFlags::empty(),
             ) {
-                Ok(filled) if filled.is_empty() => {
+                Ok(0) => {
                     return Err(PlatformError::entropy(
                         "getrandom non ha prodotto alcun byte",
                     ));
                 }
-                Ok(filled) => offset += filled.len(),
+                Ok(filled) => offset += filled,
                 Err(Errno::INTR) => continue,
                 Err(errno) => {
                     return Err(PlatformError::entropy(format!("getrandom: {errno}")));
