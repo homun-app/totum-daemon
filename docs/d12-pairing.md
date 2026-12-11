@@ -1,0 +1,109 @@
+# Pairing dell'hub con un controller (D12)
+
+Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza) implementato**. La cerimonia SPAKE2+ (P2), il commit dell'associazione con il registro e `totum pair` (P3) sono i passi successivi dello stesso incremento. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
+
+## Perimetro e punto di stop
+
+D12 associa un controller all'hub con una cerimonia locale: una challenge monouso, un codice lungo per il QR e uno breve per l'inserimento manuale, uno scambio SPAKE2+, un canale provvisorio cifrato per le chiavi pubbliche di identità, un codice di verifica mostrato su entrambe le parti, una conferma locale sul computer e il commit di un'associazione nel registro. Fuori da D12 restano:
+
+- il canale del controller e la prova di possesso (D13);
+- la credenziale del relay e il pairing su rete non locale (D13, Q05 e Q22);
+- il QR, il client mobile e l'interfaccia di conferma grafica;
+- il ruolo predefinito del controller (Q21) e le azioni amministrative dallo stesso account (Q31).
+
+**Punto di stop su Q21.** ADR-033 decide soltanto che la chiave del controller è protetta dall'autenticazione biometrica del telefono. Il ruolo predefinito, la matrice delle operazioni e il ripiego sul codice del dispositivo non sono decisi. D12 non li anticipa: l'associazione nasce con [`ControllerGrants::none()`](../crates/totum-daemon/src/controller_registry.rs) — classe massima `h`, nessuna destinazione e nessun tipo ammesso, quindi nessuna visibilità — e il ruolo predefinito verrà proposto al proprietario come opzione separata. Un pairing che scegliesse grant impliciti deciderebbe Q21 di fatto; questo non avviene.
+
+## Incrementi
+
+| Passo | Contenuto | Stato |
+| --- | --- | --- |
+| P1 | record `pairing.json` schema 1, macchina degli stati, scadenza, tentativi, persistenza atomica | implementato |
+| P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | da autorizzare |
+| P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | da autorizzare |
+
+P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà, così P2 e P3 non cambiano il formato del file.
+
+## Formato `pairing.json`
+
+Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come gli altri documenti amministrati, e termina con un solo a capo.
+
+```json
+{
+  "schemaVersion": 1,
+  "pairingId": "<32 cifre esadecimali minuscole>",
+  "state": "open",
+  "challenge": "<64 cifre esadecimali minuscole>",
+  "salt": "<32 cifre esadecimali minuscole>",
+  "expiresAtMs": 1765450000000,
+  "attempts": 0,
+  "controller": null,
+  "outcome": null
+}
+```
+
+- `pairingId` è 16 byte casuali; identifica la cerimonia e lega esito e recupero. `challenge` sono 32 byte casuali: il codice lungo del QR e il codice breve derivano da qui. `salt` sono 16 byte casuali per il rafforzamento della password PAKE.
+- `expiresAtMs` è l'istante di scadenza in millisecondi dall'epoca Unix, calcolato all'apertura; non è mai zero.
+- `attempts` conta gli scambi e le conferme fallite; non supera [`MAX_ATTEMPTS`](../crates/totum-daemon/src/pairing/mod.rs).
+- `controller`, presente da `proposed` in poi, è `{"id","name","fingerprint"}`: identificativo opaco di 32 esadecimali minuscoli scelto dall'hub, nome stampabile di al massimo 64 caratteri e impronta della chiave pubblica del controller in 16 esadecimali minuscoli.
+- `outcome`, presente soltanto in `confirmed`, è `{"nonce","mac"}`: nonce di 16 byte e MAC HMAC-SHA256 di 32 byte, entrambi esadecimali minuscoli. In P1 è persistito e validato nella forma; il calcolo e la verifica appartengono a P3.
+- Campi sconosciuti, duplicati, valori con maiuscole, lunghezze diverse o stati incoerenti con la presenza di `controller` e `outcome` rendono il documento inutilizzabile. Una `schemaVersion` diversa da 1 è uno schema futuro: non viene migrata e non viene riscritta.
+- Il documento non contiene chiavi private, `K_shared`, password PAKE né codici in chiaro oltre alla materiale casuale della challenge, che è pubblica per costruzione.
+
+## Macchina degli stati
+
+| Stato | Significato | Transizioni ammesse |
+| --- | --- | --- |
+| assente | nessun pairing, o file rimosso dall'amministrazione | apertura di un pairing |
+| `open` | challenge emessa, in attesa del primo scambio | `proposed`, `expired`, `cancelled`, conteggio di un tentativo fallito |
+| `proposed` | scambio riuscito, controller descritto, in attesa della conferma locale | `committing`, `expired`, `cancelled`, conteggio di un tentativo fallito |
+| `committing` | conferma locale acquisita, esito pronto, associazione in scrittura | `confirmed` |
+| `confirmed` | associazione scritta, esito servito con nonce e MAC | nessuna: un nuovo pairing sostituisce il record |
+| `expired` | finestra scaduta senza commit | nessuna: un nuovo pairing sostituisce il record |
+| `cancelled` | annullamento locale o tentativi esauriti | nessuna: un nuovo pairing sostituisce il record |
+
+- Una nuova apertura è ammessa soltanto da assente o da uno stato terminale; con `open`, `proposed` o `committing` il rifiuto è `notOpen`. La sostituzione di un record terminale conserva l'esito servito fino a quel momento soltanto nella risposta già consegnata, non nel nuovo file.
+- `expire_if_due` agisce su `open` e `proposed` e non su `committing`: una volta acquisita la conferma, la scadenza è valutata nel passo che apre il commit e non può più interromperlo. È lo stesso ordine dello spike (G6): vince chi arriva primo fra commit e scadenza.
+- `confirmed` non scade con il tempo: l'esito resta servito entro la conservazione del record.
+- Terminale significa `confirmed`, `expired` o `cancelled`. Una seconda conferma o un annullamento su un terminale riceve `alreadyResolved` con lo stato corrente; non è un errore di trasporto.
+
+## Scadenza e tentativi
+
+- La finestra dura 120 secondi dall'apertura. Una challenge scaduta non torna valida nemmeno dopo il riavvio del daemon, perché la scadenza è persistita e verificata a ogni transizione.
+- Al massimo 5 tentativi per finestra. Ogni scambio o conferma fallita è contata e persistita prima di rispondere; il quinto tentativo fallito porta il record a `cancelled`. Il conteggio non si azzera.
+- La scadenza è controllata nella stessa chiamata che decide la transizione, prima di applicarla; se è dovuta, il record passa a `expired` ed è salvato, e la transizione richiesta non avviene.
+
+## Commit dell'associazione (P3)
+
+Il registro dei controller resta in `controllers.json`, il record del pairing in `pairing.json`: due file, quindi due scritture. L'ordine è fissato per non perdere né duplicare un'associazione:
+
+1. `proposed` → `committing`, con `outcome` già calcolato e persistito; questa scrittura è il punto di non ritorno della conferma locale.
+2. inserimento nel registro con la voce già descritta (`Controller::new(id, name)` e grant `none`), scritta con la sostituzione atomica dell'amministrazione; **questa scrittura è il punto di commit dell'associazione**.
+3. `committing` → `confirmed`.
+
+All'apertura, un record `committing` viene riconciliato in avanti: se il registro contiene l'identificativo, il passo 2 era avvenuto e il record passa a `confirmed` senza riscrivere il registro; se non lo contiene, il passo 2 può essere ripetuto con lo stesso identificativo (l'inserimento è idempotente per identificativo) e poi il record passa a `confirmed`. Non esiste un ritorno a `proposed`: la conferma locale è già avvenuta e non viene chiesta due volte. Una scadenza sopraggiunta dopo il passo 1 non interrompe il commit.
+
+L'evento `controllerChanged` e la revisione dei grant seguono il percorso dell'amministrazione (D10): grant `none` non ampliano nulla e non richiedono una seconda conferma oltre a quella della cerimonia.
+
+## Cerimonia e codici (P2)
+
+Parametri fissati dallo spike e da ADR-022, da attuare nel passo P2:
+
+- suite SPAKE2+ P-256-SHA256-HKDF-SHA256-HMAC-SHA256 di RFC 9383, con `pakery-spake2plus` 0.6.2 (checksum `7cc5b0ab63faeb66b6ad1e152f2322baf04756f89dbfbf67ab3ad20410b48bf7`);
+- rafforzamento della password PAKE con PBKDF2-HMAC-SHA256, 1000 iterazioni e il sale della challenge;
+- chiavi derivate da `K_shared` con HKDF-SHA256 senza sale e le etichette `totum-e2/v1/pairing-channel/aead-key`, `totum-e2/v1/recovery/mac-key`, `totum-e2/v1/verify/mac-key`;
+- canale provvisorio AES-256-GCM con la chiave del canale; entro il canale viaggiano le chiavi pubbliche di identità e i nomi, mai la password;
+- codice di verifica di 8 cifre: HMAC-SHA256 con la chiave di verifica su chiave pubblica hub ‖ chiave pubblica controller ‖ digest del transcript, troncamento dinamico come in RFC 4226 sezione 5.3;
+- esito e recupero senza cifratura né segreti: pairing ID, nonce, stato e MAC; una risposta a una richiesta di recupero deve riportare il pairing ID e la nonce di quella richiesta ed è respinta prima di qualunque transizione se riferita a una richiesta diversa;
+- nessuna associazione senza la conferma locale esplicita; un intermediario che conosce il codice produce due codici di verifica diversi e la richiesta di conferma mostra il nome e l'impronta dell'attaccante.
+
+Le dipendenze nuove ammesse da P2 sono `pakery-spake2plus` 0.6.2 e, per le primitive, `hmac` 0.13.0, `hkdf` 0.13.0, `pbkdf2` 0.13.0 e `aes-gcm` 0.11.1, compatibili con `sha2` 0.11 e `digest` 0.11 già presenti. Nessun'altra crate entra senza una decisione registrata; il test del perimetro delle dipendenze viene aggiornato, non disattivato.
+
+## Prove (P1)
+
+Le prove d'integrazione in `crates/totum-daemon/tests/d12_pairing.rs` usano radici temporanee sotto `target/` e coprono: apertura e forma canonica del documento; transizioni ammesse e rifiuti `notOpen`, `alreadyResolved`; scadenza persistita e non reversibile nemmeno dopo il ricaricamento; conteggio dei tentativi fino a `cancelled`; incoerenze fra stato, `controller` e `outcome`; schema futuro; documento oltre il limite; scrittura atomica con temporaneo protetto e sostituzione; ricaricamento di `open`, `proposed` e `confirmed`; assenza del file come stato iniziale e nessuna scrittura durante una lettura.
+
+## Limiti noti
+
+- Il record terminale resta nel file finché un nuovo pairing lo sostituisce: non esiste ancora una retention configurabile, perché il pairing non è collegato al journal né alla diagnostica.
+- P1 non offre comandi: né il daemon residente né `totum` leggono o scrivono `pairing.json`. Il collegamento al binario, la supervisione del processo e la conferma interattiva appartengono a P3.
+- Senza canale (D13) la cerimonia è provata in libreria con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.

@@ -87,6 +87,7 @@ pub mod hub;
 pub mod identity;
 pub mod journal;
 pub mod lifecycle;
+pub mod pairing;
 pub mod platform;
 pub mod registry;
 pub mod requests;
