@@ -14,11 +14,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use totum_daemon::identity;
 use totum_daemon::platform;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// Un figlio forchettato da un'altra prova eredita il descrittore del lock
+/// nella finestra prima di `exec`: le prove si serializzano per non aprire
+/// quella finestra fra il rilascio e la riacquisizione del lock.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Scratch {
     path: PathBuf,
@@ -136,6 +146,7 @@ fn fingerprint_after<'a>(text: &'a str, prefix: &str) -> &'a str {
 
 #[test]
 fn identity_status_does_not_create_the_state_root() {
+    let _serial = serial();
     let scratch = Scratch::new("absent");
     let output = scratch.run(&["identity", "status"]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
@@ -151,6 +162,7 @@ fn identity_status_does_not_create_the_state_root() {
 
 #[test]
 fn identity_status_reports_the_archive_and_the_reduced_protection() {
+    let _serial = serial();
     let scratch = Scratch::new("status");
     scratch.initialize();
     let output = scratch.run(&["identity", "status"]);
@@ -176,6 +188,7 @@ fn identity_status_reports_the_archive_and_the_reduced_protection() {
 
 #[test]
 fn identity_reset_requires_confirmation_and_changes_nothing() {
+    let _serial = serial();
     let scratch = Scratch::new("reset-without-confirm");
     let state = scratch.initialize();
     let before = fs::read(state.join(identity::KEY_ARCHIVE_FILE)).expect("archivio");
@@ -195,6 +208,7 @@ fn identity_reset_requires_confirmation_and_changes_nothing() {
 
 #[test]
 fn identity_reset_replaces_the_key_and_revokes_every_controller() {
+    let _serial = serial();
     let scratch = Scratch::new("reset");
     let state = scratch.initialize();
     scratch.seed_registry(&state);
@@ -233,6 +247,7 @@ fn identity_reset_replaces_the_key_and_revokes_every_controller() {
 
 #[test]
 fn identity_reset_is_refused_while_the_root_is_locked() {
+    let _serial = serial();
     let scratch = Scratch::new("reset-locked");
     let state = scratch.initialize();
     let before = fs::read(state.join(identity::KEY_ARCHIVE_FILE)).expect("archivio");
@@ -256,6 +271,7 @@ fn identity_reset_is_refused_while_the_root_is_locked() {
 
 #[test]
 fn identity_reset_refuses_a_never_initialized_root_and_creates_no_files() {
+    let _serial = serial();
     let scratch = Scratch::new("reset-uninitialized");
     let state = scratch.create_state();
     let output = scratch.run(&["identity", "reset", "--confirm"]);
