@@ -19,11 +19,13 @@
 //! del controller di prova locale sono rifiutati senza [`Confirmation::Confirmed`].
 //! Gli eventi non contengono percorsi, prompt, impronte o altri contenuti.
 //!
-//! Il controller di prova locale `local-test` (M3.1) è l'unica voce che
-//! l'amministrazione crea: nome e grant sono fissi, si attiva con
+//! Il controller di prova locale `local-test` (M3.1) si attiva con
 //! [`Administration::enable_local_test`] e si disattiva con
-//! [`Administration::disable_local_test`]. Ogni altro controller resta fuori:
-//! l'inserimento appartiene al pairing.
+//! [`Administration::disable_local_test`], con nome e grant fissi. L'altra
+//! voce che l'amministrazione può inserire è quella nata dal pairing (D12
+//! P3), con [`Administration::register_paired`]: inserimento idempotente per
+//! identificativo e grant [`ControllerGrants::none()`]. Ogni altra voce resta
+//! fuori: l'inserimento libero appartiene soltanto all'amministrazione locale.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -353,6 +355,46 @@ impl Administration {
             });
         }
         let change = registry.set_grants(id, grants)?;
+        self.commit_registry(registry, change, journal)
+    }
+
+    /// Inserisce la voce nata da un pairing (D12 P3), in modo idempotente.
+    ///
+    /// La voce entra attiva con [`ControllerGrants::none()`]: nessuna
+    /// destinazione, nessun tipo e classe massima `high` finché il ruolo
+    /// predefinito non sarà deciso. Una voce già presente con lo stesso nome,
+    /// attiva e con grant `none` è un inserimento già avvenuto e non cambia
+    /// nulla; una voce diversa con lo stesso identificativo è un conflitto e
+    /// non viene toccata. Non richiede conferma: la conferma della cerimonia
+    /// è già avvenuta e i grant non ampliano nulla.
+    pub(crate) fn register_paired(
+        &self,
+        id: &str,
+        name: &str,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        if let Some(existing) = registry.get(id) {
+            let intact = existing.state == crate::controller_registry::ControllerState::Active
+                && existing.name == name
+                && existing.grants == ControllerGrants::none();
+            if intact {
+                return Ok(RegistryApplied {
+                    change: Change {
+                        controller: id.to_owned(),
+                        kind: controller_registry::ChangeKind::Paired,
+                        grant_revision: registry.grant_revision(),
+                        changed: false,
+                    },
+                    durability: None,
+                    event_seq: None,
+                });
+            }
+            return Err(AdminError::Registry(RegistryError::Duplicate {
+                id: id.to_owned(),
+            }));
+        }
+        let change = registry.insert_paired(id, name)?;
         self.commit_registry(registry, change, journal)
     }
 

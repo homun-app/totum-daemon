@@ -157,6 +157,7 @@ fn payload(name: &str, key: &[u8]) -> Vec<u8> {
         "schemaVersion": 1,
         "name": name,
         "publicKey": hex(key),
+        "recoveryNonce": "5c".repeat(16),
     })
     .to_string()
     .into_bytes()
@@ -186,6 +187,7 @@ fn long_code_ceremony_establishes_the_channel_and_equal_verification_codes() {
     let description = session.open(&message).expect("descrizione del controller");
     assert_eq!(description.name(), "Pixel di prova");
     assert_eq!(description.public_key(), controller_key.as_slice());
+    assert_eq!(description.recovery_nonce(), [0x5c; 16]);
 
     let reply = session
         .encrypt(&[0x07; 12], b"pairing accepted")
@@ -306,36 +308,52 @@ fn the_payload_must_be_canonical_and_on_curve() {
     let context = ceremony::context(record.pairing_id());
     let channel = controller_aead_key(&session_key);
 
+    let nonce = "5c".repeat(16);
     let documents: Vec<Vec<u8>> = vec![
-        json!({"schemaVersion": 2, "name": "Pixel", "publicKey": hex(&public_key(5))})
+        json!({
+            "schemaVersion": 2,
+            "name": "Pixel",
+            "publicKey": hex(&public_key(5)),
+            "recoveryNonce": nonce,
+        })
+        .to_string()
+        .into_bytes(),
+        json!({"schemaVersion": 1, "name": "", "publicKey": hex(&public_key(5)), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
-        json!({"schemaVersion": 1, "name": "", "publicKey": hex(&public_key(5))})
+        json!({"schemaVersion": 1, "name": "a\nb", "publicKey": hex(&public_key(5)), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
-        json!({"schemaVersion": 1, "name": "a\nb", "publicKey": hex(&public_key(5))})
+        json!({"schemaVersion": 1, "name": "x".repeat(65), "publicKey": hex(&public_key(5)), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
-        json!({"schemaVersion": 1, "name": "x".repeat(65), "publicKey": hex(&public_key(5))})
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "00".repeat(32), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
-        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "00".repeat(32)})
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "zz".repeat(33), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
-        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "zz".repeat(33)})
-            .to_string()
-            .into_bytes(),
-        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "04".repeat(33)})
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": "04".repeat(33), "recoveryNonce": nonce})
             .to_string()
             .into_bytes(),
         json!({
             "schemaVersion": 1,
             "name": "Pixel",
             "publicKey": hex(&public_key(5)),
+            "recoveryNonce": nonce,
             "extra": true,
         })
         .to_string()
         .into_bytes(),
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": hex(&public_key(5))})
+            .to_string()
+            .into_bytes(),
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": hex(&public_key(5)), "recoveryNonce": "5c".repeat(15)})
+            .to_string()
+            .into_bytes(),
+        json!({"schemaVersion": 1, "name": "Pixel", "publicKey": hex(&public_key(5)), "recoveryNonce": "5C".repeat(16)})
+            .to_string()
+            .into_bytes(),
     ];
     for (index, document) in documents.iter().enumerate() {
         let message = controller_encrypt(&channel, &context, &[0x20; 12], document);

@@ -1,13 +1,13 @@
-//! Record persistito del pairing e macchina degli stati (D12 P1).
+//! Record persistito, cerimonia e commit del pairing (D12).
 //!
 //! Il pairing associa un controller all'hub con una cerimonia locale
 //! ([`docs/d12-pairing.md`](../../../docs/d12-pairing.md)). Questo modulo
 //! possiede il documento `pairing.json` schema 1, le transizioni ammesse fra
 //! gli stati, la scadenza della finestra e il conteggio dei tentativi; da P2
 //! [`ceremony`] aggiunge la cerimonia SPAKE2+ con il canale provvisorio e il
-//! codice di verifica, sempre come libreria e senza trasporto. Il commit
-//! dell'associazione nel registro (P3) si appoggia a queste stesse transizioni
-//! e allo stesso formato.
+//! codice di verifica, sempre come libreria e senza trasporto, e da P3
+//! [`commit`] scrive l'associazione nel registro con l'esito servito e
+//! [`flow`] guida il canale di prova su flussi di testo.
 //!
 //! Regole:
 //!
@@ -44,6 +44,8 @@ use crate::controller_registry::MAX_NAME_CHARS;
 use crate::platform::{self, PlatformError};
 
 pub mod ceremony;
+pub mod commit;
+pub mod flow;
 mod store;
 
 pub use store::{Durability, load, save};
@@ -164,13 +166,14 @@ impl Proposal {
 
 /// Esito di un pairing confermato: nonce e MAC di 32 byte.
 ///
-/// In P1 il valore è persistito e convalidato nella forma; il calcolo e la
-/// verifica del MAC appartengono a P3, che dispone della chiave di recupero
-/// derivata dalla cerimonia.
+/// In P1 il valore è persistito e convalidato nella forma; da P3 la nonce è
+/// scelta dal controller nel payload del canale provvisorio e il MAC è
+/// `HMAC-SHA256` con la chiave di recupero derivata dalla cerimonia, calcolato
+/// una sola volta prima del commit e soltanto conservato.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Outcome {
-    /// Nonce scelta dall'hub.
+    /// Nonce scelta dal controller e legata all'esito.
     pub nonce: String,
     /// MAC della risposta.
     pub mac: String,

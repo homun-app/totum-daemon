@@ -21,8 +21,10 @@
 //! - l'impronta è `SHA-256(k)[..8]` in esadecimale minuscolo: identifica la
 //!   chiave locale e non è un segreto, ma non è una prova di possesso.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use pakery_core::crypto::CpaceGroup;
+use pakery_crypto::P256Group;
 use sha2::{Digest, Sha256};
 
 use crate::platform::VerifiedRoot;
@@ -36,6 +38,8 @@ pub const KEY_ARCHIVE_FILE: &str = "keys.json";
 pub const KEY_ARCHIVE_SCHEMA_VERSION: u64 = 1;
 /// Lunghezza dello scalare in byte.
 pub const HUB_KEY_BYTES: usize = 32;
+/// Lunghezza della chiave pubblica compressa in byte.
+pub const HUB_PUBLIC_KEY_BYTES: usize = 33;
 /// Lunghezza del campo `hubKey` in caratteri esadecimali.
 const HUB_KEY_HEX_LEN: usize = 2 * HUB_KEY_BYTES;
 /// Byte dell'impronta: i primi otto del digest SHA-256.
@@ -83,6 +87,42 @@ pub(super) fn observe(root: &VerifiedRoot) -> super::ArchiveObservation {
         },
         Err(error) => super::ArchiveObservation::Unusable(error),
     }
+}
+
+/// Scalare dell'hub dalla radice verificata.
+///
+/// Il file assente non viene creato: la chiave appartiene all'inizializzazione
+/// dell'identità, non alla lettura. Un documento inutilizzabile è un errore e
+/// non viene rigenerato.
+pub(super) fn scalar(root: &VerifiedRoot) -> Result<[u8; HUB_KEY_BYTES], IdentityError> {
+    let path = root.path().join(KEY_ARCHIVE_FILE);
+    let Some(bytes) = super::read_bounded(root, KEY_ARCHIVE_FILE)? else {
+        return Err(IdentityError::MissingKeyArchive { path });
+    };
+    parse(&bytes, &path)
+}
+
+/// Chiave pubblica compressa SEC1 della chiave dell'hub.
+///
+/// Lo scalare è già convalidato; la moltiplicazione per il punto base non
+/// può fallire su un punto del gruppo e un esito impossibile è un errore
+/// interno, mai un valore predefinito.
+pub(super) fn public_key(
+    scalar: &[u8; HUB_KEY_BYTES],
+) -> Result<[u8; HUB_PUBLIC_KEY_BYTES], IdentityError> {
+    let mut wide = [0u8; 64];
+    wide[HUB_KEY_BYTES..].copy_from_slice(scalar);
+    let scalar = <P256Group as CpaceGroup>::scalar_from_wide_bytes(&wide).map_err(|error| {
+        IdentityError::InvalidDocument {
+            path: PathBuf::from(KEY_ARCHIVE_FILE),
+            detail: format!("scalare dell'hub rifiutato: {error}"),
+        }
+    })?;
+    let point = <P256Group as CpaceGroup>::basepoint_mul(&scalar).to_bytes();
+    let mut compressed = [0u8; HUB_PUBLIC_KEY_BYTES];
+    compressed[0] = if point[64] & 1 == 1 { 0x03 } else { 0x02 };
+    compressed[1..].copy_from_slice(&point[1..33]);
+    Ok(compressed)
 }
 
 /// Interpreta il documento e restituisce lo scalare.

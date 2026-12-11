@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::process::ExitCode;
 
 use totum_daemon::administration::{
@@ -27,6 +28,7 @@ use totum_daemon::controller_registry::{self, Registry};
 use totum_daemon::doctor;
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
+use totum_daemon::pairing::{self, commit as pairing_commit, flow as pairing_flow};
 use totum_daemon::platform;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -59,13 +61,19 @@ Comandi:
   autostart [status|install|remove]
   identity [status]             identità dell'hub: impronta e archivio (sola lettura)
   identity reset --confirm      revoca le associazioni e sostituisce la chiave dell'hub
+  pair                          associa un controller di prova dal canale locale (stdio)
+  pair recover --pairing-id <hex> --nonce <hex>
+                                esito di un pairing confermato (sola lettura)
+  pair cancel                   annulla una finestra di pairing ancora aperta
   doctor                        controlli locali in sola lettura
   --version
 
 Le modifiche richiedono che il daemon non sia in esecuzione.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
-e un daemon in esecuzione.";
+e un daemon in esecuzione. pair parla il canale di prova su stdin/stdout e
+chiede la conferma locale sul terminale: senza terminale l'associazione è
+rifiutata.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -125,6 +133,9 @@ fn main() -> ExitCode {
     }
     if command == OsStr::new("identity") {
         return identity_command(rest);
+    }
+    if command == OsStr::new("pair") {
+        return pair(rest);
     }
     if command == OsStr::new("doctor") {
         return if rest.is_empty() {
@@ -982,6 +993,151 @@ fn report_registry_applied(time: &str, applied: &administration::RegistryApplied
 struct Options {
     values: BTreeMap<String, Vec<String>>,
     flags: BTreeSet<String>,
+}
+
+/// `totum pair`: cerimonia sul canale di prova, recupero e annullamento.
+///
+/// Il pairing parla JSON a una riga per messaggio su stdin/stdout; la conferma
+/// locale arriva dal terminale e non dal canale, perché un controller non deve
+/// poter confermare al posto dell'utente. Il recupero è in sola lettura e non
+/// acquisisce il lock.
+fn pair(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match words.as_slice() {
+        [] => mutate(run_pairing),
+        [word] if word == "cancel" => mutate(cancel_pairing),
+        [word, rest @ ..] if word == "recover" => recover_pairing(rest),
+        _ => usage_error("argomenti non riconosciuti per pair"),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn run_pairing(shared: platform::SharedRoot) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let outcome = pairing_flow::run(&shared, &mut reader, &mut writer, now_ms, confirm_locally)
+        .map_err(|error| error.to_string())?;
+    drop(writer);
+    if outcome.committed.durability == pairing::Durability::Unknown
+        || outcome.committed.applied.durability == Some(administration::Durability::Unknown)
+    {
+        eprintln!("totum: durabilità non confermata per una scrittura del pairing");
+    }
+    Ok(())
+}
+
+fn cancel_pairing(shared: platform::SharedRoot) -> Result<(), String> {
+    match pairing_flow::cancel(&shared, now_ms()).map_err(|error| error.to_string())? {
+        None => Err("nessun pairing registrato".to_owned()),
+        Some(state) => {
+            println!("Pairing: {}", state.as_str());
+            Ok(())
+        }
+    }
+}
+
+fn recover_pairing(rest: &[String]) -> ExitCode {
+    let options = match Options::parse(rest) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    if !options.allows_only(&["pairing-id", "nonce"]) {
+        return usage_error("opzioni non riconosciute per pair recover");
+    }
+    let (Some(pairing_id), Some(nonce)) = (options.value("pairing-id"), options.value("nonce"))
+    else {
+        return usage_error("pair recover richiede --pairing-id e --nonce");
+    };
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => return fail("stato non inizializzato: avvia il daemon una volta"),
+        Err(error) => return fail(error),
+    };
+    let request = pairing_commit::RecoveryRequest { pairing_id, nonce };
+    match pairing_commit::recover(&root, request) {
+        Ok(recovery) => {
+            println!("{}", recovery.document());
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+/// Conferma locale sul terminale, mai sul canale del controller.
+fn confirm_locally(pending: &pairing_flow::Pending) -> bool {
+    let Some(mut terminal) = open_terminal() else {
+        eprintln!("totum: conferma locale non disponibile: serve un terminale");
+        return false;
+    };
+    let prompt = format!(
+        "Confermi l'associazione del controller \"{}\" (impronta {}, id {}, codice {})? [sì/no] ",
+        pending.name(),
+        pending.fingerprint(),
+        pending.controller_id(),
+        pending.code(),
+    );
+    if terminal.output.write_all(prompt.as_bytes()).is_err() || terminal.output.flush().is_err() {
+        return false;
+    }
+    let mut answer = String::new();
+    let mut reader = std::io::BufReader::new(&mut terminal.input);
+    if std::io::BufRead::read_line(&mut reader, &mut answer).is_err() {
+        return false;
+    }
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "s" | "si" | "sì" | "y" | "yes"
+    )
+}
+
+struct Terminal {
+    input: std::fs::File,
+    output: std::fs::File,
+}
+
+#[cfg(unix)]
+fn open_terminal() -> Option<Terminal> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let input = file.try_clone().ok()?;
+    Some(Terminal {
+        input,
+        output: file,
+    })
+}
+
+#[cfg(windows)]
+fn open_terminal() -> Option<Terminal> {
+    let input = std::fs::OpenOptions::new().read(true).open("CONIN$").ok()?;
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .open("CONOUT$")
+        .ok()?;
+    Some(Terminal { input, output })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_terminal() -> Option<Terminal> {
+    None
 }
 
 impl Options {

@@ -50,8 +50,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
-    CHALLENGE_BYTES, FINGERPRINT_BYTES, PAIRING_ID_BYTES, PairingError, Proposal, Record,
-    SALT_BYTES, State, hex_lower,
+    CHALLENGE_BYTES, FINGERPRINT_BYTES, OUTCOME_NONCE_BYTES, PAIRING_ID_BYTES, PairingError,
+    Proposal, Record, SALT_BYTES, State, hex_lower,
 };
 use crate::controller_registry::MAX_NAME_CHARS;
 use crate::platform::{self, PlatformError};
@@ -485,6 +485,7 @@ impl Session {
 pub struct ControllerDescription {
     name: String,
     public_key: [u8; CONTROLLER_PUBLIC_KEY_BYTES],
+    recovery_nonce: [u8; OUTCOME_NONCE_BYTES],
 }
 
 impl ControllerDescription {
@@ -516,6 +517,13 @@ impl ControllerDescription {
             })?;
         let mut public_key = [0u8; CONTROLLER_PUBLIC_KEY_BYTES];
         public_key.copy_from_slice(&bytes);
+        let nonce = decode_hex(&document.recovery_nonce, OUTCOME_NONCE_BYTES).map_err(|error| {
+            CeremonyError::Payload {
+                detail: error.to_string(),
+            }
+        })?;
+        let mut recovery_nonce = [0u8; OUTCOME_NONCE_BYTES];
+        recovery_nonce.copy_from_slice(&nonce);
         let point =
             SuiteGroup::from_bytes(&public_key).map_err(|error| CeremonyError::Payload {
                 detail: format!("chiave pubblica del controller rifiutata: {error}"),
@@ -528,6 +536,7 @@ impl ControllerDescription {
         Ok(Self {
             name: document.name,
             public_key,
+            recovery_nonce,
         })
     }
 
@@ -539,6 +548,11 @@ impl ControllerDescription {
     /// Chiave pubblica compressa del controller.
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
+    }
+
+    /// Nonce di recupero scelta dal controller e legata all'esito.
+    pub fn recovery_nonce(&self) -> [u8; OUTCOME_NONCE_BYTES] {
+        self.recovery_nonce
     }
 
     /// Impronta della chiave pubblica: `SHA-256[..8]` esadecimale minuscola.
@@ -564,6 +578,7 @@ struct PayloadDocument {
     schema_version: u64,
     name: String,
     public_key: String,
+    recovery_nonce: String,
 }
 
 fn push_len_prefixed(buffer: &mut Vec<u8>, value: &[u8]) {
@@ -581,9 +596,13 @@ fn reduce_scalar(bytes: &[u8]) -> Result<Scalar, CeremonyError> {
 }
 
 fn decode_hex(value: &str, bytes: usize) -> Result<Vec<u8>, CeremonyError> {
-    if value.len() != bytes * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if value.len() != bytes * 2
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return Err(CeremonyError::InvalidMaterial {
-            detail: format!("valore esadecimale atteso di {} cifre", bytes * 2),
+            detail: format!("valore esadecimale minuscolo atteso di {} cifre", bytes * 2),
         });
     }
     let mut out = Vec::with_capacity(bytes);

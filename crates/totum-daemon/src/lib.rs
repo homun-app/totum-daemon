@@ -77,8 +77,13 @@
 //! aggiunge [`pairing::ceremony`]: codici lungo e breve, rafforzamento
 //! PBKDF2, SPAKE2+ di RFC 9383 con `pakery-spake2plus`, canale provvisorio
 //! AES-256-GCM, descrizione del controller e codice di verifica di 8 cifre;
-//! è una libreria senza trasporto, comando o collegamento al daemon
-//! residente, e il commit dell'associazione resta a P3.
+//! è una libreria senza trasporto. D12 P3 aggiunge [`pairing::commit`] e
+//! [`pairing::flow`]: l'esito `{nonce, mac}` calcolato una sola volta e
+//! conservato, il commit ordinato con inserimento idempotente nel registro con
+//! grant vuoti e la riconciliazione in avanti di `committing`, il recupero in
+//! sola lettura e il canale di prova stdio — con la conferma locale fuori dal
+//! canale — usato da `totum pair`. Il daemon residente non legge né scrive
+//! `pairing.json`, e il pairing su rete resta a D13.
 
 pub mod adapter_host;
 pub mod administration;
