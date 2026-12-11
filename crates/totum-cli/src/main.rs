@@ -57,10 +57,13 @@ Comandi:
   agents --enable-adapter <percorso> [--confirm]
   agents enable <nome> --program <percorso> [--product <id>] [--surface <id>] [--arg <valore>]... [--confirm]
   autostart [status|install|remove]
+  identity [status]             identità dell'hub: impronta e archivio (sola lettura)
+  identity reset --confirm      revoca le associazioni e sostituisce la chiave dell'hub
   doctor                        controlli locali in sola lettura
   --version
 
 Le modifiche richiedono che il daemon non sia in esecuzione.
+identity reset richiede --confirm: revoca ogni associazione dei controller.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
 e un daemon in esecuzione.";
 
@@ -119,6 +122,9 @@ fn main() -> ExitCode {
     }
     if command == OsStr::new("autostart") {
         return autostart(rest);
+    }
+    if command == OsStr::new("identity") {
+        return identity_command(rest);
     }
     if command == OsStr::new("doctor") {
         return if rest.is_empty() {
@@ -725,6 +731,143 @@ fn autostart(rest: &[OsString]) -> ExitCode {
             }
         }
         _ => usage_error("azione sconosciuta: usare status, install oppure remove"),
+    }
+}
+
+/// `totum identity [status]` e `totum identity reset --confirm` (D11).
+///
+/// Lo stato è in sola lettura e non crea la radice; il reset richiede il lock
+/// esclusivo e quindi un daemon fermo, e revoca ogni associazione.
+fn identity_command(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match words.as_slice() {
+        [] => identity_status(),
+        [word] if word == "status" => identity_status(),
+        [word, flags @ ..] if word == "reset" => {
+            let options = match Options::parse(flags) {
+                Ok(options) => options,
+                Err(message) => return usage_error(message),
+            };
+            if !options.allows_only(&["confirm"]) {
+                return usage_error("opzioni non riconosciute per identity reset");
+            }
+            identity_reset(options.flag("confirm"))
+        }
+        _ => usage_error("azione sconosciuta: usare status oppure reset --confirm"),
+    }
+}
+
+/// Stato dell'identità senza creare né modificare nulla.
+fn identity_status() -> ExitCode {
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("Identità: non inizializzata (radice di stato assente)");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    let classification = match identity::classify(&root) {
+        Ok(classification) => classification,
+        Err(error) => return fail(error),
+    };
+    let mut exit = ExitCode::SUCCESS;
+    match &classification.identity {
+        identity::Observation::Absent => {
+            println!(
+                "Identità: non inizializzata ({} assente)",
+                identity::IDENTITY_FILE
+            )
+        }
+        identity::Observation::Initial => {
+            println!("Identità: non inizializzata (schema 1)")
+        }
+        identity::Observation::Initialized => println!("Identità: inizializzata"),
+        identity::Observation::NonInitial { detail } => {
+            println!("Identità: non iniziale ({detail})")
+        }
+        identity::Observation::Unusable(error) => {
+            eprintln!("totum: identità inutilizzabile: {error}");
+            exit = ExitCode::from(1);
+        }
+        // `identity.json` non produce lo stato del registro: nessun'altra
+        // variante è possibile e lo stato letto resta quello iniziale.
+        identity::Observation::Registered => println!("Identità: inizializzata"),
+    }
+    match &classification.archive {
+        identity::ArchiveObservation::Absent => {
+            println!(
+                "Archivio delle chiavi: assente ({})",
+                identity::KEY_ARCHIVE_FILE
+            )
+        }
+        identity::ArchiveObservation::Valid { fingerprint } => {
+            println!(
+                "Archivio delle chiavi: presente, impronta {}",
+                identity::fingerprint_hex(fingerprint)
+            );
+            println!("Protezione: ridotta (file 0600 dell'account, nessun keystore o TPM)");
+        }
+        identity::ArchiveObservation::Unusable(error) => {
+            eprintln!("totum: archivio delle chiavi inutilizzabile: {error}");
+            exit = ExitCode::from(1);
+        }
+    }
+    exit
+}
+
+/// Azzera l'identità sotto il lock esclusivo, senza creare la radice.
+fn identity_reset(confirmed: bool) -> ExitCode {
+    if let Err(code) = reject_elevation() {
+        return code;
+    }
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let verified = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => return fail("radice di stato assente: prima esecuzione"),
+        Err(error) => return fail(error),
+    };
+    let locked = match platform::lock(verified) {
+        Ok(locked) => locked,
+        Err(error) => {
+            return fail(format!(
+                "radice non disponibile: {error} (il daemon è in esecuzione?)"
+            ));
+        }
+    };
+    let shared = locked.share();
+    match identity::reset_identity(&shared, confirmed) {
+        Ok(reset) => {
+            match reset.previous_fingerprint {
+                Some(previous) => println!(
+                    "Identità precedente: impronta {}",
+                    identity::fingerprint_hex(&previous)
+                ),
+                None => println!("Identità precedente: archivio assente"),
+            }
+            println!(
+                "Identità nuova: impronta {}",
+                identity::fingerprint_hex(&reset.fingerprint)
+            );
+            println!("Journal: epoca {}", reset.epoch);
+            println!("Log cancellati: {}", reset.erased_logs.len());
+            if reset.identity_migrated {
+                println!("identity.json migrato a schema 2.");
+            }
+            println!("Ogni associazione precedente dei controller è revocata.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
     }
 }
 

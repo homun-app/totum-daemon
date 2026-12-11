@@ -335,7 +335,16 @@ fn doctor_reports_without_creating_files() {
     assert_eq!(named("controllers.json").level, Level::Note);
     assert_eq!(named("journal.redb").level, Level::Note);
     assert_eq!(named("log").level, Level::Ok);
-    assert!(named("archivio").detail.contains("D11"));
+    assert_eq!(named("keys.json: modo").level, Level::Note);
+    // D11: il referto nomina l'archivio delle chiavi, assente in una radice
+    // mai avviata, senza presentarlo come errore.
+    assert!(
+        report
+            .checks()
+            .iter()
+            .any(|check| check.name == "keys.json" && check.detail.contains("prima esecuzione")),
+        "atteso il controllo dell'archivio delle chiavi"
+    );
 }
 
 fn entries(root: &Path) -> Vec<String> {

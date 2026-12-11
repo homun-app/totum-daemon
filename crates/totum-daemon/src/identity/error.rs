@@ -40,6 +40,14 @@ pub enum IdentityError {
     ConfigRefused(Box<ConfigError>),
     /// La serializzazione dei valori iniziali è fallita.
     Serialize { detail: String },
+    /// La sorgente di entropia del sistema ha rifiutato la richiesta.
+    Entropy(PlatformError),
+    /// Il campionamento a reiezione non ha prodotto uno scalare valido entro
+    /// il numero di tentativi previsto.
+    EntropyExhausted { attempts: u32 },
+    /// Un'identità schema 2 esiste senza archivio delle chiavi: lo stato è
+    /// rifiutato e non viene rigenerato alcun materiale.
+    MissingKeyArchive { path: PathBuf },
     /// Una scrittura, sincronizzazione o pubblicazione è fallita prima del
     /// punto di commit di quel file.
     Write {
@@ -100,6 +108,18 @@ impl fmt::Display for IdentityError {
             IdentityError::Serialize { detail } => {
                 write!(f, "serializzazione dei valori iniziali fallita: {detail}")
             }
+            IdentityError::Entropy(error) => {
+                write!(f, "generazione della chiave locale fallita: {error}")
+            }
+            IdentityError::EntropyExhausted { attempts } => write!(
+                f,
+                "nessuno scalare valido dopo {attempts} campionamenti dalla sorgente di entropia"
+            ),
+            IdentityError::MissingKeyArchive { path } => write!(
+                f,
+                "identità inizializzata senza archivio delle chiavi {}: lo stato è rifiutato e la chiave non viene rigenerata (usare `totum identity reset --confirm` per un'identità nuova)",
+                path.display()
+            ),
             IdentityError::Write { action, source } => {
                 write!(f, "scrittura non commessa durante {action}: {source}")
             }
@@ -122,6 +142,7 @@ impl Error for IdentityError {
             IdentityError::Read { source, .. } => Some(source),
             IdentityError::Protection(error) => Some(error),
             IdentityError::ConfigRefused(error) => Some(error.as_ref()),
+            IdentityError::Entropy(error) => Some(error),
             IdentityError::Write { source, .. } => Some(source),
             _ => None,
         }

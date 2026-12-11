@@ -296,6 +296,28 @@ pub fn sync_file(file: &std::fs::File, path: &std::path::Path) -> Result<(), Pla
     }
 }
 
+/// Riempie `buffer` con byte casuali della sorgente del sistema operativo.
+///
+/// Linux usa `getrandom(2)` tramite rustix, macOS `getentropy(2)` e Windows
+/// `BCryptGenRandom` con l'algoritmo preferito dal sistema. Una sorgente non
+/// disponibile o una lettura corta non completata è un errore esplicito: nessun
+/// byte viene inventato o riempito per omissione.
+pub fn random_bytes(buffer: &mut [u8]) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        unix::random_bytes(buffer)
+    }
+    #[cfg(windows)]
+    {
+        windows::random_bytes(buffer)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buffer;
+        Err(PlatformError::UnsupportedPlatform)
+    }
+}
+
 /// Nome del file di lock di istanza unica nella radice di stato.
 pub const LOCK_FILE: &str = "state.lock";
 

@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033); archivio delle chiavi e azzeramento dell'identità dall'11 dicembre 2026 (D11, AD-039).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete, installer, pairing, crittografia e servizio di sistema non esistono: nessun comando li simula. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente.
 
 ## Invocazioni
 
@@ -10,6 +10,8 @@
 | `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e l'endpoint amministrativo e — con `local-test` attivo e con i grant fissi — l'endpoint del controller, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
 | `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione, stato dell'identità e riepilogo dell'hub; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
+| `totum identity [status]` | mostra stato dell'identità, archivio delle chiavi e protezione ridotta; non crea né modifica nulla (D11) | 0; 1 se identità o archivio sono inutilizzabili; 2 per uso non valido |
+| `totum identity reset --confirm` | azzera l'identità sotto il lock esclusivo: registro vuoto, nuova epoca del journal, log cancellati, chiave nuova (D11) | 0 se applicato; 1 se rifiutato (conferma, lock occupato, identità mai inizializzata, stato inutilizzabile); 2 per uso non valido |
 | `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum watch [--json] [--once]` | sessioni e richieste del controller di prova: lo snapshot e poi lo stream dal vivo (M3.2, M3.3) | 0; 2 uso errato; 3 daemon non raggiungibile o `local-test` non abilitato |
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
@@ -30,7 +32,7 @@ Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toc
 2. verifica degli antenati, rifiuto dell'esecuzione elevata, creazione protetta dei soli componenti mancanti e ancoraggio della radice;
 3. acquisizione del lock esclusivo su `state.lock`, senza attesa; una seconda istanza è rifiutata con `AlreadyRunning`;
 4. classificazione completa di identità, registro, configurazione e backup;
-5. completamento dei soli file iniziali mancanti, prima `identity.json` e poi `controllers.json`, senza riscrivere quelli presenti;
+5. completamento dei soli file iniziali mancanti, nell'ordine `keys.json`, `identity.json` e `controllers.json`, senza riscrivere quelli presenti; l'identità schema 1 viene migrata a schema 2 e un'identità schema 2 senza archivio è un rifiuto, mai una rigenerazione;
 6. riclassificazione della coerenza di identità e registro;
 7. apertura di `config::Store` con la coerenza aggiornata: prima esecuzione a revisione 0, caricamento normale, recupero dal backup o migrazione in avanti;
 8. apertura del journal `journal.redb`, con prima esecuzione, recupero del bootstrap interrotto, ripristino del motore o migrazione dello schema;
@@ -184,14 +186,14 @@ totum 0.1.0
 ```text
 Daemon: raggiungibile
 Versione del daemon: 0.1.0
-Identità: non inizializzata
+Identità: presente, impronta 0123456789abcdef
 Hub: attivo
 Adapter reference: pronto, generazione 1, fallimenti consecutivi 0
 Sessioni: 3, concluse 0
 Sessioni input: 3
 ```
 
-La versione è quella del processo, non della CLI. Un'identità presente stamperebbe `Identità: presente, impronta <impronta>`. Le righe da `Hub:` in poi compaiono dal M2.3 soltanto se il rapporto porta il riepilogo dell'hub: `Hub: bloccato` quando una scrittura ha fermato l'hub, una riga per adapter con stato `in avvio`, `pronto` o `in attesa di riavvio`, il conteggio delle sessioni e una riga per ogni stato rappresentato. Un daemon senza adapter configurati stampa `Hub: attivo` e `Sessioni: 0, concluse 0`; un rapporto senza riepilogo non aggiunge righe. Con il daemon fermo l'uscita è 1 e lo standard error contiene, per esempio:
+La versione è quella del processo, non della CLI. Dal D11 la prima esecuzione crea l'archivio delle chiavi, quindi il daemon reale stampa `Identità: presente, impronta <impronta>`; `Identità: non inizializzata` compare soltanto per un daemon con identità assente o schema 1 senza archivio. Le righe da `Hub:` in poi compaiono dal M2.3 soltanto se il rapporto porta il riepilogo dell'hub: `Hub: bloccato` quando una scrittura ha fermato l'hub, una riga per adapter con stato `in avvio`, `pronto` o `in attesa di riavvio`, il conteggio delle sessioni e una riga per ogni stato rappresentato. Un daemon senza adapter configurati stampa `Hub: attivo` e `Sessioni: 0, concluse 0`; un rapporto senza riepilogo non aggiunge righe. Con il daemon fermo l'uscita è 1 e lo standard error contiene, per esempio:
 
 ```text
 totum: stato non disponibile: endpoint amministrativo assente o non in ascolto (/Users/esempio/Library/Application Support/Totum/admin.sock): il daemon non è in esecuzione
@@ -324,18 +326,54 @@ che il daemon sia attivo o che partirà. Su un sistema senza systemd lo stato è
 `Unavailable` e la registrazione è rifiutata.
 
 ```text
+$ totum identity
+Identità: inizializzata
+Archivio delle chiavi: presente, impronta 0123456789abcdef
+Protezione: ridotta (file 0600 dell'account, nessun keystore o TPM)
+$ totum identity status
+Identità: inizializzata
+Archivio delle chiavi: presente, impronta 0123456789abcdef
+Protezione: ridotta (file 0600 dell'account, nessun keystore o TPM)
+```
+
+`identity status` è in sola lettura: senza radice di stato stampa `Identità:
+non inizializzata (radice di stato assente)` e non crea nulla; un'identità
+schema 1 stampa `Identità: non inizializzata (schema 1)` e `Archivio delle
+chiavi: assente (keys.json)`.
+
+```text
+$ totum identity reset
+totum: l'azzeramento revoca ogni associazione: serve la conferma esplicita (--confirm)
+$ totum identity reset --confirm
+Identità precedente: impronta 0123456789abcdef
+Identità nuova: impronta fedcba9876543210
+Journal: epoca 4
+Log cancellati: 2
+Ogni associazione precedente dei controller è revocata.
+```
+
+Senza conferma nulla viene letto né scritto e l'uscita è 1. Con `--confirm` il
+comando richiede il lock esclusivo: se il daemon è in esecuzione esce con 1 e
+`radice non disponibile: ... (il daemon è in esecuzione?)` senza attendere; su
+un'identità mai inizializzata esce con 1 e `identità mai inizializzata`.
+L'azzeramento revoca ogni associazione dei controller, cancella tutti i log e
+apre una nuova epoca del journal, quindi i cursori precedenti non riprendono il
+flusso. Dettagli e limiti in [d11-key-archive.md](d11-key-archive.md).
+
+```text
 $ totum doctor
 [ok] radice: /Users/<utente>/Library/Application Support/Totum
 [ok] radice: modo: 700
 [ok] state.lock: modo: 600
 [ok] identity.json: modo: 600
 [ok] controllers.json: modo: 600
+[ok] keys.json: modo: 600
 [ok] journal.redb: modo: 600
+[ok] keys.json: presente, impronta 0123456789abcdef; protezione ridotta (file 0600 dell'account, nessun keystore o TPM)
 [nota] admin.sock: assente
 [nota] controller.sock: assente
 [nota] log: 0 file, 0 byte
 [nota] avvio automatico: non registrato
-[nota] archivio: nessun archivio delle chiavi in D10: la verifica appartiene a D11
 ```
 
 Il referto non acquisisce il lock e non scrive nulla: può essere eseguito
@@ -439,7 +477,7 @@ L'adapter di riferimento, su Windows, non può essere avvolto in uno script che 
 | Codice | Significato |
 | --- | --- |
 | 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 | 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione, server che non dà una conversazione valida oppure — su Windows — processo server non verificato |
 | 4 | `decide` e `reply`: esito sconosciuto — `outcomeUnknown`, oppure nessun esito entro dieci secondi o una connessione caduta dopo l'invio. Il comando non si ripete |
@@ -458,6 +496,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter fuori dai nomi dichiarati e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
 - `totum watch`, `decide` e `reply` non leggono il journal e non modificano lo stato persistito: parlano con l'endpoint del controller, come `status` con quello amministrativo, e non aprono alcun canale di rete. Ogni processo dello stesso account parla come `local-test`: non esiste un controller remoto né una sua identità.
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
+- `totum identity status` è in sola lettura e non crea la radice; `totum identity reset --confirm` è l'unico comando D11 che scrive, revoca le associazioni, cancella i log e sostituisce la chiave, e richiede il lock esclusivo, quindi il daemon fermo. Non esistono comandi di pairing, rotazione o prova di possesso.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
-- Pairing, identità crittografica, chiavi e cancellazione legata all'identità non hanno comandi; non vengono aggiunti comandi per funzionalità future.
+- Pairing, trasporto cifrato, prova di possesso e identità crittografica dei controller non hanno comandi; non vengono aggiunti comandi per funzionalità future.
 - I percorsi reali dell'account non vanno usati nelle prove: il percorso operativo si verifica soltanto con radici temporanee.

@@ -1,24 +1,41 @@
 //! Formati versionati minimi di `identity.json` e `controllers.json`.
 //!
-//! Entrambi i documenti sono oggetti JSON con `schemaVersion: 1` e i soli campi
-//! definiti qui. Un campo sconosciuto, un campo duplicato, un tipo errato o un
-//! documento troncato rendono il file inutilizzabile. Una versione diversa da 1
-//! è uno schema non compreso: in P7 non esiste alcuna migrazione dei file di
-//! identità. Il modulo non conosce il file system e non modifica nulla.
+//! Entrambi i documenti sono oggetti JSON con i soli campi definiti qui. Un
+//! campo sconosciuto, un campo duplicato, un tipo errato o un documento
+//! troncato rendono il file inutilizzabile.
 //!
-//! I documenti iniziali non contengono chiavi, impronte, token o voci di
-//! controller: lo schema delle voci future non è definito e appartiene a D12.
+//! `identity.json` ha due versioni comprese: la 1, scritta da D3, ammette il
+//! solo stato `notInitialized`; la 2, scritta da D11, ammette il solo stato
+//! `initialized`. La migrazione è soltanto in avanti e appartiene a
+//! [`initialize`](super::initialize): un documento schema 2 con qualunque altro
+//! stato è un rifiuto, mai un'identità presentata per assenza.
+//!
+//! I documenti non contengono chiavi, impronte o token: l'impronta deriva
+//! dall'archivio delle chiavi e lo schema delle voci dei controller appartiene
+//! a D12. Il modulo non conosce il file system e non modifica nulla.
 
 use serde::{Deserialize, Serialize};
 
-use super::{CONTROLLERS_SCHEMA_VERSION, IDENTITY_SCHEMA_VERSION, INITIAL_STATE};
+use super::{
+    CONTROLLERS_SCHEMA_VERSION, IDENTITY_SCHEMA_VERSION, IDENTITY_V1_SCHEMA_VERSION, INITIAL_STATE,
+    INITIALIZED_STATE,
+};
 
 /// Esito del parsing di `identity.json`.
 pub(super) enum ParsedIdentity {
+    /// Schema 1 con lo stato iniziale di D3.
     Initial,
-    NonInitial { detail: String },
-    UnsupportedSchema { schema_version: u64 },
-    Invalid { detail: String },
+    /// Schema 2 con lo stato iniziale di D11.
+    Initialized,
+    NonInitial {
+        detail: String,
+    },
+    UnsupportedSchema {
+        schema_version: u64,
+    },
+    Invalid {
+        detail: String,
+    },
 }
 
 /// Esito del parsing di `controllers.json`.
@@ -45,7 +62,7 @@ struct Header {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IdentityV1 {
+struct IdentityDocument {
     #[serde(rename = "schemaVersion")]
     _schema_version: u64,
     state: String,
@@ -70,7 +87,7 @@ struct ControllersV1 {
 /// esempio `[1]`; i formati ammettono soltanto l'oggetto. Il controllo guarda
 /// il primo carattere dopo lo spazio JSON bianco senza costruire un valore
 /// intermedio, quindi i campi duplicati restano visibili e vengono rifiutati.
-fn is_object(bytes: &[u8]) -> bool {
+pub(super) fn is_object(bytes: &[u8]) -> bool {
     matches!(
         bytes
             .iter()
@@ -80,7 +97,7 @@ fn is_object(bytes: &[u8]) -> bool {
     )
 }
 
-fn schema_version(bytes: &[u8]) -> Option<u64> {
+pub(super) fn schema_version(bytes: &[u8]) -> Option<u64> {
     serde_json::from_slice::<Header>(bytes)
         .ok()
         .map(|header| header.schema_version)
@@ -97,12 +114,19 @@ pub(super) fn parse_identity(bytes: &[u8]) -> ParsedIdentity {
             detail: "intestazione schemaVersion non valida".to_owned(),
         };
     };
-    if version != IDENTITY_SCHEMA_VERSION {
-        return ParsedIdentity::UnsupportedSchema {
-            schema_version: version,
-        };
+    if version == IDENTITY_V1_SCHEMA_VERSION {
+        return parse_identity_v1(bytes);
     }
-    let document: IdentityV1 = match serde_json::from_slice(bytes) {
+    if version == IDENTITY_SCHEMA_VERSION {
+        return parse_identity_v2(bytes);
+    }
+    ParsedIdentity::UnsupportedSchema {
+        schema_version: version,
+    }
+}
+
+fn parse_identity_v1(bytes: &[u8]) -> ParsedIdentity {
+    let document: IdentityDocument = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
             return ParsedIdentity::Invalid {
@@ -115,6 +139,28 @@ pub(super) fn parse_identity(bytes: &[u8]) -> ParsedIdentity {
     } else {
         ParsedIdentity::NonInitial {
             detail: format!("stato {:?} diverso da {INITIAL_STATE:?}", document.state),
+        }
+    }
+}
+
+fn parse_identity_v2(bytes: &[u8]) -> ParsedIdentity {
+    let document: IdentityDocument = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return ParsedIdentity::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.state == INITIALIZED_STATE {
+        ParsedIdentity::Initialized
+    } else {
+        ParsedIdentity::Invalid {
+            detail: format!(
+                "schema {IDENTITY_SCHEMA_VERSION} ammette soltanto lo stato \
+                 {INITIALIZED_STATE:?}, trovato {:?}",
+                document.state
+            ),
         }
     }
 }
@@ -172,7 +218,7 @@ pub(super) fn parse_controllers(bytes: &[u8]) -> ParsedControllers {
     ParsedControllers::Initial
 }
 
-/// Documento iniziale di `identity.json`.
+/// Documento iniziale di `identity.json`: schema 2, stato `initialized`.
 #[derive(Serialize)]
 struct OutgoingIdentity {
     #[serde(rename = "schemaVersion")]
@@ -193,7 +239,7 @@ struct OutgoingControllers {
 pub(super) fn serialize_identity() -> Result<Vec<u8>, super::IdentityError> {
     let document = OutgoingIdentity {
         schema_version: IDENTITY_SCHEMA_VERSION,
-        state: INITIAL_STATE,
+        state: INITIALIZED_STATE,
     };
     serde_json::to_vec(&document)
         .map(|mut bytes| {

@@ -173,6 +173,14 @@ fn report(startup: &Startup) {
         }
     }
 
+    if let Some(fingerprint) = startup.identity().identity.fingerprint() {
+        eprintln!(
+            "totum-daemon: identità presente, impronta {}; archivio delle chiavi con protezione ridotta: file 0600 dell'account, nessun keystore o TPM ({})",
+            totum_daemon::identity::fingerprint_hex(&fingerprint),
+            totum_daemon::identity::KEY_ARCHIVE_FILE
+        );
+    }
+
     if let Some(from) = startup.journal_startup().migrated_from {
         eprintln!(
             "totum-daemon: migrazione del journal: schema {from} trasformato in {}; eventi conservati con la stessa sequenza",

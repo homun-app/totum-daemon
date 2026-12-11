@@ -628,6 +628,32 @@ pub(super) fn sync_file(file: &File, path: &Path) -> Result<(), PlatformError> {
         .map_err(|error| PlatformError::io(path, error))
 }
 
+/// Byte casuali del generatore crittografico di sistema `BCryptGenRandom`.
+pub(super) fn random_bytes(buffer: &mut [u8]) -> Result<(), PlatformError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let length = u32::try_from(buffer.len())
+        .map_err(|_| PlatformError::entropy("richiesta di entropia oltre 4 GiB"))?;
+    // SAFETY: con l'algoritmo nullo accettato dall'API, il puntatore e la
+    // lunghezza appartengono al buffer vivo per tutta la chiamata.
+    let status = unsafe {
+        BCryptGenRandom(
+            ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(PlatformError::entropy(format!(
+            "BCryptGenRandom: stato 0x{:08x}",
+            status as u32
+        )));
+    }
+    Ok(())
+}
+
 /// Handle di ricerca aperto, chiuso dal `Drop`.
 struct FindGuard(HANDLE);
 

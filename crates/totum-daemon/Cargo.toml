@@ -14,20 +14,23 @@ path = "src/lib.rs"
 # AD-014), always receiving a file already opened and verified by `platform`.
 # `totum-contract` is the working wire contract used by the local admin channel
 # of D5.1 (AD-015); it is a workspace package, not an external dependency.
+# `sha2` computes the local key fingerprint of D11 (AD-039).
 [dependencies]
 redb = "=5.0.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11.3"
 totum-contract = { path = "../totum-contract" }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "rand"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",

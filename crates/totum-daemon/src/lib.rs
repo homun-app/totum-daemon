@@ -62,7 +62,16 @@
 //! il giro, al più una volta al secondo per adapter e al più una per giro fra
 //! tutti gli adapter, a distanza di dieci volte la durata della discovery
 //! precedente se questa è stata lunga; la verifica di provenienza delle
-//! richieste non cambia.
+//! richieste non cambia. D11 aggiunge a [`identity`] l'archivio della chiave
+//! software dell'hub (`keys.json`, scalare P-256 generato dalla sorgente di
+//! entropia del sistema con campionamento a reiezione e impronta
+//! `SHA-256[..8]`), la migrazione di `identity.json` allo schema 2 e
+//! [`identity::reset_identity`], l'unico percorso di sostituzione: registro
+//! canonico vuoto, nuova epoca del journal, log cancellati e chiave nuova sotto
+//! il lock esclusivo e con conferma esplicita (AD-039). La protezione resta
+//! ridotta — file 0600 dell'account, nessun keystore o TPM — e la chiave non
+//! firma ancora nulla: trasporto cifrato e prova di possesso appartengono a
+//! D12 e D13.
 
 pub mod adapter_host;
 pub mod administration;

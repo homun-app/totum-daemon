@@ -549,16 +549,31 @@ fn m2_3_p07_totum_status_prints_the_summary() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).expect("stdout UTF-8");
-    let expected = format!(
+    // D11: la prima esecuzione genera la chiave dell'hub, quindi l'impronta è
+    // presente ma casuale; il resto del riepilogo resta esatto.
+    let prefix = format!(
         "Daemon: raggiungibile\n\
          Versione del daemon: {version}\n\
-         Identità: non inizializzata\n\
-         Hub: attivo\n\
+         Identità: presente, impronta "
+    );
+    let rest = stdout
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("intestazione inattesa:\n{stdout}"));
+    let (fingerprint, tail) = rest
+        .split_once('\n')
+        .unwrap_or_else(|| panic!("impronta senza fine riga:\n{stdout}"));
+    assert_eq!(fingerprint.len(), 16, "impronta: {fingerprint}");
+    assert!(
+        fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "impronta non esadecimale minuscola: {fingerprint}"
+    );
+    let expected_tail = "Hub: attivo\n\
          Adapter reference: pronto, generazione 1, fallimenti consecutivi 0\n\
          Sessioni: 3, concluse 0\n\
-         Sessioni input: 3\n"
-    );
-    assert_eq!(stdout, expected);
+         Sessioni input: 3\n";
+    assert_eq!(tail, expected_tail);
     daemon.stop();
 }
 
