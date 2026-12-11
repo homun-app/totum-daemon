@@ -1,6 +1,6 @@
 # Pairing dell'hub con un controller (D12)
 
-Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
+Stato all'11 dicembre 2026: **P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati e in `main`**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo), ADR-034 (nessuna rotazione in banda) e ADR-035 (nessun grant predefinito al pairing); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
 
 ## Perimetro e punto di stop
 
@@ -9,9 +9,9 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 - il canale del controller e la prova di possesso (D13);
 - la credenziale del relay e il pairing su rete non locale (D13, Q05 e Q22);
 - il QR, il client mobile e l'interfaccia di conferma grafica;
-- il ruolo predefinito del controller (Q21) e le azioni amministrative dallo stesso account (Q31).
+- le azioni amministrative dallo stesso account (Q31).
 
-**Punto di stop su Q21.** ADR-033 decide soltanto che la chiave del controller è protetta dall'autenticazione biometrica del telefono. Il ruolo predefinito, la matrice delle operazioni e il ripiego sul codice del dispositivo non sono decisi. D12 non li anticipa: l'associazione nasce con [`ControllerGrants::none()`](../crates/totum-daemon/src/controller_registry.rs) — classe massima `h`, nessuna destinazione e nessun tipo ammesso, quindi nessuna visibilità — e il ruolo predefinito verrà proposto al proprietario come opzione separata. Un pairing che scegliesse grant impliciti deciderebbe Q21 di fatto; questo non avviene.
+**Ruolo predefinito su Q21.** L'11 dicembre 2026 il proprietario ha deciso la parte del ruolo predefinito (ADR-035 del monorepo): un controller appena accoppiato non ha alcun grant — tipo `paired`, [`ControllerGrants::none()`](../crates/totum-daemon/src/controller_registry.rs), classe massima `h`, nessuna destinazione e nessun tipo ammesso, quindi nessuna visibilità — e i permessi si assegnano soltanto dopo dall'amministrazione locale con conferma esplicita, mai dal pairing. Restano aperti il requisito di sblocco recente del telefono, la matrice delle operazioni e il ripiego sul codice del dispositivo; ADR-033 decide soltanto che la chiave del controller è protetta dall'autenticazione biometrica del telefono, e D12 non anticipa nulla del resto.
 
 ## Incrementi
 
@@ -139,5 +139,5 @@ Le 5 prove d'integrazione in `crates/totum-daemon/tests/d12_pair.rs` collegano u
 
 - Il record terminale resta nel file finché un nuovo pairing lo sostituisce: il pairing non ha una retention propria, anche se l'evento `paired` passa dal journal condiviso.
 - `totum pair` è l'unico comando: parla il canale di prova stdio, non il canale del controller, e tiene il lock esclusivo per l'intera cerimonia, quindi il daemon residente non può girare nello stesso momento. QR, client mobile, rete e conferma grafica restano fuori (D13).
-- La voce del controller nasce associata ma senza capacità: `ControllerGrants::none()` non dà visibilità e il ruolo predefinito è Q21, ancora aperta. `totum pair recover` serve l'esito ma non dimostra la posizione del controller (prova di possesso, D13).
+- La voce del controller nasce associata ma senza capacità: `ControllerGrants::none()` non dà visibilità ed è il ruolo predefinito deciso (Q21, ADR-035); sblocco, matrice e ripiego restano aperti. `totum pair recover` serve l'esito ma non dimostra la posizione del controller (prova di possesso, D13).
 - Senza canale (D13) la cerimonia è provata con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.
