@@ -21,7 +21,7 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 | P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | da autorizzare |
 | P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | da autorizzare |
 
-P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà, così P2 e P3 non cambiano il formato del file.
+P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà. Il registro PAKE del verifier (`w0`, `L`) non è un campo del file: `pakery-spake2plus` lo rappresenta come scalare e punto, e P2 lo ricalcola deterministicamente dal codice e dal `salt` persistiti, sia all'apertura sia dopo un riavvio. La protezione non cambia: chi legge il file legge già la challenge, equivalente per la finestra di pairing, e il confine resta quello dell'account.
 
 ## Formato `pairing.json`
 
@@ -95,6 +95,8 @@ Parametri fissati dallo spike e da ADR-022, da attuare nel passo P2:
 - codice di verifica di 8 cifre: HMAC-SHA256 con la chiave di verifica su chiave pubblica hub ‖ chiave pubblica controller ‖ digest del transcript, troncamento dinamico come in RFC 4226 sezione 5.3;
 - esito e recupero senza cifratura né segreti: pairing ID, nonce, stato e MAC; una risposta a una richiesta di recupero deve riportare il pairing ID e la nonce di quella richiesta ed è respinta prima di qualunque transizione se riferita a una richiesta diversa;
 - nessuna associazione senza la conferma locale esplicita; un intermediario che conosce il codice produce due codici di verifica diversi e la richiesta di conferma mostra il nome e l'impronta dell'attaccante.
+
+Lo spike persisteva il registro PAKE (`w0`, `L`) nel file di pairing. Il daemon non aggiunge quei campi: `pakery-spake2plus` riceve `w0` e `L` all'inizio dello scambio, ma entrambi derivano in modo deterministico dal codice rafforzato con PBKDF2 e dal `salt`; `challenge` contiene già il materiale da cui il codice lungo e quello corto si calcolano. Ricalcolare il verifier all'apertura e dopo un riavvio produce lo stesso risultato senza persistere altro materiale, e nessun esito lo conserva. Il QR trasporta il codice lungo e l'inserimento manuale il codice corto (security.md, cerimonia): i due codici sono password diverse dello stesso protocollo, quindi P2 deriva il verifier di ciascuno e sceglie quello che la conferma del client convalida; un verifier che non conferma è un tentativo fallito contato, come nello spike.
 
 Le dipendenze nuove ammesse da P2 sono `pakery-spake2plus` 0.6.2 e, per le primitive, `hmac` 0.13.0, `hkdf` 0.13.0, `pbkdf2` 0.13.0 e `aes-gcm` 0.11.1, compatibili con `sha2` 0.11 e `digest` 0.11 già presenti. Nessun'altra crate entra senza una decisione registrata; il test del perimetro delle dipendenze viene aggiornato, non disattivato.
 
