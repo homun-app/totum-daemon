@@ -1,6 +1,6 @@
 # Pairing dell'hub con un controller (D12)
 
-Stato all'11 dicembre 2026: **P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati e in `main`**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo), ADR-034 (nessuna rotazione in banda) e ADR-035 (nessun grant predefinito al pairing); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
+Stato all'11 dicembre 2026: **P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati e in `main`**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo), ADR-034 (nessuna rotazione in banda) e ADR-035 (nessun grant predefinito al pairing); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile. Il record è poi passato allo **schema 2** con D13 P2 (AD-042): la chiave pubblica del controller entra nel commit e `closed` diventa uno stato terminale.
 
 ## Perimetro e punto di stop
 
@@ -29,7 +29,7 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "pairingId": "<32 cifre esadecimali minuscole>",
   "state": "open",
   "challenge": "<64 cifre esadecimali minuscole>",
@@ -44,9 +44,9 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 - `pairingId` è 16 byte casuali; identifica la cerimonia e lega esito e recupero. `challenge` sono 32 byte casuali: il codice lungo del QR e il codice breve derivano da qui. `salt` sono 16 byte casuali per il rafforzamento della password PAKE.
 - `expiresAtMs` è l'istante di scadenza in millisecondi dall'epoca Unix, calcolato all'apertura; non è mai zero.
 - `attempts` conta gli scambi e le conferme fallite; non supera [`MAX_ATTEMPTS`](../crates/totum-daemon/src/pairing/mod.rs).
-- `controller`, presente da `proposed` in poi, è `{"id","name","fingerprint"}`: identificativo opaco di 32 esadecimali minuscoli scelto dall'hub, nome stampabile di al massimo 64 caratteri e impronta della chiave pubblica del controller in 16 esadecimali minuscoli.
-- `outcome`, presente soltanto in `confirmed`, è `{"nonce","mac"}`: nonce di 16 byte e MAC HMAC-SHA256 di 32 byte, entrambi esadecimali minuscoli. In P1 è persistito e validato nella forma; il calcolo e la verifica appartengono a P3.
-- Campi sconosciuti, duplicati, valori con maiuscole, lunghezze diverse o stati incoerenti con la presenza di `controller` e `outcome` rendono il documento inutilizzabile. Una `schemaVersion` diversa da 1 è uno schema futuro: non viene migrata e non viene riscritta.
+- `controller`, presente da `proposed` in poi, è `{"id","name","fingerprint","publicKey"}`: identificativo opaco di 32 esadecimali minuscoli scelto dall'hub, nome stampabile di al massimo 64 caratteri, impronta della chiave pubblica del controller in 16 esadecimali minuscoli e la chiave pubblica P-256 compressa in 66 esadecimali minuscoli. La chiave è quella presentata nel payload cifrato della cerimonia; un record schema 1 di D12 ne è privo e la omette finché una nuova cerimonia non lo sostituisce.
+- `outcome`, presente soltanto in `confirmed` e `closed`, è `{"nonce","mac"}`: nonce di 16 byte e MAC HMAC-SHA256 di 32 byte, entrambi esadecimali minuscoli. In P1 è persistito e validato nella forma; il calcolo e la verifica appartengono a P3.
+- Campi sconosciuti, duplicati, valori con maiuscole, lunghezze diverse o stati incoerenti con la presenza di `controller` e `outcome` rendono il documento inutilizzabile. La versione corrente è 2; un documento schema 1 è letto e trattato come la versione corrente, con `publicKey` assente, e viene riscritto in schema 2 soltanto quando il flusso salva il record. Una `schemaVersion` diversa da 1 e 2 è uno schema futuro: non viene migrata e non viene riscritta.
 - Il documento non contiene chiavi private, `K_shared`, password PAKE né codici in chiaro oltre alla materiale casuale della challenge, che è pubblica per costruzione.
 
 ## Macchina degli stati
@@ -58,13 +58,14 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 | `proposed` | scambio riuscito, controller descritto, in attesa della conferma locale | `committing`, `expired`, `cancelled`, conteggio di un tentativo fallito |
 | `committing` | conferma locale acquisita, esito pronto, associazione in scrittura | `confirmed` |
 | `confirmed` | associazione scritta, esito servito con nonce e MAC | nessuna: un nuovo pairing sostituisce il record |
+| `closed` | primo collegamento concluso; la chiave è caricata e il record è chiuso | nessuna: un nuovo pairing sostituisce il record |
 | `expired` | finestra scaduta senza commit | nessuna: un nuovo pairing sostituisce il record |
 | `cancelled` | annullamento locale o tentativi esauriti | nessuna: un nuovo pairing sostituisce il record |
 
 - Una nuova apertura è ammessa soltanto da assente o da uno stato terminale; con `open`, `proposed` o `committing` il rifiuto è `notOpen`. La sostituzione di un record terminale conserva l'esito servito fino a quel momento soltanto nella risposta già consegnata, non nel nuovo file.
 - `expire_if_due` agisce su `open` e `proposed` e non su `committing`: una volta acquisita la conferma, la scadenza è valutata nel passo che apre il commit e non può più interromperlo. È lo stesso ordine dello spike (G6): vince chi arriva primo fra commit e scadenza.
 - `confirmed` non scade con il tempo: l'esito resta servito entro la conservazione del record.
-- Terminale significa `confirmed`, `expired` o `cancelled`. Una seconda conferma o un annullamento su un terminale riceve `alreadyResolved` con lo stato corrente; non è un errore di trasporto.
+- Terminale significa `confirmed`, `closed`, `expired` o `cancelled`. Una seconda conferma o un annullamento su un terminale riceve `alreadyResolved` con lo stato corrente; non è un errore di trasporto.
 
 ## Scadenza e tentativi
 
@@ -77,8 +78,10 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 Il registro dei controller resta in `controllers.json`, il record del pairing in `pairing.json`: due file, quindi due scritture. L'ordine è fissato per non perdere né duplicare un'associazione:
 
 1. `proposed` → `committing`, con `outcome` già calcolato e persistito; questa scrittura è il punto di non ritorno della conferma locale.
-2. inserimento nel registro con la voce già descritta (`Controller::new(id, name)` e grant `none`), scritta con la sostituzione atomica dell'amministrazione; **questa scrittura è il punto di commit dell'associazione**.
+2. inserimento nel registro con la voce descritta (`insert_paired(id, name, publicKey)` e grant `none`): identificativo, nome e chiave pubblica P-256 compressa finiscono in `controllers.json` schema 3; **questa scrittura è il punto di commit dell'associazione**.
 3. `committing` → `confirmed`.
+
+Con D13 P2 la chiave del controller è persistita dal commit: la stessa chiave è anche nel blocco `controller` di `pairing.json`, e serve alla prova di possesso del canale. Un'associazione creata prima di questo passo non ha chiave e non può autenticarsi sul canale: serve un nuovo pairing. La voce senza chiave resta nel registro, non autenticabile, finché l'amministrazione locale non la revoca.
 
 All'apertura, un record `committing` viene riconciliato in avanti: se il registro contiene l'identificativo, il passo 2 era avvenuto e il record passa a `confirmed` senza riscrivere il registro; se non lo contiene, il passo 2 può essere ripetuto con lo stesso identificativo (l'inserimento è idempotente per identificativo) e poi il record passa a `confirmed`. Non esiste un ritorno a `proposed`: la conferma locale è già avvenuta e non viene chiesta due volte. Una scadenza sopraggiunta dopo il passo 1 non interrompe il commit.
 

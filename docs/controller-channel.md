@@ -1,11 +1,13 @@
-# Canale del controller: trasporto e ascolto (D13 P1)
+# Canale del controller: trasporto, ascolto e riconoscimento (D13 P1–P2)
 
-**Ambito: D13 passo P1, 11 dicembre 2026 (AD-041).** Descrive il trasporto
-cifrato e la sua configurazione come libreria del crate `totum-daemon` e il
-comando `totum channel`. In P1 il listener **non è collegato al binario
+**Ambito: D13 passi P1 e P2, 11 dicembre 2026 (AD-041 e AD-042).** Descrive il
+trasporto cifrato e la sua configurazione come libreria del crate `totum-daemon`
+e il comando `totum channel`. Il listener **non è collegato al binario
 residente** e non parla ancora la superficie B: le prove usano il server in
-memoria e socket locali. La cerimonia di pairing sul canale e la prova di
-possesso arrivano con i passi successivi.
+memoria e socket locali. P2 aggiunge il riconoscimento del controller dal
+registro dopo l'handshake, il rifiuto esplicito di un controller revocato e le
+migrazioni degli schemi del pairing e del registro. La cerimonia di pairing sul
+canale e il primo collegamento arrivano con i passi successivi.
 
 ## Configurazione dell'ascolto
 
@@ -77,9 +79,10 @@ sessione:
 - una negoziazione TLS 1.2, o un tentativo di ricaduta, viene rifiutata come
   `PeerMisbehaved::AttemptedDowngradeToTls12WhenTls13IsSupported`;
 - il certificato del controller non è verificato per catena: è autofirmato e
-  viene accettato soltanto se lo SPKI compresso (33 byte P-256) coincide con la
-  chiave attesa. In P1 la chiave attesa è fornita dal chiamante; in P2 sarà
-  quella della voce attiva del registro;
+  ogni certificato P-256 ben formato supera il verificatore di trasporto. Il
+  possesso della chiave privata è dimostrato dal `CertificateVerify`, mentre il
+  confronto con l'identità del controller avviene **dopo** l'handshake, contro
+  il registro (vedi la sezione successiva);
 - la chiave del certificato presentato deve essere una P-256: l'algoritmo
   `id-ecPublicKey` e la curva `prime256v1` sono verificati prima del punto;
 - la firma del `CertificateVerify` è comunque verificata con gli algoritmi del
@@ -92,6 +95,55 @@ sessione:
 
 La configurazione del server è costruita una volta e condivisa fra le
 connessioni; il verificatore si descrive senza materiale nei rapporti di debug.
+
+## Riconoscimento e rifiuto
+
+P2 collega l'identità del controller alla connessione senza cambiare il
+trasporto:
+
+- il server usa `AnyP256ClientVerifier`: l'handshake esige e valida un
+  certificato client P-256, ma non conosce ancora il registro;
+- dopo l'handshake, `Session::peer_spki()` restituisce lo SPKI compresso di
+  33 byte del peer e `channel::access::recognize` lo cerca nel registro con
+  `Registry::by_public_key`, quindi per esadecimale minuscolo della chiave;
+- `Recognition::Active` è l'unico esito che apre una sessione applicativa;
+- `Recognition::Revoked`, e qualunque altro stato diverso da `active`, riceve
+  un solo documento, `{"schemaVersion":1,"type":"appError","code":"revoked"}`,
+  nel framing condiviso a 4 byte big-endian, e la connessione si chiude senza
+  altri contenuti;
+- una chiave sconosciuta, un certificato assente o uno SPKI non P-256 portano
+  alla chiusura in silenzio: nessun oracolo distingue una chiave mai registrata
+  da una revocata, che invece riceve il codice.
+
+`appError` è un documento locale al canale: la superficie B non ha un messaggio
+d'errore e `MessageType::Error` appartiene alla superficie degli adapter. Il
+rifiuto non è una risposta della superficie B e non introduce versioni future
+del contratto; il client sa che un `appError` chiude la sessione.
+
+Un'associazione creata da D12 è priva di chiave pubblica e quindi non può
+autenticarsi: la connessione è chiusa in silenzio e serve un nuovo pairing, che
+crea una voce nuova con la chiave. La voce originaria resta nel registro come
+non autenticabile finché l'amministrazione locale non la revoca. Allo stesso
+modo, una chiave presentata che il registro non contiene è indistinguibile da
+un'associazione mai esistita.
+
+## Migrazioni degli schemi
+
+P2 scrive in avanti soltanto:
+
+- `pairing.json` passa allo schema 2: il blocco `controller` porta anche
+  `publicKey` (33 byte compressi in 66 esadecimali minuscoli) e lo stato
+  terminale `closed`; un documento schema 1 resta leggibile ma non viene
+  riscritto finché una nuova cerimonia non lo sostituisce;
+- `controllers.json` passa allo schema 3: `publicKey` obbligatoria per le voci
+  create dal pairing, `firstContact` e `relayCredential` presenti ma assenti
+  fino al primo collegamento; `local-test` non può portare i campi del canale;
+- all'avvio il daemon riscrive `controllers.json` dalla versione 2 alla 3 sotto
+  lo stesso lock, prima della configurazione e del journal
+  (`administration::upgrade_registry`); un documento della versione iniziale o
+  di una versione futura resta intatto;
+- nessun comando amministrativo anticipa la migrazione: un'operazione rifiutata
+  non riscrive nulla, e una scrittura riuscita produce già lo schema corrente.
 
 ## Listener e limiti
 
@@ -134,16 +186,26 @@ e non può parlare altro che il flusso applicativo del passo P4.
 - `channel::cert::load_or_create(&VerifiedRoot)` restituisce l'`HubCertificate`
   riusato o appena generato; `der()` e `sha256()` sono l'oggetto e l'impronta da
   fissare, `key_pkcs8()` resta interno al crate.
-- `channel::tls::PinnedClientVerifier::new(spki)` e
-  `channel::tls::server_config(&HubCertificate, verifier)` costruiscono il
+- `channel::tls::PinnedClientVerifier::new(spki)` fissa una sola chiave,
+  utile alle prove; `channel::tls::AnyP256ClientVerifier` accetta ogni
+  certificato client P-256 e lascia il riconoscimento al registro.
+  `channel::tls::server_config(&HubCertificate, verifier)` costruisce il
   trasporto.
 - `channel::server::{Server, Limits, Session}` gestiscono ascolto, limiti e
-  connessioni.
+  connessioni; `Session::peer_spki()` espone lo SPKI compresso del peer
+  autenticato.
+- `channel::access::{recognize, refuse}` confrontano lo SPKI con il registro e
+  scrivono il rifiuto; `Recognition` distingue `Active`, `Revoked` e
+  `Unknown`; `refusal_document(code)` produce gli stessi byte senza canale,
+  per i test.
+- `administration::upgrade_registry(&SharedRoot)` applica la migrazione del
+  registro e riporta `RegistryUpgrade { migrated, durability }`.
 
 ## Prove
 
-Le prove di libreria sono 19 (18 in `crates/totum-daemon/src/channel/tests.rs` e
-una in `server.rs` per il tetto dei secchielli): documento canonico e rifiuti
+Le prove di libreria sono 24 (21 in `crates/totum-daemon/src/channel/tests.rs`,
+due in `access.rs` e una in `server.rs` per il tetto dei secchielli): documento
+canonico e rifiuti
 rigorosi per schema futuro, campi sconosciuti, duplicati, porte fuori intervallo
 e documenti oltre il limite; assenza del documento; round-trip sotto il lock,
 con la durabilità attesa per piattaforma (su Windows il commit riesce ma la
@@ -157,6 +219,23 @@ connessioni non valide seguita da un client valido servito (TB-16); secchiello
 che rifiuta l'eccesso; SPKI non P-256 rifiutato; biglietti di ripresa
 disattivati.
 
+Le prove di P2 in `tests.rs` coprono: una chiave del controller sostituita in
+registro (TB-02, N8) — l'handshake riesce perché il certificato è valido, ma
+il riconoscimento è `Unknown` e non esiste alcuna sessione né byte applicativo;
+un controller revocato (TB-03) riceve soltanto l'`appError` `revoked`, nel
+framing corretto, con i soli campi `schemaVersion`, `type` e `code`, e poi la
+chiusura; un handshake e un frame applicativo registrati da una sessione
+ricostruiti su un server nuovo (TB-04) non producono alcuna sessione con
+l'attaccante — il volo TLS registrato non si decifra contro il nuovo
+`ServerHello` e il testo cifrato applicativo non supera l'AEAD della seconda
+sessione. Le due prove di `access.rs` verificano il riconoscimento per stato e
+la forma esatta del documento di rifiuto.
+
+La migrazione del registro è provata in `crates/totum-daemon/tests/d13_registry.rs`
+(2): un registro schema 2 con una voce senza chiave viene riscritto una sola
+volta in schema 3, con contenuti conservati e seconda chiamata identica; il
+contenitore iniziale e uno schema futuro restano invariati.
+
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
 esce con 2 e non scrive; documento canonico scritto con `--confirm`; porta
@@ -167,10 +246,10 @@ disponibile; schema futuro o documento invalido che fermano sia la lettura sia
 la modifica senza sostituire il file; modifica su stato non inizializzato
 rifiutata.
 
-Il test del perimetro delle dipendenze è aggiornato, non disattivato. Le prove
-della prova di possesso (TB-02) dal lato client e i vettori arrivano con i passi
-successivi; la verifica sul telefono è una condizione del client e della
-release, non della chiusura di D13 lato Rust.
+Il test del perimetro delle dipendenze è aggiornato, non disattivato. La prova
+di possesso lato server è coperta da TB-02 e TB-04; il client reale, i vettori e
+la verifica sul telefono arrivano con i passi successivi e sono una condizione
+della release, non della chiusura di D13 lato Rust.
 
 ## Dipendenze
 
@@ -190,8 +269,8 @@ del perimetro con i grafi esatti di `cargo metadata`.
 
 ## Limiti e passi successivi
 
-- P1 non apre alcun listener nel processo residente, non legge `channel.json`
-  all'avvio e non collega il canale all'hub.
+- P1 e P2 non aprono alcun listener nel processo residente, non leggono
+  `channel.json` all'avvio e non collegano il canale all'hub.
 - Non esiste ancora una superficie B sul canale, né una cerimonia di pairing di
   rete: il pairing di D12 usa soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
@@ -199,6 +278,6 @@ del perimetro con i grafi esatti di `cargo metadata`.
 - La credenziale del relay nascerà al primo collegamento effettivo, non al
   commit del pairing: si persiste prima dell'invio e si riusa nelle ripetizioni
   e nei riavvii.
-- P2 porta le associazioni agli schemi 2 e 3 del registro; P3 il primo
-  collegamento con `welcome`/`welcomeAck` e la credenziale; P4 la superficie B;
-  P5 l'ascolto controllato sulla rete locale con TB-09 e TB-16 estese.
+- P3 porta il primo collegamento con `welcome`/`welcomeAck` e la credenziale;
+  P4 la superficie B; P5 l'ascolto controllato sulla rete locale con TB-09 e
+  TB-16 estese.

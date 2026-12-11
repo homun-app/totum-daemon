@@ -499,7 +499,7 @@ $ totum channel disable
 Canale del controller: spento dal prossimo avvio.
 ```
 
-Lo stato è in sola lettura, non richiede il lock e non crea la radice; su una radice assente stampa `Canale del controller: non configurato (radice di stato assente)`. L'accensione e lo spegnimento scrivono `channel.json` sotto il lock esclusivo e sono quindi rifiutati con uscita 1 mentre il daemon è in esecuzione. La configurazione vale dal prossimo avvio, e in D13 P1 il daemon non la legge: nessuna porta viene aperta. Un documento con schema futuro, campi sconosciuti, tipi errati o porta fuori intervallo è un rifiuto sia per la lettura sia per la modifica, e il file non viene né riparato né sostituito. Se il file non esiste, `enable --confirm` usa la porta 7777; se esiste, `--port` mancante conserva la porta corrente. Formato, certificato e trasporto sono in [controller-channel.md](controller-channel.md).
+Lo stato è in sola lettura, non richiede il lock e non crea la radice; su una radice assente stampa `Canale del controller: non configurato (radice di stato assente)`. L'accensione e lo spegnimento scrivono `channel.json` sotto il lock esclusivo e sono quindi rifiutati con uscita 1 mentre il daemon è in esecuzione. La configurazione vale dal prossimo avvio, e in D13 P1 e P2 il daemon non la legge: nessuna porta viene aperta. Un documento con schema futuro, campi sconosciuti, tipi errati o porta fuori intervallo è un rifiuto sia per la lettura sia per la modifica, e il file non viene né riparato né sostituito. Se il file non esiste, `enable --confirm` usa la porta 7777; se esiste, `--port` mancante conserva la porta corrente. Formato, certificato e trasporto sono in [controller-channel.md](controller-channel.md).
 
 ## Terminazione
 
