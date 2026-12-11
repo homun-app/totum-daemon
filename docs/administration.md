@@ -201,9 +201,11 @@ dominio `stream`, schema 1, destinazione hub, con un identificativo opaco
 generato dall'amministrazione:
 
 - `controllerChanged`: `controller`, `change` (`renamed`, `grantsChanged`,
-  `revoked`, `enabled`, `policyChanged`) e `grantRevision`. Un cambio di policy non ha il
-  campo `controller`. `enabled` compare soltanto per il controller di prova
-  `local-test` (M3.1), creato o riportato attivo.
+  `revoked`, `enabled`, `paired`, `policyChanged`) e `grantRevision`. Un cambio
+  di policy non ha il campo `controller`. `enabled` compare soltanto per il
+  controller di prova `local-test` (M3.1), creato o riportato attivo; `paired`
+  per la voce nata da una cerimonia di pairing confermata (D12 P3), sempre con
+  grant vuoti.
 - `adapterChanged`: `adapter` e `revision`.
 
 Gli eventi non contengono percorsi, prompt, impronte o altri contenuti. Ogni

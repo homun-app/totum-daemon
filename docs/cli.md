@@ -13,6 +13,7 @@
 | `totum identity [status]` | mostra stato dell'identità, archivio delle chiavi e protezione ridotta; non crea né modifica nulla (D11) | 0; 1 se identità o archivio sono inutilizzabili; 2 per uso non valido |
 | `totum identity reset --confirm` | azzera l'identità sotto il lock esclusivo: registro vuoto, nuova epoca del journal, log cancellati, chiave nuova (D11) | 0 se applicato; 1 se rifiutato (conferma, lock occupato, identità mai inizializzata, stato inutilizzabile); 2 per uso non valido |
 | `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum pair [cancel|recover --pairing-id <hex> --nonce <hex>]` | avvia una finestra di pairing e guida la cerimonia sul canale di prova stdio, con la conferma locale dalla console; `cancel` annulla una finestra aperta e `recover` serve l'esito in sola lettura (D12) | 0 se confermato, annullato o servito; 1 se rifiutato, scaduto o in errore; 2 per uso non valido |
 | `totum watch [--json] [--once]` | sessioni e richieste del controller di prova: lo snapshot e poi lo stream dal vivo (M3.2, M3.3) | 0; 2 uso errato; 3 daemon non raggiungibile o `local-test` non abilitato |
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
@@ -22,7 +23,7 @@
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
 
-Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
+Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione. `pair` e `pair cancel` acquisiscono il lock esclusivo per l'intera cerimonia o per l'annullamento, mentre `pair recover` è una lettura senza lock e senza transizioni. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
 
 ## Ordine di avvio
 
@@ -463,6 +464,20 @@ L'adapter di riferimento, su Windows, non può essere avvolto in uno script che 
 - I comandi di D10 scrivono l'esito o il referto su standard output; le diagnosi di rifiuto vanno su standard error. `doctor` scrive il referto su standard output anche quando contiene controlli in errore, e in quel caso esce con 1.
 - `totum watch` scrive le righe dello snapshot e delle consegne su standard output, svuotato a ogni riga; con `--json` soltanto i messaggi ricevuti, uno per riga, e nient'altro. Le cadute della connessione e le riconnessioni sono segnalate su standard error. `totum decide` e `totum reply` scrivono su standard output soltanto la riga dell'esito; i rifiuti decisi prima di inviare e le diagnosi vanno su standard error.
 
+### Pairing (D12)
+
+```text
+$ totum pair < messaggi-del-controller.jsonl
+{"schemaVersion":1,"kind":"window","pairingId":"<hex>","longCode":"<hex>","shortCode":"123456","salt":"<hex>","expiresAtMs":1765450000000}
+{"schemaVersion":1,"kind":"verify","pairingId":"<hex>","hubPublicKey":"<hex>","code":"12345678","name":"Pixel","fingerprint":"<hex>","controllerId":"<hex>"}
+{"schemaVersion":1,"kind":"confirmed","pairingId":"<hex>","nonce":"<hex>","state":"confirmed","mac":"<hex>"}
+
+$ totum pair recover --pairing-id <hex> --nonce <hex>
+{"pairingId":"<hex>","nonce":"<hex>","state":"confirmed","mac":"<hex>"}
+```
+
+La conferma locale non passa dai flussi JSON: `totum pair` la chiede sulla console del terminale (`/dev/tty` su Unix, `CONIN$`/`CONOUT$` su Windows), elencando nome, identificativo e impronta del controller e il codice di verifica. Senza una risposta affermativa il record passa a `cancelled` e nessuna associazione viene scritta.
+
 ## Terminazione
 
 `totum-daemon` non installa gestori di segnale e non stampa un messaggio di arresto.
@@ -496,7 +511,7 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter fuori dai nomi dichiarati e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
 - `totum watch`, `decide` e `reply` non leggono il journal e non modificano lo stato persistito: parlano con l'endpoint del controller, come `status` con quello amministrativo, e non aprono alcun canale di rete. Ogni processo dello stesso account parla come `local-test`: non esiste un controller remoto né una sua identità.
 - `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
-- `totum identity status` è in sola lettura e non crea la radice; `totum identity reset --confirm` è l'unico comando D11 che scrive, revoca le associazioni, cancella i log e sostituisce la chiave, e richiede il lock esclusivo, quindi il daemon fermo. Non esistono comandi di pairing, rotazione o prova di possesso.
+- `totum identity status` è in sola lettura e non crea la radice; `totum identity reset --confirm` è l'unico comando D11 che scrive, revoca le associazioni, cancella i log e sostituisce la chiave, e richiede il lock esclusivo, quindi il daemon fermo. Rotazione e prova di possesso non hanno comandi; il pairing ha i soli `totum pair`, `pair cancel` e `pair recover`.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
-- Pairing, trasporto cifrato, prova di possesso e identità crittografica dei controller non hanno comandi; non vengono aggiunti comandi per funzionalità future.
+- Il trasporto cifrato verso il controller, la prova di possesso e l'identità crittografica dei controller non hanno comandi; il pairing ha soltanto `totum pair` sul canale di prova stdio, senza rete, e non vengono aggiunti comandi per funzionalità future.
 - I percorsi reali dell'account non vanno usati nelle prove: il percorso operativo si verifica soltanto con radici temporanee.

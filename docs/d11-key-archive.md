@@ -1,6 +1,6 @@
 # Archivio delle chiavi e azzeramento dell'identità (D11)
 
-Stato all'11 dicembre 2026: **libreria e percorso operativo implementati e provati su macOS; compilati e coperti da prove su Linux e Windows**. Il modulo `totum_daemon::identity` conserva la chiave software dell'hub in `keys.json`, porta `identity.json` allo schema 2 e offre l'azzeramento dell'identità. Le decisioni di prodotto sono ADR-033 e ADR-034 del monorepo privato; la decisione tecnica del daemon è [AD-039](decisions.md). Il pairing, il canale dei controller, il trasporto cifrato e la prova di possesso restano a D12 e D13.
+Stato all'11 dicembre 2026: **libreria e percorso operativo implementati e provati su macOS; compilati e coperti da prove su Linux e Windows**. Il modulo `totum_daemon::identity` conserva la chiave software dell'hub in `keys.json`, porta `identity.json` allo schema 2 e offre l'azzeramento dell'identità. Le decisioni di prodotto sono ADR-033 e ADR-034 del monorepo privato; la decisione tecnica del daemon è [AD-039](decisions.md). Il pairing è arrivato con D12 — record, cerimonia, commit nel registro e `totum pair` —; il canale dei controller, il trasporto cifrato e la prova di possesso restano a D13.
 
 ## Perché una chiave software
 
@@ -113,8 +113,8 @@ La protezione è **ridotta**: il file 0600 dell'account, nessun keystore, nessun
 
 ## Limiti
 
-- La chiave non è ancora usata per firmare né per una prova di possesso: arriva con D12 e D13.
+- La chiave non è ancora usata per firmare né per una prova di possesso: arriva con D13.
 - Non esistono rotazione, backup, recupero dell'archivio corrotto o protezione hardware.
-- L'azzeramento cancella i log e revoca le associazioni, ma non contatta alcun client: il riallineamento dei controller è un passo di D12.
+- L'azzeramento cancella i log e revoca le associazioni, ma non contatta alcun client: il riallineamento dei controller resta da progettare insieme al canale di D13.
 - La durabilità alla perdita di alimentazione non è provata, come per gli altri file della radice.
 - L'isolamento fra account e la lettura della chiave da parte di un altro account sono coperti dalle prove di `platform` e TB-08, non da una prova specifica dell'archivio su ogni sistema.

@@ -1,6 +1,6 @@
 # Pairing dell'hub con un controller (D12)
 
-Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza) e P2 (cerimonia SPAKE2+) implementati**. Il commit dell'associazione con il registro e `totum pair` (P3) è il passo successivo dello stesso incremento. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
+Stato all'11 dicembre 2026: **specifica; P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo) e ADR-034 (nessuna rotazione in banda); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile.
 
 ## Perimetro e punto di stop
 
@@ -19,7 +19,7 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 | --- | --- | --- |
 | P1 | record `pairing.json` schema 1, macchina degli stati, scadenza, tentativi, persistenza atomica | implementato |
 | P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | implementato |
-| P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | da autorizzare |
+| P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | implementato |
 
 P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà. Il registro PAKE del verifier (`w0`, `L`) non è un campo del file: `pakery-spake2plus` lo rappresenta come scalare e punto, e P2 lo ricalcola deterministicamente dal codice e dal `salt` persistiti, sia all'apertura sia dopo un riavvio. La protezione non cambia: chi legge il file legge già la challenge, equivalente per la finestra di pairing, e il confine resta quello dell'account.
 
@@ -121,9 +121,23 @@ Le prove d'integrazione in `crates/totum-daemon/tests/d12_ceremony.rs` usano un 
 
 Le prove d'integrazione in `crates/totum-daemon/tests/d12_pairing.rs` usano radici temporanee sotto `target/` e coprono: apertura e forma canonica del documento; transizioni ammesse e rifiuti `notOpen`, `alreadyResolved`; scadenza persistita e non reversibile nemmeno dopo il ricaricamento; conteggio dei tentativi fino a `cancelled`; incoerenze fra stato, `controller` e `outcome`; schema futuro; documento oltre il limite; scrittura atomica con temporaneo protetto e sostituzione; ricaricamento di `open`, `proposed` e `confirmed`; assenza del file come stato iniziale e nessuna scrittura durante una lettura.
 
+## Attuazione di P3
+
+`pairing::commit` contiene commit e recupero. L'esito `{nonce, mac}` è calcolato una sola volta prima del commit: la nonce è la `recoveryNonce` scelta dal controller nel payload cifrato e il MAC è `HMAC-SHA256` con la chiave di recupero derivata dalla cerimonia sui soli valori noti a entrambe le parti — etichetta `totum-e2/v1/recovery/outcome`, identificativo del pairing, nonce e impronta della chiave del controller, tutti in esadecimale minuscolo. L'hub conserva il MAC e non lo ricalcola: la chiave di recupero non è persistita, quindi `recover` è una lettura che serve soltanto una richiesta esatta `{pairingId, nonce}` e non cambia stato.
+
+Il commit segue l'ordine fissato: `prepare` porta il record a `committing` con l'esito persistito — punto di non ritorno della conferma locale —, `register` inserisce la voce con `ControllerGrants::none()` — punto di commit — e `confirm_and_save` porta il record a `confirmed`; la durabilità riportata è la peggiore fra le due scritture del record. L'inserimento è idempotente per identificativo: una voce già attiva con lo stesso nome e grant vuoti non riscrive il registro e non pubblica un secondo evento, mentre una voce con lo stesso identificativo ma contenuto diverso è un conflitto esplicito. `reconcile` porta in avanti un record `committing` trovato all'apertura con lo stesso identificativo, senza chiedere una seconda conferma; un secondo `reconcile` non fa nulla.
+
+`pairing::flow` guida la cerimonia su standard input e output, una riga JSON per messaggio. Non è il canale del controller: è il canale locale di prova di `totum pair`, e QR, client mobile e rete restano fuori da D12. L'hub emette `window` (`pairingId`, `longCode`, `shortCode`, `salt`, `expiresAtMs`), `shareV`, `refused`, `verify`, `confirmed`, `cancelled` ed `error`; il controller invia `share`, `confirm`, `payload` e `cancel`. Ogni riga porta `schemaVersion` 1, i campi sconosciuti rifiutano il messaggio senza cambiare stato e una riga oltre 64 KiB chiude il canale. `window.salt` è necessario perché il controller deriva la password PAKE dal codice e dal sale: è materiale pubblico, già presente in `pairing.json`. Prima di aprire una nuova finestra un record `committing` viene riconciliato in avanti e un record `open` o `proposed` vivo impedisce l'apertura; un record scaduto viene salvato come `expired`.
+
+`totum pair` tiene il lock esclusivo per l'intera cerimonia e chiede la conferma dalla console del terminale, mai dal canale: un controller che conosce il codice non può confermare al posto dell'utente. `totum pair cancel` annulla una finestra ancora aperta e `totum pair recover --pairing-id <hex> --nonce <hex>` serve l'esito in sola lettura, senza lock, stampando `{pairingId, nonce, state, mac}`.
+
+## Prove (P3)
+
+Le 5 prove d'integrazione in `crates/totum-daemon/tests/d12_pair.rs` collegano un controller `Prover` a `pairing::flow` con una coppia di socket in memoria e ripetono in modo indipendente codici, etichette HKDF e MAC. Coprono: cerimonia completa con commit, voce attiva con grant vuoti, evento `paired` e recupero; conferma locale rifiutata che non lascia associazioni e chiude il record `cancelled`; `committing` riconciliato in avanti dopo una caduta fra intento e registro, con secondo `reconcile` inerte e MAC verificato dopo il riavvio; finestra aperta che rifiuta una seconda cerimonia, annullamento idempotente e recupero di sola lettura con `NotFound`, `NotConfirmed`, `Mismatch` e `InvalidRequest`; canale che conta un rifiuto e rifiuta un tipo, un campo o un codice sconosciuto. La prova del payload in `d12_ceremony.rs` verifica anche che nonce e chiave in maiuscolo siano rifiutati.
+
 ## Limiti noti
 
-- Il record terminale resta nel file finché un nuovo pairing lo sostituisce: non esiste ancora una retention configurabile, perché il pairing non è collegato al journal né alla diagnostica.
-- P1 e P2 non offrono comandi: né il daemon residente né `totum` leggono o scrivono `pairing.json`. Il collegamento al binario, la supervisione del processo e la conferma interattiva appartengono a P3.
-- In P2 la descrizione del controller viaggia nel canale provvisorio ma non è ancora legata a un'associazione: `ControllerDescription::proposal` produce la `Proposal` che P3 inserirà nel registro, e fino ad allora nessuna voce viene scritta.
-- Senza canale (D13) la cerimonia è provata in libreria con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.
+- Il record terminale resta nel file finché un nuovo pairing lo sostituisce: il pairing non ha una retention propria, anche se l'evento `paired` passa dal journal condiviso.
+- `totum pair` è l'unico comando: parla il canale di prova stdio, non il canale del controller, e tiene il lock esclusivo per l'intera cerimonia, quindi il daemon residente non può girare nello stesso momento. QR, client mobile, rete e conferma grafica restano fuori (D13).
+- La voce del controller nasce associata ma senza capacità: `ControllerGrants::none()` non dà visibilità e il ruolo predefinito è Q21, ancora aperta. `totum pair recover` serve l'esito ma non dimostra la posizione del controller (prova di possesso, D13).
+- Senza canale (D13) la cerimonia è provata con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.

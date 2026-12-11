@@ -10,7 +10,7 @@ Il modulo rappresenta lo stato persistito dell'identità:
 - `keys.json` contiene la chiave software dell'hub, uno scalare P-256 di 32 byte (D11);
 - `controllers.json` è il registro: schema 1 canonico vuoto oppure schema 2 presentato dall'amministrazione locale (D10).
 
-Non esistono pairing, autorizzazione dei controller, cifratura del canale, certificati o materiale del controller: la chiave dell'hub non viene ancora usata per firmare, e la prova di possesso arriva con D12 e D13. L'azzeramento dell'identità (`reset_identity`) revoca le associazioni dei controller e sostituisce la chiave; è l'unico percorso di sostituzione, perché la rotazione in banda è esclusa (ADR-034). Lo schema delle voci di `controllers` resta quello di D10 e non viene inventato qui. Le decisioni di formato sono in [decisions.md](decisions.md) (AD-009, AD-039).
+Il pairing locale esiste da D12 — record, cerimonia SPAKE2+, commit nel registro e `totum pair` — ma non esistono autorizzazione operativa dei controller, cifratura del canale, certificati o materiale del controller: la chiave dell'hub non viene ancora usata per firmare, e la prova di possesso arriva con D13. L'azzeramento dell'identità (`reset_identity`) revoca le associazioni dei controller e sostituisce la chiave; è l'unico percorso di sostituzione, perché la rotazione in banda è esclusa (ADR-034). Lo schema delle voci di `controllers` resta quello di D10 e non viene inventato qui. Le decisioni di formato sono in [decisions.md](decisions.md) (AD-009, AD-039).
 
 ## Formati versionati
 
@@ -148,5 +148,5 @@ Le prove della libreria e delle integrazioni coprono:
 - La durabilità alla perdita di alimentazione non è provata.
 - Il lock è consultivo e non copre processi che lo ignorano.
 - Non esistono rotazione, backup o recupero dell'archivio corrotto, protezione hardware o pairing. Un archivio inutilizzabile è un rifiuto; l'identità schema 2 senza archivio si ripara soltanto con un azzeramento esplicito.
-- La chiave non è ancora usata per firmare né per una prova di possesso: arrivano con D12 e D13.
+- La chiave non è ancora usata per firmare né per una prova di possesso: arriva con D13.
 - Il collegamento all'avvio è stato aggiunto da P8: `totum-daemon` completa i soli file iniziali mancanti, riclassifica la coerenza e solo allora apre `config::Store`, senza riscrivere file presenti e senza comandi che pilotino l'inizializzazione oltre a `totum identity reset`.
