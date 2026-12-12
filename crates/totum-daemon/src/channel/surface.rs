@@ -386,7 +386,6 @@ pub fn serve_connection(
     shared: &SharedRoot,
     session: &mut Session<'_>,
     sink: &Sink,
-    _now_ms: u64,
 ) -> Result<Outcome, SurfaceError> {
     let Some(spki) = session.peer_spki() else {
         return Ok(Outcome::Unknown);

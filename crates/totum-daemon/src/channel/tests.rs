@@ -1648,7 +1648,7 @@ fn spawn_connection(
             Ok(other) => panic!("consegna inattesa: {other:?}"),
             Err(error) => panic!("consegna fallita: {error}"),
         }
-        super::surface::serve_connection(&shared, &mut session, &sink, 1_000)
+        super::surface::serve_connection(&shared, &mut session, &sink)
     });
     (port, worker)
 }
@@ -1668,7 +1668,7 @@ fn spawn_surface_only(
             .accept()
             .expect("accettazione")
             .expect("sessione autenticata");
-        super::surface::serve_connection(&shared, &mut session, &sink, 1_000)
+        super::surface::serve_connection(&shared, &mut session, &sink)
     });
     (port, worker)
 }
@@ -2343,5 +2343,48 @@ fn p4_a_first_frame_outside_the_conversation_closes_the_connection() {
     assert!(
         matches!(outcome, Err(super::surface::SurfaceError::Conversation)),
         "esito inatteso: {outcome:?}"
+    );
+}
+
+/// Un controller che sparisce senza `close_notify` dopo aver parlato la
+/// superficie B è una connessione chiusa, non un guasto del server.
+#[test]
+fn p4_a_peer_that_disappears_without_close_notify_is_closed() {
+    let hub = Hub::new("p4-disappear");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_entries(&[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )]),
+    );
+    let shared = shared_root(&hub);
+    let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
+    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+
+    {
+        let mut stream = connect(port, &hub, &alice);
+        let message = Message {
+            envelope: Envelope::new(
+                ApiSurface::Controller,
+                ADMIN_SURFACE_VERSION,
+                MessageId::new("totum.p4.open.disappear").expect("identificativo"),
+                MessageType::StreamOpen,
+            ),
+            body: Body::Controller(ControllerMessage::StreamOpen(StreamOpen { cursor: None })),
+        };
+        send_message(&mut stream, &message);
+        // Il rilascio del trasporto senza `close_notify` è la caduta di un
+        // processo del controller: il server deve leggere la fine del flusso.
+    }
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
     );
 }

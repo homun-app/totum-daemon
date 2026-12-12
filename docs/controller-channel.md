@@ -245,8 +245,10 @@ con `confirmationRequired` riprovabile.
 
 Il listener ammette al più otto connessioni autenticate simultanee; il broker
 le serve in sequenza sul thread dell'hub e ogni connessione ha la propria coda
-in uscita di capacità 16. Se il broker chiude la coda, la connessione termina
-senza risposta.
+in uscita da `OUTBOUND_CAPACITY` (256) frame. Se il broker chiude la coda, la
+connessione termina senza risposta. In P4 il canale verso il broker ha la
+capacità scelta da chi costruisce il `Sink`; P5 la fisserà nel processo
+residente.
 
 ## Migrazioni degli schemi
 
@@ -384,7 +386,7 @@ credenziale assente dai byte registrati (N20). Le quattro prove di
 `contact.rs` verificano il documento `welcome` canonico, `ackOk` canonico, il
 rifiuto di riscontri con schema o tipo errati e la redazione in `Debug`.
 
-Le prove di P4 in `tests.rs` (8) usano TLS reale, un adapter di prova senza
+Le prove di P4 in `tests.rs` (9) usano TLS reale, un adapter di prova senza
 processo e un hub aperto sul journal temporaneo; il thread principale serve il
 broker mentre i client girano in parallelo:
 
@@ -404,9 +406,11 @@ broker mentre i client girano in parallelo:
   la ricevuta `permissionDenied`/`sessionNotGranted` senza esecuzione;
 - la revoca durante la connessione scrive soltanto `appError` `revoked` e
   chiude; una chiave sconosciuta chiude senza byte; un primo frame fuori dalla
-  conversazione chiude senza byte.
+  conversazione chiude senza byte; un controller che sparisce senza
+  `close_notify` dopo aver aperto lo stream è una connessione chiusa e non un
+  guasto del server.
 
-Le prove del modulo `channel` sono quindi 46 (39 in `tests.rs`, 4 in
+Le prove del modulo `channel` sono quindi 47 (40 in `tests.rs`, 4 in
 `contact.rs`, 2 in `access.rs` e una in `server.rs`).
 
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
