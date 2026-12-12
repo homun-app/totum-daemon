@@ -297,6 +297,68 @@ fn opening_follows_the_phase_rules_and_expires_without_a_controller() {
     );
 }
 
+#[test]
+fn a_leftover_record_without_a_live_window_does_not_block_the_next_window() {
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let jobs = start_hub(shared.clone());
+    let service = Arc::new(endpoint::Service::new(shared, jobs));
+
+    // Il record di una cerimonia fallita prima del commit resta aperto su
+    // disco; nessuna finestra lo osserva più.
+    let leftover = Record::start(now_ms()).expect("record residuo");
+    pairing::save(&scratch.root(), &leftover).expect("record residuo persistito");
+
+    let opened = service
+        .open(now_ms())
+        .expect("la finestra successiva si apre senza attendere la scadenza");
+    assert_ne!(opened.pairing_id, leftover.pairing_id());
+    let current = pairing::load(&scratch.root())
+        .expect("record")
+        .expect("record presente");
+    assert_eq!(current.pairing_id(), opened.pairing_id);
+    assert_eq!(current.state(), State::Open);
+}
+
+#[test]
+fn concurrent_openings_leave_one_window_and_one_record() {
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let jobs = start_hub(shared.clone());
+    let service = Arc::new(endpoint::Service::new(shared, jobs));
+
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| service.open(now_ms()));
+        let second = scope.spawn(|| service.open(now_ms()));
+        (
+            first.join().expect("prima apertura"),
+            second.join().expect("seconda apertura"),
+        )
+    });
+    let opened = match (first, second) {
+        (Ok(opened), Err(error)) | (Err(error), Ok(opened)) => {
+            assert_eq!(error.reason, PairingReason::AlreadyOpen);
+            opened
+        }
+        other => panic!("attesa una sola finestra: {other:?}"),
+    };
+
+    assert_eq!(service.status().phase, PairingPhase::Listening);
+    assert_eq!(
+        service.status().pairing_id.as_deref(),
+        Some(opened.pairing_id.as_str())
+    );
+    let current = pairing::load(&scratch.root())
+        .expect("record")
+        .expect("record presente");
+    assert_eq!(
+        current.pairing_id(),
+        opened.pairing_id,
+        "il record del perdente non deve sovrascrivere quello del vincente"
+    );
+    assert_eq!(current.state(), State::Open);
+}
+
 fn pair_on_the_qr_port(
     service: &Arc<endpoint::Service>,
     approve: bool,

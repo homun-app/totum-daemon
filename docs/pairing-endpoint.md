@@ -96,6 +96,7 @@ Unica dipendenza nuova: **`qrcodegen = "1.8.0"`** (MIT, di Project Nayuki, zero 
 ## Limiti dichiarati
 
 - Un solo indirizzo per famiglia nel QR; reti con più interfacce possono richiedere la digitazione manuale dell'indirizzo.
+- Le due porte ascoltano su tutte le interfacce (`::` dual-stack, con ripiego su `0.0.0.0`): chiunque raggiunga la macchina sulla rete locale può occupare l'unica connessione di una porta e impedire quella del controller legittimo fino alla scadenza. Senza il codice la cerimonia non si completa, e i cinque tentativi limitano le prove, ma il primo arrivato consuma la porta.
 - Il firewall di Windows può chiedere l'autorizzazione alla prima finestra.
 - Il QR non porta la porta del canale TLS: il client la riceverà con C2.
 - La console non annulla una finestra che nessun controller ha ancora contattato; attende la scadenza o chiude con `Ctrl-C` lasciando scadere la finestra.

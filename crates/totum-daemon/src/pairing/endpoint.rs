@@ -10,8 +10,10 @@
 //!
 //! - al massimo una finestra viva per processo: `open` rifiuta con
 //!   `alreadyOpen` una finestra in ascolto, in attesa di conferma o in commit;
-//!   un record terminale viene sostituito e un record `committing` residuo
-//!   viene riconciliato in avanti dal thread dell'hub;
+//!   un record terminale viene sostituito, un record `committing` residuo
+//!   viene riconciliato in avanti dal thread dell'hub e un record `open` o
+//!   `proposed` senza finestra viva è il residuo di una cerimonia fallita e
+//!   viene annullato; le aperture concorrenti sono serializzate;
 //! - la porta QR non invia nulla prima dello scambio; la porta manuale invia
 //!   subito `window` senza i due codici, perché il client C1 rifiuta un
 //!   `window` inatteso e il percorso del codice breve ne ha bisogno;
@@ -189,6 +191,10 @@ pub struct Service {
     shared: SharedRoot,
     jobs: Option<Sender<Job>>,
     state: Mutex<Window>,
+    /// Serializza le aperture: fra il controllo di fase e la pubblicazione
+    /// della finestra il record non deve essere sostituito da una seconda
+    /// apertura concorrente.
+    opening: Mutex<()>,
     next_token: AtomicU64,
 }
 
@@ -210,6 +216,7 @@ impl Service {
             shared,
             jobs: Some(jobs),
             state: Mutex::new(Window::default()),
+            opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
         }
     }
@@ -221,6 +228,7 @@ impl Service {
             shared,
             jobs: None,
             state: Mutex::new(Window::default()),
+            opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
         }
     }
@@ -233,6 +241,7 @@ impl Service {
     /// record lo annulla, perché una finestra che nessuno osserva non deve
     /// bloccare la successiva.
     pub fn open(self: &Arc<Self>, now_ms: u64) -> Result<Opened, EndpointError> {
+        let _opening = lock(&self.opening);
         let Some(jobs) = self.jobs.clone() else {
             return Err(EndpointError::unavailable(
                 "il processo non ha un thread dell'hub a cui affidare il commit",
@@ -279,10 +288,18 @@ impl Service {
                     "la persistenza della scadenza è fallita",
                 ));
             }
-            if matches!(
-                stored.state(),
-                State::Open | State::Proposed | State::Committing
-            ) {
+            if matches!(stored.state(), State::Open | State::Proposed) {
+                // Nessuna finestra è viva in memoria, quindi il record non può
+                // appartenere a una cerimonia in corso: è il residuo di una
+                // cerimonia fallita e non deve bloccare la successiva fino
+                // alla scadenza.
+                if stored.cancel(now_ms).is_err() || save(root, stored).is_err() {
+                    return Err(EndpointError::internal(
+                        "la chiusura del record residuo è fallita",
+                    ));
+                }
+            }
+            if stored.state() == State::Committing {
                 return Err(EndpointError::already_open());
             }
         }
@@ -551,6 +568,7 @@ impl Service {
             service: Arc::clone(self),
             token,
             decision: Some(decisions),
+            in_doubt: false,
         };
         let confirm = move |_: &Pending| -> bool {
             let remaining = deadline_ms.saturating_sub(now_ms());
@@ -564,7 +582,7 @@ impl Service {
         };
         let outcome = flow::run_channel(&mut record, &mut channel, now_ms, confirm, &mut host);
         if outcome.is_err() {
-            self.finish_failure(token, record);
+            self.finish_failure(token, record, host.in_doubt);
         }
     }
 
@@ -621,7 +639,21 @@ impl Service {
 
     /// La cerimonia è terminata con un errore che non ha già chiuso la
     /// finestra: la fase diventa `failed` senza inventare un'associazione.
-    fn finish_failure(&self, token: u64, record: Record) {
+    ///
+    /// Se il commit non è mai stato affidato all'hub, il record viene
+    /// annullato e persistito: altrimenti resterebbe `open`/`proposed` su
+    /// disco e la finestra successiva lo vedrebbe ancora vivo. Un commit in
+    /// dubbio (invio riuscito, ricevuta mancante o in errore) lascia invece il
+    /// record al disco: la transizione può essere già avvenuta nel thread
+    /// dell'hub e una scrittura concorrente la sovrascriverebbe. Un record
+    /// `committing` residuo viene riconosciuto all'apertura successiva.
+    fn finish_failure(&self, token: u64, mut record: Record, in_doubt: bool) {
+        if !in_doubt {
+            if !record.state().is_terminal() {
+                let _ = record.cancel(now_ms());
+            }
+            let _ = save(self.shared.verified_root(), &record);
+        }
         let mut window = lock(&self.state);
         if window.token != token {
             return;
@@ -667,6 +699,9 @@ struct EndpointHost {
     token: u64,
     /// Decisione locale non ancora consegnata alla finestra.
     decision: Option<Sender<bool>>,
+    /// Vero da quando il commit è stato affidato all'hub: la transizione può
+    /// avvenire anche se la ricevuta manca o riporta un errore.
+    in_doubt: bool,
 }
 
 impl Host for EndpointHost {
@@ -726,6 +761,7 @@ impl Host for EndpointHost {
         .map_err(|_| FlowError::Remote {
             detail: "il thread dell'hub non è raggiungibile".to_owned(),
         })?;
+        self.in_doubt = true;
         match answer.recv_timeout(COMMIT_TIMEOUT) {
             Ok(Ok((committed, current))) => {
                 *record = current;
