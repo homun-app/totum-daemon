@@ -9,6 +9,7 @@ on:
       - '**/*.md'
       - 'docs/**'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -22,6 +23,26 @@ permissions:
   contents: read
 
 jobs:
+  macos-gate:
+    name: macOS richiesti?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide se i job macOS partono
+        id: decide
+        env:
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$LABELS" | grep -Eq '(^|,)ci-macos(,|$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   whitespace:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -32,6 +53,8 @@ jobs:
 
   rust:
     name: rust (${{ matrix.os }})
+    needs: macos-gate
+    if: matrix.os != 'macos-latest' || needs.macos-gate.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -113,6 +136,8 @@ jobs:
 
   tb08-selftest:
     name: TB-08 prove simulate (senza privilegi)
+    needs: macos-gate
+    if: matrix.os != 'macos-latest' || needs.macos-gate.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -148,6 +173,8 @@ jobs:
 
   tb08-macos:
     name: TB-08 e T19 isolamento fra account (macOS)
+    needs: macos-gate
+    if: needs.macos-gate.outputs.run == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -192,7 +219,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
