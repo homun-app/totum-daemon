@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      rust_os: ${{ steps.decide.outputs.rust_os }}
+      selftest_os: ${{ steps.decide.outputs.selftest_os }}
     steps:
       - name: Decide se i job macOS partono
         id: decide
@@ -36,11 +38,19 @@ jobs:
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            run=true
           elif printf '%s' "$LABELS" | grep -Eq '(^|,)ci-macos(,|$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
+            run=true
           else
-            echo "run=false" >> "$GITHUB_OUTPUT"
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = "true" ]; then
+            echo 'rust_os=["ubuntu-latest","windows-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'selftest_os=["ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rust_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'selftest_os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
           fi
 
   whitespace:
@@ -54,13 +64,12 @@ jobs:
   rust:
     name: rust (${{ matrix.os }})
     needs: macos-gate
-    if: matrix.os != 'macos-latest' || needs.macos-gate.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.macos-gate.outputs.rust_os) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -137,13 +146,12 @@ jobs:
   tb08-selftest:
     name: TB-08 prove simulate (senza privilegi)
     needs: macos-gate
-    if: matrix.os != 'macos-latest' || needs.macos-gate.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.macos-gate.outputs.selftest_os) }}
     steps:
       - uses: actions/checkout@v4
       - name: Self-test dell'harness con comandi simulati
