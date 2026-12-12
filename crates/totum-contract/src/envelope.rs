@@ -54,6 +54,13 @@ pub enum MessageType {
     StatusReport,
     GetHubIdentity,
     HubIdentityReport,
+    OpenPairing,
+    PairingOpened,
+    PairingStatus,
+    PairingStatusReport,
+    PairingConfirm,
+    PairingDecision,
+    PairingError,
     AdapterHello,
     HubHello,
     Discover,
@@ -95,6 +102,13 @@ impl MessageType {
             Self::StatusReport => "statusReport",
             Self::GetHubIdentity => "getHubIdentity",
             Self::HubIdentityReport => "hubIdentityReport",
+            Self::OpenPairing => "openPairing",
+            Self::PairingOpened => "pairingOpened",
+            Self::PairingStatus => "pairingStatus",
+            Self::PairingStatusReport => "pairingStatusReport",
+            Self::PairingConfirm => "pairingConfirm",
+            Self::PairingDecision => "pairingDecision",
+            Self::PairingError => "pairingError",
             Self::AdapterHello => "adapterHello",
             Self::HubHello => "hubHello",
             Self::Discover => "discover",
@@ -135,7 +149,14 @@ impl MessageType {
             Self::GetStatus
             | Self::StatusReport
             | Self::GetHubIdentity
-            | Self::HubIdentityReport => ApiSurface::Admin,
+            | Self::HubIdentityReport
+            | Self::OpenPairing
+            | Self::PairingOpened
+            | Self::PairingStatus
+            | Self::PairingStatusReport
+            | Self::PairingConfirm
+            | Self::PairingDecision
+            | Self::PairingError => ApiSurface::Admin,
             Self::SessionUpdate
             | Self::RequestUpdate
             | Self::CommandSubmit
@@ -160,6 +181,13 @@ impl MessageType {
             "statusReport" => Self::StatusReport,
             "getHubIdentity" => Self::GetHubIdentity,
             "hubIdentityReport" => Self::HubIdentityReport,
+            "openPairing" => Self::OpenPairing,
+            "pairingOpened" => Self::PairingOpened,
+            "pairingStatus" => Self::PairingStatus,
+            "pairingStatusReport" => Self::PairingStatusReport,
+            "pairingConfirm" => Self::PairingConfirm,
+            "pairingDecision" => Self::PairingDecision,
+            "pairingError" => Self::PairingError,
             "adapterHello" => Self::AdapterHello,
             "hubHello" => Self::HubHello,
             "discover" => Self::Discover,
@@ -205,6 +233,10 @@ impl MessageType {
         match self {
             Self::StatusReport
             | Self::HubIdentityReport
+            | Self::PairingOpened
+            | Self::PairingStatusReport
+            | Self::PairingDecision
+            | Self::PairingError
             | Self::StreamSnapshot
             | Self::StreamResumed => Correlation::Required,
             // `resyncRequired` risponde a uno `streamOpen` oppure arriva, senza

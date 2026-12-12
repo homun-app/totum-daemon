@@ -62,7 +62,9 @@ pub use limits::MAX_MESSAGE_BYTES;
 pub use message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 pub use surface_a::{
     AdapterSummary, AdapterSummaryState, Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport,
-    HubSummary, HubSummaryState, IdentityState, SessionCounts, SessionStateCount, StatusReport,
+    HubSummary, HubSummaryState, IdentityState, OpenPairing, PairingConfirm, PairingDecision,
+    PairingError, PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus,
+    PairingStatusReport, SessionCounts, SessionStateCount, StatusReport,
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,

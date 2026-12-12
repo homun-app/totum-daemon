@@ -79,6 +79,19 @@ impl PayloadReader {
         }
     }
 
+    /// Rifiuta i campi che il corpo non ha consumato. Serve ai messaggi che
+    /// non ammettono aggiunte: un campo sconosciuto è un errore, non
+    /// un'estensione ignorata.
+    pub(crate) fn ensure_empty(&self) -> Result<(), DecodeError> {
+        match self.fields.keys().next() {
+            Some(field) => Err(DecodeError::InvalidField {
+                field: field.clone(),
+                reason: "is not part of this message type".to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Preleva un documento incorporato in un messaggio di stream: un
     /// messaggio completo della superficie `controller`, di un tipo che lo
     /// stream ammette. Ogni rifiuto è riportato sul campo che lo contiene.

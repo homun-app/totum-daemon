@@ -1,0 +1,12 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-pairing-opened",
+  "correlationId": "fixture-open-pairing",
+  "type": "pairingOpened",
+  "pairingId": "0123456789abcdef0123456789abcdef",
+  "qr": "totum://pair/1?id=0123456789abcdef0123456789abcdef&code=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff&salt=00112233445566778899aabbccddeeff&exp=1767225600000&pin=abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd&name=Studio&addr=192.0.2.10:52100",
+  "manual": ["192.0.2.10:52101"],
+  "shortCode": "042371",
+  "expiresAtMs": 1767225600000
+}
