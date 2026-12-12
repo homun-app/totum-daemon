@@ -1,19 +1,30 @@
-//! Registro persistito dei controller, schema 2 (D10).
+//! Registro persistito dei controller, schema 3 (D13 P2).
 //!
 //! D3 P7 conservava soltanto il contenitore iniziale
 //! `{"schemaVersion":1,"grantRevision":0,"controllers":[]}` e rinviava lo
 //! schema delle voci. D10 aggiunge lo schema 2, scritto dall'amministrazione
 //! locale: ogni voce porta identificativo, nome, stato, revisione dei grant e
-//! l'insieme dei grant (destinazioni, classe massima, tipi di richiesta).
+//! l'insieme dei grant (destinazioni, classe massima, tipi di richiesta). Il
+//! passo P2 di D13 aggiunge lo schema 3: una voce nata dal pairing porta la
+//! chiave pubblica compressa del controller, l'istante del primo contatto e la
+//! credenziale opaca del relay, tutti assenti nelle voci create da D10.
 //!
 //! Regole:
 //!
 //! - il documento è un oggetto JSON con campi esatti, senza duplicati né campi
-//!   sconosciuti; una versione diversa da 1 o 2 è uno schema futuro;
+//!   sconosciuti; una versione diversa da 1, 2 o 3 è uno schema futuro;
 //! - il v1 resta quello di D3: vuoto e a revisione zero è iniziale, ogni altro
 //!   contenuto è non iniziale e non viene migrato qui;
 //! - il v2 è valido soltanto se identificativi, nomi, destinazioni, classi e
-//!   revisioni sono tutti conformi e gli identificativi sono unici;
+//!   revisioni sono tutti conformi e gli identificativi sono unici; viene
+//!   letto come registro corrente e riscritto come v3 alla prima modifica
+//!   persistita (D13 P2);
+//! - il v3 aggiunge campi opzionali: la chiave pubblica (33 byte compressi,
+//!   66 esadecimali minuscoli, prefisso `02` o `03`), l'istante del primo
+//!   contatto (`firstContact`, millisecondi dall'epoca Unix) e la credenziale
+//!   del relay (32 byte, 64 esadecimali minuscoli). Un primo contatto richiede
+//!   la credenziale e una credenziale richiede la chiave; due voci non possono
+//!   portare la stessa chiave, perché il canale le riconoscerebbe entrambe;
 //! - gli identificativi dei controller sono opachi, senza spazi, al massimo di
 //!   128 caratteri; i nomi sono testo stampabile di al massimo 64 caratteri;
 //! - il modulo è puro: non legge file, non usa orologi e non genera
@@ -43,14 +54,20 @@ use crate::streaming::Destination;
 
 /// Nome del file del registro nella radice di stato.
 pub const CONTROLLERS_FILE: &str = "controllers.json";
-/// Versione dello schema scritta da D10.
-pub const SCHEMA_VERSION: u64 = 2;
+/// Versione dello schema scritta da D13 P2.
+pub const SCHEMA_VERSION: u64 = 3;
+/// Versione dello schema scritto da D10, ancora leggibile.
+pub const PREVIOUS_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema iniziale di D3.
 pub const INITIAL_SCHEMA_VERSION: u64 = 1;
 /// Massimo numero di caratteri di un identificativo di controller.
 pub const MAX_ID_CHARS: usize = 128;
 /// Massimo numero di caratteri di un nome di controller.
 pub const MAX_NAME_CHARS: usize = 64;
+/// Lunghezza della chiave pubblica compressa del controller in byte.
+pub const PUBLIC_KEY_BYTES: usize = 33;
+/// Lunghezza della credenziale del relay in byte.
+pub const RELAY_CREDENTIAL_BYTES: usize = 32;
 /// Identificativo riservato al controller di prova locale (M3.1): la voce che
 /// l'amministrazione locale abilita e disabilita.
 pub const LOCAL_TEST_ID: &str = "local-test";
@@ -152,10 +169,23 @@ pub struct Controller {
     pub revision: u64,
     /// Grant correnti.
     pub grants: ControllerGrants,
+    /// Chiave pubblica compressa del controller (33 byte, 66 esadecimali
+    /// minuscoli), fissata dal pairing (D13 P2). Assente per le voci create da
+    /// D10 e per il controller di prova locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Istante della prima consegna sul canale in millisecondi dall'epoca
+    /// Unix; assente finché la consegna non avviene (D13 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_contact: Option<u64>,
+    /// Credenziale opaca del relay, 64 esadecimali minuscoli, creata e
+    /// persistita alla prima consegna (D13 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_credential: Option<String>,
 }
 
 impl Controller {
-    /// Crea una voce attiva con grant minimi.
+    /// Crea una voce attiva con grant minimi e senza chiave.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Result<Self, RegistryError> {
         let controller = Self {
             id: id.into(),
@@ -163,17 +193,60 @@ impl Controller {
             state: ControllerState::Active,
             revision: 0,
             grants: ControllerGrants::none(),
+            public_key: None,
+            first_contact: None,
+            relay_credential: None,
         };
         controller.validate()?;
         Ok(controller)
     }
 
-    /// Verifica identificativo, nome, revisione e grant.
+    /// Verifica identificativo, nome, revisione, grant e i campi del canale.
     pub fn validate(&self) -> Result<(), RegistryError> {
         validate_id(&self.id)?;
         validate_name(&self.name)?;
         for destination in &self.grants.destinations {
             validate_destination(destination)?;
+        }
+        if self.id == LOCAL_TEST_ID
+            && (self.public_key.is_some()
+                || self.first_contact.is_some()
+                || self.relay_credential.is_some())
+        {
+            return Err(RegistryError::Invalid {
+                detail: "la voce local-test non porta chiavi né credenziali del canale".to_owned(),
+            });
+        }
+        if let Some(public_key) = &self.public_key {
+            validate_public_key(public_key)?;
+        }
+        if let Some(credential) = &self.relay_credential {
+            if self.public_key.is_none() {
+                return Err(RegistryError::Invalid {
+                    detail: format!("credenziale del relay per {} senza chiave", self.id),
+                });
+            }
+            if !is_hex_lower(credential, RELAY_CREDENTIAL_BYTES) {
+                return Err(RegistryError::Invalid {
+                    detail: format!(
+                        "credenziale del relay di {} fuori dal formato di {} cifre esadecimali minuscole",
+                        self.id,
+                        RELAY_CREDENTIAL_BYTES * 2
+                    ),
+                });
+            }
+        }
+        if let Some(first_contact) = self.first_contact {
+            if self.relay_credential.is_none() {
+                return Err(RegistryError::Invalid {
+                    detail: format!("primo contatto di {} senza credenziale del relay", self.id),
+                });
+            }
+            if first_contact == 0 {
+                return Err(RegistryError::Invalid {
+                    detail: format!("primo contatto di {} nullo", self.id),
+                });
+            }
         }
         Ok(())
     }
@@ -241,6 +314,13 @@ impl Registry {
             .find(|controller| controller.id == id)
     }
 
+    /// Voce con quella chiave pubblica compressa, se presente.
+    pub fn by_public_key(&self, public_key: &str) -> Option<&Controller> {
+        self.controllers
+            .iter()
+            .find(|controller| controller.public_key.as_deref() == Some(public_key))
+    }
+
     /// Stato della voce del controller di prova locale (M3.2).
     pub fn local_test(&self) -> LocalTest {
         match self.get(LOCAL_TEST_ID) {
@@ -267,13 +347,28 @@ impl Registry {
     /// Inserisce la voce nata da un pairing: attiva, grant `none` e revisione
     /// nuova, come ogni altra modifica del registro (D12 P3).
     ///
-    /// L'identificativo è quello scelto dall'hub nella cerimonia; una voce con
-    /// lo stesso identificativo non viene mai sovrascritta.
-    pub fn insert_paired(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
+    /// Dal passo P2 di D13 la voce porta anche la chiave pubblica compressa
+    /// fissata dalla cerimonia. L'identificativo è quello scelto dall'hub; una
+    /// voce con lo stesso identificativo o con la stessa chiave non viene mai
+    /// sovrascritta.
+    pub fn insert_paired(
+        &mut self,
+        id: &str,
+        name: &str,
+        public_key: Option<&str>,
+    ) -> Result<Change, RegistryError> {
         validate_id(id)?;
         validate_name(name)?;
+        if let Some(public_key) = public_key {
+            validate_public_key(public_key)?;
+        }
         if self.get(id).is_some() {
             return Err(RegistryError::Duplicate { id: id.to_owned() });
+        }
+        if let Some(public_key) = public_key
+            && self.by_public_key(public_key).is_some()
+        {
+            return Err(RegistryError::DuplicateKey);
         }
         let next_revision = self.next_revision()?;
         self.insert(Controller {
@@ -282,6 +377,9 @@ impl Registry {
             state: ControllerState::Active,
             revision: next_revision,
             grants: ControllerGrants::none(),
+            public_key: public_key.map(str::to_owned),
+            first_contact: None,
+            relay_credential: None,
         })?;
         self.grant_revision = next_revision;
         Ok(Change {
@@ -439,12 +537,18 @@ impl Registry {
                 state: ControllerState::Active,
                 revision: next_revision,
                 grants: ControllerGrants::local_test(),
+                public_key: None,
+                first_contact: None,
+                relay_credential: None,
             }),
             Some(controller) => {
                 controller.state = ControllerState::Active;
                 controller.name = LOCAL_TEST_NAME.to_owned();
                 controller.grants = ControllerGrants::local_test();
                 controller.revision = next_revision;
+                controller.public_key = None;
+                controller.first_contact = None;
+                controller.relay_credential = None;
             }
         }
         self.grant_revision = next_revision;
@@ -544,6 +648,8 @@ pub enum RegistryError {
         /// Identificativo duplicato.
         id: String,
     },
+    /// Chiave pubblica già associata a un altro controller.
+    DuplicateKey,
     /// Identificativo non presente.
     Unknown {
         /// Identificativo richiesto.
@@ -571,6 +677,9 @@ impl fmt::Display for RegistryError {
             }
             RegistryError::Duplicate { id } => {
                 write!(formatter, "controller duplicato: {id}")
+            }
+            RegistryError::DuplicateKey => {
+                formatter.write_str("chiave pubblica già associata a un altro controller")
             }
             RegistryError::Unknown { id } => write!(formatter, "controller sconosciuto: {id}"),
             RegistryError::Revoked { id } => write!(formatter, "controller revocato: {id}"),
@@ -629,11 +738,17 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     };
     match header.schema_version {
         INITIAL_SCHEMA_VERSION => parse_v1(bytes),
-        SCHEMA_VERSION => parse_v2(bytes),
+        PREVIOUS_SCHEMA_VERSION => parse_v2(bytes),
+        SCHEMA_VERSION => parse_v3(bytes),
         version => Parsed::UnsupportedSchema {
             schema_version: version,
         },
     }
+}
+
+/// Versione persistita del documento, se riconoscibile.
+pub(crate) fn stored_version(bytes: &[u8]) -> Option<u64> {
+    header(bytes).map(|header| header.schema_version)
 }
 
 fn parse_v1(bytes: &[u8]) -> Parsed {
@@ -667,7 +782,64 @@ fn parse_v1(bytes: &[u8]) -> Parsed {
     }
 }
 
+/// Schema 2 scritto da D10: le voci non hanno i campi del canale. La forma è
+/// esatta; un documento v2 con quei campi è un rifiuto, non una migrazione
+/// implicita. In lettura il registro è quello corrente, con i campi assenti;
+/// la prima modifica persistita lo riscrive come v3.
 fn parse_v2(bytes: &[u8]) -> Parsed {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct DocumentV2 {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u64,
+        #[serde(rename = "grantRevision")]
+        grant_revision: u64,
+        controllers: Vec<ControllerV2>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ControllerV2 {
+        id: String,
+        name: String,
+        state: ControllerState,
+        revision: u64,
+        grants: ControllerGrants,
+    }
+
+    let document: DocumentV2 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.schema_version != PREVIOUS_SCHEMA_VERSION {
+        return Parsed::Invalid {
+            detail: "schemaVersion non coerente".to_owned(),
+        };
+    }
+    registered(Registry {
+        grant_revision: document.grant_revision,
+        controllers: document
+            .controllers
+            .into_iter()
+            .map(|controller| Controller {
+                id: controller.id,
+                name: controller.name,
+                state: controller.state,
+                revision: controller.revision,
+                grants: controller.grants,
+                public_key: None,
+                first_contact: None,
+                relay_credential: None,
+            })
+            .collect(),
+    })
+}
+
+fn parse_v3(bytes: &[u8]) -> Parsed {
     let document: Document = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
@@ -681,10 +853,13 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
             detail: "schemaVersion non coerente".to_owned(),
         };
     }
-    let mut registry = Registry {
+    registered(Registry {
         grant_revision: document.grant_revision,
         controllers: document.controllers,
-    };
+    })
+}
+
+fn registered(mut registry: Registry) -> Parsed {
     if let Err(error) = validate_registry(&registry) {
         return Parsed::Invalid {
             detail: error.to_string(),
@@ -696,6 +871,7 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
 
 fn validate_registry(registry: &Registry) -> Result<(), RegistryError> {
     let mut seen = BTreeSet::new();
+    let mut keys = BTreeSet::new();
     for controller in &registry.controllers {
         controller.validate()?;
         if controller.revision > registry.grant_revision {
@@ -710,6 +886,11 @@ fn validate_registry(registry: &Registry) -> Result<(), RegistryError> {
             return Err(RegistryError::Duplicate {
                 id: controller.id.clone(),
             });
+        }
+        if let Some(public_key) = controller.public_key.as_deref()
+            && !keys.insert(public_key)
+        {
+            return Err(RegistryError::DuplicateKey);
         }
     }
     Ok(())
@@ -797,6 +978,32 @@ fn validate_name(name: &str) -> Result<(), RegistryError> {
     Ok(())
 }
 
+/// Chiave pubblica compressa P-256: 33 byte esadecimali minuscoli con
+/// prefisso `02` o `03`.
+fn validate_public_key(public_key: &str) -> Result<(), RegistryError> {
+    if !is_hex_lower(public_key, PUBLIC_KEY_BYTES) {
+        return Err(RegistryError::Invalid {
+            detail: format!(
+                "chiave pubblica fuori dal formato di {} cifre esadecimali minuscole",
+                PUBLIC_KEY_BYTES * 2
+            ),
+        });
+    }
+    if !matches!(&public_key[..2], "02" | "03") {
+        return Err(RegistryError::Invalid {
+            detail: "chiave pubblica senza prefisso 02 o 03 della forma compressa".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_hex_lower(value: &str, bytes: usize) -> bool {
+    value.len() == bytes * 2
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn validate_destination(destination: &Destination) -> Result<(), RegistryError> {
     match destination {
         Destination::Hub => Ok(()),
@@ -860,31 +1067,112 @@ mod tests {
         ControllerGrants::with_destinations(RiskClass::Medium, [Destination::hub()])
     }
 
-    fn registered() -> Registry {
-        let mut registry = Registry::empty();
-        registry
-            .insert(Controller::new("ctrl-1", "Telefono").expect("voce valida"))
-            .expect("inserimento");
-        registry
-            .set_grants("ctrl-1", grants())
-            .expect("grant validi");
-        registry
-    }
-
     #[test]
-    fn the_v1_container_is_initial_and_the_v2_document_round_trips() {
+    fn the_v1_container_is_initial_the_v2_document_is_read_and_the_v3_round_trips() {
         assert!(matches!(
             parse(br#"{"schemaVersion":1,"grantRevision":0,"controllers":[]}"#),
             Parsed::Initial
         ));
-        let registry = registered();
-        let bytes = serialize(&registry).expect("serializzazione");
+        let v2 = br#"{"schemaVersion":2,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"medium","destinations":[{"kind":"hub"}],"kinds":["approval","input"]}}]}"#;
+        let Parsed::Registered(migrated) = parse(v2) else {
+            panic!("registro v2 non riconosciuto");
+        };
+        let controller = &migrated.controllers()[0];
+        assert!(controller.public_key.is_none());
+        assert!(controller.first_contact.is_none());
+        assert!(controller.relay_credential.is_none());
+
+        let mut keyed = migrated;
+        keyed
+            .insert_paired("ctrl-2", "Tablet", Some(&public_key(0x02)))
+            .expect("voce");
+        keyed.revoke("ctrl-1").expect("revoca");
+        let bytes = serialize(&keyed).expect("serializzazione");
+        let document = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(document.contains("\"schemaVersion\":3"), "{document}");
+        assert!(document.contains("\"publicKey\":\"02"), "{document}");
         let Parsed::Registered(parsed) = parse(&bytes) else {
             panic!("registro non riconosciuto");
         };
-        assert_eq!(parsed, registry);
-        assert_eq!(parsed.grant_revision(), 1);
+        assert_eq!(parsed, keyed);
+        assert_eq!(parsed.grant_revision(), 3);
         assert!(bytes.ends_with(b"\n"));
+    }
+
+    fn public_key(prefix: u8) -> String {
+        let mut key = [0x11u8; PUBLIC_KEY_BYTES];
+        key[0] = prefix;
+        key.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn v2_documents_cannot_smuggle_v3_fields_and_keys_are_unique() {
+        let with_key = br#"{"schemaVersion":2,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"publicKey":"021111111111111111111111111111111111111111111111111111111111111111"}]}"#;
+        assert!(matches!(parse(with_key), Parsed::Invalid { .. }));
+
+        let mut registry = Registry::empty();
+        registry
+            .insert_paired("ctrl-1", "Telefono", Some(&public_key(0x02)))
+            .expect("prima voce");
+        assert!(matches!(
+            registry.insert_paired("ctrl-2", "Tablet", Some(&public_key(0x02))),
+            Err(RegistryError::DuplicateKey)
+        ));
+        assert!(matches!(
+            registry.insert_paired("ctrl-3", "Altro", Some(&public_key(0x04))),
+            Err(RegistryError::Invalid { .. })
+        ));
+        let entry = |id: &str| {
+            format!(
+                "{{\"id\":\"{id}\",\"name\":\"Telefono\",\"state\":\"active\",\"revision\":1,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}},\"publicKey\":\"{}\"}}",
+                public_key(0x02)
+            )
+        };
+        let twice = format!(
+            "{{\"schemaVersion\":3,\"grantRevision\":1,\"controllers\":[{},{}]}}",
+            entry("ctrl-1"),
+            entry("ctrl-2")
+        );
+        assert!(matches!(parse(twice.as_bytes()), Parsed::Invalid { .. }));
+    }
+
+    #[test]
+    fn channel_fields_are_coherent_and_never_on_local_test() {
+        let mut controller = Controller::new("ctrl-1", "Telefono").expect("voce");
+        controller.relay_credential = Some("aa".repeat(RELAY_CREDENTIAL_BYTES));
+        assert!(matches!(
+            controller.validate(),
+            Err(RegistryError::Invalid { .. })
+        ));
+        controller.relay_credential = None;
+        controller.first_contact = Some(1_000);
+        assert!(matches!(
+            controller.validate(),
+            Err(RegistryError::Invalid { .. })
+        ));
+        controller.public_key = Some(public_key(0x02));
+        assert!(matches!(
+            controller.validate(),
+            Err(RegistryError::Invalid { .. })
+        ));
+        controller.relay_credential = Some("aa".repeat(RELAY_CREDENTIAL_BYTES));
+        controller.validate().expect("voce coerente");
+        controller.first_contact = Some(0);
+        assert!(matches!(
+            controller.validate(),
+            Err(RegistryError::Invalid { .. })
+        ));
+
+        let mut registry = Registry::empty();
+        registry.enable_local_test().expect("abilitazione");
+        if let Some(entry) = registry
+            .controllers
+            .iter_mut()
+            .find(|entry| entry.id == LOCAL_TEST_ID)
+        {
+            entry.public_key = Some(public_key(0x02));
+        }
+        assert!(serialize(&registry).is_err());
     }
 
     #[test]

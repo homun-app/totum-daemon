@@ -3,12 +3,14 @@
 **Ambito: D10, 3 dicembre 2026, decisione AD-022; controller di prova
 `local-test` dal 4 dicembre 2026 (M3.1) e suo endpoint dal 5 dicembre 2026
 (M3.2, AD-032; su Windows M3.3, AD-033); `adapters.json` schema 2 dal M7.1, 8
-dicembre 2026 (AD-035).** Descrive il registro dei controller schema 2, la policy
+dicembre 2026 (AD-035); registro schema 3 dal D13 P2, 11 dicembre 2026
+(AD-042).** Descrive il registro dei controller schema 3, la policy
 locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
 pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
 pairing, un'identità crittografica dei controller o un canale operativo di
 rete: restano fuori perimetro; l'archivio della chiave dell'hub è in
-[d11-key-archive.md](d11-key-archive.md). L'endpoint locale di prova —
+[d11-key-archive.md](d11-key-archive.md) e il riconoscimento della chiave sul
+canale in [controller-channel.md](controller-channel.md). L'endpoint locale di prova —
 `controller.sock` su macOS e Linux, la named pipe
 `\\.\pipe\totum-controller-<SID>` su Windows — è descritto in
 [m3-controller.md](m3-controller.md): qui sta soltanto la regola del registro
@@ -20,13 +22,13 @@ richiedono la radice libera, quindi sono rifiutate con una diagnosi esplicita
 (uscita 1) finché `state.lock` è detenuto dal daemon. Nessun comando scrive
 sotto un'altra radice e nessuno crea una radice che non esista già.
 
-## Registro dei controller, schema 2
+## Registro dei controller, schema 3
 
 `controllers.json` conserva al più un documento JSON con campi esatti e senza
 duplicati:
 
 ```json
-{"schemaVersion":2,"grantRevision":8,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":7,"grants":{"maxClass":"medium","destinations":[{"kind":"hub"}],"kinds":["approval","input"]}}]}
+{"schemaVersion":3,"grantRevision":8,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":7,"grants":{"maxClass":"medium","destinations":[{"kind":"hub"}],"kinds":["approval","input"]},"publicKey":"02f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100"}]}
 ```
 
 - `id` è opaco, senza spazi, di al massimo 128 caratteri fra `[A-Za-z0-9._:-]`;
@@ -37,10 +39,22 @@ duplicati:
 - `grants` contiene la classe massima (`low`, `medium`, `high`), le destinazioni
   visibili (`hub`, `project:<id>`, `session:<id>`) e i tipi di richiesta
   (`approval`, `input`). Un insieme vuoto non dà visibilità.
+- `publicKey` è la chiave pubblica P-256 compressa del controller — 33 byte in
+  66 esadecimali minuscoli — fissata dal pairing; è unica nel registro e
+  l'assenza significa che la voce non può autenticarsi sul canale. Le voci
+  create da D10 e il controller di prova `local-test` ne sono privi, e
+  `local-test` non può portare nessun campo del canale.
+- `firstContact` e `relayCredential` esistono dallo schema 3 ma restano assenti
+  fino al primo collegamento: la credenziale del relay, 64 esadecimali
+  minuscoli, richiede la chiave, e il primo contatto richiede la credenziale ed
+  è diverso da zero.
 - Il contenitore iniziale di D3 (`{"schemaVersion":1,"grantRevision":0,"controllers":[]}`)
   resta valido e vale un registro vuoto; un v1 con contenuto è rifiutato e non
-  viene migrato. Uno schema diverso da 1 o 2 è uno schema futuro e blocca il
-  comando con una diagnosi.
+  viene migrato. Lo schema 2 di D10 è letto come il corrente con i campi del
+  canale assenti e viene riscritto in schema 3 all'avvio del daemon, sotto lo
+  stesso lock e soltanto in avanti; un v2 che contenesse già un campo del
+  canale è un rifiuto, non una migrazione implicita. Uno schema diverso da 1, 2
+  e 3 è uno schema futuro e blocca il comando con una diagnosi.
 - D10 non aggiunge voci: l'inserimento appartiene al pairing, fuori perimetro.
   I comandi modificano soltanto voci già presenti. L'unica eccezione è il
   controller di prova `local-test` (M3.1), descritto più sotto, che è anche

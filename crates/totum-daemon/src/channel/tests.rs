@@ -24,12 +24,15 @@ use x509_cert::Certificate as ParsedCertificate;
 use x509_cert::der::Decode;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage};
 
+use crate::controller_registry::{Controller as RegistryEntry, ControllerState, Registry};
 use crate::identity;
 use crate::platform::{self, VerifiedRoot};
+use totum_contract::frame::read_frame;
 
+use super::access::{self, Recognition};
 use super::cert::{self, HubCertificate};
 use super::server::{Limits, Server};
-use super::tls::{self, PinnedClientVerifier};
+use super::tls::{self, AnyP256ClientVerifier, PinnedClientVerifier};
 use super::{DEFAULT_PORT, Settings, parse, serialize};
 
 /// Controller sintetico: certificato autofirmato P-256 con EKU clientAuth.
@@ -639,4 +642,213 @@ fn the_transport_refuses_tls12_and_tickets() {
         "nessun early data sulla prima connessione"
     );
     assert!(!config.send_half_rtt_data);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn registry_with(state: ControllerState, spki: [u8; 33]) -> Registry {
+    let mut controller = RegistryEntry::new("controller-1", "Telefono").expect("voce valida");
+    controller.state = state;
+    controller.public_key = Some(hex(&spki));
+    let mut registry = Registry::empty();
+    registry.insert(controller).expect("voce inserita");
+    registry
+}
+
+/// Client TLS collegato al listener: l'handshake è completo quando ritorna.
+fn connect(port: u16, hub: &Hub, controller: &Controller) -> StreamOwned {
+    let config = Arc::new(client_config(hub.certificate.sha256(), Some(controller)));
+    let connection =
+        ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
+            .expect("connessione del client");
+    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let mut stream = rustls::StreamOwned::new(connection, stream);
+    stream
+        .conn
+        .complete_io(&mut stream.sock)
+        .expect("handshake dal client");
+    stream
+}
+
+type StreamOwned = rustls::StreamOwned<ClientConnection, TcpStream>;
+
+/// TB-02/N8: la chiave fissata nel registro è stata sostituita. L'handshake è
+/// strutturalmente valido — il certificato è P-256 e la firma prova il
+/// possesso — ma il riconoscimento è `Unknown` e la sessione si chiude senza
+/// un byte applicativo.
+#[test]
+fn a_replaced_controller_key_is_refused_without_content() {
+    let hub = Hub::new("replaced");
+    let registered = controller_certificate();
+    let replacement = controller_certificate();
+    let registry = registry_with(ControllerState::Active, registered.spki);
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || match server.accept().expect("accettazione") {
+        Some(mut session) => match access::recognize(&registry, session.peer_spki()) {
+            Recognition::Active { .. } => session.write_all(b"ok").is_ok(),
+            _ => false,
+        },
+        None => false,
+    });
+
+    let mut stream = connect(port, &hub, &replacement);
+    stream.write_all(b"x").expect("byte applicativo");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    assert!(
+        response.is_empty(),
+        "una chiave sostituita non riceve contenuti: {response:?}"
+    );
+    assert!(
+        !worker.join().expect("thread del listener"),
+        "la chiave sostituita non è riconosciuta"
+    );
+}
+
+/// TB-03: una voce revocata riceve soltanto `appError revoked` e la chiusura,
+/// senza contenuti.
+#[test]
+fn a_revoked_controller_receives_only_the_revoked_error() {
+    let hub = Hub::new("revoked");
+    let controller = controller_certificate();
+    let registry = registry_with(ControllerState::Revoked, controller.spki);
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || match server.accept().expect("accettazione") {
+        Some(mut session) => match access::recognize(&registry, session.peer_spki()) {
+            Recognition::Revoked { .. } => {
+                access::refuse(&mut session, access::REVOKED_CODE).is_ok()
+            }
+            _ => false,
+        },
+        None => false,
+    });
+
+    let mut stream = connect(port, &hub, &controller);
+    let document = read_frame(&mut stream).expect("rifiuto incorniciato");
+    let value: serde_json::Value = serde_json::from_slice(&document).expect("documento JSON");
+    assert_eq!(value["schemaVersion"], 1);
+    assert_eq!(value["type"], "appError");
+    assert_eq!(value["code"], "revoked");
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "nulla segue il rifiuto: {rest:?}");
+    assert!(worker.join().expect("thread del listener"));
+}
+
+/// Handshake in memoria che registra ogni byte inviato dal client.
+fn pump_recording(
+    client: &mut ClientConnection,
+    server: &mut ServerConnection,
+) -> Result<Vec<u8>, String> {
+    let mut recorded = Vec::new();
+    let mut sent = 0;
+    for _ in 0..16 {
+        while client.wants_write() {
+            client
+                .write_tls(&mut recorded)
+                .map_err(|error| format!("scrittura client: {error}"))?;
+        }
+        if recorded.len() > sent {
+            let mut cursor = &recorded[sent..];
+            while !cursor.is_empty() {
+                server
+                    .read_tls(&mut cursor)
+                    .map_err(|error| format!("lettura server: {error}"))?;
+            }
+            sent = recorded.len();
+            server
+                .process_new_packets()
+                .map_err(|error| format!("pacchetti server: {error}"))?;
+        }
+        let mut inbound = Vec::new();
+        while server.wants_write() {
+            server
+                .write_tls(&mut inbound)
+                .map_err(|error| format!("scrittura server: {error}"))?;
+        }
+        if !inbound.is_empty() {
+            let mut cursor = inbound.as_slice();
+            while !cursor.is_empty() {
+                client
+                    .read_tls(&mut cursor)
+                    .map_err(|error| format!("lettura client: {error}"))?;
+            }
+            client
+                .process_new_packets()
+                .map_err(|error| format!("pacchetti client: {error}"))?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok(recorded);
+        }
+    }
+    Err("handshake non concluso".to_owned())
+}
+
+/// TB-04, parte di trasporto: né la trascrizione di un handshake né un frame
+/// applicativo cifrato aprono una sessione quando vengono riprodotti. La
+/// chiave del client è la stessa, ma casuali e segreti della sessione nuova
+/// non si riproducono.
+#[test]
+fn a_replayed_handshake_or_frame_never_opens_a_session() {
+    let hub = Hub::new("replay");
+    let controller = controller_certificate();
+    let mut server = server_connection(&hub, &controller);
+    let mut client = ClientConnection::new(
+        Arc::new(client_config(hub.certificate.sha256(), Some(&controller))),
+        ServerName::try_from("hub.local").expect("nome"),
+    )
+    .expect("connessione del client");
+    let recorded = pump_recording(&mut client, &mut server).expect("handshake registrato");
+
+    let mut replayed = server_connection(&hub, &controller);
+    let mut cursor = recorded.as_slice();
+    while !cursor.is_empty() {
+        replayed.read_tls(&mut cursor).expect("byte riprodotti");
+    }
+    let processed = replayed.process_new_packets();
+    assert!(
+        processed.is_err() || replayed.is_handshaking(),
+        "la trascrizione non deve chiudere un handshake"
+    );
+    assert!(
+        replayed.peer_certificates().is_none(),
+        "nessuna sessione autenticata da una trascrizione"
+    );
+
+    client
+        .writer()
+        .write_all(b"frame")
+        .expect("frame applicativo");
+    let mut frame = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut frame).expect("cifratura del frame");
+    }
+    assert!(!frame.is_empty(), "il frame è cifrato");
+
+    let mut target = server_connection(&hub, &controller);
+    let mut target_client = ClientConnection::new(
+        Arc::new(client_config(hub.certificate.sha256(), Some(&controller))),
+        ServerName::try_from("hub.local").expect("nome"),
+    )
+    .expect("connessione del client");
+    pump(&mut target_client, &mut target).expect("secondo handshake");
+    let mut cursor = frame.as_slice();
+    while !cursor.is_empty() {
+        target.read_tls(&mut cursor).expect("frame riprodotto");
+    }
+    assert!(
+        target.process_new_packets().is_err(),
+        "un frame di un'altra sessione non si decifra"
+    );
 }
