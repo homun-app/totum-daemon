@@ -1,4 +1,4 @@
-# Canale del controller: trasporto, ascolto, riconoscimento e primo collegamento (D13 P1–P3)
+# Canale del controller: trasporto, ascolto, riconoscimento, primo collegamento e superficie B (D13 P1–P4)
 
 **Ambito: D13 passi P1, P2 e P3, 11–12 dicembre 2026 (AD-041, AD-042 e
 AD-043).** Descrive il trasporto cifrato e la sua configurazione come libreria
@@ -191,6 +191,63 @@ solo il frame `welcome`, che viaggia cifrato: una prova registra tutti i byte
 del dialogo (handshake compreso) e verifica che la credenziale non compaia mai
 in chiaro, né nella forma esadecimale né nei marcatori `welcome`/`welcomeAck`.
 
+## Superficie B sul canale (P4)
+
+Dopo la prima consegna la stessa sessione TLS parla la superficie B di M3 a
+nome del controller reale. Il modulo `channel::surface` ha due lati:
+
+- **il thread della connessione** (`serve_connection`) possiede la
+  `Session` TLS e non tocca mai l'hub. Alterna letture con scadenza di 100 ms e
+  scritture delle consegne, tiene un lettore incrementale (una lettura scaduta
+  non consuma il frame successivo) e parla con l'hub soltanto per canali: la
+  richiesta di attacco con identità e grant, gli `streamOpen`, i comandi, le
+  consultazioni e i cambi di grant del registro. Il primo frame deve essere
+  `streamOpen`; poi valgono le regole della conversazione di M3 (un solo stream
+  aperto, comandi e consultazioni soltanto su uno stream aperto,
+  `resyncRequired` non correlato a una chiusura). Un messaggio fuori dalla
+  conversazione chiude la connessione senza byte applicativi; un frame iniziato
+  che non si completa entro la scadenza di scambio è un errore. Una chiusura
+  del peer senza `close_notify` — un processo terminato o uno stream
+  rilasciato — è una connessione chiusa, non un guasto: nessun frame parziale è
+  stato consegnato.
+- **il broker** (`Broker`) vive sul thread dell'hub, come il servizio di M3
+  (AD-029), e tiene un `controller::Service` per connessione. All'attacco
+  registra o aggiorna i grant del controller nel nucleo con
+  `Hub::sync_controller`; ogni giro serve le richieste in coda e fa girare gli
+  stream. L'hub resta il solo proprietario di journal e stream: il modulo non
+  introduce un secondo percorso di scrittura.
+
+Riconoscimento e ricontrollo sono **letture** del registro
+(`administration::load_registry`): non occupano lo slot
+dell'amministrazione, che è singolo per radice, così più connessioni
+simultanee possono identificarsi e ricontrollarsi senza contendersi la
+risorsa. Ogni secondo il thread della connessione rilegge la voce: se è
+revocata l'hub scrive soltanto `appError revoked` e chiude (`Outcome::Revoked`),
+se è sparita chiude in silenzio (`Outcome::Closed`), se i grant sono cambiati
+li invia al broker (`Request::Grants`). Il broker li applica con
+`Hub::sync_controller`: come in D9, una riduzione chiude gli stream con
+`GrantsChanged` e al client arriva `resyncRequired` con `grantsChanged`, senza
+chiudere la connessione, che resta aperta per un nuovo snapshot. Dopo la
+riduzione le destinazioni rimosse non producono consegne e un comando verso la
+sessione senza grant è respinto con la ricevuta
+`permissionDenied`/`sessionNotGranted`, senza eseguire nulla. Un registro
+momentaneamente illeggibile non decide nulla e si riprova al controllo
+successivo.
+
+Le decisioni seguono il percorso dell'host di D6–D8 con l'autorizzazione di
+M3: la richiesta alzata dall'adapter (`requestRaised`) entra nel catalogo,
+diventa visibile allo stream del controller come `requestUpdate` e la prima
+decisione valida vince; la seconda riceve `alreadyResolved`. La classe
+effettiva è il più alto fra la classe riportata, quella dell'azione e il
+minimo di policy (predefinito `high`), una classe assente vale `high` con base
+`absent` e una decisione di classe alta senza conferma esplicita è respinta
+con `confirmationRequired` riprovabile.
+
+Il listener ammette al più otto connessioni autenticate simultanee; il broker
+le serve in sequenza sul thread dell'hub e ogni connessione ha la propria coda
+in uscita di capacità 16. Se il broker chiude la coda, la connessione termina
+senza risposta.
+
 ## Migrazioni degli schemi
 
 P2 scrive in avanti soltanto:
@@ -269,6 +326,12 @@ e non può parlare altro che il flusso applicativo del passo P4.
   now_ms)` compone i passi e restituisce `Outcome` con `Delivered`,
   `Refused` o `Silent`; `Prepared` espone la credenziale solo dai propri
   getter e la redige in `Debug`.
+- `channel::surface::{Broker, serve_connection, Request, Sink, Outcome,
+  Connection}` compongono la superficie B sul canale: `serve_connection`
+  serve una sessione autenticata e già consegnata su un thread, `Broker::serve`
+  e `Broker::poll` girano sul thread dell'hub con le richieste ricevute dal
+  `Sink`; una connessione reale `Connection` identifica i due lati anche con
+  più client contemporanei.
 - `administration::upgrade_registry(&SharedRoot)` applica la migrazione del
   registro e riporta `RegistryUpgrade { migrated, durability }`.
 
@@ -321,6 +384,31 @@ credenziale assente dai byte registrati (N20). Le quattro prove di
 `contact.rs` verificano il documento `welcome` canonico, `ackOk` canonico, il
 rifiuto di riscontri con schema o tipo errati e la redazione in `Debug`.
 
+Le prove di P4 in `tests.rs` (8) usano TLS reale, un adapter di prova senza
+processo e un hub aperto sul journal temporaneo; il thread principale serve il
+broker mentre i client girano in parallelo:
+
+- snapshot con la vista della sessione e `requestRaised` consegnata dal vivo
+  come `requestUpdate` pendente, con classe assente `high` e base `absent`;
+- TB-05: due controller aprono e vedono la richiesta pendente, decidono in
+  simultanea e la prima decisione vince — una ricevuta `succeeded`, l'altra
+  `rejected` con `alreadyResolved`;
+- TB-06: la classe riportata bassa non abbassa quella della policy — la
+  richiesta è `high` con base `policy`, il comando senza conferma è respinto
+  con `confirmationRequired` riprovabile e quello con conferma riesce;
+- TB-21: la classe assente vale `high` con base `absent` e richiede la stessa
+  conferma esplicita;
+- TB-24: la riduzione dei grant nel registro durante la connessione produce
+  `resyncRequired` con `grantsChanged` senza chiudere la connessione, lo
+  snapshot riaperto è vuoto e un comando verso la sessione senza grant riceve
+  la ricevuta `permissionDenied`/`sessionNotGranted` senza esecuzione;
+- la revoca durante la connessione scrive soltanto `appError` `revoked` e
+  chiude; una chiave sconosciuta chiude senza byte; un primo frame fuori dalla
+  conversazione chiude senza byte.
+
+Le prove del modulo `channel` sono quindi 46 (39 in `tests.rs`, 4 in
+`contact.rs`, 2 in `access.rs` e una in `server.rs`).
+
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
 esce con 2 e non scrive; documento canonico scritto con `--confirm`; porta
@@ -354,14 +442,17 @@ del perimetro con i grafi esatti di `cargo metadata`.
 
 ## Limiti e passi successivi
 
-- P1–P3 non aprono alcun listener nel processo residente, non leggono
-  `channel.json` all'avvio e non collegano il canale all'hub.
-- Non esiste ancora una superficie B sul canale, né una cerimonia di pairing di
-  rete: il pairing di D12 usa soltanto il canale di prova stdio.
+- P1–P4 non aprono alcun listener nel processo residente, non leggono
+  `channel.json` all'avvio e non collegano il canale all'hub: la superficie B è
+  provata con il server in memoria e l'hub della libreria.
+- Dopo P4 il canale parla gli stessi messaggi di M3 a nome del controller
+  reale, ma il binario residente non serve ancora connessioni sul listener.
+- Non esiste ancora una cerimonia di pairing di rete: il pairing di D12 usa
+  soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
   dell'indirizzo. Il client riceve il nome dell'hub fuori banda.
 - La credenziale del relay nasce al primo collegamento effettivo, non al
   commit del pairing: si persiste prima dell'invio e si riusa nelle ripetizioni
   e nei riavvii.
-- P4 porta la superficie B sul canale; P5 l'ascolto controllato sulla rete
-  locale con TB-09 e TB-16 estese.
+- P5 collega l'ascolto controllato sulla rete locale al processo residente con
+  TB-09 e TB-16 estese.

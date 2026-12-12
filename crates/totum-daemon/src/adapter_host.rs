@@ -72,6 +72,9 @@ use totum_contract::surface_c::{
 };
 use totum_contract::version::ADAPTER_SURFACE_VERSION;
 
+#[cfg(test)]
+use totum_contract::surface_c::{OperationAccepted, OperationResult};
+
 /// Limite per il primo `adapterHello`.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1255,18 +1258,49 @@ impl FakePeer {
     pub(crate) fn discoveries(&self) -> usize {
         self.discoveries.load(Ordering::SeqCst)
     }
+
+    /// Scrive una richiesta come farebbe l'adapter: l'host la consegna al
+    /// prossimo giro di lettura dell'hub.
+    pub(crate) fn raise(&self, request: RequestRaised) {
+        self.feed
+            .send(Inbound::Message(AdapterMessage::RequestRaised(request)))
+            .expect("coda dell'adapter di prova aperta");
+    }
 }
 
-/// Host pronto senza processo, che dichiara l'istanza data, e il lato che
-/// recita l'adapter ([`FakePeer`]): per le prove del crate — hub e supervisore
-/// — che hanno bisogno di un adapter già pronto senza avviare un binario.
+/// Catalogo che l'adapter di prova dichiara alla discovery.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct FakeDiscovery {
+    pub runtimes: Vec<totum_contract::surface_c::RuntimeInstance>,
+    pub projects: Vec<totum_contract::surface_c::ProjectDescriptor>,
+    pub sessions: Vec<totum_contract::surface_c::SessionDescriptor>,
+}
+
+/// Host pronto senza processo, che dichiara l'istanza data e le capability
+/// indicate, e il lato che recita l'adapter ([`FakePeer`]): per le prove del
+/// crate — hub e supervisore — che hanno bisogno di un adapter già pronto senza
+/// avviare un binario.
 ///
 /// L'hello è già ricevuto e la generazione è la prima. Al posto del processo,
-/// un thread risponde a ogni discovery con uno snapshot senza sessioni e a
-/// ogni ping con il pong, contando le discovery; termina quando l'host viene
-/// rilasciato.
+/// un thread risponde a ogni discovery con il catalogo dato (vuoto per
+/// [`fake_adapter`]) e a ogni ping con il pong, contando le discovery; accetta
+/// ogni operazione e la chiude con esito `succeeded`, senza toccare nulla.
+/// Termina quando l'host viene rilasciato.
 #[cfg(test)]
 pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
+    fake_adapter_with(instance, Vec::new(), FakeDiscovery::default())
+}
+
+/// Come [`fake_adapter`], con le capability dichiarate nell'hello e il catalogo
+/// che la discovery risponde: le capability dichiarate devono coprire quelle
+/// delle sessioni, altrimenti l'host rifiuta la discovery.
+#[cfg(test)]
+pub(crate) fn fake_adapter_with(
+    instance: &str,
+    capabilities: Vec<totum_contract::ids::CapabilityId>,
+    discovery: FakeDiscovery,
+) -> (AdapterHost, FakePeer) {
     let config = HostConfig::new(
         std::env::temp_dir().join("nessun-adapter"),
         ProductId::new("reference").expect("prodotto sintetico"),
@@ -1280,27 +1314,36 @@ pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
     let counted = Arc::clone(&discoveries);
     thread::spawn(move || {
         for job in jobs {
-            let answer = totum_contract::decode(&job.document)
+            let answers: Vec<AdapterMessage> = match totum_contract::decode(&job.document)
                 .ok()
                 .map(|message| message.body)
-                .and_then(|body| match body {
-                    Body::Adapter(AdapterMessage::Discover(discover)) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        Some(AdapterMessage::DiscoveryResult(DiscoveryResult {
-                            discovery_id: discover.discovery_id,
-                            runtimes: Vec::new(),
-                            projects: Vec::new(),
-                            sessions: Vec::new(),
-                        }))
-                    }
-                    Body::Adapter(AdapterMessage::Ping(ping)) => {
-                        Some(AdapterMessage::Pong(Pong { nonce: ping.nonce }))
-                    }
-                    _ => None,
-                });
-            // La risposta entra in coda prima della conferma della scrittura:
-            // l'host la trova già in attesa quando l'invio restituisce.
-            if let Some(answer) = answer {
+            {
+                Some(Body::Adapter(AdapterMessage::Discover(discover))) => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    vec![AdapterMessage::DiscoveryResult(DiscoveryResult {
+                        discovery_id: discover.discovery_id,
+                        runtimes: discovery.runtimes.clone(),
+                        projects: discovery.projects.clone(),
+                        sessions: discovery.sessions.clone(),
+                    })]
+                }
+                Some(Body::Adapter(AdapterMessage::Operation(operation))) => vec![
+                    AdapterMessage::OperationAccepted(OperationAccepted {
+                        operation_id: operation.operation_id.clone(),
+                    }),
+                    AdapterMessage::OperationResult(OperationResult {
+                        operation_id: operation.operation_id,
+                        outcome: OperationOutcome::Succeeded { summary: None },
+                    }),
+                ],
+                Some(Body::Adapter(AdapterMessage::Ping(ping))) => {
+                    vec![AdapterMessage::Pong(Pong { nonce: ping.nonce })]
+                }
+                _ => Vec::new(),
+            };
+            // Le risposte entrano in coda prima della conferma della scrittura:
+            // l'host le trova già in attesa quando l'invio restituisce.
+            for answer in answers {
                 let _ = answering.send(Inbound::Message(answer));
             }
             let _ = job.ack.send(Ok(()));
@@ -1309,14 +1352,25 @@ pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
     let mut host = AdapterHost::new(config);
     host.state = HostState::Ready;
     host.generation = 1;
-    host.hello = Some(AdapterHello {
+    let hello = AdapterHello {
         adapter_instance_id: instance.parse().expect("istanza sintetica"),
         product_id: "reference".parse().expect("prodotto sintetico"),
         technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
         adapter_version: "0.1.0".to_owned(),
         supported_protocol: totum_contract::ADAPTER_SUPPORTED_RANGE,
-        declared_capabilities: Vec::new(),
-    });
+        declared_capabilities: capabilities,
+    };
+    let hub_hello = totum_contract::negotiate_adapter_handshake(
+        &hello,
+        totum_contract::ADAPTER_SUPPORTED_RANGE,
+    )
+    .expect("hello sintetico valido");
+    host.recognized = hub_hello
+        .recognized_capabilities
+        .iter()
+        .map(|capability| capability.as_str().to_owned())
+        .collect();
+    host.hello = Some(hello);
     host.inbound = Some(inbound);
     host.outbound = Some(outbound);
     (host, FakePeer { feed, discoveries })

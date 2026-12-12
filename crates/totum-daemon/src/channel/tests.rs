@@ -1488,3 +1488,860 @@ fn connect_recording(
         .expect("handshake dal client");
     (stream, log)
 }
+
+// ---------------------------------------------------------------------------
+// D13 P4: superficie B sul canale.
+// ---------------------------------------------------------------------------
+
+use std::sync::mpsc::{Receiver, channel, sync_channel};
+use std::time::Instant;
+
+use totum_contract::ADMIN_SURFACE_VERSION;
+use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
+use totum_contract::error::ErrorCode;
+use totum_contract::ids::{CapabilityId, MessageId};
+use totum_contract::message::{Body, ControllerMessage, Message};
+use totum_contract::surface_b::{
+    CommandBody, CommandReceipt, CommandState, CommandSubmit, RequestKind, RequestState,
+    RequestUpdate, ResyncReason, RiskBasis, RiskClass, StreamOpen, StructuredAction,
+};
+use totum_contract::surface_c::{
+    ConversationRef, ExecutionRef, ProjectDescriptor, RequestRaised, RuntimeInstance, RuntimeState,
+    SessionDescriptor, SessionMode, SessionState,
+};
+
+use crate::adapter_host::{FakeDiscovery, FakePeer, fake_adapter_with};
+use crate::hub::{Hub as CoreHub, HubOptions};
+use crate::journal::Journal;
+use crate::lifecycle::AdapterLifecycle;
+use crate::platform::SharedRoot;
+
+use super::surface::{Broker, Outcome as SurfaceOutcome, Request as SurfaceRequest, Sink};
+
+const P4_DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const P4_HUB_GRANTS: &str =
+    r#"{"maxClass":"high","destinations":[{"kind":"hub"}],"kinds":["approval","input"]}"#;
+const P4_NO_GRANTS: &str = r#"{"maxClass":"high","destinations":[],"kinds":[]}"#;
+
+type ServeResult = Result<SurfaceOutcome, super::surface::SurfaceError>;
+
+fn registry_entries(entries: &[(&str, &str, &Controller, &str, &str)]) -> Vec<u8> {
+    let controllers: Vec<String> = entries
+        .iter()
+        .map(|(id, name, controller, state, grants)| {
+            format!(
+                "{{\"id\":\"{id}\",\"name\":\"{name}\",\"state\":\"{state}\",\"revision\":0,\"grants\":{grants},\"publicKey\":\"{}\"}}",
+                hex(&controller.spki)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"schemaVersion\":3,\"grantRevision\":0,\"controllers\":[{}]}}\n",
+        controllers.join(",")
+    )
+    .into_bytes()
+}
+
+/// Riscrive un documento della radice senza mai lasciarlo assente: un
+/// temporaneo sostituito in modo atomico, così la rilettura del registro non
+/// può vedere la finestra fra rimozione e creazione.
+fn rewrite_root_document(hub: &Hub, name: &str, bytes: &[u8]) {
+    let root = hub.scratch.root();
+    let (temp, mut file) = super::create_temporary(&root).expect("temporaneo della prova");
+    file.write_all(bytes).expect("scrittura del documento");
+    crate::platform::sync_file(&file, &root.path().join(temp.name()))
+        .expect("sincronizzazione del documento");
+    drop(file);
+    root.replace_file(temp.name(), OsStr::new(name))
+        .expect("sostituzione del documento");
+    temp.keep();
+}
+
+fn p4_capabilities() -> Vec<CapabilityId> {
+    ["readStatus", "receiveApproval", "decideApproval"]
+        .iter()
+        .map(|name| name.parse().expect("capability sintetica"))
+        .collect()
+}
+
+/// Catalogo coerente con le capability dichiarate: la sessione è collegabile e
+/// riceve decisioni.
+fn p4_discovery() -> FakeDiscovery {
+    let capabilities = p4_capabilities();
+    FakeDiscovery {
+        runtimes: vec![RuntimeInstance {
+            runtime_id: "rt.one".parse().expect("runtime sintetico"),
+            product_id: "reference".parse().expect("prodotto sintetico"),
+            technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+            runtime_version: "0.1.0".to_owned(),
+            state: RuntimeState::Available,
+            declared_capabilities: capabilities.clone(),
+        }],
+        projects: vec![ProjectDescriptor {
+            project_id: "proj.one".parse().expect("progetto sintetico"),
+            label: None,
+        }],
+        sessions: vec![SessionDescriptor {
+            session_id: "sess.one".parse().expect("sessione sintetica"),
+            project_id: "proj.one".parse().expect("progetto sintetico"),
+            runtime_id: "rt.one".parse().expect("runtime sintetico"),
+            mode: SessionMode::Observed,
+            state: SessionState::Working,
+            conversation: ConversationRef {
+                conversation_id: "conv.one".parse().expect("conversazione sintetica"),
+            },
+            execution: ExecutionRef {
+                execution_id: "exec.one".parse().expect("esecuzione sintetica"),
+            },
+            declared_capabilities: capabilities.clone(),
+            unavailable_capabilities: Vec::new(),
+        }],
+    }
+}
+
+/// Radice con il registro scritto, journal aperto e un adapter di prova che
+/// dichiara una sessione collegabile e riceve le decisioni.
+fn p4_fixture(
+    hub: &Hub,
+    controllers: &[(&str, &str, &Controller, &str, &str)],
+) -> (
+    CoreHub,
+    FakePeer,
+    SharedRoot,
+    Sink,
+    Receiver<SurfaceRequest>,
+) {
+    write_root_document(hub, "controllers.json", &registry_entries(controllers));
+    let shared = shared_root(hub);
+    let journal = Journal::open(shared.clone()).expect("journal aperto").0;
+    let mut core = CoreHub::open(journal, Vec::new(), HubOptions::default()).expect("hub aperto");
+    let (host, peer) = fake_adapter_with("ref.p4", p4_capabilities(), p4_discovery());
+    let lifecycle = AdapterLifecycle::started(host).expect("adapter di prova avviato");
+    core.add_started_adapter("ref".to_owned(), lifecycle)
+        .expect("adapter di prova installato");
+    assert_eq!(
+        core.rediscover("ref").expect("discovery"),
+        1,
+        "una sola sessione collegata"
+    );
+    let (sender, receiver) = sync_channel(16);
+    (core, peer, shared, Sink::new(sender), receiver)
+}
+
+/// Thread della connessione: accettazione, prima consegna e superficie B.
+fn spawn_connection(
+    hub: &Hub,
+    shared: SharedRoot,
+    sink: Sink,
+) -> (u16, std::thread::JoinHandle<ServeResult>) {
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || {
+        let mut session = server
+            .accept()
+            .expect("accettazione")
+            .expect("sessione autenticata");
+        match contact::run(&shared, &mut session, 1_000) {
+            Ok(ContactOutcome::Delivered { .. }) => {}
+            Ok(other) => panic!("consegna inattesa: {other:?}"),
+            Err(error) => panic!("consegna fallita: {error}"),
+        }
+        super::surface::serve_connection(&shared, &mut session, &sink, 1_000)
+    });
+    (port, worker)
+}
+
+/// Thread della connessione senza la prima consegna: parla la sola superficie B.
+fn spawn_surface_only(
+    hub: &Hub,
+    shared: SharedRoot,
+    sink: Sink,
+) -> (u16, std::thread::JoinHandle<ServeResult>) {
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || {
+        let mut session = server
+            .accept()
+            .expect("accettazione")
+            .expect("sessione autenticata");
+        super::surface::serve_connection(&shared, &mut session, &sink, 1_000)
+    });
+    (port, worker)
+}
+
+fn contact_client(stream: &mut StreamOwned) {
+    let welcome = read_frame(stream).expect("consegna incorniciata");
+    assert_eq!(parsed_frame(&welcome)["type"], "welcome");
+    write_frame(stream, br#"{"schemaVersion":1,"type":"welcomeAck"}"#).expect("riscontro");
+    let ack = read_frame(stream).expect("esito incorniciato");
+    assert_eq!(parsed_frame(&ack)["type"], "ackOk");
+}
+
+fn send_message(stream: &mut StreamOwned, message: &Message) {
+    let text = totum_contract::encode(message).expect("messaggio codificabile");
+    write_frame(stream, text.as_bytes()).expect("frame scritto");
+}
+
+fn receive_message(stream: &mut StreamOwned) -> Message {
+    let document = read_frame(stream).expect("frame letto");
+    totum_contract::decode(&document).expect("documento decodificato")
+}
+
+fn open_snapshot(stream: &mut StreamOwned, open_id: &str) -> Vec<Message> {
+    let message = Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new(open_id).expect("identificativo sintetico"),
+            MessageType::StreamOpen,
+        ),
+        body: Body::Controller(ControllerMessage::StreamOpen(StreamOpen { cursor: None })),
+    };
+    send_message(stream, &message);
+    let mut events = Vec::new();
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::StreamSnapshot(snapshot)) => {
+                events.extend(snapshot.events);
+                if snapshot.is_final {
+                    return events;
+                }
+            }
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("risposta inattesa allo streamOpen: {other:?}"),
+        }
+    }
+}
+
+fn wait_for_state(stream: &mut StreamOwned, wanted: RequestState) -> RequestUpdate {
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::StreamSnapshot(snapshot)) => {
+                for event in snapshot.events {
+                    if let Body::Controller(ControllerMessage::RequestUpdate(update)) = event.body
+                        && update.state == wanted
+                    {
+                        return update;
+                    }
+                }
+            }
+            Body::Controller(ControllerMessage::StreamDelivery(delivery)) => {
+                if let Body::Controller(ControllerMessage::RequestUpdate(update)) =
+                    delivery.message.body
+                    && update.state == wanted
+                {
+                    return update;
+                }
+            }
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("messaggio inatteso mentre si attende {wanted:?}: {other:?}"),
+        }
+    }
+}
+
+fn wait_for_resync(stream: &mut StreamOwned) -> ResyncReason {
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::ResyncRequired(resync)) => return resync.reason,
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("messaggio inatteso mentre si attende il resync: {other:?}"),
+        }
+    }
+}
+
+fn wait_for_receipt(stream: &mut StreamOwned) -> CommandReceipt {
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::CommandReceipt(receipt)) => return receipt,
+            Body::Controller(ControllerMessage::StreamDelivery(_))
+            | Body::Controller(ControllerMessage::StreamSnapshot(_))
+            | Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("messaggio inatteso mentre si attende la ricevuta: {other:?}"),
+        }
+    }
+}
+
+fn approval_submit(command_id: &str, update: &RequestUpdate, confirmed: bool) -> CommandSubmit {
+    CommandSubmit {
+        command_id: command_id.parse().expect("comando sintetico"),
+        session_id: update.request.session_id.clone(),
+        expires_at_unix_ms: None,
+        command: CommandBody::Approve {
+            request_id: update.request.request_id.clone(),
+            request_revision: update.revision,
+            action_digest: update.request.action.digest.clone(),
+            confirmed,
+        },
+    }
+}
+
+fn submit_approval(
+    stream: &mut StreamOwned,
+    command_id: &str,
+    update: &RequestUpdate,
+    confirmed: bool,
+) -> CommandReceipt {
+    let message = Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new(format!("totum.p4.submit.{command_id}")).expect("identificativo"),
+            MessageType::CommandSubmit,
+        ),
+        body: Body::Controller(ControllerMessage::CommandSubmit(approval_submit(
+            command_id, update, confirmed,
+        ))),
+    };
+    send_message(stream, &message);
+    wait_for_receipt(stream)
+}
+
+fn raised_request(request: &str, reported: Option<RiskClass>) -> RequestRaised {
+    RequestRaised {
+        session_id: "sess.one".parse().expect("sessione del runtime"),
+        session_revision: 1,
+        request_id: request.parse().expect("richiesta sintetica"),
+        kind: RequestKind::Approval,
+        action: StructuredAction {
+            description: "Run the synthetic test command".to_owned(),
+            digest: P4_DIGEST.parse().expect("impronta sintetica"),
+        },
+        explanation: None,
+        expires_at_unix_ms: None,
+        reported_risk: reported,
+    }
+}
+
+/// Un giro del broker: le richieste in coda e le consegne.
+fn p4_step(broker: &mut Broker, core: &mut CoreHub, receiver: &Receiver<SurfaceRequest>) {
+    while let Ok(request) = receiver.recv_timeout(Duration::from_millis(10)) {
+        broker
+            .serve(core, request, Instant::now())
+            .expect("richiesta servita");
+    }
+    broker.poll(core, Instant::now());
+}
+
+/// Richiesta da alzare quando il numero atteso di client è pronto.
+struct Raise<'a> {
+    after: usize,
+    request: &'a RequestRaised,
+}
+
+/// Fa girare il broker finché i client non hanno finito; quando il numero
+/// atteso di client è pronto, alimenta l'adapter con la richiesta indicata.
+fn raise_after_ready(
+    broker: &mut Broker,
+    core: &mut CoreHub,
+    receiver: &Receiver<SurfaceRequest>,
+    peer: &FakePeer,
+    raise: Raise<'_>,
+    ready: &Receiver<()>,
+    done: impl Fn() -> bool,
+) {
+    let mut count = 0usize;
+    let mut raised = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "tempo esaurito in attesa dei client"
+        );
+        p4_step(broker, core, receiver);
+        while ready.try_recv().is_ok() {
+            count += 1;
+        }
+        if !raised && count >= raise.after {
+            peer.raise(raise.request.clone());
+            core.pump(Duration::from_millis(50))
+                .expect("lettura dell'adapter");
+            raised = true;
+        }
+    }
+}
+
+/// Snapshot dopo la consegna e richiesta consegnata dal vivo: classe assente
+/// trattata come `high` e non verificata.
+#[test]
+fn p4_the_snapshot_and_the_request_delivery_cross_the_channel() {
+    let hub = Hub::new("p4-delivery");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )],
+    );
+    let mut broker = Broker::new();
+    let (port, worker) = spawn_connection(&hub, shared.clone(), sink);
+    let (ready_tx, ready_rx) = channel::<()>();
+    let request = raised_request("req.one", None);
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(port, &hub, &alice);
+            contact_client(&mut stream);
+            let snapshot = open_snapshot(&mut stream, "totum.p4.open.delivery");
+            assert!(
+                snapshot.iter().any(|event| matches!(
+                    &event.body,
+                    Body::Controller(ControllerMessage::SessionUpdate(_))
+                )),
+                "lo snapshot porta la vista della sessione: {snapshot:?}"
+            );
+            ready_tx.send(()).expect("segnale di prontezza");
+            let update = wait_for_state(&mut stream, RequestState::Pending);
+            assert_eq!(update.request.request_id.as_str(), "req.one");
+            assert_eq!(update.request.session_id.as_str(), "totum.session.1");
+            assert_eq!(update.revision, 1);
+            assert_eq!(update.request.risk, RiskClass::High);
+            assert_eq!(update.request.risk_basis, RiskBasis::Absent);
+        });
+        raise_after_ready(
+            &mut broker,
+            &mut core,
+            &receiver,
+            &peer,
+            Raise {
+                after: 1,
+                request: &request,
+            },
+            &ready_rx,
+            || client.is_finished(),
+        );
+        client.join().expect("client");
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+}
+
+/// TB-05 sul percorso reale: due controller ricevono la stessa richiesta; la
+/// prima decisione vince e la seconda trova la richiesta già risolta.
+#[test]
+fn p4_tb05_two_controllers_share_one_request_and_the_first_decision_wins() {
+    let hub = Hub::new("p4-tb05");
+    let alice = controller_certificate();
+    let bob = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let bob_id = "bb".repeat(16);
+    let (mut core, peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[
+            (
+                alice_id.as_str(),
+                "Telefono",
+                &alice,
+                "active",
+                P4_HUB_GRANTS,
+            ),
+            (bob_id.as_str(), "Tablet", &bob, "active", P4_HUB_GRANTS),
+        ],
+    );
+    let mut broker = Broker::new();
+    let (port_a, worker_a) = spawn_connection(&hub, shared.clone(), sink.clone());
+    let (port_b, worker_b) = spawn_connection(&hub, shared, sink);
+    let (ready_tx, ready_rx) = channel::<()>();
+    let request = raised_request("req.one", Some(RiskClass::Low));
+
+    let (alice_result, bob_result) = std::thread::scope(|scope| {
+        let alice_client = scope.spawn(|| {
+            let mut stream = connect(port_a, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.p4.open.alice");
+            ready_tx.send(()).expect("prontezza di Alice");
+            let update = wait_for_state(&mut stream, RequestState::Pending);
+            submit_approval(&mut stream, "cmd-alice-1", &update, true)
+        });
+        let bob_client = scope.spawn(|| {
+            let mut stream = connect(port_b, &hub, &bob);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.p4.open.bob");
+            ready_tx.send(()).expect("prontezza di Bob");
+            let update = wait_for_state(&mut stream, RequestState::Pending);
+            submit_approval(&mut stream, "cmd-bob-1", &update, true)
+        });
+        raise_after_ready(
+            &mut broker,
+            &mut core,
+            &receiver,
+            &peer,
+            Raise {
+                after: 2,
+                request: &request,
+            },
+            &ready_rx,
+            || alice_client.is_finished() && bob_client.is_finished(),
+        );
+        (alice_client.join(), bob_client.join())
+    });
+    let outcome_a = worker_a.join().expect("thread A");
+    let outcome_b = worker_b.join().expect("thread B");
+    assert!(
+        matches!(outcome_a, Ok(SurfaceOutcome::Closed)),
+        "connessione di Alice: {outcome_a:?}"
+    );
+    assert!(
+        matches!(outcome_b, Ok(SurfaceOutcome::Closed)),
+        "connessione di Bob: {outcome_b:?}"
+    );
+    let decided_a = alice_result.expect("client di Alice");
+    let decided_b = bob_result.expect("client di Bob");
+
+    assert_ne!(
+        decided_a.state, decided_b.state,
+        "una sola decisione chiude la richiesta"
+    );
+    for (receipt, other) in [(&decided_a, &decided_b), (&decided_b, &decided_a)] {
+        match receipt.state {
+            CommandState::Succeeded => assert_eq!(other.state, CommandState::Rejected),
+            CommandState::Rejected => {
+                assert_eq!(other.state, CommandState::Succeeded);
+                let error = receipt.error.as_ref().expect("motivo del rifiuto");
+                assert_eq!(error.code, ErrorCode::AlreadyResolved);
+            }
+            other => panic!("stato della ricevuta inatteso: {other:?}"),
+        }
+    }
+}
+
+/// Il percorso di conferma di una classe alta: il primo comando senza conferma
+/// esplicita è respinto e riprovabile, il secondo con conferma passa.
+fn confirmation_round(
+    label: &str,
+    reported: Option<RiskClass>,
+) -> (RiskClass, RiskBasis, CommandReceipt, CommandReceipt) {
+    let hub = Hub::new(label);
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )],
+    );
+    let mut broker = Broker::new();
+    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (ready_tx, ready_rx) = channel::<()>();
+    let request = raised_request("req.one", reported);
+
+    let (risk, basis, first, second) = std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(port, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.p4.open.confirmation");
+            ready_tx.send(()).expect("prontezza");
+            let update = wait_for_state(&mut stream, RequestState::Pending);
+            let first = submit_approval(&mut stream, "cmd-confirm-unconfirmed", &update, false);
+            let second = submit_approval(&mut stream, "cmd-confirm-confirmed", &update, true);
+            (
+                update.request.risk,
+                update.request.risk_basis,
+                first,
+                second,
+            )
+        });
+        raise_after_ready(
+            &mut broker,
+            &mut core,
+            &receiver,
+            &peer,
+            Raise {
+                after: 1,
+                request: &request,
+            },
+            &ready_rx,
+            || client.is_finished(),
+        );
+        client.join().expect("client")
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+    (risk, basis, first, second)
+}
+
+/// TB-06: la classe dell'azione e il minimo della policy prevalgono sulla
+/// classe riportata dall'adapter, e senza conferma esplicita l'hub rifiuta.
+#[test]
+fn p4_tb06_the_policy_class_beats_a_deceptive_reported_class() {
+    let (risk, basis, first, second) = confirmation_round("p4-tb06", Some(RiskClass::Low));
+    assert_eq!(risk, RiskClass::High);
+    assert_eq!(basis, RiskBasis::Policy);
+    assert_eq!(first.state, CommandState::Rejected);
+    let error = first.error.expect("motivo della conferma mancante");
+    assert_eq!(error.code, ErrorCode::ConfirmationRequired);
+    assert!(error.retryable, "la conferma mancante è riprovabile");
+    assert_eq!(second.state, CommandState::Succeeded);
+}
+
+/// TB-21: una classe assente vale `high` con base `absent` e richiede la
+/// stessa conferma esplicita.
+#[test]
+fn p4_tb21_an_absent_class_is_high_and_requires_confirmation() {
+    let (risk, basis, first, second) = confirmation_round("p4-tb21", None);
+    assert_eq!(risk, RiskClass::High);
+    assert_eq!(basis, RiskBasis::Absent);
+    assert_eq!(first.state, CommandState::Rejected);
+    let error = first.error.expect("motivo della conferma mancante");
+    assert_eq!(error.code, ErrorCode::ConfirmationRequired);
+    assert!(error.retryable);
+    assert_eq!(second.state, CommandState::Succeeded);
+}
+
+/// TB-24 sul percorso reale: la riduzione dei grant chiude lo stream con
+/// `resyncRequired grantsChanged` senza chiudere la connessione; il nuovo
+/// snapshot è vuoto e un comando verso la sessione senza grant viene respinto
+/// con la ricevuta, senza eseguire nulla.
+#[test]
+fn p4_tb24_a_grant_reduction_resyncs_without_closing_the_connection() {
+    let hub = Hub::new("p4-tb24");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, _peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )],
+    );
+    let mut broker = Broker::new();
+    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (ready_tx, ready_rx) = channel::<()>();
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(port, &hub, &alice);
+            contact_client(&mut stream);
+            let before = open_snapshot(&mut stream, "totum.p4.open.before");
+            assert!(!before.is_empty(), "lo snapshot iniziale non è vuoto");
+            ready_tx.send(()).expect("prontezza");
+            assert_eq!(wait_for_resync(&mut stream), ResyncReason::GrantsChanged);
+            let after = open_snapshot(&mut stream, "totum.p4.open.after");
+            assert!(
+                after.is_empty(),
+                "senza destinazioni nulla è visibile: {after:?}"
+            );
+            let message = Message {
+                envelope: Envelope::new(
+                    ApiSurface::Controller,
+                    ADMIN_SURFACE_VERSION,
+                    MessageId::new("totum.p4.submit.after").expect("identificativo"),
+                    MessageType::CommandSubmit,
+                ),
+                body: Body::Controller(ControllerMessage::CommandSubmit(CommandSubmit {
+                    command_id: "cmd-after-resync".parse().expect("comando"),
+                    session_id: "totum.session.1".parse().expect("sessione"),
+                    expires_at_unix_ms: None,
+                    command: CommandBody::Approve {
+                        request_id: "req.one".parse().expect("richiesta"),
+                        request_revision: 1,
+                        action_digest: P4_DIGEST.parse().expect("impronta"),
+                        confirmed: true,
+                    },
+                })),
+            };
+            send_message(&mut stream, &message);
+            let receipt = wait_for_receipt(&mut stream);
+            assert_eq!(receipt.state, CommandState::Rejected);
+            let error = receipt.error.expect("motivo del rifiuto");
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(error.detail.as_deref(), Some("sessionNotGranted"));
+            assert!(!error.retryable);
+        });
+        let mut rewritten = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "tempo esaurito");
+            p4_step(&mut broker, &mut core, &receiver);
+            if !rewritten && ready_rx.try_recv().is_ok() {
+                rewrite_root_document(
+                    &hub,
+                    "controllers.json",
+                    &registry_entries(&[(
+                        alice_id.as_str(),
+                        "Telefono",
+                        &alice,
+                        "active",
+                        P4_NO_GRANTS,
+                    )]),
+                );
+                rewritten = true;
+            }
+        }
+        client.join().expect("client");
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+}
+
+/// La revoca durante la connessione scrive soltanto `appError revoked` e
+/// chiude: nessun altro byte applicativo.
+#[test]
+fn p4_a_revocation_during_the_connection_writes_only_the_error() {
+    let hub = Hub::new("p4-revocation");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, _peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )],
+    );
+    let mut broker = Broker::new();
+    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (ready_tx, ready_rx) = channel::<()>();
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(port, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.p4.open.revocation");
+            ready_tx.send(()).expect("prontezza");
+            let refusal = read_frame(&mut stream).expect("rifiuto incorniciato");
+            let document = parsed_frame(&refusal);
+            assert_eq!(document["type"], "appError");
+            assert_eq!(document["code"], "revoked");
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert!(rest.is_empty(), "nulla segue il rifiuto: {rest:?}");
+        });
+        let mut rewritten = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "tempo esaurito");
+            p4_step(&mut broker, &mut core, &receiver);
+            if !rewritten && ready_rx.try_recv().is_ok() {
+                rewrite_root_document(
+                    &hub,
+                    "controllers.json",
+                    &registry_entries(&[(
+                        alice_id.as_str(),
+                        "Telefono",
+                        &alice,
+                        "revoked",
+                        P4_HUB_GRANTS,
+                    )]),
+                );
+                rewritten = true;
+            }
+        }
+        client.join().expect("client");
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Revoked
+    );
+}
+
+/// Una chiave che non appartiene a nessuna voce attiva non riceve un byte.
+#[test]
+fn p4_an_unknown_key_is_closed_without_bytes() {
+    let hub = Hub::new("p4-unknown");
+    let alice = controller_certificate();
+    let stranger = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_entries(&[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )]),
+    );
+    let shared = shared_root(&hub);
+    let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
+    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+
+    let mut stream = connect(port, &hub, &stranger);
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    assert!(
+        response.is_empty(),
+        "una chiave sconosciuta non riceve contenuti: {response:?}"
+    );
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Unknown
+    );
+}
+
+/// Il primo frame deve essere `streamOpen`: un comando prima dell'apertura
+/// chiude la connessione senza risposta.
+#[test]
+fn p4_a_first_frame_outside_the_conversation_closes_the_connection() {
+    let hub = Hub::new("p4-conversation");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_entries(&[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )]),
+    );
+    let shared = shared_root(&hub);
+    let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
+    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+
+    let mut stream = connect(port, &hub, &alice);
+    let message = Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new("totum.p4.submit.early").expect("identificativo"),
+            MessageType::CommandSubmit,
+        ),
+        body: Body::Controller(ControllerMessage::CommandSubmit(CommandSubmit {
+            command_id: "cmd-early".parse().expect("comando"),
+            session_id: "totum.session.1".parse().expect("sessione"),
+            expires_at_unix_ms: None,
+            command: CommandBody::Approve {
+                request_id: "req.one".parse().expect("richiesta"),
+                request_revision: 1,
+                action_digest: P4_DIGEST.parse().expect("impronta"),
+                confirmed: true,
+            },
+        })),
+    };
+    send_message(&mut stream, &message);
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    assert!(response.is_empty(), "nessuna risposta: {response:?}");
+    let outcome = worker.join().expect("thread");
+    assert!(
+        matches!(outcome, Err(super::surface::SurfaceError::Conversation)),
+        "esito inatteso: {outcome:?}"
+    );
+}

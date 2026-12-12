@@ -366,6 +366,20 @@ impl Session<'_> {
         let certificate = self.stream.conn.peer_certificates()?.first()?;
         super::cert::compressed_spki(certificate.as_ref()).ok()
     }
+
+    /// Imposta la scadenza delle letture dopo l'autenticazione.
+    ///
+    /// Il servizio della superficie B (P4) alterna letture con scadenza breve e
+    /// scritture delle consegne: una lettura che scade non consuma il frame
+    /// successivo e non perde i byte già letti, che il servizio conserva.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.sock.set_read_timeout(timeout)
+    }
+
+    /// Imposta la scadenza delle scritture dopo l'autenticazione.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.sock.set_write_timeout(timeout)
+    }
 }
 
 #[cfg(test)]
