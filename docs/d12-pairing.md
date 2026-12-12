@@ -139,6 +139,20 @@ Il commit segue l'ordine fissato: `prepare` porta il record a `committing` con l
 
 Le 5 prove d'integrazione in `crates/totum-daemon/tests/d12_pair.rs` collegano un controller `Prover` a `pairing::flow` con una coppia di socket in memoria e ripetono in modo indipendente codici, etichette HKDF e MAC. Coprono: cerimonia completa con commit, voce attiva con grant vuoti, evento `paired` e recupero; conferma locale rifiutata che non lascia associazioni e chiude il record `cancelled`; `committing` riconciliato in avanti dopo una caduta fra intento e registro, con secondo `reconcile` inerte e MAC verificato dopo il riavvio; finestra aperta che rifiuta una seconda cerimonia, annullamento idempotente e recupero di sola lettura con `NotFound`, `NotConfirmed`, `Mismatch` e `InvalidRequest`; canale che conta un rifiuto e rifiuta un tipo, un campo o un codice sconosciuto. La prova del payload in `d12_ceremony.rs` verifica anche che nonce e chiave in maiuscolo siano rifiutati.
 
+## Vettori dorati per il client (12 dicembre 2026)
+
+L'incremento di sole prove del 12 dicembre 2026 aggiunge `crates/totum-daemon/tests/d12_golden_vectors.rs` e il file `crates/totum-daemon/tests/fixtures/d12-pairing-vectors-v1.json`, destinati al passo C1.2 del client mobile privato. Non cambia il comportamento del daemon, non aggiunge dipendenze e non attiva la feature `test-utils` di `pakery`: gli ephemeri del prover e del verifier sono fissati da un generatore deterministico passato alle API pubbliche `Prover::start` e `Verifier::start`.
+
+Il vettore contiene i due codici, `w0`, `w1` e il punto `L` per entrambi, `shareP`, `shareV`, `confirmV`, `confirmP`, `K_shared`, le tre chiavi HKDF, il codice di verifica di 8 cifre, l'impronta del controller, il MAC dell'esito e il testo cifrato del canale con la sua AAD. Tutti i valori sono sintetici: nessuna chiave reale e nessun segreto di una cerimonia vera. La seconda prova completa una cerimonia con il percorso reale dell'hub e confronta codice di verifica, chiave di recupero, canale e MAC dell'esito (via `pairing::commit::outcome`) con le derivazioni ripetute nel test, così il vettore non dipende soltanto dalle formule del client.
+
+Per rigenerare il file, soltanto quando il protocollo cambia:
+
+```bash
+cargo test -p totum-daemon --test d12_golden_vectors -- --ignored regenerate_golden_vectors
+```
+
+Il test `the_committed_vectors_match_the_ceremony` fallisce se il file non coincide con la cerimonia, quindi una modifica del protocollo o del vettore non può passare inosservata. Il repository privato del client copia il file e ne registra l'impronta nel proprio manifest delle fixture.
+
 ## Limiti noti
 
 - Il record terminale resta nel file finché un nuovo pairing lo sostituisce: il pairing non ha una retention propria, anche se l'evento `paired` passa dal journal condiviso.
