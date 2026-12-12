@@ -248,3 +248,17 @@ Al primo tentativo il run ha perso due job, entrambi estranei a P4. `rust (macos
 La revisione indipendente DeepSeek sul delta ha dato verdetto **accettabile** senza rilievi bloccanti, con quattro osservazioni minori: la capacità documentata della coda in uscita (corretta a `OUTBOUND_CAPACITY` 256, con la capacità del `Sink` fissata in P5), il caso del peer senza `close_notify` privo di prova (aggiunto), il parametro `_now_ms` inutilizzato di `serve_connection` (rimosso) e l'asimmetria fra `Sink::send` bloccante e la direzione hub→connessione non bloccante (annotata e rinviata a P5, senza cicli fra broker e connessione). Il listener resta non collegato al daemon residente, e P5 (ascolto sulla rete locale) resta un passo separato.
 
 Il commit di registrazione `52fef2a` (solo questa documentazione) ha superato tutti i **14 job** al primo tentativo nel [run 48960060502](https://github.com/homun-app/totum-daemon/actions/runs/48960060502). La PR [#29](https://github.com/homun-app/totum-daemon/pull/29) è stata unita con squash in `main` come `73dc216` il 12 dicembre 2026, per decisione del proprietario; il [run 48964286935](https://github.com/homun-app/totum-daemon/actions/runs/48964286935), evento `push` su `main`, ha superato tutti i **14 job** al primo tentativo. D13 P4 è quindi in `main`, con il listener ancora non collegato al daemon residente e P5 (collaudo in ambiente controllato) come passo separato.
+
+## Concorrenza dei run di CI: annullamento dei run superati sulle PR
+
+Ogni run di `.github/workflows/ci.yml` lancia circa cinque job macOS (`rust (macos-latest)`, i due self-test TB-08 simulati, `tb08-macos` e `SIGTERM e stato del processo`). I runner macOS ospitati hanno un tetto di cinque job simultanei per account e una capacità arm64 limitata, così un singolo push che ne lancia cinque occupa l'intero tetto e i run successivi — anche superati da un commit più recente — restano in coda o vengono annullati per capacità. Il workflow aggiunge perciò un gruppo di concorrenza in testa:
+
+```yaml
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+L'annullamento vale soltanto per gli eventi `pull_request`: un push su `main` o un avvio manuale non annulla mai un run in corso, e i push su `main` restano eseguiti per intero. Ogni PR ha un `ref` proprio (`refs/pull/<numero>/merge`), quindi un nuovo push nella stessa PR annulla soltanto il run precedente della stessa PR, senza toccare altri branch o altre PR. Nessun job, timeout, permesso o prova cambia.
+
+La verifica del comportamento è questa stessa PR ([#31](https://github.com/homun-app/totum-daemon/pull/31)): un secondo push sul branch ha annullato il run in corso e avviato il run del commit più recente.
