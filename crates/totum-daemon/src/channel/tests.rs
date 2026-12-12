@@ -4,11 +4,13 @@
 //! `platform`; nessun profilo reale viene toccato. L'handshake TLS è provato
 //! in memoria, senza socket, e il listener su socket di loopback.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -26,11 +28,13 @@ use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage};
 
 use crate::controller_registry::{Controller as RegistryEntry, ControllerState, Registry};
 use crate::identity;
+use crate::pairing::{self, Outcome as PairingOutcome, Proposal, Record};
 use crate::platform::{self, VerifiedRoot};
-use totum_contract::frame::read_frame;
+use totum_contract::frame::{read_frame, write_frame};
 
 use super::access::{self, Recognition};
 use super::cert::{self, HubCertificate};
+use super::contact::{self, Acceptance, Lookup, Outcome as ContactOutcome};
 use super::server::{Limits, Server};
 use super::tls::{self, AnyP256ClientVerifier, PinnedClientVerifier};
 use super::{DEFAULT_PORT, Settings, parse, serialize};
@@ -851,4 +855,636 @@ fn a_replayed_handshake_or_frame_never_opens_a_session() {
         target.process_new_packets().is_err(),
         "un frame di un'altra sessione non si decifra"
     );
+}
+
+// ---------------------------------------------------------------------------
+// D13 P3: prima consegna, credenziale del relay e primo contatto.
+// ---------------------------------------------------------------------------
+
+fn root_path(hub: &Hub) -> PathBuf {
+    hub.scratch.path.join("totum")
+}
+
+fn write_root_document(hub: &Hub, name: &str, bytes: &[u8]) {
+    let root = hub.scratch.root();
+    let _ = root.remove_file(OsStr::new(name));
+    let mut file = root.create_file(OsStr::new(name)).expect("documento");
+    file.write_all(bytes).expect("scrittura documento");
+}
+
+fn controller_id() -> String {
+    "aa".repeat(pairing::PAIRING_ID_BYTES)
+}
+
+fn registry_document(controller: &Controller, state: &str, extra: &str) -> Vec<u8> {
+    format!(
+        "{{\"schemaVersion\":3,\"grantRevision\":0,\"controllers\":[{{\"id\":\"{}\",\"name\":\"Telefono\",\"state\":\"{state}\",\"revision\":0,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}},\"publicKey\":\"{}\"{extra}}}]}}\n",
+        controller_id(),
+        hex(&controller.spki)
+    )
+    .into_bytes()
+}
+
+fn registry_value(hub: &Hub) -> serde_json::Value {
+    let bytes = fs::read(root_path(hub).join("controllers.json")).expect("registro riletto");
+    serde_json::from_slice(&bytes).expect("registro JSON")
+}
+
+fn pairing_value(hub: &Hub) -> serde_json::Value {
+    let bytes = fs::read(root_path(hub).join(pairing::PAIRING_FILE)).expect("record riletto");
+    serde_json::from_slice(&bytes).expect("record JSON")
+}
+
+fn confirmed_record(controller: &Controller) -> Record {
+    let public_key = hex(&controller.spki);
+    let digest = Sha256::digest(controller.spki);
+    let fingerprint: String = digest[..pairing::FINGERPRINT_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut record = Record::start_with(
+        1_000,
+        [0x11; pairing::PAIRING_ID_BYTES],
+        [0x22; pairing::CHALLENGE_BYTES],
+        [0x33; pairing::SALT_BYTES],
+    )
+    .expect("record di prova");
+    record
+        .propose(
+            1_001,
+            Proposal {
+                id: controller_id(),
+                name: "Telefono".to_owned(),
+                fingerprint,
+                public_key: Some(public_key),
+            },
+        )
+        .expect("proposta");
+    record
+        .begin_commit(
+            1_002,
+            PairingOutcome {
+                nonce: "cc".repeat(pairing::OUTCOME_NONCE_BYTES),
+                mac: "dd".repeat(pairing::OUTCOME_MAC_BYTES),
+            },
+        )
+        .expect("commit");
+    record.confirm().expect("conferma");
+    record
+}
+
+fn shared_root(hub: &Hub) -> platform::SharedRoot {
+    platform::lock(hub.scratch.root())
+        .expect("radice bloccata")
+        .share()
+}
+
+fn ready(lookup: Lookup) -> contact::Prepared {
+    match lookup {
+        Lookup::Ready(prepared) => prepared,
+        other => panic!("consegna inattesa: {other:?}"),
+    }
+}
+
+fn parsed_frame(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).expect("documento JSON")
+}
+
+/// La credenziale nasce alla prima consegna, è persistita prima dell'invio e
+/// il documento `welcome` la porta una sola volta; il primo contatto viene
+/// scritto solo dopo il riscontro.
+#[test]
+fn the_first_delivery_persists_the_credential_before_the_welcome() {
+    let hub = Hub::new("delivery");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    assert_eq!(prepared.controller(), controller_id());
+    assert_eq!(prepared.relay_credential().len(), 64);
+    assert!(
+        prepared
+            .relay_credential()
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(prepared.first_delivery());
+    assert_eq!(prepared.grant_revision(), 0);
+
+    let registry = registry_value(&hub);
+    assert_eq!(
+        registry["controllers"][0]["relayCredential"],
+        prepared.relay_credential()
+    );
+    assert!(registry["controllers"][0]["firstContact"].is_null());
+    assert_eq!(registry["grantRevision"], 0);
+
+    let welcome = parsed_frame(&contact::welcome_document(&prepared));
+    assert_eq!(welcome["schemaVersion"], 1);
+    assert_eq!(welcome["type"], "welcome");
+    assert_eq!(welcome["grantRevision"], 0);
+    assert_eq!(welcome["grants"]["maxClass"], "high");
+    assert_eq!(welcome["relayCredential"], prepared.relay_credential());
+    assert_eq!(welcome["firstDelivery"], true);
+
+    let acceptance = contact::accept(&shared, &prepared, 9_000).expect("riscontro");
+    assert_eq!(
+        acceptance,
+        Acceptance::Recorded {
+            first_contact: true,
+            pairing_closed: false,
+        }
+    );
+    let registry = registry_value(&hub);
+    assert_eq!(registry["controllers"][0]["firstContact"], 9_000);
+    assert_eq!(
+        registry["controllers"][0]["relayCredential"],
+        prepared.relay_credential()
+    );
+
+    let repeated = ready(contact::prepare(&shared, Some(controller.spki)).expect("ripetizione"));
+    assert_eq!(repeated.relay_credential(), prepared.relay_credential());
+    assert!(!repeated.first_delivery());
+    let welcome = parsed_frame(&contact::welcome_document(&repeated));
+    assert_eq!(welcome["firstDelivery"], false);
+}
+
+/// G2: un arresto prima della persistenza non invia nulla e non lascia una
+/// credenziale nel registro; il tentativo successivo è coerente. La scrittura
+/// del registro è resa impossibile da una radice di sola lettura, quindi la
+/// preparazione fallisce prima di restituire alcunché al chiamante.
+#[cfg(unix)]
+#[test]
+fn a_crash_before_the_credential_is_persisted_sends_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hub = Hub::new("g2");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    let before = fs::read(root_path(&hub).join("controllers.json")).expect("registro");
+
+    fs::set_permissions(root_path(&hub), fs::Permissions::from_mode(0o500))
+        .expect("radice di sola lettura");
+    let failed = contact::prepare(&shared, Some(controller.spki));
+    fs::set_permissions(root_path(&hub), fs::Permissions::from_mode(0o700))
+        .expect("radice ripristinata");
+    assert!(
+        matches!(failed, Err(contact::ContactError::Administration(_))),
+        "la preparazione doveva fallire prima dell'invio"
+    );
+    assert_eq!(
+        fs::read(root_path(&hub).join("controllers.json")).expect("registro"),
+        before,
+        "nessuna credenziale è stata persistita"
+    );
+
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("riprova"));
+    assert_eq!(prepared.relay_credential().len(), 64);
+    assert!(prepared.first_delivery());
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["relayCredential"],
+        prepared.relay_credential()
+    );
+}
+
+/// G3: un arresto dopo la persistenza e prima dell'invio lascia la credenziale
+/// nel registro; dopo il riavvio dell'hub la riconnessione consegna lo stesso
+/// valore.
+#[test]
+fn a_restart_after_persisting_reuses_the_same_credential() {
+    let hub = Hub::new("g3");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let credential = {
+        let shared = shared_root(&hub);
+        ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"))
+            .relay_credential()
+            .to_owned()
+    };
+
+    let restarted = shared_root(&hub);
+    let prepared =
+        ready(contact::prepare(&restarted, Some(controller.spki)).expect("dopo il riavvio"));
+    assert_eq!(prepared.relay_credential(), credential);
+    assert!(prepared.first_delivery());
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["relayCredential"],
+        credential
+    );
+}
+
+/// G4: un arresto dopo l'invio e prima del riscontro ripete la stessa
+/// consegna, con lo stesso documento; il riscontro successivo registra il
+/// primo contatto una sola volta e chiude il record di pairing del controller.
+#[test]
+fn a_reconnect_before_the_ack_repeats_the_same_delivery() {
+    let hub = Hub::new("g4");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    pairing::save(shared.verified_root(), &confirmed_record(&controller))
+        .expect("record di pairing");
+
+    let first = ready(contact::prepare(&shared, Some(controller.spki)).expect("prima"));
+    let first_document = contact::welcome_document(&first);
+    drop(shared);
+
+    let restarted = shared_root(&hub);
+    let second = ready(contact::prepare(&restarted, Some(controller.spki)).expect("seconda"));
+    assert_eq!(contact::welcome_document(&second), first_document);
+
+    let acceptance = contact::accept(&restarted, &second, 7_000).expect("riscontro");
+    assert_eq!(
+        acceptance,
+        Acceptance::Recorded {
+            first_contact: true,
+            pairing_closed: true,
+        }
+    );
+    assert_eq!(pairing_value(&hub)["state"], "closed");
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["firstContact"],
+        7_000
+    );
+
+    let repeated = contact::accept(&restarted, &second, 8_000).expect("riscontro ripetuto");
+    assert_eq!(
+        repeated,
+        Acceptance::Recorded {
+            first_contact: false,
+            pairing_closed: false,
+        },
+        "un riscontro ripetuto non riscrive nulla"
+    );
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["firstContact"],
+        7_000
+    );
+}
+
+/// Il riscontro ripetuto dopo la chiusura non riscrive né l'istante né il
+/// record; una consegna successiva non è più la prima.
+#[test]
+fn a_delivered_first_contact_is_never_overwritten() {
+    let hub = Hub::new("repeat");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    contact::accept(&shared, &prepared, 5_000).expect("primo riscontro");
+    contact::accept(&shared, &prepared, 6_000).expect("secondo riscontro");
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["firstContact"],
+        5_000
+    );
+
+    let next = ready(contact::prepare(&shared, Some(controller.spki)).expect("ripetizione"));
+    assert!(!next.first_delivery());
+}
+
+/// Il record di pairing passa a `closed` soltanto quando è ancora quello del
+/// controller che ha completato la consegna.
+#[test]
+fn the_pairing_record_closes_only_for_its_controller() {
+    let hub = Hub::new("pairing-foreign");
+    let controller = controller_certificate();
+    let other = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    pairing::save(shared.verified_root(), &confirmed_record(&other))
+        .expect("record di un altro controller");
+
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let acceptance = contact::accept(&shared, &prepared, 3_000).expect("riscontro");
+    assert_eq!(
+        acceptance,
+        Acceptance::Recorded {
+            first_contact: true,
+            pairing_closed: false,
+        }
+    );
+    assert_eq!(
+        pairing_value(&hub)["state"],
+        "confirmed",
+        "il record di un altro controller resta intatto"
+    );
+
+    let matching = Hub::new("pairing-matching");
+    let controller = controller_certificate();
+    write_root_document(
+        &matching,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&matching);
+    pairing::save(shared.verified_root(), &confirmed_record(&controller))
+        .expect("record del controller");
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let acceptance = contact::accept(&shared, &prepared, 4_000).expect("riscontro");
+    assert_eq!(
+        acceptance,
+        Acceptance::Recorded {
+            first_contact: true,
+            pairing_closed: true,
+        }
+    );
+    assert_eq!(pairing_value(&matching)["state"], "closed");
+}
+
+/// Due prime connessioni simultanee condividono una sola credenziale e una
+/// sola scrittura di `firstContact`.
+#[test]
+fn two_simultaneous_first_connections_share_one_credential() {
+    let hub = Hub::new("simultaneous");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    let spki = controller.spki;
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let shared = shared.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            contact::prepare(&shared, Some(spki))
+        }));
+    }
+    let mut prepared = Vec::new();
+    for worker in workers {
+        prepared.push(ready(worker.join().expect("thread").expect("preparazione")));
+    }
+    assert_eq!(
+        prepared[0].relay_credential(),
+        prepared[1].relay_credential(),
+        "una sola credenziale per due prime connessioni"
+    );
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["relayCredential"],
+        prepared[0].relay_credential()
+    );
+
+    let first = contact::accept(&shared, &prepared[0], 1_000).expect("primo riscontro");
+    let second = contact::accept(&shared, &prepared[1], 2_000).expect("secondo riscontro");
+    assert_eq!(
+        first,
+        Acceptance::Recorded {
+            first_contact: true,
+            pairing_closed: false,
+        }
+    );
+    assert_eq!(
+        second,
+        Acceptance::Recorded {
+            first_contact: false,
+            pairing_closed: false,
+        }
+    );
+    assert_eq!(
+        registry_value(&hub)["controllers"][0]["firstContact"],
+        1_000
+    );
+}
+
+/// Una revoca fra handshake e consegna e una fra `welcome` e riscontro sono
+/// rifiutate: nessuna credenziale viene creata o restituita e nulla è
+/// persistito.
+#[test]
+fn a_revoked_controller_is_refused_before_and_after_the_welcome() {
+    let hub = Hub::new("revoked-delivery");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(
+            &controller,
+            "revoked",
+            &format!(",\"relayCredential\":\"{}\"", prepared.relay_credential()),
+        ),
+    );
+
+    assert!(matches!(
+        contact::prepare(&shared, Some(controller.spki)).expect("preparazione"),
+        Lookup::Revoked { .. }
+    ));
+    assert_eq!(
+        contact::accept(&shared, &prepared, 9_000).expect("riscontro"),
+        Acceptance::Revoked
+    );
+    let registry = registry_value(&hub);
+    assert_eq!(registry["controllers"][0]["state"], "revoked");
+    assert!(registry["controllers"][0]["firstContact"].is_null());
+}
+
+/// La prima consegna completa sul percorso reale TLS e i byte registrati non
+/// contengono né la credenziale né i marcatori in chiaro (N20).
+#[test]
+fn the_delivery_over_tls_keeps_the_credential_out_of_the_recorded_bytes() {
+    let hub = Hub::new("tls-delivery");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "active", ""),
+    );
+    let shared = shared_root(&hub);
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || {
+        let mut session = server
+            .accept()
+            .expect("accettazione")
+            .expect("sessione autenticata");
+        contact::run(&shared, &mut session, 11_000)
+    });
+
+    let (mut stream, wire) = connect_recording(port, &hub, &controller);
+    let welcome = read_frame(&mut stream).expect("consegna incorniciata");
+    let document = parsed_frame(&welcome);
+    assert_eq!(document["type"], "welcome");
+    assert_eq!(document["firstDelivery"], true);
+    let credential = document["relayCredential"]
+        .as_str()
+        .expect("credenziale")
+        .to_owned();
+    assert_eq!(credential.len(), 64);
+    write_frame(&mut stream, br#"{"schemaVersion":1,"type":"welcomeAck"}"#)
+        .expect("riscontro inviato");
+    let ack_ok = read_frame(&mut stream).expect("esito incorniciato");
+    assert_eq!(parsed_frame(&ack_ok)["type"], "ackOk");
+    drop(stream);
+
+    let outcome = worker.join().expect("thread").expect("consegna");
+    assert_eq!(
+        outcome,
+        ContactOutcome::Delivered {
+            first_delivery: true
+        }
+    );
+    let registry = registry_value(&hub);
+    assert_eq!(registry["controllers"][0]["relayCredential"], credential);
+    assert_eq!(registry["controllers"][0]["firstContact"], 11_000);
+
+    let wire = wire.lock().expect("registrazione").clone();
+    assert!(
+        !wire
+            .windows(credential.len())
+            .any(|window| window == credential.as_bytes()),
+        "la credenziale non compare in chiaro nei byte registrati"
+    );
+    assert!(
+        !wire
+            .windows(b"welcome".len())
+            .any(|window| window == b"welcome"),
+        "nessun marcatore in chiaro nei byte registrati"
+    );
+    assert!(
+        !wire
+            .windows(b"welcomeAck".len())
+            .any(|window| window == b"welcomeAck"),
+        "nessun marcatore del riscontro in chiaro"
+    );
+}
+
+/// Una voce revocata prima del collegamento riceve soltanto `appError revoked`
+/// dal percorso di consegna, senza contenuti.
+#[test]
+fn the_delivery_refuses_a_revoked_controller_without_content() {
+    let hub = Hub::new("tls-revoked");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_document(&controller, "revoked", ""),
+    );
+    let shared = shared_root(&hub);
+    let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
+        .expect("configurazione del server");
+    let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
+    let port = server.port();
+    let worker = std::thread::spawn(move || {
+        let mut session = server
+            .accept()
+            .expect("accettazione")
+            .expect("sessione autenticata");
+        contact::run(&shared, &mut session, 11_000)
+    });
+
+    let mut stream = connect(port, &hub, &controller);
+    let refusal = read_frame(&mut stream).expect("rifiuto incorniciato");
+    let document = parsed_frame(&refusal);
+    assert_eq!(document["type"], "appError");
+    assert_eq!(document["code"], "revoked");
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "nulla segue il rifiuto: {rest:?}");
+    assert_eq!(
+        worker.join().expect("thread").expect("consegna"),
+        ContactOutcome::Refused
+    );
+}
+
+/// Flusso del client che registra ogni byte scambiato sul socket: i documenti
+/// applicativi sono cifrati dentro la sessione TLS.
+struct RecordingStream {
+    inner: TcpStream,
+    log: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Read for RecordingStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let filled = self.inner.read(buffer)?;
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(&buffer[..filled]);
+        Ok(filled)
+    }
+}
+
+impl Write for RecordingStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(&buffer[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn connect_recording(
+    port: u16,
+    hub: &Hub,
+    controller: &Controller,
+) -> (
+    rustls::StreamOwned<ClientConnection, RecordingStream>,
+    Arc<Mutex<Vec<u8>>>,
+) {
+    let config = Arc::new(client_config(hub.certificate.sha256(), Some(controller)));
+    let connection =
+        ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
+            .expect("connessione del client");
+    let socket = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut stream = rustls::StreamOwned::new(
+        connection,
+        RecordingStream {
+            inner: socket,
+            log: Arc::clone(&log),
+        },
+    );
+    stream
+        .conn
+        .complete_io(&mut stream.sock)
+        .expect("handshake dal client");
+    (stream, log)
 }

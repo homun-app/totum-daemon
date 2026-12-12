@@ -26,6 +26,13 @@
 //! P3), con [`Administration::register_paired`]: inserimento idempotente per
 //! identificativo e grant [`ControllerGrants::none()`]. Ogni altra voce resta
 //! fuori: l'inserimento libero appartiene soltanto all'amministrazione locale.
+//!
+//! D13 P3 aggiunge due scritture che **non** sono modifiche amministrative:
+//! [`Administration::prepare_delivery`] crea e persiste la credenziale del
+//! relay prima che il canale la consegni, e
+//! [`Administration::record_first_contact`] fissa il primo contatto. Entrambe
+//! non avanzano la revisione dei grant e non pubblicano eventi; sono riservate
+//! al canale e non hanno un comando.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -37,7 +44,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::controller_registry::{self, Change, Registry, RegistryError};
+use crate::controller_registry::{
+    self, Change, ControllerState, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
+};
 use crate::journal::{Journal, JournalError};
 use crate::platform::{
     self, Consumer, DirectorySync, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
@@ -99,6 +108,30 @@ pub enum Durability {
     Synced,
     /// La piattaforma non offre la sincronizzazione della voce.
     Unknown,
+}
+
+/// Esito della preparazione della prima consegna sul canale (D13 P3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeliveryPreparation {
+    /// Credenziale del relay, già durabile quando questo valore esiste.
+    pub credential: String,
+    /// Vero quando `firstContact` è ancora assente.
+    pub first_delivery: bool,
+    /// Revisione complessiva dei grant al momento della preparazione.
+    pub grant_revision: u64,
+    /// Grant correnti della voce.
+    pub grants: ControllerGrants,
+    /// Durabilità della scrittura, assente quando la credenziale c'era già.
+    pub durability: Option<Durability>,
+}
+
+/// Esito della registrazione del primo contatto (D13 P3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FirstContactRecorded {
+    /// Vero quando questa chiamata ha scritto l'istante.
+    pub newly: bool,
+    /// Durabilità della scrittura; assente quando l'istante c'era già.
+    pub durability: Option<Durability>,
 }
 
 /// Esito di una modifica al registro dei controller.
@@ -410,6 +443,89 @@ impl Administration {
         self.commit_registry(registry, change, journal)
     }
 
+    /// Prepara la prima consegna sul canale del controller (D13 P3).
+    ///
+    /// Se la voce non porta ancora la credenziale del relay, ne genera 32 byte
+    /// casuali e la persiste **prima** che questo valore venga restituito:
+    /// chi riceve [`DeliveryPreparation`] può inviarla, e la credenziale non
+    /// esce mai dall'hub prima di essere durabile. La credenziale non è un
+    /// permesso: la revisione dei grant non avanza e nessun evento di journal
+    /// viene pubblicato. Una voce assente o revocata è un errore.
+    pub(crate) fn prepare_delivery(&self, id: &str) -> Result<DeliveryPreparation, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let controller = registry
+            .get(id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if controller.state != ControllerState::Active {
+            return Err(AdminError::Registry(RegistryError::Revoked {
+                id: id.to_owned(),
+            }));
+        }
+        let mut durability = None;
+        let credential = match controller.relay_credential.clone() {
+            Some(credential) => credential,
+            None => {
+                let mut material = [0u8; RELAY_CREDENTIAL_BYTES];
+                platform::random_bytes(&mut material)?;
+                let credential = hex_lower(&material);
+                registry.set_relay_credential(id, &credential)?;
+                let bytes = controller_registry::serialize(&registry)?;
+                durability = Some(write_document(
+                    self.root(),
+                    controller_registry::CONTROLLERS_FILE,
+                    &bytes,
+                )?);
+                credential
+            }
+        };
+        let controller = registry
+            .get(id)
+            .expect("la voce è stata trovata poco sopra");
+        Ok(DeliveryPreparation {
+            credential,
+            first_delivery: controller.first_contact.is_none(),
+            grant_revision: registry.grant_revision(),
+            grants: controller.grants.clone(),
+            durability,
+        })
+    }
+
+    /// Registra il primo contatto sul canale (D13 P3).
+    ///
+    /// La prima scrittura vince: un `firstContact` già presente non viene
+    /// riscritto e la durabilità è assente. La revisione dei grant non avanza
+    /// e nessun evento di journal viene pubblicato. Una voce assente o
+    /// revocata è un errore.
+    pub(crate) fn record_first_contact(
+        &self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<FirstContactRecorded, AdminError> {
+        let mut registry = load_registry(self.root())?;
+        let controller = registry
+            .get(id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if controller.state != ControllerState::Active {
+            return Err(AdminError::Registry(RegistryError::Revoked {
+                id: id.to_owned(),
+            }));
+        }
+        if controller.first_contact.is_some() {
+            return Ok(FirstContactRecorded {
+                newly: false,
+                durability: None,
+            });
+        }
+        registry.set_first_contact(id, now_ms)?;
+        let bytes = controller_registry::serialize(&registry)?;
+        let durability =
+            write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
+        Ok(FirstContactRecorded {
+            newly: true,
+            durability: Some(durability),
+        })
+    }
+
     /// Revoca un controller; non richiede conferma. Per il controller di prova
     /// locale equivale a disabilitarlo.
     pub fn revoke(&self, id: &str, journal: &mut Journal) -> Result<RegistryApplied, AdminError> {
@@ -703,6 +819,17 @@ fn write_document(root: &VerifiedRoot, name: &str, bytes: &[u8]) -> Result<Durab
     Err(AdminError::TemporaryCollision {
         name: name.to_owned(),
     })
+}
+
+/// Esadecimale minuscolo, la forma delle credenziali nel registro.
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
 }
 
 fn publish_controller_change(

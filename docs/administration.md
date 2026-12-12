@@ -44,10 +44,13 @@ duplicati:
   l'assenza significa che la voce non può autenticarsi sul canale. Le voci
   create da D10 e il controller di prova `local-test` ne sono privi, e
   `local-test` non può portare nessun campo del canale.
-- `firstContact` e `relayCredential` esistono dallo schema 3 ma restano assenti
-  fino al primo collegamento: la credenziale del relay, 64 esadecimali
-  minuscoli, richiede la chiave, e il primo contatto richiede la credenziale ed
-  è diverso da zero.
+- `firstContact` e `relayCredential` esistono dallo schema 3 e sono scritti dal
+  canale alla prima consegna (D13 P3), non da un comando: la credenziale del
+  relay, 64 esadecimali minuscoli, richiede la chiave, e il primo contatto
+  richiede la credenziale ed è diverso da zero. Le due scritture
+  (`prepare_delivery` e `record_first_contact`) non sono modifiche
+  amministrative: non avanzano la revisione, non pubblicano eventi e la prima
+  scrittura di ciascun campo vince.
 - Il contenitore iniziale di D3 (`{"schemaVersion":1,"grantRevision":0,"controllers":[]}`)
   resta valido e vale un registro vuoto; un v1 con contenuto è rifiutato e non
   viene migrato. Lo schema 2 di D10 è letto come il corrente con i campi del
