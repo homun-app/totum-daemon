@@ -1,13 +1,15 @@
-# Canale del controller: trasporto, ascolto e riconoscimento (D13 P1–P2)
+# Canale del controller: trasporto, ascolto, riconoscimento e primo collegamento (D13 P1–P3)
 
-**Ambito: D13 passi P1 e P2, 11 dicembre 2026 (AD-041 e AD-042).** Descrive il
-trasporto cifrato e la sua configurazione come libreria del crate `totum-daemon`
-e il comando `totum channel`. Il listener **non è collegato al binario
-residente** e non parla ancora la superficie B: le prove usano il server in
-memoria e socket locali. P2 aggiunge il riconoscimento del controller dal
-registro dopo l'handshake, il rifiuto esplicito di un controller revocato e le
-migrazioni degli schemi del pairing e del registro. La cerimonia di pairing sul
-canale e il primo collegamento arrivano con i passi successivi.
+**Ambito: D13 passi P1, P2 e P3, 11–12 dicembre 2026 (AD-041, AD-042 e
+AD-043).** Descrive il trasporto cifrato e la sua configurazione come libreria
+del crate `totum-daemon` e il comando `totum channel`. Il listener **non è
+collegato al binario residente** e non parla ancora la superficie B: le prove
+usano il server in memoria e socket locali. P2 aggiunge il riconoscimento del
+controller dal registro dopo l'handshake, il rifiuto esplicito di un controller
+revocato e le migrazioni degli schemi del pairing e del registro. P3 aggiunge
+la prima consegna: la credenziale del relay è persistita prima dell'invio,
+`welcome`/`welcomeAck` registrano il primo contatto e chiudono il record di
+pairing. La cerimonia di pairing sul canale arriva con un passo successivo.
 
 ## Configurazione dell'ascolto
 
@@ -127,6 +129,68 @@ non autenticabile finché l'amministrazione locale non la revoca. Allo stesso
 modo, una chiave presentata che il registro non contiene è indistinguibile da
 un'associazione mai esistita.
 
+## Prima consegna (P3)
+
+Quando la sessione autenticata appartiene a una voce `active` senza
+`firstContact`, l'hub esegue la prima consegna in `channel::contact`:
+
+1. `prepare` cerca lo SPKI nel registro. Una voce non `active` produce
+   `Lookup::Revoked` (solo `appError revoked`, poi chiusura); una chiave
+   sconosciuta produce `Lookup::Unknown` (chiusura in silenzio). Per una voce
+   attiva genera, se manca, una credenziale di 32 byte casuali (64 esadecimali
+   minuscoli) e la **persiste nel registro prima di restituire alcunché**;
+   `DeliveryPreparation` riporta credenziale, revisione dei grant, grant
+   correnti e `firstDelivery` (vero quando `firstContact` è assente).
+2. `send_welcome` invia il frame `welcome` con schema 1,
+
+   ```json
+   {"schemaVersion":1,"type":"welcome","grantRevision":4,"grants":{...},"relayCredential":"…","firstDelivery":true}
+   ```
+
+3. il client risponde `{"schemaVersion":1,"type":"welcomeAck"}`; schema e tipo
+   sono controllati, campi sconosciuti e tipi diversi sono rifiuti;
+4. `accept` scrive `firstContact` (istante in millisecondi, prima scrittura
+   vince) e, quando il record di pairing è ancora `confirmed` e appartiene a
+   questo controller per identificativo e chiave pubblica, lo porta a `closed`.
+   Un record assente, di un altro controller o non confermato resta intatto;
+5. solo dopo la persistenza l'hub invia `{"schemaVersion":1,"type":"ackOk"}`.
+
+I tre documenti sono locali al canale, come `appError`: non appartengono alla
+superficie B e usano il framing condiviso a quattro byte big-endian con il
+limite di 64 KiB. La credenziale e il primo contatto **non** sono grant: non
+avanzano la revisione, non pubblicano eventi nel journal e non hanno un comando
+amministrativo; le scritture sono riservate al canale.
+
+Guasti e riprese (`G2`–`G4`):
+
+- **G2 — arresto prima della persistenza**: nessun byte lascia l'hub; al
+  tentativo successivo la credenziale manca ancora e viene generata una nuova
+  (la prova rende la radice non scrivibile, `prepare` fallisce senza modificare
+  il registro e il tentativo riuscito è coerente);
+- **G3 — arresto dopo la persistenza e prima dell'invio**: la credenziale è già
+  nel registro e la riconnessione consegna lo stesso valore;
+- **G4 — arresto dopo l'invio e prima del riscontro**: la consegna si ripete
+  identica, con `firstDelivery: true` finché `firstContact` è assente; un
+  `welcomeAck` ripetuto dopo la registrazione è accolto e risponde `ackOk`
+  senza riscrivere né `firstContact` né il record di pairing, e `welcome`
+  porta `firstDelivery: false` con la stessa credenziale.
+
+La preparazione è serializzata nel processo: due prime connessioni simultanee
+condividono una sola credenziale e una sola scrittura del registro. Ogni punto
+di commit è una scrittura atomica (`.admin.<pid>.<n>.tmp` a 0600, sostituzione
+e sincronizzazione della directory) eseguita sotto lo stesso lock della radice
+delle altre modifiche amministrative.
+
+Revoca: se la voce è revocata fra handshake e consegna, o fra `welcome` e
+`welcomeAck`, l'hub risponde soltanto `appError revoked` e non consegna né
+persiste nulla; lo stesso vale per un riscontro ripetuto dopo la revoca.
+
+Redazione (`N20`): nessun documento porta chiavi, impronte o percorsi; la
+forma `Debug` di `Prepared` redige la credenziale. La credenziale attraversa
+solo il frame `welcome`, che viaggia cifrato: una prova registra tutti i byte
+del dialogo (handshake compreso) e verifica che la credenziale non compaia mai
+in chiaro, né nella forma esadecimale né nei marcatori `welcome`/`welcomeAck`.
+
 ## Migrazioni degli schemi
 
 P2 scrive in avanti soltanto:
@@ -198,13 +262,21 @@ e non può parlare altro che il flusso applicativo del passo P4.
   scrivono il rifiuto; `Recognition` distingue `Active`, `Revoked` e
   `Unknown`; `refusal_document(code)` produce gli stessi byte senza canale,
   per i test.
+- `channel::contact::{prepare, accept}` eseguono i due passi della prima
+  consegna e restituiscono `Lookup` e `Acceptance`; `welcome_document`,
+  `ack_ok_document`, `send_welcome`, `read_welcome_ack` e `send_ack_ok` sono i
+  documenti e le cornici usati dalle prove; `run(&SharedRoot, &mut Session<'_>,
+  now_ms)` compone i passi e restituisce `Outcome` con `Delivered`,
+  `Refused` o `Silent`; `Prepared` espone la credenziale solo dai propri
+  getter e la redige in `Debug`.
 - `administration::upgrade_registry(&SharedRoot)` applica la migrazione del
   registro e riporta `RegistryUpgrade { migrated, durability }`.
 
 ## Prove
 
-Le prove di libreria sono 24 (21 in `crates/totum-daemon/src/channel/tests.rs`,
-due in `access.rs` e una in `server.rs` per il tetto dei secchielli): documento
+Le prove di libreria di P1 e P2 sono 24 (21 in
+`crates/totum-daemon/src/channel/tests.rs`, due in `access.rs` e una in
+`server.rs` per il tetto dei secchielli): documento
 canonico e rifiuti
 rigorosi per schema futuro, campi sconosciuti, duplicati, porte fuori intervallo
 e documenti oltre il limite; assenza del documento; round-trip sotto il lock,
@@ -235,6 +307,19 @@ La migrazione del registro è provata in `crates/totum-daemon/tests/d13_registry
 (2): un registro schema 2 con una voce senza chiave viene riscritto una sola
 volta in schema 3, con contenuti conservati e seconda chiamata identica; il
 contenitore iniziale e uno schema futuro restano invariati.
+
+Le prove di P3 in `tests.rs` (10, una sola su Unix) e in `contact.rs` (4)
+coprono: credenziale persistita prima di `welcome`; G2 — radice non scrivibile
+che fa fallire la preparazione senza toccare il registro e tentativo successivo
+coerente; G3 —
+riavvio che riusa la stessa credenziale; G4 — riconnessione prima del riscontro
+che ripete la stessa consegna, riscontro ripetuto accolto senza riscritture,
+primo contatto mai sovrascritto; record di pairing chiuso solo per il proprio
+controller; due prime connessioni simultanee con una sola credenziale; revoca
+prima e dopo `welcome` che rifiuta senza contenuti; consegna TLS con la
+credenziale assente dai byte registrati (N20). Le quattro prove di
+`contact.rs` verificano il documento `welcome` canonico, `ackOk` canonico, il
+rifiuto di riscontri con schema o tipo errati e la redazione in `Debug`.
 
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
@@ -269,15 +354,14 @@ del perimetro con i grafi esatti di `cargo metadata`.
 
 ## Limiti e passi successivi
 
-- P1 e P2 non aprono alcun listener nel processo residente, non leggono
+- P1–P3 non aprono alcun listener nel processo residente, non leggono
   `channel.json` all'avvio e non collegano il canale all'hub.
 - Non esiste ancora una superficie B sul canale, né una cerimonia di pairing di
   rete: il pairing di D12 usa soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
   dell'indirizzo. Il client riceve il nome dell'hub fuori banda.
-- La credenziale del relay nascerà al primo collegamento effettivo, non al
+- La credenziale del relay nasce al primo collegamento effettivo, non al
   commit del pairing: si persiste prima dell'invio e si riusa nelle ripetizioni
   e nei riavvii.
-- P3 porta il primo collegamento con `welcome`/`welcomeAck` e la credenziale;
-  P4 la superficie B; P5 l'ascolto controllato sulla rete locale con TB-09 e
-  TB-16 estese.
+- P4 porta la superficie B sul canale; P5 l'ascolto controllato sulla rete
+  locale con TB-09 e TB-16 estese.

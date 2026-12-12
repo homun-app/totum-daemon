@@ -66,6 +66,7 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 - `expire_if_due` agisce su `open` e `proposed` e non su `committing`: una volta acquisita la conferma, la scadenza è valutata nel passo che apre il commit e non può più interromperlo. È lo stesso ordine dello spike (G6): vince chi arriva primo fra commit e scadenza.
 - `confirmed` non scade con il tempo: l'esito resta servito entro la conservazione del record.
 - Terminale significa `confirmed`, `closed`, `expired` o `cancelled`. Una seconda conferma o un annullamento su un terminale riceve `alreadyResolved` con lo stato corrente; non è un errore di trasporto.
+- `closed` è raggiunto oggi soltanto da D13 P3: `Record::close` porta a `closed` un record `confirmed` quando la prima consegna sul canale ha persistito `firstContact`; un record già `closed` non cambia, e ogni altro stato è un rifiuto che non tocca il record. La cerimonia stdio di D12 non chiude il record.
 
 ## Scadenza e tentativi
 

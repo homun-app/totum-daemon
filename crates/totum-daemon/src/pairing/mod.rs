@@ -29,8 +29,9 @@
 //! - dal passo P2 di D13 il record è schema 2: la proposta porta la chiave
 //!   pubblica compressa del controller (33 byte, 66 esadecimali minuscoli), da
 //!   cui deriva l'impronta, e lo stato `closed` è terminale come `confirmed`.
-//!   La transizione a `closed` arriva in P3, quando la prima consegna è
-//!   persistita; qui lo stato è riconosciuto e convalidato;
+//!   [`Record::close`] porta a `closed` un record confermato quando la prima
+//!   consegna sul canale è persistita (D13 P3); un record già `closed` non
+//!   cambia e ogni altro stato resta intatto;
 //! - il documento schema 1 di D12 resta leggibile: la proposta senza chiave è
 //!   accettata in lettura e ogni scrittura passa allo schema 2;
 //! - il modulo non genera chiavi, non deriva chiavi e non verifica MAC. Le
@@ -448,6 +449,24 @@ impl Record {
                 state: State::Expired,
             }),
             state if state.is_terminal() => Err(PairingError::AlreadyResolved { state }),
+            state => Err(PairingError::NotOpen { state }),
+        }
+    }
+
+    /// Porta un record confermato a `closed` dopo la prima consegna persistita
+    /// sul canale (D13 P3). Un record già `closed` non cambia; ogni altro
+    /// stato è un rifiuto che non tocca il record: la chiusura non inventa
+    /// un'associazione.
+    pub fn close(&mut self) -> Result<(), PairingError> {
+        match self.state {
+            State::Confirmed => {
+                self.state = State::Closed;
+                Ok(())
+            }
+            State::Closed => Ok(()),
+            State::Expired | State::Cancelled | State::Committing => {
+                Err(PairingError::AlreadyResolved { state: self.state })
+            }
             state => Err(PairingError::NotOpen { state }),
         }
     }
@@ -1117,6 +1136,51 @@ mod tests {
         malformed.public_key = Some(format!("04{}", "11".repeat(PUBLIC_KEY_BYTES - 1)));
         let error = record.propose(1_100, malformed).unwrap_err();
         assert!(matches!(error, PairingError::Invalid { .. }));
+    }
+
+    #[test]
+    fn close_requires_confirmation_and_is_idempotent() {
+        let mut record = started(1_000);
+        record.propose(1_001, proposal()).expect("proposta");
+        record.begin_commit(1_002, outcome()).expect("commit");
+        record.confirm().expect("conferma");
+        record.close().expect("chiusura");
+        assert_eq!(record.state(), State::Closed);
+        record.validate().expect("record chiuso valido");
+        record.close().expect("seconda chiusura senza effetti");
+        assert_eq!(record.state(), State::Closed);
+        let Parsed::Record(parsed) = parse(&serialize(&record).expect("serializzazione")) else {
+            panic!("record chiuso non riletto");
+        };
+        assert_eq!(*parsed, record);
+    }
+
+    #[test]
+    fn close_refuses_records_that_are_not_confirmed() {
+        let mut open = started(1_000);
+        assert!(matches!(
+            open.close(),
+            Err(PairingError::NotOpen { state: State::Open })
+        ));
+
+        let mut committing = started(1_000);
+        committing.propose(1_001, proposal()).expect("proposta");
+        committing.begin_commit(1_002, outcome()).expect("commit");
+        assert!(matches!(
+            committing.close(),
+            Err(PairingError::AlreadyResolved {
+                state: State::Committing
+            })
+        ));
+
+        let mut expired = started(1_000);
+        expired.expire_if_due(1_000 + TTL_MS);
+        assert!(matches!(
+            expired.close(),
+            Err(PairingError::AlreadyResolved {
+                state: State::Expired
+            })
+        ));
     }
 
     #[test]

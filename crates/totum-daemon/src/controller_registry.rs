@@ -390,6 +390,79 @@ impl Registry {
         })
     }
 
+    /// Fissa la credenziale del relay di una voce attiva nata dal pairing
+    /// (D13 P3).
+    ///
+    /// La credenziale non è un permesso: la revisione della voce e quella del
+    /// registro non avanzano e nessun [`Change`] viene prodotto. Una voce già
+    /// con la stessa credenziale non cambia; una voce revocata, assente o
+    /// senza chiave è un rifiuto che non tocca il registro.
+    pub fn set_relay_credential(
+        &mut self,
+        id: &str,
+        credential: &str,
+    ) -> Result<bool, RegistryError> {
+        if !is_hex_lower(credential, RELAY_CREDENTIAL_BYTES) {
+            return Err(RegistryError::Invalid {
+                detail: format!(
+                    "credenziale del relay fuori dal formato di {} cifre esadecimali minuscole",
+                    RELAY_CREDENTIAL_BYTES * 2
+                ),
+            });
+        }
+        let controller = self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if controller.state == ControllerState::Revoked {
+            return Err(RegistryError::Revoked { id: id.to_owned() });
+        }
+        if controller.public_key.is_none() {
+            return Err(RegistryError::Invalid {
+                detail: format!("credenziale del relay per {id} senza chiave"),
+            });
+        }
+        if controller.relay_credential.as_deref() == Some(credential) {
+            return Ok(false);
+        }
+        controller.relay_credential = Some(credential.to_owned());
+        Ok(true)
+    }
+
+    /// Fissa l'istante del primo contatto di una voce attiva, se manca
+    /// (D13 P3).
+    ///
+    /// Il primo contatto è un fatto, non un permesso: la prima scrittura vince
+    /// e la revisione non avanza. Un istante nullo, una voce revocata o
+    /// assente e una voce senza credenziale sono rifiuti che non toccano il
+    /// registro.
+    pub fn set_first_contact(&mut self, id: &str, now_ms: u64) -> Result<bool, RegistryError> {
+        if now_ms == 0 {
+            return Err(RegistryError::Invalid {
+                detail: "primo contatto nullo".to_owned(),
+            });
+        }
+        let controller = self
+            .controllers
+            .iter_mut()
+            .find(|controller| controller.id == id)
+            .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
+        if controller.state == ControllerState::Revoked {
+            return Err(RegistryError::Revoked { id: id.to_owned() });
+        }
+        if controller.relay_credential.is_none() {
+            return Err(RegistryError::Invalid {
+                detail: format!("primo contatto di {id} senza credenziale del relay"),
+            });
+        }
+        if controller.first_contact.is_some() {
+            return Ok(false);
+        }
+        controller.first_contact = Some(now_ms);
+        Ok(true)
+    }
+
     /// Rinomina un controller e avanza la revisione dei grant. Il nome del
     /// controller di prova locale è fisso: [`RegistryError::FixedGrants`].
     pub fn rename(&mut self, id: &str, name: &str) -> Result<Change, RegistryError> {
@@ -997,6 +1070,17 @@ fn validate_public_key(public_key: &str) -> Result<(), RegistryError> {
     Ok(())
 }
 
+/// Esadecimale minuscolo, la forma di chiavi, impronte e credenziali.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
 fn is_hex_lower(value: &str, bytes: usize) -> bool {
     value.len() == bytes * 2
         && value
@@ -1173,6 +1257,64 @@ mod tests {
             entry.public_key = Some(public_key(0x02));
         }
         assert!(serialize(&registry).is_err());
+    }
+
+    #[test]
+    fn the_credential_and_the_first_contact_never_advance_the_revision() {
+        let credential = "aa".repeat(RELAY_CREDENTIAL_BYTES);
+        let mut registry = Registry::empty();
+        registry
+            .insert_paired("ctrl-1", "Telefono", Some(&public_key(0x02)))
+            .expect("voce");
+        let revision = registry.grant_revision();
+
+        assert!(matches!(
+            registry.set_first_contact("ctrl-1", 1_000),
+            Err(RegistryError::Invalid { .. })
+        ));
+        assert!(
+            registry
+                .set_relay_credential("ctrl-1", &credential)
+                .expect("credenziale")
+        );
+        assert!(
+            !registry
+                .set_relay_credential("ctrl-1", &credential)
+                .expect("credenziale identica")
+        );
+        assert!(
+            registry
+                .set_first_contact("ctrl-1", 1_000)
+                .expect("primo contatto")
+        );
+        assert!(
+            !registry
+                .set_first_contact("ctrl-1", 2_000)
+                .expect("primo contatto già fissato")
+        );
+
+        let controller = registry.get("ctrl-1").expect("voce");
+        assert_eq!(
+            controller.relay_credential.as_deref(),
+            Some(credential.as_str())
+        );
+        assert_eq!(controller.first_contact, Some(1_000));
+        assert_eq!(controller.revision, revision, "nessuna revisione nuova");
+        assert_eq!(registry.grant_revision(), revision);
+
+        assert!(matches!(
+            registry.set_relay_credential("ctrl-1", "AA".repeat(RELAY_CREDENTIAL_BYTES).as_str()),
+            Err(RegistryError::Invalid { .. })
+        ));
+        assert!(matches!(
+            registry.set_relay_credential("absent", &credential),
+            Err(RegistryError::Unknown { .. })
+        ));
+        registry.revoke("ctrl-1").expect("revoca");
+        assert!(matches!(
+            registry.set_first_contact("ctrl-1", 3_000),
+            Err(RegistryError::Revoked { .. })
+        ));
     }
 
     #[test]

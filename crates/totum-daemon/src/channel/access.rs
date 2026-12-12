@@ -20,7 +20,7 @@ use std::io::{self, Write};
 use serde::Serialize;
 
 use super::cert::COMPRESSED_KEY_BYTES;
-use crate::controller_registry::{ControllerState, Registry};
+use crate::controller_registry::{ControllerState, Registry, hex_lower};
 
 /// Tipo del documento di rifiuto applicativo.
 pub const APP_ERROR_TYPE: &str = "appError";
@@ -91,17 +91,6 @@ pub fn refusal_document(code: &str) -> Vec<u8> {
 pub fn refuse(session: &mut impl Write, code: &str) -> io::Result<()> {
     let document = refusal_document(code);
     totum_contract::frame::write_frame(session, &document).map_err(io::Error::other)
-}
-
-/// Esadecimale minuscolo, la forma delle chiavi nel registro.
-fn hex_lower(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
 }
 
 #[cfg(test)]

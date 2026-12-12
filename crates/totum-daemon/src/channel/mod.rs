@@ -4,7 +4,11 @@
 //! dell'ascolto in `channel.json`, il certificato autofirmato dell'hub
 //! persistito in DER e il server TLS 1.3 con autenticazione mutua. In P1 il
 //! listener non è collegato al binario residente e non parla ancora la
-//! superficie B: le prove usano il server in memoria e socket locali.
+//! superficie B: le prove usano il server in memoria e socket locali. Il passo
+//! P2 aggiunge il riconoscimento per SPKI con il rifiuto `revoked`; il passo
+//! P3 aggiunge [`contact`], la prima consegna con [`Prepared`], i documenti
+//! `welcome`/`welcomeAck`/`ackOk` e la credenziale del relay persistita prima
+//! dell'invio.
 //!
 //! Regole:
 //!
@@ -32,11 +36,13 @@ use crate::platform::{DirectorySync, PlatformError, SharedRoot, VerifiedRoot, sy
 
 pub mod access;
 pub mod cert;
+pub mod contact;
 pub mod server;
 pub mod tls;
 
 pub use access::{Recognition, recognize};
 pub use cert::{HUB_CERT_FILE, HubCertificate};
+pub use contact::{Outcome, Prepared};
 pub use server::{Limits, Server};
 pub use tls::{AnyP256ClientVerifier, PinnedClientVerifier};
 
