@@ -1,15 +1,17 @@
-# Canale del controller: trasporto, ascolto, riconoscimento, primo collegamento e superficie B (D13 P1–P4)
+# Canale del controller: trasporto, ascolto, riconoscimento, primo collegamento, superficie B e processo residente (D13 P1–P5)
 
-**Ambito: D13 passi P1, P2 e P3, 11–12 dicembre 2026 (AD-041, AD-042 e
-AD-043).** Descrive il trasporto cifrato e la sua configurazione come libreria
-del crate `totum-daemon` e il comando `totum channel`. Il listener **non è
-collegato al binario residente** e non parla ancora la superficie B: le prove
-usano il server in memoria e socket locali. P2 aggiunge il riconoscimento del
-controller dal registro dopo l'handshake, il rifiuto esplicito di un controller
-revocato e le migrazioni degli schemi del pairing e del registro. P3 aggiunge
-la prima consegna: la credenziale del relay è persistita prima dell'invio,
-`welcome`/`welcomeAck` registrano il primo contatto e chiudono il record di
-pairing. La cerimonia di pairing sul canale arriva con un passo successivo.
+**Ambito: D13 passi P1–P5, 11–12 dicembre 2026 (AD-041, AD-042, AD-043,
+AD-044 e AD-045).** Descrive il trasporto cifrato e la sua configurazione come
+libreria del crate `totum-daemon`, il comando `totum channel` e, da P5, il
+listener collegato al binario residente. P1–P4 usano il server in memoria e
+socket locali per le prove; P5 legge `channel.json` all'avvio, apre l'ascolto
+prima della prontezza e serve la superficie B dal processo. P2 aggiunge il
+riconoscimento del controller dal registro dopo l'handshake, il rifiuto
+esplicito di un controller revocato e le migrazioni degli schemi del pairing e
+del registro. P3 aggiunge la prima consegna: la credenziale del relay è
+persistita prima dell'invio, `welcome`/`welcomeAck` registrano il primo contatto
+e chiudono il record di pairing. La cerimonia di pairing sul canale arriva con
+un passo successivo.
 
 ## Configurazione dell'ascolto
 
@@ -246,9 +248,58 @@ con `confirmationRequired` riprovabile.
 Il listener ammette al più otto connessioni autenticate simultanee; il broker
 le serve in sequenza sul thread dell'hub e ogni connessione ha la propria coda
 in uscita da `OUTBOUND_CAPACITY` (256) frame. Se il broker chiude la coda, la
-connessione termina senza risposta. In P4 il canale verso il broker ha la
-capacità scelta da chi costruisce il `Sink`; P5 la fisserà nel processo
-residente.
+connessione termina senza risposta. Nel processo residente (P5) il canale verso
+il broker ha capacità `REQUEST_BATCH` (64) frame e le richieste della superficie
+condividono il `Requests` del thread dell'hub con l'endpoint locale del
+controller.
+
+## Ascolto nel processo residente (P5)
+
+`resident::start`, prima del journal e dell'hub, legge `channel.json` con
+`channel::load`:
+
+- se il documento manca, il processo resta quello di M2.3, nessun certificato
+  viene creato e la prontezza dichiara «nessun listener di rete»;
+- se è acceso, carica o crea il certificato con `channel::cert::load_or_create`
+  (0600), costruisce il trasporto con `AnyP256ClientVerifier` e apre
+  `channel::Server` sulla porta configurata con i limiti predefiniti. Una porta
+  occupata, un certificato non scrivibile o un errore di bind sono un avvio non
+  riuscito (uscita 1) e nessuna prontezza segue. Il certificato è preparato
+  prima del bind e dell'hub e resta persistito anche se un passo successivo
+  dell'avvio fallisce: è idempotente e viene riusato se lo SPKI coincide.
+
+La coda verso la superficie ha capacità `REQUEST_BATCH` (64) e il `Requests`
+del thread dell'hub serve due sorgenti: l'endpoint locale del controller e la
+superficie B. `wait_for_first` attende la prima richiesta del primo canale
+aperto — l'endpoint locale ha la precedenza — e ogni giro svuota comunque
+entrambe le code fino al lotto, così una richiesta della superficie non resta in
+coda fino alla scadenza dell'attesa locale. Le due code si svuotano in
+sequenza, prima l'endpoint locale: un endpoint che producesse senza pause
+almeno un lotto di richieste per giro terrebbe la superficie fuori dal giro.
+Oggi l'endpoint è il solo controller `local-test` di sviluppo; quando un
+controller reale e un endpoint locale saranno attivi insieme, l'ordine andrà
+rivisto per sorgente.
+
+La `Session` TLS non dipende più dal `Server`: `accept_raw` separa
+l'accettazione TCP dall'handshake, `Accepted::handshake` completa il TLS con la
+scadenza di cinque secondi e restituisce una sessione spostabile su un altro
+thread. Il thread `totum-channel` accetta in un ciclo; ogni connessione ammessa
+ottiene un thread `totum-channel-conn` che completa l'handshake, esegue
+`contact::run` e, soltanto su `Delivered`, `surface::serve_connection`. Una
+connessione rifiutata dai limiti è saltata, un errore di `accept` riprende dopo
+un secondo senza fermare il listener e un handshake fallito chiude la sola
+connessione.
+
+La riga di prontezza è l'ultimo passo dell'avvio e nomina la porta effettiva
+del canale quando è acceso:
+
+```
+totum-daemon 0.1.0 pronto: radice di stato ...; endpoint amministrativo ... (al massimo 8 connessioni contemporanee); canale del controller in ascolto sulla porta 7777
+```
+
+Senza canale la stessa riga dice «nessun listener di rete». `Resident` espone
+`channel_port()` e `is_serving_channel()` per le prove e il riepilogo; il
+listener non è esposto all'amministrazione.
 
 ## Migrazioni degli schemi
 
@@ -315,8 +366,10 @@ e non può parlare altro che il flusso applicativo del passo P4.
   `channel::tls::server_config(&HubCertificate, verifier)` costruisce il
   trasporto.
 - `channel::server::{Server, Limits, Session}` gestiscono ascolto, limiti e
-  connessioni; `Session::peer_spki()` espone lo SPKI compresso del peer
-  autenticato.
+  connessioni; `accept_raw` e `Accepted::handshake` separano l'accettazione TCP
+  dall'handshake, `Session::peer_spki()` espone lo SPKI compresso del peer
+  autenticato e `set_read_timeout`/`set_write_timeout` governano le scadenze
+  dopo l'autenticazione.
 - `channel::access::{recognize, refuse}` confrontano lo SPKI con il registro e
   scrivono il rifiuto; `Recognition` distingue `Active`, `Revoked` e
   `Unknown`; `refusal_document(code)` produce gli stessi byte senza canale,
@@ -413,6 +466,46 @@ broker mentre i client girano in parallelo:
 Le prove del modulo `channel` sono quindi 47 (40 in `tests.rs`, 4 in
 `contact.rs`, 2 in `access.rs` e una in `server.rs`).
 
+Le prove di processo in `crates/totum-daemon/tests/d13_p5_channel.rs` (7)
+avviano il binario residente con una HOME temporanea, un `channel.json` acceso,
+il certificato dell'hub generato dal processo e un registro schema 3 con la
+chiave pubblica del controller di prova; il client parla TLS 1.3 con il
+certificato dell'hub fissato e decide come un controller reale:
+
+- senza `channel.json` la prontezza dichiara l'assenza di listener, nessun
+  certificato nasce e nessuna porta resta aperta (TB-09 nella parte di canale);
+- percorso reale: prima consegna con credenziale, snapshot con la vista della
+  sessione, richieste `req.approval.one` (classe riportata bassa, effettiva
+  `high` con base `policy`, TB-06) e `req.input.two` (classe assente `high` con
+  base `absent`, TB-21), comando senza conferma respinto con
+  `confirmationRequired` riprovabile, comandi con conferma riusciti; N20 sulle
+  registrazioni cifrate del dialogo completo — né la credenziale né l'impronta
+  dell'azione né il testo dell'azione compaiono sul filo o nei log;
+- TB-05: due controller ricevono la stessa richiesta e decidono in simultanea;
+  una ricevuta `succeeded`, l'altra `rejected` con `alreadyResolved`;
+- TB-02 e TB-03: una chiave sconosciuta chiude dopo l'handshake senza alcun
+  byte applicativo, una voce revocata riceve il solo `appError revoked` e poi
+  la chiusura, e un controller valido è ancora servito;
+- TB-09, TB-16 e TB-04: richiesta HTTP in chiaro, byte casuali e connessione
+  vuota non producono alcun `ServerHello` e il server chiude; la trascrizione
+  TLS registrata di un client valido, riprodotta su una connessione nuova,
+  ottiene la risposta TLS e la chiusura del residente senza servire la
+  superficie, e dopo i rifiuti un client valido riceve la prima consegna. Il
+  tipo di record non è una prova: in TLS 1.3 il volo successivo al `ServerHello`
+  viaggia cifrato in record applicativi, e l'assenza di byte applicativi prima
+  dell'autenticazione resta provata dal codec delle prove di P1–P2;
+- TB-16 nella forma della raffica: sei connessioni invalide non aprono handshake
+  e non trattengono i posti dei quattro handshake simultanei;
+- TB-24: la sostituzione atomica del registro con grant senza destinazioni
+  produce `resyncRequired` `grantsChanged` senza chiudere la connessione, lo
+  snapshot riaperto è vuoto e un comando riceve
+  `permissionDenied`/`sessionNotGranted` senza esecuzione.
+
+La prova fra due host sulla rete di sviluppo (TB-09 e TB-16 estese al percorso
+reale) resta una verifica manuale del proprietario: due computer sulla rete di
+sviluppo, il daemon su uno con `channel.json` acceso e il client di prova
+sull'altro con il certificato dell'hub fissato.
+
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
 esce con 2 e non scrive; documento canonico scritto con `--confirm`; porta
@@ -446,11 +539,15 @@ del perimetro con i grafi esatti di `cargo metadata`.
 
 ## Limiti e passi successivi
 
-- P1–P4 non aprono alcun listener nel processo residente, non leggono
-  `channel.json` all'avvio e non collegano il canale all'hub: la superficie B è
-  provata con il server in memoria e l'hub della libreria.
-- Dopo P4 il canale parla gli stessi messaggi di M3 a nome del controller
-  reale, ma il binario residente non serve ancora connessioni sul listener.
+- Da P5 il binario residente apre il listener soltanto con `channel.json`
+  acceso e prima della prontezza; senza il documento il processo resta quello
+  di M2.3 senza porte in ascolto.
+- Un errore di accettazione non spegne il canale: il ciclo riprende dopo un
+  secondo. Un guasto del thread del canale non è ancora riportato nel riepilogo
+  dell'hub (`is_serving_channel` è interno alle prove).
+- Il collaudo fra due host sulla rete di sviluppo è una verifica manuale del
+  proprietario; il client reale (Flutter) e la verifica sul telefono restano
+  fuori dalla chiusura di D13 lato Rust.
 - Non esiste ancora una cerimonia di pairing di rete: il pairing di D12 usa
   soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
@@ -458,5 +555,3 @@ del perimetro con i grafi esatti di `cargo metadata`.
 - La credenziale del relay nasce al primo collegamento effettivo, non al
   commit del pairing: si persiste prima dell'invio e si riusa nelle ripetizioni
   e nei riavvii.
-- P5 collega l'ascolto controllato sulla rete locale al processo residente con
-  TB-09 e TB-16 estese.

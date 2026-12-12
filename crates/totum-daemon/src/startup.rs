@@ -122,6 +122,14 @@ impl Startup {
         self.shared.verified_root()
     }
 
+    /// Radice verificata e lock, condivisi con i thread che servono i canali
+    /// (D13 P5). È la stessa radice che lo [`Startup`] trattiene: l'`Arc` è
+    /// copiato e il lock resta acquisito per tutta la vita del processo.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub(crate) fn shared(&self) -> crate::platform::SharedRoot {
+        self.shared.clone()
+    }
+
     /// Cella del riepilogo dell'hub, la stessa che l'endpoint amministrativo
     /// riporta in `getStatus` (M2.3).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]

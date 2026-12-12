@@ -384,7 +384,7 @@ impl Broker {
 /// solo `appError revoked` e una chiave sconosciuta chiude in silenzio.
 pub fn serve_connection(
     shared: &SharedRoot,
-    session: &mut Session<'_>,
+    session: &mut Session,
     sink: &Sink,
 ) -> Result<Outcome, SurfaceError> {
     let Some(spki) = session.peer_spki() else {
@@ -560,7 +560,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn next(&mut self, session: &mut Session<'_>) -> Result<Next, SurfaceError> {
+    fn next(&mut self, session: &mut Session) -> Result<Next, SurfaceError> {
         loop {
             if let Some(frame) = self.take()? {
                 return Ok(Next::Frame(frame));
