@@ -1,0 +1,101 @@
+# Endpoint di pairing nel daemon residente (D12 P6)
+
+**Specifica del 13 dicembre 2026, autorizzata dal proprietario lo stesso giorno.** Estende D12 (record, cerimonia SPAKE2+, commit) con la finestra di pairing servita dal processo residente su una rete locale: endpoint di rete, QR scansionabile e codice breve, senza mai mettere il `longCode` sul filo. Riferimenti: AD-040 (record e stati), AD-042 (schemi), AD-043 (primo collegamento), AD-045 (ascolto del canale nel residente), AD-046 (questa decisione); lato client, la specifica C1 del monorepo privato con il formato `totum://pair/1`.
+
+## Contesto
+
+Oggi la cerimonia esiste soltanto nel comando `totum pair` a stdio: il comando tiene il lock esclusivo della radice per tutta la cerimonia e il daemon residente non può girare nello stesso momento ([d12-pairing.md](d12-pairing.md), «Limiti noti»). Un controller reale non ha un endpoint di rete da contattare, e il QR è esplicitamente fuori da D12. Questo passo chiude quel vuoto: il daemon residente — già proprietario della radice, dell'identità, del registro e del journal — apre una finestra di pairing su richiesta dell'amministrazione locale, la serve sulla rete di casa, e il comando `totum pair` diventa il suo console.
+
+## Perimetro
+
+Dentro il passo, nel solo repository pubblico:
+
+- **Finestra nel residente.** Un servizio di pairing creato all'avvio, senza porte in ascolto finché un comando non apre la finestra; al massimo una finestra viva per radice, 120 secondi e 5 tentativi come in D12.
+- **Due porte effimere per finestra.** La porta QR serve il percorso che invia subito `share` e non riceve mai `window`; la porta manuale invia prima `window` senza codici e serve il percorso con il codice breve. Il client C1 rifiuta un `window` inatteso, quindi i due percorsi non possono condividere la stessa porta.
+- **QR `totum://pair/1`** con `id`, `code` (codice lungo), `salt`, `exp`, `pin`, `name` e uno o più `addr=host:porta`, esattamente come lo decodifica il client C1. Il codice lungo non compare mai in un messaggio di rete: sta soltanto nel QR, che è il canale fuori banda.
+- **Console amministrativa.** Il comando `totum pair` apre la finestra sul residente attraverso il canale amministrativo locale, stampa QR, URI, indirizzi e codice breve, mostra il codice di verifica di 8 cifre quando il controller lo presenta e chiede la conferma locale. Con il daemon fermo il comando resta quello a stdio di D12.
+- **Commit nel thread dell'hub.** Il commit del pairing usa il journal dell'hub, del quale il thread dell'hub resta l'unico proprietario (AD-029): la cerimonia manda un lavoro al thread dell'hub e attende l'esito. La riconciliazione di un record `committing` residuo passa dallo stesso percorso.
+- **Prove**: contratto, servizio con un controller simulato sulle due porte, percorso reale dal processo con un controller Rust, console CLI, perimetro delle dipendenze, compilazione Windows.
+
+Fuori dal passo:
+
+- la porta del canale TLS nel QR e il collegamento del client al canale: sono C2 e il proseguimento di D13;
+- discovery dei computer, pairing attraverso il relay, rotazione della credenziale;
+- la revoca dell'associazione e la gestione dei grant (ADR-035: il pairing non concede nulla e il controller parte senza grant);
+- modifiche al client Flutter.
+
+## Formato del QR
+
+La stringa è quella della specifica C1, senza aggiunte:
+
+```
+totum://pair/1?id=<32 hex>&code=<64 hex>&salt=<32 hex>&exp=<ms>
+  &pin=<64 hex>&name=<nome>&addr=<host:porta>[&addr=...]
+```
+
+- `id`, `code` e `salt` sono i valori del record di D12 (16, 32 e 16 byte, esadecimali minuscoli).
+- `exp` è `expiresAtMs`; il client accetta soltanto una scadenza futura entro i 120 secondi.
+- `pin` è l'impronta SHA-256 del DER del certificato dell'hub (`channel::cert::load_or_create`), la stessa che il canale TLS presenterà e che C2 fisserà.
+- `name` è il nome visualizzato del computer: il nome host del sistema, ripulito dai caratteri di controllo e troncato a 64 caratteri; se il nome host non è leggibile, `totum`.
+- `addr` compare una volta per ogni famiglia con un indirizzo non di loopback. L'indirizzo primario si ottiene con un socket UDP connesso verso una rete di documentazione (`192.0.2.1:9`, `2001:db8::1:9`): `connect` non invia pacchetti e `local_addr` riporta l'interfaccia che il sistema userebbe. Nessuna nuova dipendenza per l'enumerazione; senza indirizzi non di loopback la finestra resta apribile con `127.0.0.1` e la console lo dichiara.
+- IPv6 va fra parentesi quadre; la porta non ha zeri iniziali ed è nell'intervallo `1024..=65535`.
+
+## Messaggi amministrativi (superficie A)
+
+Tre richieste e una risposta di errore, versione 1.0 come il resto della superficie:
+
+| Richiesta | Risposta | Campi |
+| --- | --- | --- |
+| `openPairing` | `pairingOpened` | `pairingId`, `qr`, `manual` (indirizzi della porta manuale), `shortCode` (6 cifre), `expiresAtMs` |
+| `pairingStatus` | `pairingStatusReport` | `phase`, `pairingId`, `expiresAtMs`, `pending` facoltativo `{code, name, fingerprint, controllerId}`, `reason` facoltativo |
+| `pairingConfirm` | `pairingDecision` | `accepted`, `reason` facoltativo |
+
+`phase` è uno fra `inactive`, `listening`, `awaitingConfirmation`, `committing`, `confirmed`, `cancelled`, `failed`, `expired`. `reason` è uno fra `alreadyOpen`, `unavailable`, `noWindow`, `wrongPhase`, `pairingMismatch`, `expired`, `localConfirmation`, `controller`, `attempts`, `linkLost`, `internal`. Ogni richiesta non ammessa riceve `pairingError {code, detail}` con la stessa correlazione; il client chiude e il listener resta in servizio, come oggi.
+
+La risposta `openPairing` arriva entro lo scambio di 5 secondi: il bind delle due porte è immediato e l'accettazione avviene su thread propri. La console interroga `pairingStatus` ogni 500 ms; ogni richiesta è una connessione breve, senza connessioni lunghe e senza cambiare la cornice.
+
+## Comportamento del servizio
+
+1. **Apertura.** `openPairing` rifiuta con `alreadyOpen` se una finestra è viva, con `unavailable` se manca il canale verso l'hub o l'identità non è inizializzata. Riconcilia un record `committing` residuo attraverso il thread dell'hub, rifiuta un record `open` o `proposed` di una vita precedente ancora valido (`alreadyOpen`) e sostituisce un record terminale. Crea il record `Record::start(now)`, lo persiste, carica o crea il certificato dell'hub per il `pin`, bind due socket dual-stack con `socket2` (`IPV6_V6ONLY=0`, come il canale, con ripiego IPv4), avvia i thread di accettazione e restituisce la finestra.
+2. **Accettazione.** Ogni porta accetta al massimo una connessione entro la scadenza; la prima vince e l'altra viene chiusa. La porta QR parla senza `window`, la porta manuale invia `window` senza `longCode` né `shortCode` e poi attende `share`. Un secondo client sulla porta socchiusa è chiuso senza messaggi.
+3. **Cerimonia.** Il thread della connessione guida il flusso di D12 (NDJSON, schema 1, 64 KiB per riga) con l'aiuto condiviso di `pairing::flow`, senza duplicare la macchina: `shareV`, `refused`, `cancelled` e `error` sono quelli esistenti.
+4. **Conferma locale.** Al `payload` valido il servizio passa in `awaitingConfirmation` con il codice di verifica di 8 cifre e i dati del controller; `pairingConfirm` con il `pairingId` corrente risolve la conferma. Un rifiuto locale cancella il record e risponde `cancelled` con `localConfirmation`. La decisione deve arrivare entro la scadenza della finestra.
+5. **Commit.** Accettata la conferma, la cerimonia invia il lavoro di commit al thread dell'hub, che registra il controller (senza grant), pubblica `controllerChanged` e persiste il record `confirmed`; il filo riceve `confirmed` con nonce e MAC. La fase diventa `confirmed` e resta osservabile fino alla finestra successiva.
+6. **Scadenza e guasti.** Alla scadenza il record diventa `expired`, il filo riceve `error: expired` se connesso, le porte si chiudono e la fase è `expired`. La caduta della connessione prima del commit cancella il record e porta `cancelled` con `linkLost`; un guasto del commit è `failed` con `internal`, senza inventare un'associazione.
+
+Il record resta quello di D12, schema 2, senza campi nuovi. Il primo contatto TLS (D13 P3) lo chiude come oggi.
+
+## Sicurezza
+
+- Il `longCode` non attraversa mai la rete: `window` sulla porta manuale non lo porta, `share` dichiara solo il tipo di codice. Il QR è il canale fuori banda.
+- La cerimonia è protetta dal PAKE e dal canale provvisorio di D12: senza il codice del QR un interlocutore non completa la verifica, e il `share` falsificato conta come tentativo fallito (5 al massimo).
+- La finestra è chiusa per default, dura 120 secondi, accetta una connessione per porta e non è riapribile con lo stesso codice.
+- L'apertura e la conferma richiedono un processo dello stesso account: valgono la protezione 0600 del socket, la DACL della pipe e le verifiche di D5.1–D5.3. Il codice di verifica è mostrato solo alla console locale.
+- Nessun segreto nei log o nei messaggi di errore: QR, codice lungo, sale, chiavi e MAC restano fuori da `Debug`, log e diagnostica.
+- Il pairing stabilisce l'identità e nulla di più (ADR-035): il controller entra nel registro senza grant e senza ruolo.
+
+## Prove
+
+| Prova | Verifica |
+| --- | --- |
+| P6-01 | contratto: i sette tipi nuovi, round-trip, campi sconosciuti e valori fuori intervallo rifiutati, superficie A rispettata |
+| P6-02 | QR: la stringa generata soddisfa le regole del client C1 (esadecimali, scadenza entro 120 s, impronta di 64 esadecimali, indirizzi canonici, nome valido) e il parser Rust la rilegge |
+| P6-03 | servizio: apertura, `alreadyOpen`, `unavailable` senza committer, fase `listening`, scadenza senza connessione |
+| P6-04 | percorso QR: controller simulato sulla porta QR senza `window`, verifica, conferma locale accettata, commit via hub, `confirmed` con MAC verificato dal controller |
+| P6-05 | percorso manuale: `window` senza codici prima di `share`, codice breve, verifica e commit |
+| P6-06 | rifiuti: codice errato contato e `refused`, cinque tentativi poi `cancelled`, conferma locale rifiutata, connessione caduta, `pairingConfirm` con identificativo o fase errati |
+| P6-07 | admin: `openPairing`/`pairingStatus`/`pairingConfirm` sul canale reale, correlazione e rifiuti; il listener resta in servizio |
+| P6-08 | processo: il residente apre la finestra su richiesta, il controller Rust completa il pairing e il registro contiene la voce senza grant; nessun `longCode` nei byte di rete |
+| P6-09 | CLI: console con daemon presente (QR, codice breve, conferma su `/dev/tty`, esito) e comando invariato a stdio con daemon fermo |
+| P6-10 | perimetro e compilazione: `qrcodegen` ammesso con zero dipendenze transitive; il workspace compila su Windows |
+
+## Dipendenze
+
+Unica dipendenza nuova: **`qrcodegen = "1.8.0"`** (MIT, di Project Nayuki, zero dipendenze transitive), nel solo crate `totum-cli`, per generare la matrice QR che la console disegna a blocchi UTF-8. La decisione è del proprietario il 13 dicembre 2026; il test di perimetro la ammette insieme al suo grafo vuoto.
+
+## Limiti dichiarati
+
+- Un solo indirizzo per famiglia nel QR; reti con più interfacce possono richiedere la digitazione manuale dell'indirizzo.
+- Il firewall di Windows può chiedere l'autorizzazione alla prima finestra.
+- Il QR non porta la porta del canale TLS: il client la riceverà con C2.
+- La console non annulla una finestra che nessun controller ha ancora contattato; attende la scadenza o chiude con `Ctrl-C` lasciando scadere la finestra.
