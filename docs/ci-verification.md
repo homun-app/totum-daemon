@@ -260,3 +260,17 @@ Prima del push i controlli locali erano verdi: `fmt --all --check`, `clippy --wo
 Il [run 49008360424](https://github.com/homun-app/totum-daemon/actions/runs/49008360424) sul commit di correzione `cd96fed` ha superato tutti i **14 job** al primo tentativo.
 
 Il commit di registrazione `6c73f00` (solo questa documentazione) ha superato tutti i **14 job** al terzo tentativo nel [run 49008852147](https://github.com/homun-app/totum-daemon/actions/runs/49008852147). Al primo e al secondo tentativo il solo `rust (ubuntu-latest)` ha visto fallire la prova M3.2 già instabile `the_controller_endpoint_is_protected_and_recovered_after_a_kill` (`crates/totum-daemon/tests/m3_2_endpoint.rs:479`, il confronto fra inode del socket ricreato che ext4 può riusare), non collegata a P5; il rerun dei soli job falliti l'ha superata. Nessun timeout, ritentativo o prova è stato allentato.
+
+## Concorrenza dei run di CI: annullamento dei run superati sulle PR
+
+Ogni run di `.github/workflows/ci.yml` lancia circa cinque job macOS (`rust (macos-latest)`, i due self-test TB-08 simulati, `tb08-macos` e `SIGTERM e stato del processo`). I runner macOS ospitati hanno un tetto di cinque job simultanei per account e una capacità arm64 limitata, così un singolo push che ne lancia cinque occupa l'intero tetto e i run successivi — anche superati da un commit più recente — restano in coda o vengono annullati per capacità. Il workflow aggiunge perciò un gruppo di concorrenza in testa:
+
+```yaml
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+L'annullamento vale soltanto per gli eventi `pull_request`: un push su `main` o un avvio manuale non annulla mai un run in corso, e i push su `main` restano eseguiti per intero. Ogni PR ha un `ref` proprio (`refs/pull/<numero>/merge`), quindi un nuovo push nella stessa PR annulla soltanto il run precedente della stessa PR, senza toccare altri branch o altre PR. Nessun job, timeout, permesso o prova cambia.
+
+La verifica del comportamento è questa stessa PR ([#31](https://github.com/homun-app/totum-daemon/pull/31)): un secondo push sul branch ha annullato il run in corso e avviato il run del commit più recente.
