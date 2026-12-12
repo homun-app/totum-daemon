@@ -8,7 +8,8 @@
 //! P2 aggiunge il riconoscimento per SPKI con il rifiuto `revoked`; il passo
 //! P3 aggiunge [`contact`], la prima consegna con [`Prepared`], i documenti
 //! `welcome`/`welcomeAck`/`ackOk` e la credenziale del relay persistita prima
-//! dell'invio.
+//! dell'invio; il passo P4 aggiunge [`surface`], la superficie B di M3 parlata
+//! dal controller reale dopo la prima consegna.
 //!
 //! Regole:
 //!
@@ -38,6 +39,7 @@ pub mod access;
 pub mod cert;
 pub mod contact;
 pub mod server;
+pub mod surface;
 pub mod tls;
 
 pub use access::{Recognition, recognize};

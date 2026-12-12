@@ -780,6 +780,40 @@ impl Hub {
         Ok(())
     }
 
+    /// Registra il controller o aggiorna i suoi grant se è già registrato
+    /// (D13 P4).
+    ///
+    /// È il percorso del canale del controller: una riconnessione porta i
+    /// grant correnti del registro, e una riduzione chiude gli stream aperti
+    /// con `grantsChanged` come la primitiva di D9, senza registrare due volte
+    /// lo stesso controller. Le destinazioni di sessione restano verificate
+    /// come in [`Hub::register_controller`].
+    pub fn sync_controller(&mut self, id: &str, grants: ControllerGrants) -> Result<(), HubError> {
+        self.require_healthy()?;
+        for destination in &grants.destinations {
+            if let Destination::Session(session_id) = destination
+                && self.registry.session_by_id(session_id).is_none()
+            {
+                return Err(HubError::UnknownDestination);
+            }
+        }
+        if !self.grants.contains_key(id) {
+            return self.register_controller(id, grants);
+        }
+        let mut grant = Grant::new(id, grants.max_class);
+        for destination in grants.destinations.iter().cloned() {
+            grant = grant.with_destination(destination);
+        }
+        for kind in grants.kinds {
+            grant = grant.with_kind(kind);
+        }
+        self.grants.insert(id.to_owned(), grant);
+        self.streams
+            .set_controller_grants(id, grants.destinations)
+            .map_err(HubError::Stream)?;
+        Ok(())
+    }
+
     /// Snapshot coerente alla posizione corrente del journal, limitato ai
     /// grant correnti del controller.
     pub fn snapshot(&mut self, controller: &str) -> Result<Snapshot, HubError> {
