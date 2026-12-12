@@ -111,9 +111,9 @@ pub enum Durability {
 }
 
 /// Esito della preparazione della prima consegna sul canale (D13 P3).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct DeliveryPreparation {
-    /// Credenziale del relay, già durabile quando questo valore esiste.
+    /// Credenziale del relay, persistita quando questo valore esiste.
     pub credential: String,
     /// Vero quando `firstContact` è ancora assente.
     pub first_delivery: bool,
@@ -121,8 +121,18 @@ pub(crate) struct DeliveryPreparation {
     pub grant_revision: u64,
     /// Grant correnti della voce.
     pub grants: ControllerGrants,
-    /// Durabilità della scrittura, assente quando la credenziale c'era già.
-    pub durability: Option<Durability>,
+}
+
+impl fmt::Debug for DeliveryPreparation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeliveryPreparation")
+            .field("credential", &"<redatta>")
+            .field("first_delivery", &self.first_delivery)
+            .field("grant_revision", &self.grant_revision)
+            .field("grants", &self.grants)
+            .finish()
+    }
 }
 
 /// Esito della registrazione del primo contatto (D13 P3).
@@ -130,8 +140,6 @@ pub(crate) struct DeliveryPreparation {
 pub(crate) struct FirstContactRecorded {
     /// Vero quando questa chiamata ha scritto l'istante.
     pub newly: bool,
-    /// Durabilità della scrittura; assente quando l'istante c'era già.
-    pub durability: Option<Durability>,
 }
 
 /// Esito di una modifica al registro dei controller.
@@ -448,7 +456,7 @@ impl Administration {
     /// Se la voce non porta ancora la credenziale del relay, ne genera 32 byte
     /// casuali e la persiste **prima** che questo valore venga restituito:
     /// chi riceve [`DeliveryPreparation`] può inviarla, e la credenziale non
-    /// esce mai dall'hub prima di essere durabile. La credenziale non è un
+    /// esce mai dall'hub prima di essere persistita. La credenziale non è un
     /// permesso: la revisione dei grant non avanza e nessun evento di journal
     /// viene pubblicato. Una voce assente o revocata è un errore.
     pub(crate) fn prepare_delivery(&self, id: &str) -> Result<DeliveryPreparation, AdminError> {
@@ -461,20 +469,15 @@ impl Administration {
                 id: id.to_owned(),
             }));
         }
-        let mut durability = None;
         let credential = match controller.relay_credential.clone() {
             Some(credential) => credential,
             None => {
                 let mut material = [0u8; RELAY_CREDENTIAL_BYTES];
                 platform::random_bytes(&mut material)?;
-                let credential = hex_lower(&material);
+                let credential = controller_registry::hex_lower(&material);
                 registry.set_relay_credential(id, &credential)?;
                 let bytes = controller_registry::serialize(&registry)?;
-                durability = Some(write_document(
-                    self.root(),
-                    controller_registry::CONTROLLERS_FILE,
-                    &bytes,
-                )?);
+                write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
                 credential
             }
         };
@@ -486,14 +489,13 @@ impl Administration {
             first_delivery: controller.first_contact.is_none(),
             grant_revision: registry.grant_revision(),
             grants: controller.grants.clone(),
-            durability,
         })
     }
 
     /// Registra il primo contatto sul canale (D13 P3).
     ///
     /// La prima scrittura vince: un `firstContact` già presente non viene
-    /// riscritto e la durabilità è assente. La revisione dei grant non avanza
+    /// riscritto. La revisione dei grant non avanza
     /// e nessun evento di journal viene pubblicato. Una voce assente o
     /// revocata è un errore.
     pub(crate) fn record_first_contact(
@@ -511,19 +513,12 @@ impl Administration {
             }));
         }
         if controller.first_contact.is_some() {
-            return Ok(FirstContactRecorded {
-                newly: false,
-                durability: None,
-            });
+            return Ok(FirstContactRecorded { newly: false });
         }
         registry.set_first_contact(id, now_ms)?;
         let bytes = controller_registry::serialize(&registry)?;
-        let durability =
-            write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
-        Ok(FirstContactRecorded {
-            newly: true,
-            durability: Some(durability),
-        })
+        write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
+        Ok(FirstContactRecorded { newly: true })
     }
 
     /// Revoca un controller; non richiede conferma. Per il controller di prova
@@ -819,17 +814,6 @@ fn write_document(root: &VerifiedRoot, name: &str, bytes: &[u8]) -> Result<Durab
     Err(AdminError::TemporaryCollision {
         name: name.to_owned(),
     })
-}
-
-/// Esadecimale minuscolo, la forma delle credenziali nel registro.
-fn hex_lower(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
 }
 
 fn publish_controller_change(

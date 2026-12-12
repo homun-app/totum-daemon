@@ -1070,6 +1070,17 @@ fn validate_public_key(public_key: &str) -> Result<(), RegistryError> {
     Ok(())
 }
 
+/// Esadecimale minuscolo, la forma di chiavi, impronte e credenziali.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
 fn is_hex_lower(value: &str, bytes: usize) -> bool {
     value.len() == bytes * 2
         && value

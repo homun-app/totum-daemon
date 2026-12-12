@@ -165,8 +165,8 @@ Guasti e riprese (`G2`–`G4`):
 
 - **G2 — arresto prima della persistenza**: nessun byte lascia l'hub; al
   tentativo successivo la credenziale manca ancora e viene generata una nuova
-  (TB: la radice resa non scrivibile fa fallire `prepare` senza modificare il
-  registro, poi il tentativo riuscito è coerente);
+  (la prova rende la radice non scrivibile, `prepare` fallisce senza modificare
+  il registro e il tentativo riuscito è coerente);
 - **G3 — arresto dopo la persistenza e prima dell'invio**: la credenziale è già
   nel registro e la riconnessione consegna lo stesso valore;
 - **G4 — arresto dopo l'invio e prima del riscontro**: la consegna si ripete
@@ -191,7 +191,9 @@ solo il frame `welcome`, che viaggia cifrato: una prova registra tutti i byte
 del dialogo (handshake compreso) e verifica che la credenziale non compaia mai
 in chiaro, né nella forma esadecimale né nei marcatori `welcome`/`welcomeAck`.
 
+## Migrazioni degli schemi
 
+P2 scrive in avanti soltanto:
 
 - `pairing.json` passa allo schema 2: il blocco `controller` porta anche
   `publicKey` (33 byte compressi in 66 esadecimali minuscoli) e lo stato
@@ -272,8 +274,9 @@ e non può parlare altro che il flusso applicativo del passo P4.
 
 ## Prove
 
-Le prove di libreria sono 24 (21 in `crates/totum-daemon/src/channel/tests.rs`,
-due in `access.rs` e una in `server.rs` per il tetto dei secchielli): documento
+Le prove di libreria di P1 e P2 sono 24 (21 in
+`crates/totum-daemon/src/channel/tests.rs`, due in `access.rs` e una in
+`server.rs` per il tetto dei secchielli): documento
 canonico e rifiuti
 rigorosi per schema futuro, campi sconosciuti, duplicati, porte fuori intervallo
 e documenti oltre il limite; assenza del documento; round-trip sotto il lock,
@@ -305,7 +308,7 @@ La migrazione del registro è provata in `crates/totum-daemon/tests/d13_registry
 volta in schema 3, con contenuti conservati e seconda chiamata identica; il
 contenitore iniziale e uno schema futuro restano invariati.
 
-Le prove di P3 in `tests.rs` (10, una solo su Unix) e in `contact.rs` (4)
+Le prove di P3 in `tests.rs` (10, una sola su Unix) e in `contact.rs` (4)
 coprono: credenziale persistita prima di `welcome`; G2 — radice non scrivibile
 che fa fallire la preparazione senza toccare il registro e tentativo successivo
 coerente; G3 —

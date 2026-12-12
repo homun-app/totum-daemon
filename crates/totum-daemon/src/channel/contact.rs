@@ -49,7 +49,7 @@ use super::access;
 use super::cert::COMPRESSED_KEY_BYTES;
 use super::server::Session;
 use crate::administration::{AdminError, Administration};
-use crate::controller_registry::{ControllerGrants, ControllerState, RegistryError};
+use crate::controller_registry::{ControllerGrants, ControllerState, RegistryError, hex_lower};
 use crate::pairing::{self, PairingError, State, save as save_pairing};
 use crate::platform::SharedRoot;
 use totum_contract::frame::{FrameError, read_frame, write_frame};
@@ -309,8 +309,9 @@ pub fn accept(
 fn close_pairing(shared: &SharedRoot, prepared: &Prepared) -> Result<bool, ContactError> {
     let record = match pairing::load(shared.verified_root()) {
         Ok(record) => record,
-        // Un documento che non si può leggere non dimostra che il record sia
-        // del controller: resta intatto e la consegna prosegue.
+        // Un documento invalido o di schema non compreso non dimostra che il
+        // record sia del controller: resta intatto e la consegna prosegue.
+        // Un errore di lettura o di protezione resta operativo e interrompe.
         Err(PairingError::Invalid { .. } | PairingError::UnsupportedSchema { .. }) => {
             return Ok(false);
         }
@@ -448,17 +449,6 @@ pub fn run(
             Ok(Outcome::Delivered { first_delivery })
         }
     }
-}
-
-/// Esadecimale minuscolo, la forma delle chiavi e delle credenziali.
-fn hex_lower(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
 }
 
 #[cfg(test)]
