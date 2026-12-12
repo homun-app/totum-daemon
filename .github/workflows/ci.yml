@@ -1,9 +1,17 @@
 name: CI
 
 on:
+  # Le modifiche di sola documentazione non avviano la CI: non toccano codice,
+  # dipendenze o configurazione di build.
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
