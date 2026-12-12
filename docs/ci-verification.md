@@ -260,3 +260,5 @@ concurrency:
 ```
 
 L'annullamento vale soltanto per gli eventi `pull_request`: un push su `main` o un avvio manuale non annulla mai un run in corso, e i push su `main` restano eseguiti per intero. Ogni PR ha un `ref` proprio (`refs/pull/<numero>/merge`), quindi un nuovo push nella stessa PR annulla soltanto il run precedente della stessa PR, senza toccare altri branch o altre PR. Nessun job, timeout, permesso o prova cambia.
+
+La verifica del comportamento è questa stessa PR ([#31](https://github.com/homun-app/totum-daemon/pull/31)): un secondo push sul branch ha annullato il run in corso e avviato il run del commit più recente.
