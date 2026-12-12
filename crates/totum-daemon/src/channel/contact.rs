@@ -425,7 +425,7 @@ pub fn send_ack_ok(writer: &mut impl io::Write) -> Result<(), ContactError> {
 /// nessuno.
 pub fn run(
     shared: &SharedRoot,
-    session: &mut Session<'_>,
+    session: &mut Session,
     now_ms: u64,
 ) -> Result<Outcome, ContactError> {
     let prepared = match prepare(shared, session.peer_spki())? {

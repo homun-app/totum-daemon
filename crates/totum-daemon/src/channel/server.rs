@@ -8,8 +8,11 @@
 //! cinque secondi sulla fase non autenticata e un secchiello per indirizzo
 //! sorgente. Oltre i limiti la connessione si chiude in silenzio.
 //!
-//! In P1 il server è usato dalle prove e non dal binario residente; la
-//! superficie B arriva in P4.
+//! Il server non tiene più il listener legato alla sessione: [`Server::accept_raw`]
+//! separa l'accettazione TCP dall'handshake, così il processo residente (P5)
+//! accetta in un ciclo e completa l'handshake su un thread per connessione, con
+//! la stessa scadenza di cinque secondi. [`Server::accept`] resta la forma
+//! sincrona usata dalle prove.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -145,7 +148,7 @@ impl Gate {
     }
 
     /// Ammette una connessione non autenticata.
-    fn admit(&self, source: IpAddr, now: Instant) -> Option<Admission<'_>> {
+    fn admit(self: &Arc<Self>, source: IpAddr, now: Instant) -> Option<Admission> {
         let mut state = self.lock();
         if self.limits.rate_per_minute != 0 {
             let limits = self.limits;
@@ -173,19 +176,19 @@ impl Gate {
         state.unauthenticated += 1;
         state.in_flight_handshakes += 1;
         Some(Admission {
-            gate: self,
+            gate: Arc::clone(self),
             authenticated: false,
         })
     }
 }
 
 /// Connessione ammessa: i contatori tornano indietro all'uscita.
-struct Admission<'a> {
-    gate: &'a Gate,
+struct Admission {
+    gate: Arc<Gate>,
     authenticated: bool,
 }
 
-impl Admission<'_> {
+impl Admission {
     /// Passa dal conteggio non autenticato a quello autenticato.
     fn authenticate(&mut self) -> bool {
         let mut state = self.gate.lock();
@@ -200,7 +203,7 @@ impl Admission<'_> {
     }
 }
 
-impl Drop for Admission<'_> {
+impl Drop for Admission {
     fn drop(&mut self) {
         if self.authenticated {
             let mut state = self.gate.lock();
@@ -218,7 +221,7 @@ impl Drop for Admission<'_> {
 pub struct Server {
     listener: TcpListener,
     config: Arc<ServerConfig>,
-    gate: Gate,
+    gate: Arc<Gate>,
 }
 
 impl fmt::Debug for Server {
@@ -255,7 +258,7 @@ impl Server {
         Ok(Self {
             listener,
             config,
-            gate: Gate::new(limits),
+            gate: Arc::new(Gate::new(limits)),
         })
     }
 
@@ -272,19 +275,82 @@ impl Server {
     /// `Ok(None)` significa connessione rifiutata dai limiti o dall'handshake:
     /// nessun byte applicativo è stato scritto. Gli errori del sistema
     /// operativo nella sola `accept` restano errori.
-    pub fn accept(&self) -> io::Result<Option<Session<'_>>> {
+    pub fn accept(&self) -> io::Result<Option<Session>> {
+        match self.accept_raw()? {
+            Some(accepted) => accepted.handshake(),
+            None => Ok(None),
+        }
+    }
+
+    /// Accetta una connessione e la ammette nei limiti, senza handshake.
+    ///
+    /// È la prima metà di [`Self::accept`]: il processo residente accetta in un
+    /// ciclo e completa l'handshake su un thread per connessione, così una
+    /// connessione lenta non trattiene l'accettazione delle successive e la
+    /// scadenza di cinque secondi resta quella dell'handshake. `Ok(None)`
+    /// significa connessione rifiutata dai limiti e già chiusa: nessun byte
+    /// applicativo.
+    pub fn accept_raw(&self) -> io::Result<Option<Accepted>> {
         let (stream, address) = self.listener.accept()?;
-        let Some(mut admission) = self.gate.admit(address.ip(), Instant::now()) else {
+        let Some(admission) = self.gate.admit(address.ip(), Instant::now()) else {
             drop(stream);
             return Ok(None);
         };
-        let timeout = self.gate.limits.handshake_timeout;
+        Ok(Some(Accepted {
+            stream,
+            peer: address,
+            config: Arc::clone(&self.config),
+            admission,
+        }))
+    }
+}
+
+/// Connessione TCP ammessa dai limiti, prima dell'handshake TLS.
+///
+/// I contatori dell'ammissione tornano indietro quando la connessione finisce,
+/// comunque finisca: handshake fallito o sessione chiusa.
+pub struct Accepted {
+    stream: TcpStream,
+    peer: SocketAddr,
+    config: Arc<ServerConfig>,
+    admission: Admission,
+}
+
+impl fmt::Debug for Accepted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Accepted")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Accepted {
+    /// Indirizzo del peer della connessione.
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    /// Completa l'handshake TLS 1.3 con la scadenza della fase non
+    /// autenticata.
+    ///
+    /// `Ok(None)` significa handshake fallito o rifiutato dai limiti:
+    /// nessun byte applicativo. `Ok(Some(session))` è una sessione
+    /// autenticata che non dipende più dal [`Server`].
+    pub fn handshake(self) -> io::Result<Option<Session>> {
+        let Self {
+            stream,
+            peer,
+            config,
+            mut admission,
+        } = self;
+        let timeout = admission.gate.limits.handshake_timeout;
         if stream.set_read_timeout(Some(timeout)).is_err()
             || stream.set_write_timeout(Some(timeout)).is_err()
         {
             return Ok(None);
         }
-        let Some(connection) = ServerConnection::new(self.config.clone()).ok() else {
+        let Some(connection) = ServerConnection::new(config).ok() else {
             return Ok(None);
         };
         let mut stream = StreamOwned::new(connection, stream);
@@ -298,7 +364,7 @@ impl Server {
         let _ = stream.sock.set_write_timeout(None);
         Ok(Some(Session {
             stream,
-            peer: address,
+            peer,
             _admission: admission,
         }))
     }
@@ -322,13 +388,13 @@ fn dual_stack_listener(port: u16) -> io::Result<TcpListener> {
 /// Il `Drop` riporta il conteggio delle connessioni autenticate; la sessione
 /// non espone la configurazione TLS e non può parlare altro che il flusso
 /// applicativo (P4).
-pub struct Session<'a> {
+pub struct Session {
     stream: StreamOwned<ServerConnection, TcpStream>,
     peer: SocketAddr,
-    _admission: Admission<'a>,
+    _admission: Admission,
 }
 
-impl fmt::Debug for Session<'_> {
+impl fmt::Debug for Session {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Session")
@@ -337,13 +403,13 @@ impl fmt::Debug for Session<'_> {
     }
 }
 
-impl Read for Session<'_> {
+impl Read for Session {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.stream.read(buffer)
     }
 }
 
-impl Write for Session<'_> {
+impl Write for Session {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.stream.write(buffer)
     }
@@ -353,7 +419,7 @@ impl Write for Session<'_> {
     }
 }
 
-impl Session<'_> {
+impl Session {
     /// Indirizzo del peer autenticato.
     pub fn peer(&self) -> SocketAddr {
         self.peer
@@ -389,7 +455,7 @@ mod tests {
 
     #[test]
     fn the_bucket_table_is_bounded_and_reclaims_full_buckets() {
-        let gate = Gate::new(Limits::default());
+        let gate = Arc::new(Gate::new(Limits::default()));
         let now = Instant::now();
         for index in 0..MAX_RATE_BUCKETS {
             let source = IpAddr::V6(Ipv6Addr::from(index as u128 + 1));

@@ -55,7 +55,7 @@ fn run_daemon() -> ExitCode {
         report(&startup);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         announce_controller(&resident);
-        announce(&startup);
+        announce(&startup, &resident);
         serve(startup, resident)
     }
 
@@ -70,12 +70,18 @@ fn run_daemon() -> ExitCode {
 /// Dichiara la prontezza soltanto dopo che configurazione, journal, hub
 /// residente e, su macOS, endpoint amministrativo sono aperti. Non attende gli
 /// adapter. La riga contiene `" pronto:"`, marker usato dalle prove e
-/// dall'harness del ciclo di vita.
+/// dall'harness del ciclo di vita. Dal D13 P5 la coda nomina l'ascolto TLS
+/// soltanto se `channel.json` lo accende: senza documenti il processo resta
+/// senza listener di rete.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn announce(startup: &Startup) {
+fn announce(startup: &Startup, resident: &resident::Resident) {
     let admin = startup.admin();
+    let channel = match resident.channel_port() {
+        Some(port) => format!("canale del controller in ascolto sulla porta {port}"),
+        None => "nessun listener di rete".to_owned(),
+    };
     eprintln!(
-        "totum-daemon {} pronto: radice di stato {}; endpoint amministrativo {} (al massimo {} connessioni contemporanee); nessun listener di rete",
+        "totum-daemon {} pronto: radice di stato {}; endpoint amministrativo {} (al massimo {} connessioni contemporanee); {channel}",
         env!("CARGO_PKG_VERSION"),
         startup.root().display(),
         admin.endpoint_path().display(),

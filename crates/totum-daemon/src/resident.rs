@@ -68,9 +68,15 @@ use std::time::{Duration, Instant};
 use std::sync::mpsc;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::channel;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::channel::surface::{self, Sink};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::controller_registry::{self, ControllerGrants};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::platform::SharedRoot;
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
 use totum_contract::surface_a::{
@@ -113,6 +119,18 @@ pub const HINT_DISCOVERY_SPACING: u32 = 10;
 
 /// Attesa più lunga fra due tentativi.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Richieste della superficie B che il canale verso il thread dell'hub tiene
+/// in coda prima che un thread di connessione attenda (D13 P5). È la capacità
+/// che P4 lasciava a chi costruisce il [`Sink`]: il processo residente la fissa
+/// qui, allo stesso ordine del lotto del thread dell'hub.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub const SURFACE_BATCH: usize = controller::REQUEST_BATCH;
+
+/// Attesa dopo un errore di accettazione sul canale, così un errore
+/// persistente non diventa un ciclo attivo.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Attesa prima del tentativo successivo, in base ai fallimenti consecutivi:
 /// zero con nessun fallimento, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da
@@ -203,6 +221,18 @@ pub enum ResidentError {
     /// Windows).
     #[cfg(target_os = "windows")]
     Controller(crate::admin::AdminError),
+    /// Il canale del controller non si è aperto: configurazione assente o non
+    /// valida, certificato non costruibile, trasporto TLS non costruibile o
+    /// porta non apribile (D13 P5).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    Channel(crate::channel::ChannelError),
+    /// Il thread che accetta le connessioni del canale non è stato creato
+    /// (D13 P5).
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    ChannelThread {
+        /// Errore di sistema.
+        detail: String,
+    },
 }
 
 impl fmt::Display for ResidentError {
@@ -245,6 +275,12 @@ impl fmt::Display for ResidentError {
                     "avvio dell'endpoint del controller fallito: {error}"
                 )
             }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            Self::Channel(error) => write!(formatter, "apertura del canale fallita: {error}"),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            Self::ChannelThread { detail } => {
+                write!(formatter, "thread del canale non creato: {detail}")
+            }
         }
     }
 }
@@ -261,6 +297,10 @@ impl std::error::Error for ResidentError {
             Self::ControllerThread { .. } => None,
             #[cfg(target_os = "windows")]
             Self::Controller(error) => Some(error),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            Self::Channel(error) => Some(error),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            Self::ChannelThread { .. } => None,
         }
     }
 }
@@ -918,13 +958,16 @@ fn supervise(supervisor: &mut Supervisor, mut requests: Requests) {
     });
 }
 
-/// Richieste dell'endpoint del controller in attesa del thread dell'hub e il
-/// servizio che le evade (M3.2, AD-032; M3.3, AD-033).
+/// Richieste in attesa del thread dell'hub: l'endpoint del controller (M3.2,
+/// AD-032; M3.3, AD-033) e, se il canale è acceso, la superficie B del canale
+/// (D13 P5). Il servizio del controller e il broker della superficie B girano
+/// qui, perché il thread dell'hub è l'unico proprietario dell'hub (AD-029).
 ///
-/// [`Requests::serve`] attende fino a `wait` la prima richiesta, poi serve
-/// quel giro e fino a [`REQUEST_BATCH`] richieste già in coda, senza attendere
-/// la fine di un'attesa: una richiesta non aspetta mai il giro successivo. Vero
-/// se ha servito qualcosa. `Err` soltanto quando l'hub va bloccato.
+/// [`Requests::serve`] attende fino a `wait` la prima richiesta del primo
+/// canale ancora aperto — prima l'endpoint locale, poi la superficie — e poi
+/// serve fino a [`REQUEST_BATCH`] richieste già in coda, da entrambi, senza
+/// attendere la fine di un'attesa. Vero se ha servito qualcosa. `Err` soltanto
+/// quando l'hub va bloccato.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct Requests {
     inbox: mpsc::Receiver<controller::Request>,
@@ -932,47 +975,142 @@ struct Requests {
     /// Falso quando più nessun mittente esiste: il daemon gira senza endpoint
     /// del controller, oppure il suo listener è terminato.
     connected: bool,
+    /// Richieste della superficie B, `None` quando il canale è spento.
+    surface: Option<mpsc::Receiver<surface::Request>>,
+    broker: Option<surface::Broker>,
+    /// Falso quando il canale della superficie B non ha più mittenti: nessuna
+    /// connessione del canale è aperta o il canale è spento.
+    surface_open: bool,
+}
+
+/// Prima richiesta letta in un giro, con il canale da cui arriva.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+enum First {
+    Controller(controller::Request),
+    Surface(surface::Request),
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Requests {
-    fn new(inbox: mpsc::Receiver<controller::Request>) -> Self {
+    fn new(
+        inbox: mpsc::Receiver<controller::Request>,
+        surface: Option<mpsc::Receiver<surface::Request>>,
+    ) -> Self {
         Self {
             inbox,
             service: controller::Service::new(controller_registry::LOCAL_TEST_ID),
             connected: true,
+            surface_open: surface.is_some(),
+            broker: surface.as_ref().map(|_| surface::Broker::new()),
+            surface,
         }
     }
 
     fn serve(&mut self, hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
-        let mut batch = Vec::new();
-        if self.connected {
-            match self.inbox.recv_timeout(wait) {
-                Ok(request) => batch.push(request),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => self.connected = false,
+        let mut budget = controller::REQUEST_BATCH;
+        let mut served = match self.wait_for_first(wait) {
+            Some(First::Controller(request)) => {
+                budget -= 1;
+                self.service.serve(hub, request, Instant::now())?;
+                true
             }
-            while batch.len() < controller::REQUEST_BATCH {
-                match self.inbox.try_recv() {
-                    Ok(request) => batch.push(request),
-                    Err(_) => break,
+            Some(First::Surface(request)) => {
+                budget -= 1;
+                self.serve_surface(hub, request, Instant::now())?;
+                true
+            }
+            None => false,
+        };
+        let now = Instant::now();
+        while budget > 0 && self.connected {
+            match self.inbox.try_recv() {
+                Ok(request) => {
+                    budget -= 1;
+                    self.service.serve(hub, request, now)?;
+                    served = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.connected = false;
+                    break;
                 }
             }
-        } else if !wait.is_zero() {
-            // Senza endpoint nessuna richiesta può arrivare: l'attesa è quella
-            // del giro senza lavoro.
-            thread::sleep(wait);
         }
-        let served = !batch.is_empty();
-        let now = Instant::now();
-        for request in batch {
-            self.service.serve(hub, request, now)?;
+        while budget > 0 && self.surface_open {
+            let received = match &mut self.surface {
+                Some(surface) => surface.try_recv(),
+                None => break,
+            };
+            match received {
+                Ok(request) => {
+                    budget -= 1;
+                    self.serve_surface(hub, request, now)?;
+                    served = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.surface_open = false;
+                    break;
+                }
+            }
         }
         Ok(served)
     }
 
+    /// L'attesa del giro: la prima richiesta del primo canale ancora aperto.
+    ///
+    /// Se l'endpoint locale è aperto si attende su di lui; se non lo è, sulla
+    /// superficie. Senza canali aperti l'attesa è un sonno. Il timeout
+    /// dell'endpoint non raddoppia l'attesa sulla superficie: le richieste già
+    /// in coda le legge comunque lo svuotamento del giro.
+    fn wait_for_first(&mut self, wait: Duration) -> Option<First> {
+        if self.connected {
+            match self.inbox.recv_timeout(wait) {
+                Ok(request) => return Some(First::Controller(request)),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.connected = false,
+            }
+        }
+        if self.surface_open {
+            let received = match &mut self.surface {
+                Some(surface) => surface.recv_timeout(wait),
+                None => {
+                    self.surface_open = false;
+                    return None;
+                }
+            };
+            match received {
+                Ok(request) => return Some(First::Surface(request)),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.surface_open = false,
+            }
+        }
+        if !wait.is_zero() {
+            // Senza canali nessuna richiesta può arrivare: l'attesa è quella
+            // del giro senza lavoro.
+            thread::sleep(wait);
+        }
+        None
+    }
+
+    fn serve_surface(
+        &mut self,
+        hub: &mut Hub,
+        request: surface::Request,
+        now: Instant,
+    ) -> Result<(), HubError> {
+        match &mut self.broker {
+            Some(broker) => broker.serve(hub, request, now),
+            None => Ok(()),
+        }
+    }
+
     fn poll(&mut self, hub: &mut Hub, now: Instant) -> bool {
-        self.service.has_streams() && self.service.poll(hub, now)
+        let mut delivered = self.service.has_streams() && self.service.poll(hub, now);
+        if let Some(broker) = &mut self.broker {
+            delivered |= broker.poll(hub, now);
+        }
+        delivered
     }
 }
 
@@ -1013,13 +1151,16 @@ const PANIC_DETAIL: &str = "il thread dell'hub è terminato per un panico";
 /// Hub residente avviato: il thread che lo supervisiona, la cella del
 /// riepilogo che il canale amministrativo legge e, se `local-test` era
 /// abilitato all'avvio, l'endpoint del controller con il thread che lo serve
-/// — su macOS e Linux il percorso del socket, su Windows il nome della pipe.
+/// — su macOS e Linux il percorso del socket, su Windows il nome della pipe — e
+/// infine il canale TLS, se `channel.json` lo accende (D13 P5).
 #[derive(Debug)]
 pub struct Resident {
     summary: SummaryCell,
     thread: thread::JoinHandle<()>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<Serving>,
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    channel: Option<ChannelServing>,
 }
 
 /// Endpoint del controller in ascolto, con il suo indirizzo e il thread che
@@ -1062,6 +1203,22 @@ impl Resident {
             .as_ref()
             .map(|serving| !serving.thread.is_finished())
     }
+
+    /// Porta del canale TLS in ascolto (D13 P5): `None` quando `channel.json`
+    /// è assente o spegne l'ascolto.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn channel_port(&self) -> Option<u16> {
+        self.channel.as_ref().map(|serving| serving.port)
+    }
+
+    /// Vero finché il thread che accetta le connessioni del canale sta
+    /// girando (D13 P5): `None` senza canale.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn is_serving_channel(&self) -> Option<bool> {
+        self.channel
+            .as_ref()
+            .map(|serving| !serving.thread.is_finished())
+    }
 }
 
 /// Avvio dell'hub residente sullo stato che [`Startup`](crate::startup::Startup)
@@ -1072,6 +1229,16 @@ impl Resident {
 /// con gli adapter ancora `starting` a generazione zero e infine parte il
 /// thread dell'hub. La prontezza del daemon non attende gli adapter.
 ///
+/// Dal D13 P5 `channel.json` viene letto prima della prontezza: se accende
+/// l'ascolto, il certificato dell'hub è preparato con [`channel::cert`], il
+/// trasporto TLS con [`channel::tls`] e il listener è aperto con
+/// [`channel::Server::bind`] — una porta occupata è un avvio non riuscito, non
+/// una porta diversa. Il listener ascolta su tutte le interfacce; i limiti sono
+/// quelli del modello. Le connessioni sono accettate da un thread che affida
+/// ciascuna a un thread proprio: la prima consegna e la superficie B non
+/// trattengono l'accettazione delle successive, e la scadenza di cinque
+/// secondi resta quella dell'handshake.
+///
 /// Se lo [`Startup`] ha creato l'endpoint del controller (M3.2, M3.3), l'hub
 /// riceve qui la registrazione di `local-test` con i suoi grant fissi — prima
 /// che il thread parta, perché da quel momento l'hub ha un solo proprietario
@@ -1081,7 +1248,9 @@ impl Resident {
 /// connessioni del socket, su Windows crea le istanze della pipe e le tiene —:
 /// una connessione accettata prima che il thread dell'hub giri attende sul
 /// canale, e l'hub bloccato chiude tutte le connessioni. Se il servizio non
-/// parte, l'avvio è non riuscito prima della prontezza.
+/// parte, l'avvio è non riuscito prima della prontezza. Anche il canale parte
+/// per ultimo, dopo il thread dell'hub: una connessione accettata prima che
+/// l'hub giri attende sul canale delle richieste.
 ///
 /// L'hub usa la policy prudente di AD-019: non legge `policy.json`. Dal M3.2
 /// il controller di prova decide, ma la policy locale dell'amministrazione
@@ -1089,6 +1258,21 @@ impl Resident {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
     let adapters = configured_adapters(startup.verified_root())?;
+    let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
+    let channel = match settings {
+        Some(settings) if settings.enabled() => {
+            let certificate = channel::cert::load_or_create(startup.verified_root())
+                .map_err(ResidentError::Channel)?;
+            let config =
+                channel::tls::server_config(&certificate, channel::AnyP256ClientVerifier::new())
+                    .map_err(ResidentError::Channel)?;
+            Some(
+                channel::Server::bind(settings.port(), config, channel::Limits::default())
+                    .map_err(ResidentError::Channel)?,
+            )
+        }
+        _ => None,
+    };
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = startup.take_controller();
     let journal = startup
@@ -1108,19 +1292,20 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     let summary = startup.hub_summary();
     let mut supervisor = Supervisor::new(hub, summary.clone());
     supervisor.publish();
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let (handle, requests) = mailbox();
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    let inbox = Requests::new(requests);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let inbox = Requests;
+    let (sink, surface) = if channel.is_some() {
+        let (sender, receiver) = mpsc::sync_channel(SURFACE_BATCH);
+        (Some(Sink::new(sender)), Some(receiver))
+    } else {
+        (None, None)
+    };
+    let inbox = Requests::new(requests, surface);
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
         .spawn(move || supervise(&mut supervisor, inbox))
         .map_err(|error| ResidentError::Thread {
             detail: error.to_string(),
         })?;
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = match controller {
         Some(listener) => {
             let path = listener.endpoint_path().to_path_buf();
@@ -1129,12 +1314,103 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         }
         None => None,
     };
+    let channel = match channel {
+        Some(server) => {
+            let port = server.port();
+            let sink = sink.expect("il canale è acceso soltanto con un Sink");
+            let thread = serve_channel(server, startup.shared(), sink)?;
+            Some(ChannelServing { port, thread })
+        }
+        None => None,
+    };
     Ok(Resident {
         summary,
         thread,
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         controller,
+        channel,
     })
+}
+
+/// Canale TLS in ascolto, con la porta effettiva e il thread che accetta le
+/// connessioni (D13 P5). Il listener appartiene a quel thread: se il processo
+/// termina, il canale si chiude con esso.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[derive(Debug)]
+struct ChannelServing {
+    port: u16,
+    thread: thread::JoinHandle<()>,
+}
+
+/// Avvia il thread che accetta le connessioni del canale (D13 P5).
+///
+/// Un errore qui è un avvio non riuscito, prima della prontezza.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn serve_channel(
+    server: channel::Server,
+    shared: SharedRoot,
+    sink: Sink,
+) -> Result<thread::JoinHandle<()>, ResidentError> {
+    thread::Builder::new()
+        .name("totum-channel".to_owned())
+        .spawn(move || accept_channel(server, shared, sink))
+        .map_err(|error| ResidentError::ChannelThread {
+            detail: error.to_string(),
+        })
+}
+
+/// Accetta le connessioni del canale e affida ciascuna a un thread.
+///
+/// Un errore di accettazione dopo [`ACCEPT_BACKOFF`] riprende il ciclo; una
+/// connessione rifiutata dai limiti o un thread che non parte chiudono la sola
+/// connessione, senza un byte applicativo.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink) {
+    loop {
+        let accepted = match server.accept_raw() {
+            Ok(Some(accepted)) => accepted,
+            Ok(None) => continue,
+            Err(_) => {
+                thread::sleep(ACCEPT_BACKOFF);
+                continue;
+            }
+        };
+        let shared = shared.clone();
+        let sink = sink.clone();
+        let _ = thread::Builder::new()
+            .name("totum-channel-conn".to_owned())
+            .spawn(move || serve_channel_connection(accepted, &shared, &sink));
+    }
+}
+
+/// Prima consegna e superficie B su una connessione autenticata (D13 P5).
+///
+/// L'ordine è quello del canale: la consegna `welcome`/`welcomeAck`/`ackOk`
+/// precede qualunque messaggio della superficie B, e un controller revocato o
+/// sconosciuto chiude la connessione senza contenuti. Un errore interrompe la
+/// sola connessione, in silenzio: nessun dato applicativo, di percorso o di
+/// credenziale finisce sui log.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn serve_channel_connection(accepted: channel::server::Accepted, shared: &SharedRoot, sink: &Sink) {
+    let Ok(Some(mut session)) = accepted.handshake() else {
+        return;
+    };
+    match channel::contact::run(shared, &mut session, now_unix_ms()) {
+        Ok(channel::contact::Outcome::Delivered { .. }) => {
+            let _ = channel::surface::serve_connection(shared, &mut session, sink);
+        }
+        Ok(_) => {}
+        Err(_) => {}
+    }
+}
+
+/// Istante corrente in millisecondi dall'epoca, per il primo contatto del
+/// client sul canale.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Avvia il servizio dell'endpoint del controller e restituisce il thread che
