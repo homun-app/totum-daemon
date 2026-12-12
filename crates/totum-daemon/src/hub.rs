@@ -623,6 +623,13 @@ impl Hub {
         Ok(drained.applied)
     }
 
+    /// Journal dell'hub, esclusivo: è l'accesso riservato al thread dell'hub
+    /// per le operazioni che devono scrivere con lo stesso journal del
+    /// catalogo, come il commit del pairing (D12 P6).
+    pub(crate) fn journal_mut(&mut self) -> &mut Journal {
+        &mut self.journal
+    }
+
     /// Ferma gli adapter e restituisce il journal, così che lo si possa
     /// riaprire nello stesso processo. Il catalogo non cambia.
     pub fn close(mut self) -> Result<Journal, HubError> {

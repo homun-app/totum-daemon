@@ -70,22 +70,24 @@ impl AdminMessage {
                 HubIdentityReport::from_payload(reader)?,
             )),
             MessageType::OpenPairing => Ok(Self::OpenPairing(OpenPairing::from_payload(reader)?)),
-            MessageType::PairingOpened => Ok(Self::PairingOpened(PairingOpened::from_payload(
-                reader,
-            )?)),
+            MessageType::PairingOpened => {
+                Ok(Self::PairingOpened(PairingOpened::from_payload(reader)?))
+            }
             MessageType::PairingStatus => {
                 Ok(Self::PairingStatus(PairingStatus::from_payload(reader)?))
             }
             MessageType::PairingStatusReport => Ok(Self::PairingStatusReport(
                 PairingStatusReport::from_payload(reader)?,
             )),
-            MessageType::PairingConfirm => Ok(Self::PairingConfirm(PairingConfirm::from_payload(
-                reader,
-            )?)),
-            MessageType::PairingDecision => Ok(Self::PairingDecision(PairingDecision::from_payload(
-                reader,
-            )?)),
-            MessageType::PairingError => Ok(Self::PairingError(PairingError::from_payload(reader)?)),
+            MessageType::PairingConfirm => {
+                Ok(Self::PairingConfirm(PairingConfirm::from_payload(reader)?))
+            }
+            MessageType::PairingDecision => Ok(Self::PairingDecision(
+                PairingDecision::from_payload(reader)?,
+            )),
+            MessageType::PairingError => {
+                Ok(Self::PairingError(PairingError::from_payload(reader)?))
+            }
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Admin,
                 message_type: other.wire_name().to_string(),

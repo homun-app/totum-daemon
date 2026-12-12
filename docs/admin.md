@@ -61,13 +61,17 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 ## Messaggi serviti
 
-È servita **soltanto** `getStatus` della superficie A, con la versione di lavoro della superficie (`ADMIN_SURFACE_VERSION`, 1.0):
+È servita la superficie A di lavoro (`ADMIN_SURFACE_VERSION`, 1.0): `getStatus`, e dal D12 P6 (AD-046) i tre messaggi della finestra di pairing, `openPairing`, `pairingStatus` e `pairingConfirm`. Ogni risposta porta lo stesso identificatore della richiesta e `correlationId` uguale al `id` della richiesta; una richiesta con superficie, tipo, corpo, versione o correlazione diversi non produce una risposta di successo.
 
-- la risposta è un `statusReport` con lo stesso identificatore della richiesta e `correlationId` uguale al `id` della richiesta;
+- la risposta a `getStatus` è un `statusReport`;
 - `hubVersion` è la versione del pacchetto del **daemon**, mai quella della CLI;
 - `identity` è lo stato persistito reale: dal D11 la prima esecuzione crea l'archivio delle chiavi, quindi la risposta è `present` con l'impronta del contratto; `notInitialized` resta il valore di un'identità assente o schema 1 senza archivio. Il client non inventa mai un'impronta;
 - dal M2.3 (AD-030) la risposta porta anche `hub`, il riepilogo dell'hub residente descritto sotto;
-- non esistono handshake, campi wire nuovi, `getHubIdentity` o altri messaggi. Una richiesta con superficie, tipo, corpo, versione o correlazione diversi non produce una risposta di successo.
+- `openPairing` risponde `pairingOpened` solo se il processo serve finestre: altrimenti `pairingError` con `unavailable`. Una seconda finestra viva è `alreadyOpen`;
+- `pairingStatus` osserva la finestra senza aprirla e senza servizio risponde `inactive`;
+- `pairingConfirm` decide la conferma locale soltanto nella fase `awaitingConfirmation` e con l'identificativo della finestra corrente; ogni altro caso è `pairingError` con `wrongPhase` o `pairingMismatch`. La conferma resta un gesto locale: `totum pair` la chiede su `/dev/tty`, mai al controller.
+
+La specifica della finestra, del QR e dei due percorsi è in [pairing-endpoint.md](pairing-endpoint.md).
 
 ### Riepilogo dell'hub
 

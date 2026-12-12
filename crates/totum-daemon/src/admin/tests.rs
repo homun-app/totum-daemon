@@ -202,3 +202,190 @@ fn an_incompatible_version_is_classified() {
     .expect_err("versione incompatibile");
     assert!(matches!(error, DecodeError::IncompatibleVersion { .. }));
 }
+
+/// Radice temporanea per provare il servizio della finestra senza toccare il
+/// profilo reale.
+struct PairingScratch(std::path::PathBuf);
+
+impl PairingScratch {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("radice del workspace")
+            .join("target/admin-pairing-tests");
+        std::fs::create_dir_all(&base).expect("directory di prova");
+        let path = base.join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).expect("radice di prova");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("permessi della radice di prova");
+        Self(path)
+    }
+
+    fn shared(&self) -> platform::SharedRoot {
+        let root = platform::prepare_root(&self.0).expect("radice verificata");
+        let mut locked = platform::lock(root).expect("lock");
+        identity::initialize(&mut locked).expect("identità iniziale");
+        locked.share()
+    }
+}
+
+impl Drop for PairingScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pairing_envelope(kind: MessageType, id: &str) -> Envelope {
+    Envelope::new(
+        ApiSurface::Admin,
+        ADMIN_SURFACE_VERSION,
+        MessageId::new(id).expect("identificatore valido"),
+        kind,
+    )
+}
+
+#[test]
+fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
+    use super::{PairingHandle, respond};
+    use crate::pairing::endpoint;
+    use totum_contract::surface_a::{
+        OpenPairing, PairingConfirm, PairingPhase, PairingReason, PairingStatus,
+        PairingStatusReport,
+    };
+
+    let scratch = PairingScratch::new();
+    let shared = scratch.shared();
+    let (jobs, _receiver) = std::sync::mpsc::channel();
+    let service = std::sync::Arc::new(endpoint::Service::new(shared, jobs));
+    let handle = PairingHandle::default();
+    handle.attach(std::sync::Arc::clone(&service));
+    let status = Status::new(&identity::Identity::initial());
+
+    // Nessuna finestra: `pairingStatus` risponde `inactive` senza servizio.
+    let empty = PairingHandle::default();
+    let response = respond(
+        &status,
+        &empty,
+        pairing_envelope(MessageType::PairingStatus, "pair.empty"),
+        Body::Admin(AdminMessage::PairingStatus(PairingStatus {})),
+    )
+    .expect("stato senza finestra");
+    assert_eq!(
+        response
+            .envelope
+            .correlation_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("pair.empty")
+    );
+    let Body::Admin(AdminMessage::PairingStatusReport(report)) = &response.body else {
+        panic!("atteso un pairingStatusReport");
+    };
+    assert_eq!(report.phase, PairingPhase::Inactive);
+
+    // Senza servizio collegato l'apertura è `unavailable`.
+    let response = respond(
+        &status,
+        &empty,
+        pairing_envelope(MessageType::OpenPairing, "pair.unavailable"),
+        Body::Admin(AdminMessage::OpenPairing(OpenPairing {})),
+    )
+    .expect("rifiuto disponibile");
+    let Body::Admin(AdminMessage::PairingError(error)) = &response.body else {
+        panic!("atteso un pairingError");
+    };
+    assert_eq!(error.code, PairingReason::Unavailable);
+
+    // Con il servizio la finestra si apre e la seconda apertura è rifiutata.
+    let response = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::OpenPairing, "pair.open"),
+        Body::Admin(AdminMessage::OpenPairing(OpenPairing {})),
+    )
+    .expect("finestra aperta");
+    let Body::Admin(AdminMessage::PairingOpened(opened)) = &response.body else {
+        panic!("atteso un pairingOpened");
+    };
+    assert!(opened.qr.starts_with("totum://pair/1?"));
+    assert_eq!(opened.short_code.len(), 6);
+    assert_eq!(
+        response
+            .envelope
+            .correlation_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("pair.open")
+    );
+
+    let response = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::OpenPairing, "pair.again"),
+        Body::Admin(AdminMessage::OpenPairing(OpenPairing {})),
+    )
+    .expect("rifiuto disponibile");
+    let Body::Admin(AdminMessage::PairingError(error)) = &response.body else {
+        panic!("atteso un pairingError");
+    };
+    assert_eq!(error.code, PairingReason::AlreadyOpen);
+
+    // La conferma in fase di ascolto è `wrongPhase`.
+    let response = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::PairingConfirm, "pair.confirm"),
+        Body::Admin(AdminMessage::PairingConfirm(PairingConfirm {
+            pairing_id: opened.pairing_id.clone(),
+            accepted: true,
+        })),
+    )
+    .expect("rifiuto disponibile");
+    let Body::Admin(AdminMessage::PairingError(error)) = &response.body else {
+        panic!("atteso un pairingError");
+    };
+    assert_eq!(error.code, PairingReason::WrongPhase);
+
+    // Lo stato riporta la finestra in ascolto con identificativo e scadenza.
+    let Body::Admin(AdminMessage::PairingStatusReport(PairingStatusReport {
+        phase,
+        pairing_id,
+        ..
+    })) = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::PairingStatus, "pair.status"),
+        Body::Admin(AdminMessage::PairingStatus(PairingStatus {})),
+    )
+    .expect("stato della finestra")
+    .body
+    else {
+        panic!("atteso un pairingStatusReport");
+    };
+    assert_eq!(phase, PairingPhase::Listening);
+    assert_eq!(pairing_id.as_deref(), Some(opened.pairing_id.as_str()));
+
+    // `getStatus` resta servito con la correlazione.
+    let Body::Admin(AdminMessage::StatusReport(report)) = respond(
+        &status,
+        &handle,
+        request(),
+        Body::Admin(AdminMessage::GetStatus(
+            totum_contract::surface_a::GetStatus {},
+        )),
+    )
+    .expect("statusReport")
+    .body
+    else {
+        panic!("atteso uno statusReport");
+    };
+    assert_eq!(report.hub_version, env!("CARGO_PKG_VERSION"));
+}

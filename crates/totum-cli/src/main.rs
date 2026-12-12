@@ -66,7 +66,8 @@ Comandi:
   channel enable --confirm [--port <n>]
                                 configura l'ascolto TLS del canale (dal prossimo avvio)
   channel disable               spegne l'ascolto del canale del controller
-  pair                          associa un controller di prova dal canale locale (stdio)
+  pair                          associa un controller: console del daemon residente,
+                                oppure canale di prova a stdio con il daemon fermo
   pair recover --pairing-id <hex> --nonce <hex>
                                 esito di un pairing confermato (sola lettura)
   pair cancel                   annulla una finestra di pairing ancora aperta
@@ -1121,7 +1122,7 @@ fn pair(rest: &[OsString]) -> ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     match words.as_slice() {
-        [] => mutate(run_pairing),
+        [] => pair_window(),
         [word] if word == "cancel" => mutate(cancel_pairing),
         [word, rest @ ..] if word == "recover" => recover_pairing(rest),
         _ => usage_error("argomenti non riconosciuti per pair"),
@@ -1134,6 +1135,192 @@ fn now_ms() -> u64 {
         .ok()
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// `totum pair` senza argomenti: con il daemon residente apre la finestra sul
+/// canale amministrativo e la serve come console (D12 P6); con il daemon fermo
+/// resta la cerimonia a stdio di D12.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn pair_window() -> ExitCode {
+    use totum_daemon::admin::{self, AdminError, AdminMessage, OpenPairing};
+
+    match admin::pairing_exchange(AdminMessage::OpenPairing(OpenPairing {})) {
+        Ok(AdminMessage::PairingOpened(opened)) => pairing_console(opened),
+        Ok(AdminMessage::PairingError(error)) => fail(format!(
+            "finestra di pairing rifiutata ({:?}): {}",
+            error.code, error.detail
+        )),
+        Ok(_) => fail("risposta inattesa per openPairing"),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => {
+            mutate(run_pairing)
+        }
+        Err(error) => fail(format!("canale amministrativo non disponibile: {error}")),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn pair_window() -> ExitCode {
+    mutate(run_pairing)
+}
+
+/// Console della finestra: QR, URI, indirizzi e codice breve, poi lo stato
+/// ogni mezzo secondo e la conferma locale sul terminale.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn pairing_console(opened: totum_daemon::admin::PairingOpened) -> ExitCode {
+    use std::time::Duration;
+
+    use totum_daemon::admin::{self, AdminMessage, PairingConfirm, PairingPhase, PairingStatus};
+
+    println!("Finestra di pairing aperta su questo computer.");
+    print_qr(&opened.qr);
+    println!("URI: {}", opened.qr);
+    println!(
+        "Indirizzi per il codice breve: {}",
+        opened.manual.join(", ")
+    );
+    println!("Codice breve: {}", opened.short_code);
+    println!(
+        "Scade fra {} secondi.",
+        opened.expires_at_ms.saturating_sub(now_ms()) / 1000
+    );
+    println!("In attesa del controller...");
+
+    let mut asked: Option<String> = None;
+    loop {
+        let report = match admin::pairing_exchange(AdminMessage::PairingStatus(PairingStatus {})) {
+            Ok(AdminMessage::PairingStatusReport(report)) => report,
+            Ok(AdminMessage::PairingError(error)) => {
+                return fail(format!(
+                    "stato della finestra rifiutato ({:?}): {}",
+                    error.code, error.detail
+                ));
+            }
+            Ok(_) => return fail("risposta inattesa per pairingStatus"),
+            Err(error) => return fail(format!("canale amministrativo non disponibile: {error}")),
+        };
+        match report.phase {
+            PairingPhase::AwaitingConfirmation => {
+                let pairing_id = report
+                    .pairing_id
+                    .clone()
+                    .unwrap_or_else(|| opened.pairing_id.clone());
+                if let Some(pending) = &report.pending
+                    && asked.as_deref() != Some(pairing_id.as_str())
+                {
+                    asked = Some(pairing_id.clone());
+                    println!();
+                    println!(
+                        "Controller: {} (id {}, impronta {})",
+                        pending.name, pending.controller_id, pending.fingerprint
+                    );
+                    println!("Codice di verifica: {}", pending.code);
+                    let accepted = ask_terminal("Confermi l'associazione? [sì/no] ")
+                        .unwrap_or_else(|| {
+                            eprintln!("totum: conferma locale non disponibile: serve un terminale");
+                            false
+                        });
+                    match admin::pairing_exchange(AdminMessage::PairingConfirm(PairingConfirm {
+                        pairing_id: pairing_id.clone(),
+                        accepted,
+                    })) {
+                        Ok(AdminMessage::PairingDecision(decision)) => {
+                            println!(
+                                "Decisione: {}",
+                                if decision.accepted {
+                                    "accettata"
+                                } else {
+                                    "rifiutata"
+                                }
+                            );
+                        }
+                        Ok(AdminMessage::PairingError(error)) => eprintln!(
+                            "totum: decisione non consegnata ({:?}): {}",
+                            error.code, error.detail
+                        ),
+                        Ok(_) => eprintln!("totum: risposta inattesa per pairingConfirm"),
+                        Err(error) => {
+                            return fail(format!("canale amministrativo non disponibile: {error}"));
+                        }
+                    }
+                }
+            }
+            PairingPhase::Confirmed => {
+                println!("Pairing confermato.");
+                return ExitCode::SUCCESS;
+            }
+            PairingPhase::Inactive
+            | PairingPhase::Cancelled
+            | PairingPhase::Failed
+            | PairingPhase::Expired => {
+                let phase = match report.phase {
+                    PairingPhase::Inactive => "nessuna finestra",
+                    PairingPhase::Cancelled => "annullata",
+                    PairingPhase::Failed => "guasta",
+                    PairingPhase::Expired => "scaduta",
+                    _ => unreachable!("fase terminale"),
+                };
+                let reason = report.reason.map(reason_name).unwrap_or("-");
+                return fail(format!("finestra di pairing {phase}: {reason}"));
+            }
+            PairingPhase::Listening | PairingPhase::Committing => {}
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Nome italiano del motivo dichiarato dalla finestra.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn reason_name(reason: totum_daemon::admin::PairingReason) -> &'static str {
+    use totum_daemon::admin::PairingReason;
+    match reason {
+        PairingReason::AlreadyOpen => "una finestra è già viva",
+        PairingReason::Unavailable => "servizio non disponibile",
+        PairingReason::NoWindow => "nessuna finestra",
+        PairingReason::WrongPhase => "fase errata",
+        PairingReason::PairingMismatch => "identificativo discordante",
+        PairingReason::Expired => "scaduta",
+        PairingReason::LocalConfirmation => "rifiuto locale",
+        PairingReason::Controller => "annullata dal controller",
+        PairingReason::Attempts => "tentativi esauriti",
+        PairingReason::LinkLost => "connessione caduta",
+        PairingReason::Internal => "guasto interno",
+    }
+}
+
+/// Matrice QR a blocchi UTF-8, con bordo di due moduli.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn print_qr(text: &str) {
+    let code = match qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("totum: il QR non è generabile; usa l'URI o il codice breve");
+            return;
+        }
+    };
+    let border = 2;
+    let size = code.size();
+    let full = size + border * 2;
+    let dark = |x: i32, y: i32| {
+        let x = x - border;
+        let y = y - border;
+        x >= 0 && y >= 0 && x < size && y < size && code.get_module(x, y)
+    };
+    let mut y = 0;
+    while y < full {
+        let mut line = String::with_capacity(full as usize);
+        for x in 0..full {
+            let top = dark(x, y);
+            let bottom = y + 1 < full && dark(x, y + 1);
+            line.push(match (top, bottom) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        println!("{line}");
+        y += 2;
+    }
 }
 
 fn run_pairing(shared: platform::SharedRoot) -> Result<(), String> {
@@ -1195,10 +1382,6 @@ fn recover_pairing(rest: &[String]) -> ExitCode {
 
 /// Conferma locale sul terminale, mai sul canale del controller.
 fn confirm_locally(pending: &pairing_flow::Pending) -> bool {
-    let Some(mut terminal) = open_terminal() else {
-        eprintln!("totum: conferma locale non disponibile: serve un terminale");
-        return false;
-    };
     let prompt = format!(
         "Confermi l'associazione del controller \"{}\" (impronta {}, id {}, codice {})? [sì/no] ",
         pending.name(),
@@ -1206,18 +1389,25 @@ fn confirm_locally(pending: &pairing_flow::Pending) -> bool {
         pending.controller_id(),
         pending.code(),
     );
-    if terminal.output.write_all(prompt.as_bytes()).is_err() || terminal.output.flush().is_err() {
-        return false;
-    }
+    ask_terminal(&prompt).unwrap_or_else(|| {
+        eprintln!("totum: conferma locale non disponibile: serve un terminale");
+        false
+    })
+}
+
+/// Chiede una risposta sì/no sul terminale dell'utente, mai sul canale del
+/// controller. `None` se il terminale non è disponibile o la lettura fallisce.
+fn ask_terminal(prompt: &str) -> Option<bool> {
+    let mut terminal = open_terminal()?;
+    terminal.output.write_all(prompt.as_bytes()).ok()?;
+    terminal.output.flush().ok()?;
     let mut answer = String::new();
     let mut reader = std::io::BufReader::new(&mut terminal.input);
-    if std::io::BufRead::read_line(&mut reader, &mut answer).is_err() {
-        return false;
-    }
-    matches!(
+    std::io::BufRead::read_line(&mut reader, &mut answer).ok()?;
+    Some(matches!(
         answer.trim().to_lowercase().as_str(),
         "s" | "si" | "sì" | "y" | "yes"
-    )
+    ))
 }
 
 struct Terminal {

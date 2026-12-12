@@ -12,12 +12,12 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use totum_contract::StatusReport;
+use totum_contract::{AdminMessage, StatusReport};
 
 use crate::platform;
 
 use super::error::AdminError;
-use super::protocol::{interpret, request};
+use super::protocol::{interpret, interpret_pairing, request, request_with};
 use super::{EXCHANGE_TIMEOUT, EndpointKind, SOCKET_FILE};
 
 /// Percorso dell'endpoint amministrativo, ricavato senza scrivere nulla.
@@ -50,6 +50,31 @@ pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
     super::frame::write_document(&mut stream, text.as_bytes(), deadline)?;
     let document = super::frame::read_document(&mut stream, deadline)?;
     interpret(&document, &request.envelope)
+}
+
+/// Invia una richiesta della finestra di pairing al daemon in esecuzione e
+/// restituisce la risposta tipizzata.
+///
+/// La scoperta e la connessione sono quelle di `getStatus`: l'account del
+/// server è verificato prima di inviare la richiesta e la correlazione della
+/// risposta è obbligatoria. Un `pairingError` è una risposta valida e viene
+/// restituito al chiamante.
+pub fn pairing_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    let endpoint = status_endpoint()?;
+    pairing_exchange_at(&endpoint, body)
+}
+
+fn pairing_exchange_at(endpoint: &Path, body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    let mut stream =
+        UnixStream::connect(endpoint).map_err(|error| connect_error(endpoint, &error))?;
+    require_server_account(platform::peer_uid(&stream), platform::euid())?;
+
+    let request = request_with(body)?;
+    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    super::frame::write_document(&mut stream, text.as_bytes(), deadline)?;
+    let document = super::frame::read_document(&mut stream, deadline)?;
+    interpret_pairing(&document, &request.envelope)
 }
 
 fn connect_error(endpoint: &Path, error: &io::Error) -> AdminError {

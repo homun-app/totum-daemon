@@ -58,25 +58,49 @@ fn d12_p6_01_every_fixture_is_a_well_formed_admin_message() {
 #[test]
 fn d12_p6_02_wire_names_and_types_are_the_specified_ones() {
     let expected = [
-        ("admin-open-pairing.json", "openPairing", MessageType::OpenPairing),
-        ("admin-pairing-opened.json", "pairingOpened", MessageType::PairingOpened),
-        ("admin-pairing-status.json", "pairingStatus", MessageType::PairingStatus),
+        (
+            "admin-open-pairing.json",
+            "openPairing",
+            MessageType::OpenPairing,
+        ),
+        (
+            "admin-pairing-opened.json",
+            "pairingOpened",
+            MessageType::PairingOpened,
+        ),
+        (
+            "admin-pairing-status.json",
+            "pairingStatus",
+            MessageType::PairingStatus,
+        ),
         (
             "admin-pairing-status-report.json",
             "pairingStatusReport",
             MessageType::PairingStatusReport,
         ),
-        ("admin-pairing-confirm.json", "pairingConfirm", MessageType::PairingConfirm),
+        (
+            "admin-pairing-confirm.json",
+            "pairingConfirm",
+            MessageType::PairingConfirm,
+        ),
         (
             "admin-pairing-decision.json",
             "pairingDecision",
             MessageType::PairingDecision,
         ),
-        ("admin-pairing-error.json", "pairingError", MessageType::PairingError),
+        (
+            "admin-pairing-error.json",
+            "pairingError",
+            MessageType::PairingError,
+        ),
     ];
     for (name, wire, message_type) in expected {
         let value = fixture(name);
-        assert_eq!(value.get("type").and_then(Value::as_str), Some(wire), "{name}");
+        assert_eq!(
+            value.get("type").and_then(Value::as_str),
+            Some(wire),
+            "{name}"
+        );
         assert_eq!(
             decode_value(&value).expect("must decode").message_type(),
             message_type,
@@ -94,7 +118,10 @@ fn d12_p6_03_responses_require_correlation_and_requests_forbid_it() {
         "admin-pairing-error.json",
     ] {
         let mut value = fixture(name);
-        value.as_object_mut().expect("object").remove("correlationId");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("correlationId");
         assert_eq!(refused_field(&value), "correlationId", "{name}");
     }
     for name in [

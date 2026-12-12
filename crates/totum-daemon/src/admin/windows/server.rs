@@ -28,10 +28,10 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use totum_contract::{AdminMessage, Body, Message, decode, encode};
+use totum_contract::{Message, decode, encode};
 
 use crate::admin::status::Status;
-use crate::admin::{EndpointKind, MAX_CONNECTIONS};
+use crate::admin::{EndpointKind, MAX_CONNECTIONS, PairingHandle};
 use crate::identity;
 use crate::platform;
 
@@ -45,6 +45,7 @@ use super::security::authenticate_client;
 pub struct Listener {
     endpoint: PipeEndpoint,
     status: Status,
+    pairing: PairingHandle,
 }
 
 impl Listener {
@@ -60,7 +61,14 @@ impl Listener {
         Ok(Self {
             endpoint: PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS)?,
             status: Status::new(identity),
+            pairing: PairingHandle::default(),
         })
+    }
+
+    /// Finestra di pairing del processo residente (D12 P6); il thread
+    /// dell'hub vi collega il servizio all'avvio.
+    pub(crate) fn pairing(&self) -> &PairingHandle {
+        &self.pairing
     }
 
     /// Come [`Self::bind`], per un nome di pipe scelto dalla prova, con il
@@ -74,6 +82,7 @@ impl Listener {
         Ok(Self {
             endpoint: PipeEndpoint::bind_test_name(name, max_instances)?,
             status: Status::new(&identity::Identity::initial()),
+            pairing: PairingHandle::default(),
         })
     }
 
@@ -118,12 +127,14 @@ impl Listener {
     pub(super) fn start(&self) -> Result<(), AdminError> {
         let sid = self.endpoint.sid().to_owned();
         let status = self.status.clone();
+        let pairing = self.pairing.clone();
         for pipe in self.endpoint.instances()? {
             let sid = sid.clone();
             let status = status.clone();
+            let pairing = pairing.clone();
             thread::Builder::new()
                 .name("totum-admin".to_owned())
-                .spawn(move || worker(pipe, sid, status))
+                .spawn(move || worker(pipe, sid, status, pairing))
                 .map_err(|error| AdminError::ThreadUnavailable {
                     detail: error.to_string(),
                 })?;
@@ -133,7 +144,7 @@ impl Listener {
 }
 
 /// Ciclo di una singola istanza: attende, serve e si riconnette.
-fn worker(pipe: Pipe, sid: String, status: Status) {
+fn worker(pipe: Pipe, sid: String, status: Status, pairing: PairingHandle) {
     loop {
         if let Err(error) = pipe.connect() {
             eprintln!("totum-daemon: attesa di connessione amministrativa fallita: {error}");
@@ -141,7 +152,7 @@ fn worker(pipe: Pipe, sid: String, status: Status) {
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        handle(&pipe, &sid, &status);
+        handle(&pipe, &sid, &status, &pairing);
         pipe.disconnect();
         // Un'istanza ritirata non serve altre connessioni: il thread termina,
         // e con lui l'impersonazione che non è stato possibile revocare.
@@ -151,7 +162,7 @@ fn worker(pipe: Pipe, sid: String, status: Status) {
     }
 }
 
-fn handle(pipe: &Pipe, sid: &str, status: &Status) {
+fn handle(pipe: &Pipe, sid: &str, status: &Status, pairing: &PairingHandle) {
     let deadline = Instant::now() + crate::admin::EXCHANGE_TIMEOUT;
     let Ok(length) = super::frame::read_header(pipe, deadline) else {
         return;
@@ -167,10 +178,7 @@ fn handle(pipe: &Pipe, sid: &str, status: &Status) {
         return;
     };
     let Message { envelope, body } = request;
-    let Body::Admin(AdminMessage::GetStatus(_)) = body else {
-        return;
-    };
-    let Ok(response) = status.report(&envelope) else {
+    let Some(response) = crate::admin::respond(status, pairing, envelope, body) else {
         return;
     };
     let Ok(text) = encode(&response) else {

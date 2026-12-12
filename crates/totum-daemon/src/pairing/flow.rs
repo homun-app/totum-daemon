@@ -73,14 +73,17 @@ pub trait Host {
     fn awaiting(&mut self, pending: &Pending);
     /// La conferma locale è acquisita: il commit sta per iniziare.
     fn committing(&mut self, pairing_id: &str);
-    /// Esegue il commit dell'associazione.
+    /// Esegue il commit dell'associazione. La sessione e la descrizione sono
+    /// consumate: dopo il commit il driver non le usa più.
     fn commit(
         &mut self,
         record: &mut Record,
         now_ms: u64,
-        session: &Session,
-        description: &ControllerDescription,
+        session: Session,
+        description: ControllerDescription,
     ) -> Result<Committed, FlowError>;
+    /// La cerimonia si è chiusa senza commit.
+    fn cancelled(&mut self, _reason: &'static str) {}
     /// La cerimonia è conclusa, con l'esito che il record porta.
     fn finished(&mut self, record: &Record);
 }
@@ -179,6 +182,7 @@ where
             Ok(Some(line)) => line,
             Ok(None) => {
                 cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                host.cancelled("linkLost");
                 host.persist(record)?;
                 host.finished(record);
                 return Err(FlowError::Closed);
@@ -196,6 +200,7 @@ where
             }
             Err(error) => {
                 cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                host.cancelled("linkLost");
                 host.persist(record)?;
                 host.finished(record);
                 return Err(error);
@@ -266,6 +271,7 @@ where
                     }
                     Err(_) => {
                         if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
                             host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
@@ -285,6 +291,7 @@ where
                     Ok(next) => session = Some(next),
                     Err(ceremony::CeremonyError::ConfirmationFailed) => {
                         if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
                             host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
@@ -296,14 +303,15 @@ where
                 }
             }
             Incoming::Payload { message, .. } => {
-                let Some(open_session) = session.as_ref() else {
+                if session.is_none() {
                     send_line(channel, "error", "noSession")?;
                     continue;
-                };
+                }
                 let Some(message) = decode_hex(&message) else {
                     send_line(channel, "error", "invalidMessage")?;
                     continue;
                 };
+                let open_session = session.as_ref().expect("sessione verificata");
                 let description = match open_session.open(&message) {
                     Ok(description) => description,
                     Err(ceremony::CeremonyError::State(error)) => {
@@ -311,6 +319,7 @@ where
                     }
                     Err(_) => {
                         if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
                             host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
@@ -359,6 +368,18 @@ where
                 }))?;
                 host.awaiting(&pending);
                 if !confirm(&pending) {
+                    if record.expire_if_due(clock()) {
+                        host.persist(record)?;
+                        let _ = channel.send(&json!({
+                            "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                            "kind": "error",
+                            "code": "expired",
+                        }));
+                        host.cancelled("expired");
+                        host.finished(record);
+                        return Err(FlowError::Expired);
+                    }
+                    host.cancelled("localConfirmation");
                     cancel_record(record, clock()).map_err(FlowError::Pairing)?;
                     host.persist(record)?;
                     channel.send(&json!({
@@ -370,7 +391,8 @@ where
                     return Err(FlowError::Refused);
                 }
                 host.committing(record.pairing_id());
-                let committed = host.commit(record, clock(), open_session, &description)?;
+                let open_session = session.take().expect("sessione verificata");
+                let committed = host.commit(record, clock(), open_session, description)?;
                 channel.send(&json!({
                     "schemaVersion": CHANNEL_SCHEMA_VERSION,
                     "kind": "confirmed",
@@ -386,6 +408,7 @@ where
                 });
             }
             Incoming::Cancel { .. } => {
+                host.cancelled("controller");
                 cancel_record(record, clock()).map_err(FlowError::Pairing)?;
                 host.persist(record)?;
                 channel.send(&json!({
@@ -435,7 +458,12 @@ fn refuse<H: Host, T: Channel>(
     now_ms: u64,
     channel: &mut T,
 ) -> Result<bool, FlowError> {
-    record.refuse(now_ms).map_err(FlowError::Pairing)?;
+    // L'ultimo tentativo annulla il record ma il controller deve comunque
+    // leggere il rifiuto e la chiusura: il conteggio è già stato persistito.
+    match record.refuse(now_ms) {
+        Ok(()) | Err(PairingError::AttemptsExhausted { .. }) => {}
+        Err(error) => return Err(FlowError::Pairing(error)),
+    }
     host.persist(record)?;
     channel.send(&json!({
         "schemaVersion": CHANNEL_SCHEMA_VERSION,
@@ -496,11 +524,18 @@ impl Host for JournalHost<'_> {
         &mut self,
         record: &mut Record,
         now_ms: u64,
-        session: &Session,
-        description: &ControllerDescription,
+        session: Session,
+        description: ControllerDescription,
     ) -> Result<Committed, FlowError> {
-        commit::run(self.shared, record, now_ms, session, description, self.journal)
-            .map_err(FlowError::Commit)
+        commit::run(
+            self.shared,
+            record,
+            now_ms,
+            &session,
+            &description,
+            self.journal,
+        )
+        .map_err(FlowError::Commit)
     }
 
     fn finished(&mut self, _record: &Record) {}
@@ -642,6 +677,8 @@ pub enum FlowError {
     Commit(CommitError),
     /// Chiave pubblica dell'hub non disponibile.
     Identity(IdentityError),
+    /// Un lavoro affidato al thread dell'hub è fallito o non ha risposto.
+    Remote { detail: String },
     /// Radice o entropia non disponibili.
     Platform(platform::PlatformError),
     /// Esiste una finestra ancora viva.
@@ -673,6 +710,7 @@ impl fmt::Display for FlowError {
             Self::Ceremony(error) => write!(formatter, "cerimonia: {error}"),
             Self::Commit(error) => write!(formatter, "commit: {error}"),
             Self::Identity(error) => write!(formatter, "identità: {error}"),
+            Self::Remote { detail } => write!(formatter, "thread dell'hub: {detail}"),
             Self::Platform(error) => write!(formatter, "radice di stato: {error}"),
             Self::AlreadyOpen { state } => {
                 write!(formatter, "finestra di pairing ancora presente: {state:?}")

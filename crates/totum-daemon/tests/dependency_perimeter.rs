@@ -31,8 +31,9 @@ const WORKSPACE_PACKAGES: [&str; 4] = [
 /// l'albero del canale del controller di D13 P1 (AD-041): `rustls` con il
 /// provider `ring`, `rcgen` e `x509-cert` per il certificato dell'hub,
 /// `p256` con la codifica PKCS#8 e le loro dipendenze, tutte dal registro
-/// pubblico.
-const APPROVED_DEPENDENCIES: [&str; 125] = [
+/// pubblico, infine `qrcodegen` per il QR della console di pairing di D12 P6
+/// (AD-046), senza dipendenze transitive.
+const APPROVED_DEPENDENCIES: [&str; 126] = [
     "aead",
     "aes",
     "aes-gcm",
@@ -102,6 +103,7 @@ const APPROVED_DEPENDENCIES: [&str; 125] = [
     "primefield",
     "primeorder",
     "proc-macro2",
+    "qrcodegen",
     "quote",
     "r-efi",
     "rand_core",
@@ -166,16 +168,21 @@ const APPROVED_DEPENDENCIES: [&str; 125] = [
 /// i contratti in produzione e la libreria del daemon soltanto nelle prove
 /// d'integrazione dell'host. Il nome dell'edge è il nome del crate, con il
 /// trattino trasformato in underscore.
-const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 4] = [
+const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 5] = [
     ("totum-daemon", "totum_contract", &["normal"]),
     ("totum-cli", "totum_daemon", &["normal"]),
+    // Prove della console di pairing (D12 P6): un endpoint amministrativo
+    // finto risponde con i documenti del contratto.
+    ("totum-cli", "totum_contract", &["dev"]),
     ("totum-reference-adapter", "totum_contract", &["normal"]),
     ("totum-reference-adapter", "totum_daemon", &["dev"]),
 ];
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 23] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 24] = [
+    // Matrice QR della console di pairing (D12 P6, AD-046).
+    ("totum-cli", "qrcodegen", &["normal"]),
     ("totum-contract", "serde", &["normal"]),
     ("totum-contract", "serde_json", &["normal"]),
     ("totum-daemon", "aes_gcm", &["normal"]),
@@ -207,7 +214,7 @@ const WORKSPACE_EDGES: [(&str, &str, &[&str]); 23] = [
 
 /// Dipendenze esterne dirette ammesse fra pacchetti del registro: ogni altra
 /// combinazione allarga il perimetro senza una decisione registrata.
-const EXTERNAL_EDGES: [(&str, &[&str]); 83] = [
+const EXTERNAL_EDGES: [(&str, &[&str]); 84] = [
     ("aead", &["common", "inout"]),
     ("aes", &["cipher", "cpubits", "cpufeatures"]),
     (
@@ -376,6 +383,8 @@ const EXTERNAL_EDGES: [(&str, &[&str]); 83] = [
         ],
     ),
     ("proc-macro2", &["unicode_ident"]),
+    // Zero dipendenze transitive: il grafo vuoto è la ragione della scelta.
+    ("qrcodegen", &[]),
     ("quote", &["proc_macro2"]),
     (
         "rcgen",

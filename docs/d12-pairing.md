@@ -1,6 +1,6 @@
 # Pairing dell'hub con un controller (D12)
 
-Stato all'11 dicembre 2026: **P1 (record e persistenza), P2 (cerimonia SPAKE2+) e P3 (commit, recupero e `totum pair`) implementati e in `main`**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo), ADR-034 (nessuna rotazione in banda) e ADR-035 (nessun grant predefinito al pairing); la decisione tecnica del daemon è [AD-040](decisions.md). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, senza canale di rete e senza client mobile. Il record è poi passato allo **schema 2** con D13 P2 (AD-042): la chiave pubblica del controller entra nel commit e `closed` diventa uno stato terminale.
+Stato al 13 dicembre 2026: **P1 (record e persistenza), P2 (cerimonia SPAKE2+), P3 (commit, recupero e `totum pair`) sono in `main`; P6 (finestra nel processo residente e console) è implementato sul branch `d12-p6-pairing-endpoint`, in attesa di revisione e del merge del proprietario**. Le decisioni di prodotto sono ADR-022 (SPAKE2+), ADR-033 (chiave software vincolata al dispositivo), ADR-034 (nessuna rotazione in banda) e ADR-035 (nessun grant predefinito al pairing); la decisione tecnica del daemon è [AD-040](decisions.md) e quella di P6 è AD-046 ([pairing-endpoint.md](pairing-endpoint.md)). Le prove della cerimonia e del recupero vengono dallo spike E2 del monorepo privato; D12 ne trasporta il modello nel daemon, con il canale di rete locale di P6 e senza client mobile. Il record è poi passato allo **schema 2** con D13 P2 (AD-042): la chiave pubblica del controller entra nel commit e `closed` diventa uno stato terminale.
 
 ## Perimetro e punto di stop
 
@@ -8,7 +8,7 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 
 - il canale del controller e la prova di possesso (D13);
 - la credenziale del relay e il pairing su rete non locale (D13, Q05 e Q22);
-- il QR, il client mobile e l'interfaccia di conferma grafica;
+- il client mobile e l'interfaccia di conferma grafica: P6 genera il QR e serve le due porte effimere, ma nessun telefono reale partecipa;
 - le azioni amministrative dallo stesso account (Q31).
 
 **Ruolo predefinito su Q21.** L'11 dicembre 2026 il proprietario ha deciso la parte del ruolo predefinito (ADR-035 del monorepo): un controller appena accoppiato non ha alcun grant — tipo `paired`, [`ControllerGrants::none()`](../crates/totum-daemon/src/controller_registry.rs), classe massima `h`, nessuna destinazione e nessun tipo ammesso, quindi nessuna visibilità — e i permessi si assegnano soltanto dopo dall'amministrazione locale con conferma esplicita, mai dal pairing. Restano aperti il requisito di sblocco recente del telefono, la matrice delle operazioni e il ripiego sul codice del dispositivo; ADR-033 decide soltanto che la chiave del controller è protetta dall'autenticazione biometrica del telefono, e D12 non anticipa nulla del resto.
@@ -20,6 +20,7 @@ D12 associa un controller all'hub con una cerimonia locale: una challenge monous
 | P1 | record `pairing.json` schema 1, macchina degli stati, scadenza, tentativi, persistenza atomica | implementato |
 | P2 | challenge e codici, rafforzamento PBKDF2, SPAKE2+ con `pakery-spake2plus`, canale provvisorio AES-256-GCM, codice di verifica, confine di conferma | implementato |
 | P3 | commit dell'associazione nel registro, esito `confirmed` con nonce e MAC, recupero, `totum pair` | implementato |
+| P6 | finestra nel processo residente con due porte effimere, QR `totum://pair/1`, console amministrativa di `totum pair` | implementato |
 
 P1 non contiene crittografia: non genera chiavi, non deriva chiavi e non verifica MAC. Persiste gli stessi campi che la cerimonia userà. Il registro PAKE del verifier (`w0`, `L`) non è un campo del file: `pakery-spake2plus` lo rappresenta come scalare e punto, e P2 lo ricalcola deterministicamente dal codice e dal `salt` persistiti, sia all'apertura sia dopo un riavvio. La protezione non cambia: chi legge il file legge già la challenge, equivalente per la finestra di pairing, e il confine resta quello dell'account.
 
@@ -153,9 +154,15 @@ cargo test -p totum-daemon --test d12_golden_vectors -- --ignored regenerate_gol
 
 Il test `the_committed_vectors_match_the_ceremony` fallisce se il file non coincide con la cerimonia, quindi una modifica del protocollo o del vettore non può passare inosservata. Il repository privato del client copia il file e ne registra l'impronta nel proprio manifest delle fixture.
 
+## Finestra nel residente (P6, 13 dicembre 2026)
+
+Il proprietario ha autorizzato il 13 dicembre 2026 l'incremento «finestra di pairing nel processo residente, endpoint di rete e QR, senza `longCode` in rete», registrato come AD-046 e specificato in [pairing-endpoint.md](pairing-endpoint.md). Il modulo [`pairing::endpoint`](../crates/totum-daemon/src/pairing/endpoint.rs) crea il servizio all'avvio del residente senza porte in ascolto; `openPairing` apre al massimo una finestra viva per radice, con due porte effimere: la porta QR serve il percorso che invia subito `share` e non riceve mai `window`, la porta manuale invia prima `window` senza codici e serve il percorso con il codice breve. Il codice lungo sta soltanto nel QR, che è il canale fuori banda; nessuna riga di rete lo contiene. Il commit passa al thread dell'hub, che resta l'unico proprietario del journal (AD-029), e la riconciliazione di un `committing` residuo passa dallo stesso percorso. Il canale amministrativo serve `openPairing`, `pairingStatus` e `pairingConfirm` con le stesse regole di correlazione e di servizio di `getStatus`; `totum pair` diventa la console della finestra (QR, URI, indirizzi, codice breve, codice di verifica e conferma da `/dev/tty`) e resta a stdio con il daemon fermo. Unica dipendenza nuova: `qrcodegen = "1.8.0"` nel solo crate `totum-cli`, con zero dipendenze transitive.
+
+Le prove sono `crates/totum-daemon/tests/d12_p6_endpoint.rs` (9 casi, con un controller Rust reale sulle due porte), `d12_p6_process.rs` (il residente reale con il registro finale senza grant e nessun `longCode` nei byte di rete), il test di unità dell'instradamento amministrativo e `crates/totum-cli/tests/d12_p6_cli.rs` (console su un terminale vero con un endpoint che parla il contratto, e cerimonia a stdio invariata con il daemon fermo). La prova dei cinque tentativi ha trovato un difetto latente di P3: `flow::refuse` propagava `AttemptsExhausted` prima di inviare l'ultimo `refused` e il `cancelled`, quindi il controller vedeva solo quattro rifiuti; la correzione invia entrambi i messaggi dopo aver già persisto il conteggio.
+
 ## Limiti noti
 
 - Il record terminale resta nel file finché un nuovo pairing lo sostituisce: il pairing non ha una retention propria, anche se l'evento `paired` passa dal journal condiviso.
-- `totum pair` è l'unico comando: parla il canale di prova stdio, non il canale del controller, e tiene il lock esclusivo per l'intera cerimonia, quindi il daemon residente non può girare nello stesso momento. QR, client mobile, rete e conferma grafica restano fuori (D13).
+- `totum pair` con il daemon fermo parla ancora il canale stdio e tiene il lock esclusivo per l'intera cerimonia; con il residente vivo usa la console amministrativa, che non richiede il lock. Il client mobile, la conferma grafica e il pairing fuori dalla rete locale restano fuori (D13).
 - La voce del controller nasce associata ma senza capacità: `ControllerGrants::none()` non dà visibilità ed è il ruolo predefinito deciso (Q21, ADR-035); sblocco, matrice e ripiego restano aperti. `totum pair recover` serve l'esito ma non dimostra la posizione del controller (prova di possesso, D13).
-- Senza canale (D13) la cerimonia è provata con trasporti sintetici e controller simulati; nessun telefono reale completa il pairing in D12.
+- La console non annulla una finestra che nessun controller ha ancora contattato: attende la scadenza di 120 secondi o chiude con `Ctrl-C` lasciando scadere la finestra. Nessun telefono reale completa il pairing in D12 P6: il controller delle prove è Rust e le porte effimere non sostituiscono il client.

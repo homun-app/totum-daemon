@@ -54,6 +54,7 @@ use crate::platform::{self, PlatformError};
 
 pub mod ceremony;
 pub mod commit;
+pub mod endpoint;
 pub mod flow;
 mod store;
 
