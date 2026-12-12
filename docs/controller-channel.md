@@ -264,14 +264,21 @@ controller.
   (0600), costruisce il trasporto con `AnyP256ClientVerifier` e apre
   `channel::Server` sulla porta configurata con i limiti predefiniti. Una porta
   occupata, un certificato non scrivibile o un errore di bind sono un avvio non
-  riuscito (uscita 1) e nessuna prontezza segue.
+  riuscito (uscita 1) e nessuna prontezza segue. Il certificato è preparato
+  prima del bind e dell'hub e resta persistito anche se un passo successivo
+  dell'avvio fallisce: è idempotente e viene riusato se lo SPKI coincide.
 
 La coda verso la superficie ha capacità `REQUEST_BATCH` (64) e il `Requests`
 del thread dell'hub serve due sorgenti: l'endpoint locale del controller e la
 superficie B. `wait_for_first` attende la prima richiesta del primo canale
 aperto — l'endpoint locale ha la precedenza — e ogni giro svuota comunque
 entrambe le code fino al lotto, così una richiesta della superficie non resta in
-coda fino alla scadenza dell'attesa locale.
+coda fino alla scadenza dell'attesa locale. Le due code si svuotano in
+sequenza, prima l'endpoint locale: un endpoint che producesse senza pause
+almeno un lotto di richieste per giro terrebbe la superficie fuori dal giro.
+Oggi l'endpoint è il solo controller `local-test` di sviluppo; quando un
+controller reale e un endpoint locale saranno attivi insieme, l'ordine andrà
+rivisto per sorgente.
 
 La `Session` TLS non dipende più dal `Server`: `accept_raw` separa
 l'accettazione TCP dall'handshake, `Accepted::handshake` completa il TLS con la

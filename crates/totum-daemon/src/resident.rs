@@ -123,9 +123,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Richieste della superficie B che il canale verso il thread dell'hub tiene
 /// in coda prima che un thread di connessione attenda (D13 P5). È la capacità
 /// che P4 lasciava a chi costruisce il [`Sink`]: il processo residente la fissa
-/// qui, allo stesso ordine del lotto del thread dell'hub.
+/// qui, allo stesso valore del lotto del thread dell'hub.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub const SURFACE_BATCH: usize = controller::REQUEST_BATCH;
+pub const REQUEST_BATCH: usize = controller::REQUEST_BATCH;
 
 /// Attesa dopo un errore di accettazione sul canale, così un errore
 /// persistente non diventa un ciclo attivo.
@@ -1008,20 +1008,21 @@ impl Requests {
 
     fn serve(&mut self, hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
         let mut budget = controller::REQUEST_BATCH;
-        let mut served = match self.wait_for_first(wait) {
+        let first = self.wait_for_first(wait);
+        let now = Instant::now();
+        let mut served = match first {
             Some(First::Controller(request)) => {
                 budget -= 1;
-                self.service.serve(hub, request, Instant::now())?;
+                self.service.serve(hub, request, now)?;
                 true
             }
             Some(First::Surface(request)) => {
                 budget -= 1;
-                self.serve_surface(hub, request, Instant::now())?;
+                self.serve_surface(hub, request, now)?;
                 true
             }
             None => false,
         };
-        let now = Instant::now();
         while budget > 0 && self.connected {
             match self.inbox.try_recv() {
                 Ok(request) => {
@@ -1294,7 +1295,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     supervisor.publish();
     let (handle, requests) = mailbox();
     let (sink, surface) = if channel.is_some() {
-        let (sender, receiver) = mpsc::sync_channel(SURFACE_BATCH);
+        let (sender, receiver) = mpsc::sync_channel(REQUEST_BATCH);
         (Some(Sink::new(sender)), Some(receiver))
     } else {
         (None, None)
