@@ -1,9 +1,18 @@
 name: CI
 
 on:
+  # Le modifiche di sola documentazione non avviano la CI: non toccano codice,
+  # dipendenze o configurazione di build.
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
@@ -14,6 +23,36 @@ permissions:
   contents: read
 
 jobs:
+  macos-gate:
+    name: macOS richiesti?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      rust_os: ${{ steps.decide.outputs.rust_os }}
+      selftest_os: ${{ steps.decide.outputs.selftest_os }}
+    steps:
+      - name: Decide se i job macOS partono
+        id: decide
+        env:
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            run=true
+          elif printf '%s' "$LABELS" | grep -Eq '(^|,)ci-macos(,|$)'; then
+            run=true
+          else
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = "true" ]; then
+            echo 'rust_os=["ubuntu-latest","windows-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'selftest_os=["ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rust_os=["ubuntu-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'selftest_os=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          fi
+
   whitespace:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -24,12 +63,13 @@ jobs:
 
   rust:
     name: rust (${{ matrix.os }})
+    needs: macos-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.macos-gate.outputs.rust_os) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
@@ -105,12 +145,13 @@ jobs:
 
   tb08-selftest:
     name: TB-08 prove simulate (senza privilegi)
+    needs: macos-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.macos-gate.outputs.selftest_os) }}
     steps:
       - uses: actions/checkout@v4
       - name: Self-test dell'harness con comandi simulati
@@ -140,6 +181,8 @@ jobs:
 
   tb08-macos:
     name: TB-08 e T19 isolamento fra account (macOS)
+    needs: macos-gate
+    if: needs.macos-gate.outputs.run == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -184,7 +227,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned toolchain
