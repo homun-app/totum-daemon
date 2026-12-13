@@ -5,7 +5,10 @@ use serde_json::Value;
 
 use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
-use crate::surface_a::{GetHubIdentity, GetStatus, HubIdentityReport, StatusReport};
+use crate::surface_a::{
+    GetHubIdentity, GetStatus, HubIdentityReport, OpenPairing, PairingConfirm, PairingDecision,
+    PairingError, PairingOpened, PairingStatus, PairingStatusReport, StatusReport,
+};
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
     ResyncRequired, SessionUpdate, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot,
@@ -24,6 +27,13 @@ pub enum AdminMessage {
     StatusReport(StatusReport),
     GetHubIdentity(GetHubIdentity),
     HubIdentityReport(HubIdentityReport),
+    OpenPairing(OpenPairing),
+    PairingOpened(PairingOpened),
+    PairingStatus(PairingStatus),
+    PairingStatusReport(PairingStatusReport),
+    PairingConfirm(PairingConfirm),
+    PairingDecision(PairingDecision),
+    PairingError(PairingError),
 }
 
 impl AdminMessage {
@@ -34,6 +44,13 @@ impl AdminMessage {
             Self::StatusReport(_) => MessageType::StatusReport,
             Self::GetHubIdentity(_) => MessageType::GetHubIdentity,
             Self::HubIdentityReport(_) => MessageType::HubIdentityReport,
+            Self::OpenPairing(_) => MessageType::OpenPairing,
+            Self::PairingOpened(_) => MessageType::PairingOpened,
+            Self::PairingStatus(_) => MessageType::PairingStatus,
+            Self::PairingStatusReport(_) => MessageType::PairingStatusReport,
+            Self::PairingConfirm(_) => MessageType::PairingConfirm,
+            Self::PairingDecision(_) => MessageType::PairingDecision,
+            Self::PairingError(_) => MessageType::PairingError,
         }
     }
 
@@ -52,6 +69,25 @@ impl AdminMessage {
             MessageType::HubIdentityReport => Ok(Self::HubIdentityReport(
                 HubIdentityReport::from_payload(reader)?,
             )),
+            MessageType::OpenPairing => Ok(Self::OpenPairing(OpenPairing::from_payload(reader)?)),
+            MessageType::PairingOpened => {
+                Ok(Self::PairingOpened(PairingOpened::from_payload(reader)?))
+            }
+            MessageType::PairingStatus => {
+                Ok(Self::PairingStatus(PairingStatus::from_payload(reader)?))
+            }
+            MessageType::PairingStatusReport => Ok(Self::PairingStatusReport(
+                PairingStatusReport::from_payload(reader)?,
+            )),
+            MessageType::PairingConfirm => {
+                Ok(Self::PairingConfirm(PairingConfirm::from_payload(reader)?))
+            }
+            MessageType::PairingDecision => Ok(Self::PairingDecision(
+                PairingDecision::from_payload(reader)?,
+            )),
+            MessageType::PairingError => {
+                Ok(Self::PairingError(PairingError::from_payload(reader)?))
+            }
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Admin,
                 message_type: other.wire_name().to_string(),
@@ -66,6 +102,13 @@ impl AdminMessage {
             Self::StatusReport(body) => body.validate(),
             Self::GetHubIdentity(body) => body.validate(),
             Self::HubIdentityReport(body) => body.validate(),
+            Self::OpenPairing(body) => body.validate(),
+            Self::PairingOpened(body) => body.validate(),
+            Self::PairingStatus(body) => body.validate(),
+            Self::PairingStatusReport(body) => body.validate(),
+            Self::PairingConfirm(body) => body.validate(),
+            Self::PairingDecision(body) => body.validate(),
+            Self::PairingError(body) => body.validate(),
         }
     }
 
@@ -75,6 +118,13 @@ impl AdminMessage {
             Self::StatusReport(body) => to_value(body),
             Self::GetHubIdentity(body) => to_value(body),
             Self::HubIdentityReport(body) => to_value(body),
+            Self::OpenPairing(body) => to_value(body),
+            Self::PairingOpened(body) => to_value(body),
+            Self::PairingStatus(body) => to_value(body),
+            Self::PairingStatusReport(body) => to_value(body),
+            Self::PairingConfirm(body) => to_value(body),
+            Self::PairingDecision(body) => to_value(body),
+            Self::PairingError(body) => to_value(body),
         }
     }
 }

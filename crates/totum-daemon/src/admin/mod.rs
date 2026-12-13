@@ -98,24 +98,27 @@ pub(crate) enum Lead {
 }
 
 #[cfg(unix)]
-pub use client::{query_status, status_endpoint};
+pub use client::{pairing_exchange, query_status, status_endpoint};
 pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
 pub use totum_contract::surface_a::{
-    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, SessionCounts,
-    SessionStateCount,
+    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, OpenPairing, PairingConfirm,
+    PairingDecision, PairingError, PairingOpened, PairingPending, PairingPhase, PairingReason,
+    PairingStatus, PairingStatusReport, SessionCounts, SessionStateCount,
 };
-pub use totum_contract::{IdentityState, StatusReport};
+pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
 pub use windows::Listener;
 #[cfg(windows)]
-pub use windows::{query_status, status_endpoint};
+pub use windows::{pairing_exchange, query_status, status_endpoint};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform::Consumer;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use totum_contract::{ADMIN_SURFACE_VERSION, Body, CorrelationId, Envelope, Message};
 
 /// Nome del socket amministrativo nella radice di stato per account.
 ///
@@ -229,3 +232,138 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Numero massimo di connessioni servite contemporaneamente. Le connessioni in
 /// eccesso vengono chiuse subito, senza coda applicativa illimitata.
 pub const MAX_CONNECTIONS: usize = 8;
+
+/// Finestra di pairing collegata al processo residente (D12 P6).
+///
+/// Il listener la crea vuota e il thread dell'hub vi collega il servizio
+/// all'avvio, prima che il canale serva connessioni. Una richiesta arrivata
+/// senza servizio riceve `unavailable`: non esiste un cambio di cornice.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairingHandle(Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>);
+
+impl PairingHandle {
+    /// Collega il servizio della finestra; un secondo collegamento sostituisce
+    /// il primo.
+    pub(crate) fn attach(&self, service: Arc<crate::pairing::endpoint::Service>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
+    }
+
+    fn service(&self) -> Option<Arc<crate::pairing::endpoint::Service>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Risposta a una richiesta della superficie A, con la correlazione della
+/// richiesta; `None` per una richiesta che il canale non serve.
+pub(crate) fn respond(
+    status: &Status,
+    pairing: &PairingHandle,
+    envelope: Envelope,
+    body: Body,
+) -> Option<Message> {
+    use crate::pairing::endpoint::{StatusView, now_ms};
+    use totum_contract::surface_a::{PairingDecision, PairingOpened, PairingStatusReport};
+
+    let Body::Admin(body) = body else {
+        return None;
+    };
+    match body {
+        AdminMessage::GetStatus(_) => status.report(&envelope).ok(),
+        AdminMessage::OpenPairing(_) => {
+            let Some(service) = pairing.service() else {
+                return pairing_error(
+                    &envelope,
+                    PairingReason::Unavailable,
+                    "il processo non serve finestre di pairing",
+                );
+            };
+            match service.open(now_ms()) {
+                Ok(opened) => reply(
+                    &envelope,
+                    AdminMessage::PairingOpened(PairingOpened {
+                        pairing_id: opened.pairing_id,
+                        qr: opened.qr,
+                        manual: opened.manual,
+                        short_code: opened.short_code,
+                        expires_at_ms: opened.expires_at_ms,
+                    }),
+                ),
+                Err(error) => pairing_error(&envelope, error.reason, &error.detail),
+            }
+        }
+        AdminMessage::PairingStatus(_) => {
+            let view = pairing
+                .service()
+                .map(|service| service.status())
+                .unwrap_or_else(StatusView::inactive);
+            reply(
+                &envelope,
+                AdminMessage::PairingStatusReport(PairingStatusReport {
+                    phase: view.phase,
+                    pairing_id: view.pairing_id,
+                    expires_at_ms: view.expires_at_ms,
+                    pending: view.pending,
+                    reason: view.reason,
+                }),
+            )
+        }
+        AdminMessage::PairingConfirm(confirm) => {
+            let Some(service) = pairing.service() else {
+                return pairing_error(
+                    &envelope,
+                    PairingReason::Unavailable,
+                    "il processo non serve finestre di pairing",
+                );
+            };
+            match service.confirm(&confirm.pairing_id, confirm.accepted) {
+                Ok(decision) => reply(
+                    &envelope,
+                    AdminMessage::PairingDecision(PairingDecision {
+                        accepted: decision.accepted,
+                        reason: decision.reason,
+                    }),
+                ),
+                Err(error) => pairing_error(&envelope, error.reason, &error.detail),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Risposta con la correlazione della richiesta e la versione della superficie.
+fn reply(request: &Envelope, body: AdminMessage) -> Option<Message> {
+    let correlation = CorrelationId::new(request.message_id.as_str()).ok()?;
+    let mut envelope = Envelope::new(
+        request.surface,
+        ADMIN_SURFACE_VERSION,
+        request.message_id.clone(),
+        body.message_type(),
+    );
+    envelope.correlation_id = Some(correlation);
+    Some(Message {
+        envelope,
+        body: Body::Admin(body),
+    })
+}
+
+/// Rifiuto della finestra, con un dettaglio breve e senza caratteri di
+/// controllo.
+fn pairing_error(request: &Envelope, code: PairingReason, detail: &str) -> Option<Message> {
+    let detail: String = detail
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect();
+    let detail = if detail.is_empty() {
+        "richiesta rifiutata".to_owned()
+    } else {
+        detail
+    };
+    reply(
+        request,
+        AdminMessage::PairingError(totum_contract::surface_a::PairingError { code, detail }),
+    )
+}

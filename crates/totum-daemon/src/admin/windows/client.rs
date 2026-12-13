@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
-use totum_contract::StatusReport;
+use totum_contract::{AdminMessage, StatusReport};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY};
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::admin::EXCHANGE_TIMEOUT;
-use crate::admin::protocol::{interpret, request};
+use crate::admin::protocol::{interpret, interpret_pairing, request, request_with};
 use crate::platform;
 
 use super::AdminError;
@@ -63,6 +63,31 @@ pub(crate) fn expected_daemon_path() -> Result<PathBuf, AdminError> {
             ),
         })?;
     Ok(parent.join("totum-daemon.exe"))
+}
+
+/// Invia una richiesta della finestra di pairing alla pipe del daemon e
+/// restituisce la risposta tipizzata, dopo aver verificato il processo server
+/// con la stessa regola di `getStatus`.
+pub fn pairing_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    let endpoint = status_endpoint()?;
+    let expected = expected_daemon_path()?;
+    pairing_exchange_at(&endpoint, &expected, body)
+}
+
+fn pairing_exchange_at(
+    endpoint: &Path,
+    expected_daemon: &Path,
+    body: AdminMessage,
+) -> Result<AdminMessage, AdminError> {
+    let pipe = Pipe::open(endpoint.as_os_str())
+        .map_err(|error| pipe_connect_error(EndpointKind::Admin, endpoint, &error))?;
+    verify_server(&pipe, expected_daemon)?;
+    let request = request_with(body)?;
+    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    super::frame::write_document(&pipe, text.as_bytes(), deadline)?;
+    let document = super::frame::read_document(&pipe, deadline)?;
+    interpret_pairing(&document, &request.envelope)
 }
 
 /// Interroga la pipe con un percorso atteso iniettabile dalle prove.

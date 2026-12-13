@@ -33,12 +33,12 @@ use std::io::{BufRead, Write};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::ceremony::{self, CodeChoice, Session, Waiting};
-use super::commit::{self, CommitError};
+use super::ceremony::{self, CodeChoice, ControllerDescription, Session, Waiting};
+use super::commit::{self, CommitError, Committed};
 use super::{PairingError, Record, State, hex_lower, load, save};
 use crate::identity::{self, IdentityError};
 use crate::journal::{Journal, JournalError};
-use crate::platform::{self, SharedRoot};
+use crate::platform::{self, SharedRoot, VerifiedRoot};
 
 /// Limite di una riga del canale di prova.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -47,6 +47,45 @@ pub const CHANNEL_SCHEMA_VERSION: u64 = 1;
 
 fn io_error(source: std::io::Error) -> FlowError {
     FlowError::Io(source)
+}
+
+/// Canale di una cerimonia: righe in ingresso e messaggi JSON in uscita.
+///
+/// Lo stesso driver serve il canale a standard input e output di D12 e le due
+/// porte di rete di D12 P6. `recv` restituisce `None` alla chiusura del flusso
+/// e [`FlowError::Expired`] quando un canale a scadenza raggiunge il termine
+/// della finestra.
+pub trait Channel {
+    /// Prossima riga del controller, `None` alla chiusura.
+    fn recv(&mut self) -> Result<Option<String>, FlowError>;
+    /// Invia un messaggio al controller, una riga JSON.
+    fn send(&mut self, value: &Value) -> Result<(), FlowError>;
+}
+
+/// Operazioni che il driver affida a chi lo ospita: persistenza del record,
+/// conferma locale, commit e stato pubblicato.
+pub trait Host {
+    /// Radice verificata su cui la cerimonia legge l'identità dell'hub.
+    fn verified_root(&self) -> &VerifiedRoot;
+    /// Persiste il record corrente.
+    fn persist(&mut self, record: &Record) -> Result<(), FlowError>;
+    /// Il controller è proposto e la conferma locale è dovuta.
+    fn awaiting(&mut self, pending: &Pending);
+    /// La conferma locale è acquisita: il commit sta per iniziare.
+    fn committing(&mut self, pairing_id: &str);
+    /// Esegue il commit dell'associazione. La sessione e la descrizione sono
+    /// consumate: dopo il commit il driver non le usa più.
+    fn commit(
+        &mut self,
+        record: &mut Record,
+        now_ms: u64,
+        session: Session,
+        description: ControllerDescription,
+    ) -> Result<Committed, FlowError>;
+    /// La cerimonia si è chiusa senza commit.
+    fn cancelled(&mut self, _reason: &'static str) {}
+    /// La cerimonia è conclusa, con l'esito che il record porta.
+    fn finished(&mut self, record: &Record);
 }
 
 /// Avvia la finestra e guida la cerimonia fino al commit o al rifiuto.
@@ -92,73 +131,108 @@ where
     let mut record = Record::start(clock()).map_err(FlowError::Pairing)?;
     save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
     let codes = ceremony::codes(&record).map_err(FlowError::Ceremony)?;
-    emit(
-        writer,
-        json!({
-            "schemaVersion": CHANNEL_SCHEMA_VERSION,
-            "kind": "window",
-            "pairingId": record.pairing_id(),
-            "longCode": codes.long(),
-            "shortCode": codes.short(),
-            "salt": record.salt(),
-            "expiresAtMs": record.expires_at_ms(),
-        }),
-    )?;
+    let mut channel = StdioChannel { reader, writer };
+    channel.send(&json!({
+        "schemaVersion": CHANNEL_SCHEMA_VERSION,
+        "kind": "window",
+        "pairingId": record.pairing_id(),
+        "longCode": codes.long(),
+        "shortCode": codes.short(),
+        "salt": record.salt(),
+        "expiresAtMs": record.expires_at_ms(),
+    }))?;
+    let mut host = JournalHost {
+        shared,
+        journal: &mut journal,
+    };
+    run_channel(&mut record, &mut channel, clock, confirm, &mut host)
+}
 
+/// Guida la cerimonia su un canale, con il record già creato e persistito.
+///
+/// Il driver non emette il messaggio `window`: chi lo chiama ha già consegnato
+/// la finestra — a standard output con i due codici, oppure sulla porta
+/// manuale senza codici, oppure nel QR. Ogni transizione del record passa da
+/// [`Host::persist`], ogni esito terminale da [`Host::finished`].
+pub fn run_channel<C, F, H, T>(
+    record: &mut Record,
+    channel: &mut T,
+    clock: C,
+    confirm: F,
+    host: &mut H,
+) -> Result<FlowOutcome, FlowError>
+where
+    C: Fn() -> u64,
+    F: FnOnce(&Pending) -> bool,
+    H: Host,
+    T: Channel,
+{
     let mut waiting: Option<Waiting> = None;
     let mut session: Option<Session> = None;
 
     loop {
         let now = clock();
         if record.expire_if_due(now) {
-            save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-            emit(
-                writer,
-                json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": "error", "code": "expired"}),
-            )?;
+            host.persist(record)?;
+            channel.send(&json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": "error", "code": "expired"}))?;
+            host.finished(record);
             return Err(FlowError::Expired);
         }
-        let Some(line) = read_line(reader)? else {
-            cancel_record(&mut record, clock()).map_err(FlowError::Pairing)?;
-            save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-            return Err(FlowError::Closed);
+        let line = match channel.recv() {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                host.cancelled("linkLost");
+                host.persist(record)?;
+                host.finished(record);
+                return Err(FlowError::Closed);
+            }
+            Err(FlowError::Expired) => {
+                record.expire_if_due(clock());
+                host.persist(record)?;
+                let _ = channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "error",
+                    "code": "expired",
+                }));
+                host.finished(record);
+                return Err(FlowError::Expired);
+            }
+            Err(error) => {
+                cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                host.cancelled("linkLost");
+                host.persist(record)?;
+                host.finished(record);
+                return Err(error);
+            }
         };
         let message: Incoming = match parse_message(&line) {
             Ok(message) => message,
             Err(ParseFailure::UnknownField { field }) => {
-                emit(
-                    writer,
-                    json!({
-                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                        "kind": "error",
-                        "code": "invalidMessage",
-                        "detail": format!("campo sconosciuto: {field}"),
-                    }),
-                )?;
+                channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "error",
+                    "code": "invalidMessage",
+                    "detail": format!("campo sconosciuto: {field}"),
+                }))?;
                 continue;
             }
             Err(ParseFailure::Invalid { detail }) => {
-                emit(
-                    writer,
-                    json!({
-                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                        "kind": "error",
-                        "code": "invalidMessage",
-                        "detail": detail,
-                    }),
-                )?;
+                channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "error",
+                    "code": "invalidMessage",
+                    "detail": detail,
+                }))?;
                 continue;
             }
         };
         if message.schema_version() != CHANNEL_SCHEMA_VERSION {
-            emit(
-                writer,
-                json!({
-                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                    "kind": "error",
-                    "code": "unsupportedSchema",
-                }),
-            )?;
+            channel.send(&json!({
+                "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                "kind": "error",
+                "code": "unsupportedSchema",
+            }))?;
             continue;
         }
         match message {
@@ -167,38 +241,38 @@ where
                     "long" => CodeChoice::Long,
                     "short" => CodeChoice::Short,
                     _ => {
-                        emit_line(writer, "error", "invalidCode")?;
+                        send_line(channel, "error", "invalidCode")?;
                         continue;
                     }
                 };
                 let Some(share_p) = decode_hex(&share_p) else {
-                    emit_line(writer, "error", "invalidMessage")?;
+                    send_line(channel, "error", "invalidMessage")?;
                     continue;
                 };
-                match ceremony::start(&mut record, clock(), choice, &share_p) {
+                match ceremony::start(record, clock(), choice, &share_p) {
                     Ok((response, next)) => {
                         waiting = Some(next);
                         session = None;
-                        emit(
-                            writer,
-                            json!({
-                                "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                                "kind": "shareV",
-                                "shareV": hex_lower(&response.share_v),
-                                "confirmV": hex_lower(&response.confirm_v),
-                            }),
-                        )?;
+                        channel.send(&json!({
+                            "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                            "kind": "shareV",
+                            "shareV": hex_lower(&response.share_v),
+                            "confirmV": hex_lower(&response.confirm_v),
+                        }))?;
                     }
                     Err(ceremony::CeremonyError::State(PairingError::Expired)) => {
-                        save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-                        emit_line(writer, "error", "expired")?;
+                        host.persist(record)?;
+                        channel.send(&json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": "error", "code": "expired"}))?;
+                        host.finished(record);
                         return Err(FlowError::Expired);
                     }
                     Err(ceremony::CeremonyError::State(error)) => {
                         return Err(FlowError::Pairing(error));
                     }
                     Err(_) => {
-                        if refuse(shared, &mut record, clock(), writer)? {
+                        if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
+                            host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
                     }
@@ -206,17 +280,19 @@ where
             }
             Incoming::Confirm { confirm_p, .. } => {
                 let Some(waiting_now) = waiting.take() else {
-                    emit_line(writer, "error", "noExchange")?;
+                    send_line(channel, "error", "noExchange")?;
                     continue;
                 };
                 let Some(confirm_p) = decode_hex(&confirm_p) else {
-                    emit_line(writer, "error", "invalidMessage")?;
+                    send_line(channel, "error", "invalidMessage")?;
                     continue;
                 };
                 match waiting_now.finish(&confirm_p) {
                     Ok(next) => session = Some(next),
                     Err(ceremony::CeremonyError::ConfirmationFailed) => {
-                        if refuse(shared, &mut record, clock(), writer)? {
+                        if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
+                            host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
                     }
@@ -227,21 +303,24 @@ where
                 }
             }
             Incoming::Payload { message, .. } => {
-                let Some(open_session) = session.as_ref() else {
-                    emit_line(writer, "error", "noSession")?;
+                if session.is_none() {
+                    send_line(channel, "error", "noSession")?;
                     continue;
-                };
+                }
                 let Some(message) = decode_hex(&message) else {
-                    emit_line(writer, "error", "invalidMessage")?;
+                    send_line(channel, "error", "invalidMessage")?;
                     continue;
                 };
+                let open_session = session.as_ref().expect("sessione verificata");
                 let description = match open_session.open(&message) {
                     Ok(description) => description,
                     Err(ceremony::CeremonyError::State(error)) => {
                         return Err(FlowError::Pairing(error));
                     }
                     Err(_) => {
-                        if refuse(shared, &mut record, clock(), writer)? {
+                        if refuse(host, record, clock(), channel)? {
+                            host.cancelled("attempts");
+                            host.finished(record);
                             return Err(FlowError::AttemptsExhausted);
                         }
                         continue;
@@ -253,15 +332,16 @@ where
                 match record.propose(now, description.proposal(id)) {
                     Ok(()) => {}
                     Err(PairingError::Expired) | Err(PairingError::AlreadyResolved { .. }) => {
-                        save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-                        emit_line(writer, "error", "expired")?;
+                        host.persist(record)?;
+                        channel.send(&json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": "error", "code": "expired"}))?;
+                        host.finished(record);
                         return Err(FlowError::Expired);
                     }
                     Err(error) => return Err(FlowError::Pairing(error)),
                 }
-                save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-                let hub_public_key = identity::hub_public_key(shared.verified_root())
-                    .map_err(FlowError::Identity)?;
+                host.persist(record)?;
+                let hub_public_key =
+                    identity::hub_public_key(host.verified_root()).map_err(FlowError::Identity)?;
                 let code = open_session
                     .verification_code(&hub_public_key, description.public_key())
                     .map_err(FlowError::Ceremony)?;
@@ -276,68 +356,67 @@ where
                     code: code.clone(),
                     hub_public_key: hex_lower(&hub_public_key),
                 };
-                emit(
-                    writer,
-                    json!({
-                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                        "kind": "verify",
-                        "pairingId": pending.pairing_id,
-                        "hubPublicKey": pending.hub_public_key,
-                        "code": pending.code,
-                        "name": pending.name,
-                        "fingerprint": pending.fingerprint,
-                        "controllerId": pending.controller_id,
-                    }),
-                )?;
+                channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "verify",
+                    "pairingId": pending.pairing_id,
+                    "hubPublicKey": pending.hub_public_key,
+                    "code": pending.code,
+                    "name": pending.name,
+                    "fingerprint": pending.fingerprint,
+                    "controllerId": pending.controller_id,
+                }))?;
+                host.awaiting(&pending);
                 if !confirm(&pending) {
-                    cancel_record(&mut record, clock()).map_err(FlowError::Pairing)?;
-                    save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-                    emit(
-                        writer,
-                        json!({
+                    if record.expire_if_due(clock()) {
+                        host.persist(record)?;
+                        let _ = channel.send(&json!({
                             "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                            "kind": "cancelled",
-                            "reason": "localConfirmation",
-                        }),
-                    )?;
+                            "kind": "error",
+                            "code": "expired",
+                        }));
+                        host.cancelled("expired");
+                        host.finished(record);
+                        return Err(FlowError::Expired);
+                    }
+                    host.cancelled("localConfirmation");
+                    cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                    host.persist(record)?;
+                    channel.send(&json!({
+                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                        "kind": "cancelled",
+                        "reason": "localConfirmation",
+                    }))?;
+                    host.finished(record);
                     return Err(FlowError::Refused);
                 }
-                let committed = commit::run(
-                    shared,
-                    &mut record,
-                    clock(),
-                    open_session,
-                    &description,
-                    &mut journal,
-                )
-                .map_err(FlowError::Commit)?;
-                emit(
-                    writer,
-                    json!({
-                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                        "kind": "confirmed",
-                        "pairingId": record.pairing_id(),
-                        "nonce": committed.outcome.nonce,
-                        "state": "confirmed",
-                        "mac": committed.outcome.mac,
-                    }),
-                )?;
+                host.committing(record.pairing_id());
+                let open_session = session.take().expect("sessione verificata");
+                let committed = host.commit(record, clock(), open_session, description)?;
+                channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "confirmed",
+                    "pairingId": record.pairing_id(),
+                    "nonce": committed.outcome.nonce,
+                    "state": "confirmed",
+                    "mac": committed.outcome.mac,
+                }))?;
+                host.finished(record);
                 return Ok(FlowOutcome {
                     pairing_id: record.pairing_id().to_owned(),
                     committed,
                 });
             }
             Incoming::Cancel { .. } => {
-                cancel_record(&mut record, clock()).map_err(FlowError::Pairing)?;
-                save(shared.verified_root(), &record).map_err(FlowError::Pairing)?;
-                emit(
-                    writer,
-                    json!({
-                        "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                        "kind": "cancelled",
-                        "reason": "controller",
-                    }),
-                )?;
+                host.cancelled("controller");
+                cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                host.persist(record)?;
+                channel.send(&json!({
+                    "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                    "kind": "cancelled",
+                    "reason": "controller",
+                }))?;
+                host.finished(record);
                 return Err(FlowError::Cancelled);
             }
         }
@@ -373,35 +452,97 @@ fn cancel_record(record: &mut Record, now_ms: u64) -> Result<(), PairingError> {
     }
 }
 
-fn refuse<W: Write>(
-    shared: &SharedRoot,
+fn refuse<H: Host, T: Channel>(
+    host: &mut H,
     record: &mut Record,
     now_ms: u64,
-    writer: &mut W,
+    channel: &mut T,
 ) -> Result<bool, FlowError> {
-    record.refuse(now_ms).map_err(FlowError::Pairing)?;
-    save(shared.verified_root(), record).map_err(FlowError::Pairing)?;
-    emit(
-        writer,
-        json!({
-            "schemaVersion": CHANNEL_SCHEMA_VERSION,
-            "kind": "refused",
-            "attempts": record.attempts(),
-            "maxAttempts": super::MAX_ATTEMPTS,
-        }),
-    )?;
+    // L'ultimo tentativo annulla il record ma il controller deve comunque
+    // leggere il rifiuto e la chiusura: il conteggio è già stato persistito.
+    match record.refuse(now_ms) {
+        Ok(()) | Err(PairingError::AttemptsExhausted { .. }) => {}
+        Err(error) => return Err(FlowError::Pairing(error)),
+    }
+    host.persist(record)?;
+    channel.send(&json!({
+        "schemaVersion": CHANNEL_SCHEMA_VERSION,
+        "kind": "refused",
+        "attempts": record.attempts(),
+        "maxAttempts": super::MAX_ATTEMPTS,
+    }))?;
     if record.state() == State::Cancelled {
-        emit(
-            writer,
-            json!({
-                "schemaVersion": CHANNEL_SCHEMA_VERSION,
-                "kind": "cancelled",
-                "reason": "attempts",
-            }),
-        )?;
+        channel.send(&json!({
+            "schemaVersion": CHANNEL_SCHEMA_VERSION,
+            "kind": "cancelled",
+            "reason": "attempts",
+        }))?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Canale a standard input e output del comando `totum pair`.
+struct StdioChannel<'a, R: BufRead, W: Write> {
+    reader: &'a mut R,
+    writer: &'a mut W,
+}
+
+impl<R: BufRead, W: Write> Channel for StdioChannel<'_, R, W> {
+    fn recv(&mut self) -> Result<Option<String>, FlowError> {
+        read_line(self.reader)
+    }
+
+    fn send(&mut self, value: &Value) -> Result<(), FlowError> {
+        emit(self.writer, value.clone())
+    }
+}
+
+/// Ospite del canale a standard input e output: journal proprio, commit sul
+/// journal, nessuno stato pubblicato.
+struct JournalHost<'a> {
+    shared: &'a SharedRoot,
+    journal: &'a mut Journal,
+}
+
+impl Host for JournalHost<'_> {
+    fn verified_root(&self) -> &VerifiedRoot {
+        self.shared.verified_root()
+    }
+
+    fn persist(&mut self, record: &Record) -> Result<(), FlowError> {
+        save(self.shared.verified_root(), record)
+            .map(|_| ())
+            .map_err(FlowError::Pairing)
+    }
+
+    fn awaiting(&mut self, _pending: &Pending) {}
+
+    fn committing(&mut self, _pairing_id: &str) {}
+
+    fn commit(
+        &mut self,
+        record: &mut Record,
+        now_ms: u64,
+        session: Session,
+        description: ControllerDescription,
+    ) -> Result<Committed, FlowError> {
+        commit::run(
+            self.shared,
+            record,
+            now_ms,
+            &session,
+            &description,
+            self.journal,
+        )
+        .map_err(FlowError::Commit)
+    }
+
+    fn finished(&mut self, _record: &Record) {}
+}
+
+fn send_line<T: Channel>(channel: &mut T, kind: &str, code: &str) -> Result<(), FlowError> {
+    channel.send(&json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": kind, "code": code}))
 }
 
 fn emit<W: Write>(writer: &mut W, value: Value) -> Result<(), FlowError> {
@@ -411,13 +552,6 @@ fn emit<W: Write>(writer: &mut W, value: Value) -> Result<(), FlowError> {
     writer.write_all(line.as_bytes()).map_err(io_error)?;
     writer.write_all(b"\n").map_err(io_error)?;
     writer.flush().map_err(io_error)
-}
-
-fn emit_line<W: Write>(writer: &mut W, kind: &str, code: &str) -> Result<(), FlowError> {
-    emit(
-        writer,
-        json!({"schemaVersion": CHANNEL_SCHEMA_VERSION, "kind": kind, "code": code}),
-    )
 }
 
 fn read_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, FlowError> {
@@ -543,6 +677,8 @@ pub enum FlowError {
     Commit(CommitError),
     /// Chiave pubblica dell'hub non disponibile.
     Identity(IdentityError),
+    /// Un lavoro affidato al thread dell'hub è fallito o non ha risposto.
+    Remote { detail: String },
     /// Radice o entropia non disponibili.
     Platform(platform::PlatformError),
     /// Esiste una finestra ancora viva.
@@ -574,6 +710,7 @@ impl fmt::Display for FlowError {
             Self::Ceremony(error) => write!(formatter, "cerimonia: {error}"),
             Self::Commit(error) => write!(formatter, "commit: {error}"),
             Self::Identity(error) => write!(formatter, "identità: {error}"),
+            Self::Remote { detail } => write!(formatter, "thread dell'hub: {detail}"),
             Self::Platform(error) => write!(formatter, "radice di stato: {error}"),
             Self::AlreadyOpen { state } => {
                 write!(formatter, "finestra di pairing ancora presente: {state:?}")

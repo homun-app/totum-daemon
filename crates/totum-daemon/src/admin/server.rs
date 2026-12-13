@@ -20,14 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use totum_contract::{AdminMessage, Body, Message, decode, encode};
+use totum_contract::{Message, decode, encode};
 
 use crate::platform;
 
 use super::endpoint::Bound;
 use super::error::AdminError;
 use super::status::Status;
-use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS};
+use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS, PairingHandle};
 use crate::resident::SummaryCell;
 
 /// Endpoint in ascolto con il conteggio delle connessioni servite.
@@ -36,6 +36,7 @@ pub struct Listener {
     bound: Bound,
     live: Arc<AtomicUsize>,
     status: Status,
+    pairing: PairingHandle,
 }
 
 impl Listener {
@@ -48,7 +49,14 @@ impl Listener {
             bound: Bound::bind(root, super::EndpointKind::Admin)?,
             live: Arc::new(AtomicUsize::new(0)),
             status: Status::new(identity),
+            pairing: PairingHandle::default(),
         })
+    }
+
+    /// Finestra di pairing del processo residente (D12 P6); il thread
+    /// dell'hub vi collega il servizio all'avvio.
+    pub(crate) fn pairing(&self) -> &PairingHandle {
+        &self.pairing
     }
 
     /// Percorso nominale dell'endpoint in ascolto.
@@ -104,12 +112,13 @@ impl Listener {
         }
         self.live.fetch_add(1, Ordering::AcqRel);
         let status = self.status.clone();
+        let pairing = self.pairing.clone();
         let live = Arc::clone(&self.live);
         match thread::Builder::new()
             .name("totum-admin".to_owned())
             .spawn(move || {
                 let _slot = Slot(live);
-                handle(stream, status);
+                handle(stream, status, pairing);
             }) {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -132,7 +141,7 @@ impl Drop for Slot {
     }
 }
 
-fn handle(mut stream: UnixStream, status: Status) {
+fn handle(mut stream: UnixStream, status: Status, pairing: PairingHandle) {
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     let Ok(document) = super::frame::read_document(&mut stream, deadline) else {
         return;
@@ -141,10 +150,7 @@ fn handle(mut stream: UnixStream, status: Status) {
         return;
     };
     let Message { envelope, body } = request;
-    let Body::Admin(AdminMessage::GetStatus(_)) = body else {
-        return;
-    };
-    let Ok(response) = status.report(&envelope) else {
+    let Some(response) = super::respond(&status, &pairing, envelope, body) else {
         return;
     };
     let Ok(text) = encode(&response) else {

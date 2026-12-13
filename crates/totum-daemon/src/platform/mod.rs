@@ -318,6 +318,39 @@ pub fn random_bytes(buffer: &mut [u8]) -> Result<(), PlatformError> {
     }
 }
 
+/// Nome del computer da mostrare nel QR del pairing (D12 P6).
+///
+/// È il nome host del sistema, senza caratteri di controllo e lungo al più 64
+/// caratteri; se il sistema non lo espone leggibile, il nome è `totum`. Non è
+/// un'identità: serve soltanto a riconoscere il computer nella schermata del
+/// controller.
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    let raw = {
+        let uname = rustix::system::uname();
+        std::str::from_utf8(uname.nodename().to_bytes())
+            .ok()
+            .map(str::to_owned)
+    };
+    #[cfg(windows)]
+    let raw = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(unix, windows)))]
+    let raw: Option<String> = None;
+
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "totum".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
 /// Nome del file di lock di istanza unica nella radice di stato.
 pub const LOCK_FILE: &str = "state.lock";
 

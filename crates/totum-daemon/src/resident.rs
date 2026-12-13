@@ -76,6 +76,8 @@ use crate::controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::controller_registry::{self, ControllerGrants};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::pairing::endpoint;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::platform::SharedRoot;
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
@@ -958,6 +960,67 @@ fn supervise(supervisor: &mut Supervisor, mut requests: Requests) {
     });
 }
 
+/// Lavori della finestra di pairing serviti dal thread dell'hub (D12 P6).
+///
+/// Il journal ha un solo proprietario (AD-029): il commit dell'associazione e
+/// la riconciliazione di un record `committing` passano da qui, con l'accesso
+/// esclusivo dell'hub, e la risposta torna al thread della cerimonia.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct PairingWorker {
+    jobs: mpsc::Receiver<endpoint::Job>,
+    shared: SharedRoot,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl PairingWorker {
+    fn new(jobs: mpsc::Receiver<endpoint::Job>, shared: SharedRoot) -> Self {
+        Self { jobs, shared }
+    }
+
+    /// Serve i lavori già in coda; vero se ne ha servito almeno uno.
+    fn drain(&mut self, hub: &mut Hub) -> bool {
+        let mut served = false;
+        loop {
+            let Ok(job) = self.jobs.try_recv() else {
+                return served;
+            };
+            served = true;
+            match job {
+                endpoint::Job::Commit {
+                    mut record,
+                    session,
+                    description,
+                    reply,
+                } => {
+                    let result = crate::pairing::commit::run(
+                        &self.shared,
+                        &mut record,
+                        now_unix_ms(),
+                        &session,
+                        &description,
+                        hub.journal_mut(),
+                    )
+                    .map(|committed| (committed, *record))
+                    .map_err(|error| error.to_string());
+                    let _ = reply.send(result);
+                }
+                endpoint::Job::Reconcile { mut record, reply } => {
+                    let result = match crate::pairing::commit::reconcile(
+                        &self.shared,
+                        &mut record,
+                        hub.journal_mut(),
+                    ) {
+                        Ok(Some(committed)) => Ok((committed, *record)),
+                        Ok(None) => Err("il record non è più in commit".to_owned()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    }
+}
+
 /// Richieste in attesa del thread dell'hub: l'endpoint del controller (M3.2,
 /// AD-032; M3.3, AD-033) e, se il canale è acceso, la superficie B del canale
 /// (D13 P5). Il servizio del controller e il broker della superficie B girano
@@ -981,6 +1044,9 @@ struct Requests {
     /// Falso quando il canale della superficie B non ha più mittenti: nessuna
     /// connessione del canale è aperta o il canale è spento.
     surface_open: bool,
+    /// Lavori della finestra di pairing (D12 P6), `None` quando il processo
+    /// non la serve.
+    pairing: Option<PairingWorker>,
 }
 
 /// Prima richiesta letta in un giro, con il canale da cui arriva.
@@ -995,6 +1061,7 @@ impl Requests {
     fn new(
         inbox: mpsc::Receiver<controller::Request>,
         surface: Option<mpsc::Receiver<surface::Request>>,
+        pairing: Option<PairingWorker>,
     ) -> Self {
         Self {
             inbox,
@@ -1003,14 +1070,19 @@ impl Requests {
             surface_open: surface.is_some(),
             broker: surface.as_ref().map(|_| surface::Broker::new()),
             surface,
+            pairing,
         }
     }
 
     fn serve(&mut self, hub: &mut Hub, wait: Duration) -> Result<bool, HubError> {
+        let mut served = match &mut self.pairing {
+            Some(pairing) => pairing.drain(hub),
+            None => false,
+        };
         let mut budget = controller::REQUEST_BATCH;
         let first = self.wait_for_first(wait);
         let now = Instant::now();
-        let mut served = match first {
+        served |= match first {
             Some(First::Controller(request)) => {
                 budget -= 1;
                 self.service.serve(hub, request, now)?;
@@ -1300,7 +1372,25 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     } else {
         (None, None)
     };
-    let inbox = Requests::new(requests, surface);
+    // D12 P6: la finestra di pairing lavora sul thread dell'hub per il commit
+    // e per la riconciliazione; il canale amministrativo la comanda.
+    let (pairing_jobs, pairing_receiver) = mpsc::channel();
+    let pairing_service = Arc::new(endpoint::Service::new(
+        startup.shared().clone(),
+        pairing_jobs,
+    ));
+    startup
+        .admin()
+        .pairing()
+        .attach(Arc::clone(&pairing_service));
+    let inbox = Requests::new(
+        requests,
+        surface,
+        Some(PairingWorker::new(
+            pairing_receiver,
+            startup.shared().clone(),
+        )),
+    );
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
         .spawn(move || supervise(&mut supervisor, inbox))

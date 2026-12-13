@@ -15,3 +15,11 @@ path = "src/main.rs"
 # modules of D10.
 [dependencies]
 totum-daemon = { path = "../totum-daemon" }
+# D12 P6 (AD-046): matrice QR della console di pairing, MIT, zero dipendenze
+# transitive (Project Nayuki).
+qrcodegen = "=1.8.0"
+
+[dev-dependencies]
+# Prove della console di pairing (D12 P6): documenti del contratto per
+# l'endpoint amministrativo finto, senza crittografia nel crate della CLI.
+totum-contract = { path = "../totum-contract" }

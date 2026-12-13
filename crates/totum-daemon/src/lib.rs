@@ -82,8 +82,12 @@
 //! conservato, il commit ordinato con inserimento idempotente nel registro con
 //! grant vuoti e la riconciliazione in avanti di `committing`, il recupero in
 //! sola lettura e il canale di prova stdio — con la conferma locale fuori dal
-//! canale — usato da `totum pair`. Il daemon residente non legge né scrive
-//! `pairing.json`, e il pairing su rete resta a D13.
+//! canale — usato da `totum pair`. D12 P6 aggiunge [`pairing::endpoint`]: la
+//! finestra viva nel processo residente, con due porte effimere (QR e percorso
+//! manuale), il codice lungo soltanto nel QR e il commit nel thread dell'hub
+//! che ne resta l'unico proprietario; il canale amministrativo serve
+//! `openPairing`, `pairingStatus` e `pairingConfirm` (AD-046) e `totum pair`
+//! diventa la console della finestra, restando a stdio con il daemon fermo.
 
 pub mod adapter_host;
 pub mod administration;
