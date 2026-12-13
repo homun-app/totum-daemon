@@ -177,6 +177,12 @@ fn serve(listener: UnixListener, opened: PairingOpened, check: String) {
             Err(error) => panic!("accettazione fallita: {error}"),
         };
         let mut stream = stream;
+        // Su macOS lo stream accettato eredita `O_NONBLOCK` dal listener:
+        // senza questo la lettura può fallire con `WouldBlock` prima che la
+        // console abbia scritto la richiesta.
+        stream
+            .set_nonblocking(false)
+            .expect("stream accettato bloccante");
         let request = read_request(&mut stream);
         let Body::Admin(body) = &request.body else {
             continue;
