@@ -1346,6 +1346,9 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         }
         _ => None,
     };
+    // D12 P7: la porta che il QR dichiara è quella del listener effettivamente
+    // aperto, non quella della configurazione.
+    let channel_port = channel.as_ref().map(channel::Server::port);
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = startup.take_controller();
     let journal = startup
@@ -1378,6 +1381,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     let pairing_service = Arc::new(endpoint::Service::new(
         startup.shared().clone(),
         pairing_jobs,
+        channel_port,
     ));
     startup
         .admin()

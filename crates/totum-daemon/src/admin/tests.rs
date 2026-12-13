@@ -264,7 +264,7 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
     let scratch = PairingScratch::new();
     let shared = scratch.shared();
     let (jobs, _receiver) = std::sync::mpsc::channel();
-    let service = std::sync::Arc::new(endpoint::Service::new(shared, jobs));
+    let service = std::sync::Arc::new(endpoint::Service::new(shared, jobs, None));
     let handle = PairingHandle::default();
     handle.attach(std::sync::Arc::clone(&service));
     let status = Status::new(&identity::Identity::initial());

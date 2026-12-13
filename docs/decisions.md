@@ -1508,3 +1508,25 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Decisione.** `pairing::flow` espone un nucleo riusabile che riceve un committer (stdio: journal proprio; rete: lavoro all'hub) e una consegna della finestra (stdio: `window` con codici verso il canale di prova; QR: nessun `window`; manuale: `window` senza codici). `pairing::endpoint::Service`, creato all'avvio e collegato al residente con il mittente dei lavori, apre al massimo una finestra: record schema 2 invariato, certificato dell'hub per il `pin`, due socket dual-stack da `socket2`, indirizzi primari per famiglia, QR `totum://pair/1` conforme a C1, fasi `inactive`, `listening`, `awaitingConfirmation`, `committing`, `confirmed`, `cancelled`, `failed`, `expired` e conferma locale via `pairingConfirm`. Il contratto di superficie A guadagna `openPairing`/`pairingOpened`, `pairingStatus`/`pairingStatusReport`, `pairingConfirm`/`pairingDecision` e `pairingError`. `totum pair` sceglie: daemon raggiungibile → console di rete, altrimenti stdio di D12. Il controller entra nel registro senza grant (ADR-035) e il primo contatto TLS chiude il record.
 
 **Conseguenze.** Il pairing diventa possibile con il daemon residente e su un telefono reale, con il codice lungo fuori dalla rete e la conferma locale obbligatoria. Il journal resta a un solo proprietario e la cerimonia non blocca hub, canale né amministrazione. Un record residuo `committing` viene riconciliato all'apertura della finestra successiva. Il QR non porta la porta del canale: il client la riceverà con C2. Il firewall di Windows può chiedere l'autorizzazione alla prima finestra.
+
+**Aggiornamento (D12 P7).** La frase sul QR senza porta del canale è superata da AD-047: il QR porta `tls=<porta>` quando il canale è abilitato.
+
+## AD-047 — Porta del canale TLS nel QR di pairing (D12 P7)
+
+**Data:** 13 dicembre 2026. **Stato:** autorizzata dal proprietario il 13 dicembre 2026 e in attuazione con D12 P7. **Ambito:** `pairing::endpoint` (porta del canale nel servizio e in `build_qr`), `resident` (porta del listener al servizio), `totum-cli` (riga della console), documentazione e prove. Specifica in [pairing-endpoint.md](pairing-endpoint.md).
+
+**Contesto.** Il client C2 deve collegarsi all'hub dopo la cerimonia, ma il QR di D12 P6 non dichiara la porta effimera su cui il residente ascolta il canale TLS (D13 P5): le due porte del QR servono solo alla cerimonia e muoiono con la finestra. Senza la porta il telefono non ha un indirizzo a cui tornare dopo il pairing, e non esiste ancora una discovery che la sostituisca.
+
+**Alternative valutate.**
+
+- **Un campo nuovo nel contratto `PairingOpened`.** Avrebbe reso la porta un dato della superficie A, con validazione e compatibilità proprie, mentre il QR è già il canale fuori banda che il client decodifica. Rifiutata: la porta resta dentro `qr`, che è una stringa già limitata a 2048 byte.
+- **`totum://pair/2`.** Avrebbe rotto il parser C1 e imposto doppio parsing al client. Rifiutata: parametro opzionale nella versione 1; il client C1 continua a leggere i QR senza `tls` e solo quello nuovo richiede l'aggiornamento.
+- **Lettura di `channel.json` dal servizio di pairing.** Avrebbe duplicato la configurazione e potuto discordare dal listener effettivamente aperto (porta occupata, canale spento dopo l'avvio). Rifiutata: la porta arriva da `resident::start`, la stessa passata a `channel::Server::bind`, ed è `Some` solo se il bind è riuscito.
+- **Porta nel QR obbligatoria.** Avrebbe reso il pairing impossibile senza canale, rompendo D12 P6 e i test esistenti. Rifiutata: il QR resta quello di P6 senza canale; è il client C2 a rifiutarlo.
+- **Parametro opzionale `tls` nel QR v1, porta dal residente, riga nella console.** Scelta.
+
+**Decisione.** `pairing::endpoint::Service` porta con sé `channel: Option<u16>`, passato da `resident::start` con la porta del listener TLS quando `channel.json` è abilitato e il bind è riuscito; il servizio non apre né chiude quel listener. `build_qr` aggiunge `&tls=<porta>` dopo `name` e prima degli `addr`, una sola volta, con la porta canonica per costruzione (`u16`, 1024–65535, senza zeri iniziali). Senza canale il QR resta quello di D12 P6 e `openPairing` non cambia esito. `totum pair` stampa `Canale TLS: porta <n>` quando il parametro c'è, altrimenti `Canale TLS: non abilitato (totum channel enable)`. Il contratto e le fasi non cambiano.
+
+**Conseguenze.** Il QR di pairing è sufficiente al client C2 per raggiungere il canale TLS dopo la cerimonia, senza discovery né un secondo canale fuori banda. Un client C1 rifiuta `tls` come parametro sconosciuto: finché il client C2 non è distribuito, client e daemon si aggiornano insieme e il QR con canale non è leggibile dalle build C1; è un limite dichiarato. La porta resta quella configurata, quindi cambiarla invalida gli indirizzi già associati e richiede un nuovo pairing. Le prove sono P7-01…P7-04 di [pairing-endpoint.md](pairing-endpoint.md).
+
+**Revisione.** Il collegamento TLS del client, la prima consegna e la superficie B reale sono C2; nessun'altra modifica al daemon è inclusa.

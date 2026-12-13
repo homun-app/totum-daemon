@@ -86,6 +86,25 @@ impl Scratch {
     fn file(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
+
+    /// Scrive un documento della radice con la protezione che `platform`
+    /// pretenderà.
+    fn write_document(&self, name: &str, bytes: &[u8]) {
+        let path = self.state().join(name);
+        fs::write(&path, bytes).expect("documento scritto");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("protezione del documento");
+    }
+}
+
+/// Porta effimera scelta dal sistema, come farà il bind del canale.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("porta effimera");
+    listener.local_addr().expect("indirizzo").port()
+}
+
+fn channel_document(port: u16) -> Vec<u8> {
+    format!("{{\"schemaVersion\":1,\"enabled\":true,\"port\":{port}}}\n").into_bytes()
 }
 
 impl Drop for Scratch {
@@ -309,4 +328,64 @@ fn p6_08_the_resident_pairs_a_controller_and_registers_it_without_grants() {
     assert_eq!(entry.state, ControllerState::Active);
     assert_eq!(entry.grants, ControllerGrants::none());
     assert!(entry.public_key.is_some());
+}
+
+/// D12 P7-02: con il canale abilitato il QR porta la porta del listener che
+/// il residente ha già aperto; la porta è canonica e compare una sola volta.
+#[test]
+fn p7_02_the_open_window_publishes_the_channel_port() {
+    let scratch = Scratch::new("channel");
+    let port = free_port();
+    scratch.write_document("channel.json", &channel_document(port));
+    let mut daemon = Running::spawn(&scratch);
+    daemon.wait_ready();
+    let socket = scratch.state().join("admin.sock");
+
+    let opened = open_pairing(&socket);
+    assert!(
+        opened.qr.contains(&format!("&tls={port}&addr=")),
+        "porta del canale assente dal QR: {}",
+        opened.qr
+    );
+    assert_eq!(
+        opened.qr.matches("&tls=").count(),
+        1,
+        "porta duplicata: {}",
+        opened.qr
+    );
+    let (before, after) = opened.qr.split_once("&tls=").expect("parametro del canale");
+    assert!(
+        before.contains("&name="),
+        "il canale precede il nome: {}",
+        opened.qr
+    );
+    assert!(
+        after.starts_with(&format!("{port}&addr=")),
+        "porta non canonica: {}",
+        opened.qr
+    );
+
+    // La porta dichiarata è quella del listener vero: il canale risponde.
+    TcpStream::connect(("127.0.0.1", port)).expect("canale in ascolto");
+
+    daemon.stop();
+}
+
+/// D12 P7-02 (complemento): senza `channel.json` il QR resta quello di P6.
+#[test]
+fn p7_02_without_a_channel_the_qr_carries_no_tls() {
+    let scratch = Scratch::new("nochannel");
+    let mut daemon = Running::spawn(&scratch);
+    daemon.wait_ready();
+    let socket = scratch.state().join("admin.sock");
+
+    let opened = open_pairing(&socket);
+    assert!(
+        !opened.qr.contains("tls="),
+        "parametro del canale inatteso: {}",
+        opened.qr
+    );
+    assert!(opened.qr.contains("&addr="), "{}", opened.qr);
+
+    daemon.stop();
 }

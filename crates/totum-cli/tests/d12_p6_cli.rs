@@ -245,11 +245,12 @@ fn serve(listener: UnixListener, opened: PairingOpened, check: String) {
     panic!("l'endpoint finto non ha concluso la finestra entro {PATIENCE:?}");
 }
 
-fn synthetic_opened() -> PairingOpened {
+fn synthetic_opened(with_channel: bool) -> PairingOpened {
     let pairing_id = hex(0x11, 32);
     let expires_at_ms = now_ms() + 120_000;
+    let channel = if with_channel { "&tls=7777" } else { "" };
     let qr = format!(
-        "totum://pair/1?id={pairing_id}&code={}&salt={}&exp={expires_at_ms}&pin={}&name=Computer+di+prova&addr=127.0.0.1:45678",
+        "totum://pair/1?id={pairing_id}&code={}&salt={}&exp={expires_at_ms}&pin={}&name=Computer+di+prova{channel}&addr=127.0.0.1:45678",
         hex(0x22, 64),
         hex(0x33, 32),
         hex(0x44, 64),
@@ -263,14 +264,14 @@ fn synthetic_opened() -> PairingOpened {
     }
 }
 
-#[test]
-fn p6_09_the_console_pairs_and_reports_the_outcome_on_a_terminal() {
+/// Avvia la console su un terminale vero contro l'endpoint finto e
+/// restituisce il transcript.
+fn run_console(opened: PairingOpened) -> String {
     let scratch = Scratch::new("console");
     let state = scratch.initialize();
     let socket = state.join("admin.sock");
     let listener = UnixListener::bind(&socket).expect("endpoint finto");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("protezione del socket");
-    let opened = synthetic_opened();
     let pairing_id = opened.pairing_id.clone();
     let server = thread::spawn(move || serve(listener, opened, pairing_id));
 
@@ -296,9 +297,17 @@ fn p6_09_the_console_pairs_and_reports_the_outcome_on_a_terminal() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    server.join().expect("endpoint finto");
+    transcript
+}
+
+#[test]
+fn p6_09_the_console_pairs_and_reports_the_outcome_on_a_terminal() {
+    let transcript = run_console(synthetic_opened(true));
     for line in [
         "Finestra di pairing aperta su questo computer.",
         "URI: totum://pair/1?",
+        "Canale TLS: porta 7777",
         "Codice breve: 123456",
         "Controller: Controller di prova",
         "Codice di verifica: 87654321",
@@ -310,7 +319,19 @@ fn p6_09_the_console_pairs_and_reports_the_outcome_on_a_terminal() {
             "riga assente: {line}\n{transcript}"
         );
     }
-    server.join().expect("endpoint finto");
+}
+
+#[test]
+fn p7_04_the_console_reports_a_disabled_channel() {
+    let transcript = run_console(synthetic_opened(false));
+    assert!(
+        transcript.contains("Canale TLS: non abilitato (totum channel enable)"),
+        "avviso del canale assente:\n{transcript}"
+    );
+    assert!(
+        !transcript.contains("Canale TLS: porta"),
+        "porta del canale inattesa:\n{transcript}"
+    );
 }
 
 #[test]
