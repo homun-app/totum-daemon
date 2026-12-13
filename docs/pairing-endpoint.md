@@ -26,7 +26,7 @@ Fuori dal passo:
 
 ## Formato del QR
 
-La stringa è quella della specifica C1, senza aggiunte:
+La stringa è quella della specifica C1, con la sola aggiunta opzionale del canale prevista da D12 P7:
 
 ```
 totum://pair/1?id=<32 hex>&code=<64 hex>&salt=<32 hex>&exp=<ms>

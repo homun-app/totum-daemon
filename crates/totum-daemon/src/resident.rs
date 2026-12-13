@@ -1332,12 +1332,6 @@ impl Resident {
 pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
     let adapters = configured_adapters(startup.verified_root())?;
     let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
-    // D12 P7: la porta che il QR dichiara è quella del listener già aperto
-    // qui sotto; senza canale il QR resta quello di D12 P6.
-    let channel_port = settings
-        .as_ref()
-        .filter(|settings| settings.enabled())
-        .map(channel::Settings::port);
     let channel = match settings {
         Some(settings) if settings.enabled() => {
             let certificate = channel::cert::load_or_create(startup.verified_root())
@@ -1352,6 +1346,9 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         }
         _ => None,
     };
+    // D12 P7: la porta che il QR dichiara è quella del listener effettivamente
+    // aperto, non quella della configurazione.
+    let channel_port = channel.as_ref().map(channel::Server::port);
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let controller = startup.take_controller();
     let journal = startup
