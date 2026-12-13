@@ -196,6 +196,10 @@ pub struct Service {
     /// apertura concorrente.
     opening: Mutex<()>,
     next_token: AtomicU64,
+    /// Porta del canale TLS già in ascolto all'avvio: entra nel QR come
+    /// `tls=<porta>` perché il client la usi dopo la cerimonia. Assente senza
+    /// canale abilitato; il servizio non apre né chiude quel listener.
+    channel: Option<u16>,
 }
 
 impl fmt::Debug for Service {
@@ -211,13 +215,17 @@ impl fmt::Debug for Service {
 
 impl Service {
     /// Servizio collegato al thread dell'hub.
-    pub fn new(shared: SharedRoot, jobs: Sender<Job>) -> Self {
+    ///
+    /// `channel` è la porta del canale TLS quando il residente la ascolta:
+    /// senza canale il QR resta quello di D12 P6.
+    pub fn new(shared: SharedRoot, jobs: Sender<Job>, channel: Option<u16>) -> Self {
         Self {
             shared,
             jobs: Some(jobs),
             state: Mutex::new(Window::default()),
             opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
+            channel,
         }
     }
 
@@ -230,6 +238,7 @@ impl Service {
             state: Mutex::new(Window::default()),
             opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
+            channel: None,
         }
     }
 
@@ -344,6 +353,7 @@ impl Service {
             &pin,
             &platform::hostname(),
             &addresses(qr_port),
+            self.channel,
         );
 
         let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
@@ -973,14 +983,15 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Costruisce l'URI del QR: `id`, `code`, `salt`, `exp`, `pin`, `name` e un
-/// `addr` per famiglia.
+/// Costruisce l'URI del QR: `id`, `code`, `salt`, `exp`, `pin`, `name`, la
+/// porta del canale quando c'è e un `addr` per famiglia.
 fn build_qr(
     record: &Record,
     long_code: &str,
     pin: &str,
     name: &str,
     addresses: &[String],
+    channel: Option<u16>,
 ) -> String {
     let mut uri = format!(
         "totum://pair/1?id={}&code={}&salt={}&exp={}&pin={}&name={}",
@@ -991,6 +1002,10 @@ fn build_qr(
         pin,
         percent(name),
     );
+    if let Some(port) = channel {
+        // La porta è già canonica (u16): niente zeri iniziali né `0`.
+        uri.push_str(&format!("&tls={port}"));
+    }
     for address in addresses {
         uri.push_str("&addr=");
         uri.push_str(&percent(address));
@@ -1098,5 +1113,27 @@ mod tests {
             );
             assert_ne!(address, "127.0.0.1:0");
         }
+    }
+
+    #[test]
+    fn the_channel_port_follows_the_name_and_precedes_the_addresses() {
+        let record = Record::start(1_767_225_600_000).expect("record");
+        let long_code = hex(&[0x22; 32]);
+        let pin = hex(&[0x44; 32]);
+        let addresses = vec!["192.0.2.10:5000".to_owned()];
+
+        let with_channel = build_qr(&record, &long_code, &pin, "Studio", &addresses, Some(7777));
+        assert!(
+            with_channel.contains("&name=Studio&tls=7777&addr=192.0.2.10%3A5000"),
+            "{with_channel}"
+        );
+        assert_eq!(with_channel.matches("&tls=").count(), 1, "{with_channel}");
+
+        let without_channel = build_qr(&record, &long_code, &pin, "Studio", &addresses, None);
+        assert!(!without_channel.contains("tls="), "{without_channel}");
+        assert!(
+            without_channel.contains("&name=Studio&addr="),
+            "{without_channel}"
+        );
     }
 }

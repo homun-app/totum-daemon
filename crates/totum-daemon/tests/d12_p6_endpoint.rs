@@ -207,7 +207,7 @@ fn the_qr_satisfies_the_client_rules_and_parses_back() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared, jobs));
+    let service = Arc::new(endpoint::Service::new(shared, jobs, None));
     let opened = service.open(now_ms()).expect("finestra aperta");
 
     assert_eq!(service.status().phase, PairingPhase::Listening);
@@ -265,7 +265,7 @@ fn opening_follows_the_phase_rules_and_expires_without_a_controller() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let unattached = Arc::new(endpoint::Service::unattached(shared));
     assert_eq!(
@@ -302,7 +302,7 @@ fn a_leftover_record_without_a_live_window_does_not_block_the_next_window() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared, jobs));
+    let service = Arc::new(endpoint::Service::new(shared, jobs, None));
 
     // Il record di una cerimonia fallita prima del commit resta aperto su
     // disco; nessuna finestra lo osserva più.
@@ -325,7 +325,7 @@ fn concurrent_openings_leave_one_window_and_one_record() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared, jobs));
+    let service = Arc::new(endpoint::Service::new(shared, jobs, None));
 
     let (first, second) = thread::scope(|scope| {
         let first = scope.spawn(|| service.open(now_ms()));
@@ -394,7 +394,7 @@ fn a_controller_on_the_qr_port_pairs_and_verifies_the_commit() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let (side, _received) = pair_on_the_qr_port(&service, true);
     let confirmed = wait_phase(&service, PairingPhase::Confirmed);
@@ -434,7 +434,7 @@ fn the_manual_port_sends_a_window_without_codes_then_pairs() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let opened = service.open(now_ms()).expect("finestra");
     let stream =
@@ -470,7 +470,7 @@ fn five_wrong_attempts_cancel_the_window() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let opened = service.open(now_ms()).expect("finestra");
     let qr = parse_qr(&opened.qr);
@@ -511,7 +511,7 @@ fn a_local_refusal_leaves_no_association() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let (side, _received) = pair_on_the_qr_port(&service, false);
     assert!(side.mac.is_empty());
@@ -533,7 +533,7 @@ fn a_dropped_connection_cancels_with_link_lost() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     let opened = service.open(now_ms()).expect("finestra");
     let qr = parse_qr(&opened.qr);
@@ -551,7 +551,7 @@ fn confirm_checks_the_window_and_the_identifier() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     assert_eq!(
         service.confirm(&"00".repeat(16), true).unwrap_err().reason,
@@ -598,7 +598,7 @@ fn a_root_pending_commit_is_reconciled_before_a_new_window() {
     let scratch = Scratch::new();
     let shared = scratch.shared();
     let jobs = start_hub(shared.clone());
-    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs));
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     // Una finestra precedente guidata fino all'intento di commit, poi
     // rimasta `committing`: la riapertura la riconcilia in avanti.

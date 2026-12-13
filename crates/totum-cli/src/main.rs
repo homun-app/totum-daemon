@@ -1163,6 +1163,22 @@ fn pair_window() -> ExitCode {
     mutate(run_pairing)
 }
 
+/// Porta del canale TLS dichiarata dal QR (`tls=<porta>`), quando c'è.
+///
+/// Il QR è generato dal residente, ma la lettura resta stretta: cifre, nessuno
+/// zero iniziale e intervallo del canale.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn channel_port(qr: &str) -> Option<u16> {
+    let value = qr.split("&tls=").nth(1)?.split('&').next()?;
+    if value.is_empty()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|port| *port >= 1024)
+}
+
 /// Console della finestra: QR, URI, indirizzi e codice breve, poi lo stato
 /// ogni mezzo secondo e la conferma locale sul terminale.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1178,6 +1194,10 @@ fn pairing_console(opened: totum_daemon::admin::PairingOpened) -> ExitCode {
         "Indirizzi per il codice breve: {}",
         opened.manual.join(", ")
     );
+    match channel_port(&opened.qr) {
+        Some(port) => println!("Canale TLS: porta {port}"),
+        None => println!("Canale TLS: non abilitato (totum channel enable)"),
+    }
     println!("Codice breve: {}", opened.short_code);
     println!(
         "Scade fra {} secondi.",
