@@ -1,7 +1,7 @@
 # Canale del controller: trasporto, ascolto, riconoscimento, primo collegamento, superficie B e processo residente (D13 P1–P5)
 
-**Ambito: D13 passi P1–P5, 11–12 dicembre 2026 (AD-041, AD-042, AD-043,
-AD-044 e AD-045).** Descrive il trasporto cifrato e la sua configurazione come
+**Ambito: D13 passi P1–P5 e probe Rust di prova, 11–14 dicembre 2026 (AD-041,
+AD-042, AD-043, AD-044, AD-045 e AD-048).** Descrive il trasporto cifrato e la sua configurazione come
 libreria del crate `totum-daemon`, il comando `totum channel` e, da P5, il
 listener collegato al binario residente. P1–P4 usano il server in memoria e
 socket locali per le prove; P5 legge `channel.json` all'avvio, apre l'ascolto
@@ -506,6 +506,64 @@ reale) resta una verifica manuale del proprietario: due computer sulla rete di
 sviluppo, il daemon su uno con `channel.json` acceso e il client di prova
 sull'altro con il certificato dell'hub fissato.
 
+## Probe Rust di prova fra due host
+
+Il repository include l'esempio eseguibile `channel_probe`, separato dal
+binario di produzione e non collegato all'hub, per eseguire la Parte B del
+collaudo di chiusura D13 da un secondo host. Si compila con:
+
+```sh
+cargo build -p totum-daemon --example channel_probe --locked
+```
+
+Sul primo host, prima di avviare il daemon, il probe genera le identità e il
+registro schema 3:
+
+```sh
+target/debug/examples/channel_probe init --dir /percorso/chiavi
+target/debug/examples/channel_probe registry --keys /percorso/chiavi
+```
+
+`init` crea otto file `.crt.der` e `.key.der` a 0600 in una directory a 0700 e
+stampa soltanto le chiavi pubbliche compresse dei quattro ruoli (`alice`,
+`bob`, `revoked`, `stranger`); un secondo `init` sulla stessa directory non
+sovrascrive le chiavi. `registry` stampa il documento schema 3 completo per
+`alice` e `bob` con grant pieni, `revoked` come voce revocata e `stranger`
+omesso, da usare per la provvisione dell'host A con il daemon fermo. Le chiavi
+private non vengono mai stampate.
+
+Dall'host B, con la chiave pubblica dell'hub fissata tramite il certificato
+`hub.crt` oppure il pin SHA-256 esadecimale, il probe esegue la matrice:
+
+```sh
+target/debug/examples/channel_probe run --host <host-A> --port <porta> \
+  --keys /percorso/chiavi --cert /percorso/hub.crt [--daemon-log /percorso/log]
+```
+
+`run` copre TB-09 e TB-16 con richiesta HTTP, byte casuali, connessione vuota e
+raffica di sei connessioni invalide, TB-02 con la chiave non registrata, TB-03
+con il controller revocato, TB-04 con la trascrizione TLS riprodotta, TB-06 e
+TB-21 con conferma obbligatoria e decisione riuscita, TB-05 con due controller
+sulla stessa richiesta, TB-24 con la riduzione dei grant dal vivo e N20 sui byte
+TLS registrati e sul log del daemon quando fornito. Dopo le connessioni grezze
+attende dieci secondi per il limite di frequenza del listener, poi usa un client
+per ruolo e per la trascrizione. Stampa `[PASS]` o `[FAIL]` per ogni voce con un
+riepilogo finale ed esce con 1 se almeno una voce fallisce; per TB-24 attende
+INVIO dopo che l'operatore ha sostituito il registro sull'host A con i grant
+ridotti. Senza `--daemon-log` la voce N20 controlla i soli byte TLS e stampa
+una nota che rinvia alla verifica dei log sull'host A. Il probe non stampa né
+registra credenziali del relay, chiavi private o contenuti delle richieste.
+
+`crates/totum-daemon/tests/d13_probe.rs` (Unix) verifica protezione e mancata
+sovrascrittura delle chiavi e, con una HOME temporanea, abilita l'adapter di
+riferimento in modalità `requests`, provvisiona il registro schema 3, accende
+il canale e esegue lo stesso probe contro il daemon residente sostituendo il
+registro per TB-24: tutte le dieci voci devono passare. Il probe non aggiunge
+dipendenze e non cambia i binari di produzione.
+
+Il collaudo fra due host resta da eseguire e registrare: finché non è svolto,
+D13 resta aperta.
+
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
 esce con 2 e non scrive; documento canonico scritto con `--confirm`; porta
@@ -546,8 +604,9 @@ del perimetro con i grafi esatti di `cargo metadata`.
   secondo. Un guasto del thread del canale non è ancora riportato nel riepilogo
   dell'hub (`is_serving_channel` è interno alle prove).
 - Il collaudo fra due host sulla rete di sviluppo è una verifica manuale del
-  proprietario; il client reale (Flutter) e la verifica sul telefono restano
-  fuori dalla chiusura di D13 lato Rust.
+  proprietario, ora eseguibile con l'esempio `channel_probe`; finché non viene
+  eseguito e registrato, D13 resta aperta. Il client reale (Flutter) e la
+  verifica sul telefono restano fuori dalla chiusura di D13 lato Rust.
 - Non esiste ancora una cerimonia di pairing di rete: il pairing di D12 usa
   soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
