@@ -501,10 +501,21 @@ certificato dell'hub fissato e decide come un controller reale:
   snapshot riaperto è vuoto e un comando riceve
   `permissionDenied`/`sessionNotGranted` senza esecuzione.
 
-La prova fra due host sulla rete di sviluppo (TB-09 e TB-16 estese al percorso
-reale) resta una verifica manuale del proprietario: due computer sulla rete di
-sviluppo, il daemon su uno con `channel.json` acceso e il client di prova
-sull'altro con il certificato dell'hub fissato.
+La prova fra due host sulla rete di sviluppo è stata eseguita il 15 dicembre
+2026 con il probe Rust descritto sotto: host A macOS (`192.168.0.18`), host B
+Linux (`192.168.0.8`), daemon e probe al commit `ef91db4` (PR #36, AD-048),
+porta 7777, certificato dell'hub fissato tramite SHA-256
+`d73d0b2c7769d779ff29d823f91f29b75226421952241e8e332b3785dff9010e`.
+Le dieci voci TB-02, TB-03, TB-04, TB-05, TB-06, TB-09, TB-16, TB-21, TB-24 e
+N20 sono passate con riepilogo `esito: 10 superate, 0 fallite` e uscita 0;
+nessuna voce è rimasta non eseguita. Il log del daemon non è stato passato al
+probe per N20, che ha controllato i soli byte TLS e stampato la nota; i log di
+host A sono stati verificati a parte e contengono solo le tre righe di avvio,
+senza credenziali del relay, impronte delle azioni o descrizioni delle
+richieste. L'evidenza esterna è in `/tmp/totum-d13-evidence.fYlrca/esito-probe.txt`
+sull'host B, fuori dai repository. **D13 è chiuso il 15 dicembre 2026.** Il
+client Flutter reale e la verifica sul telefono restano fuori dalla chiusura di
+D13 lato Rust.
 
 ## Probe Rust di prova fra due host
 
@@ -561,8 +572,8 @@ il canale e esegue lo stesso probe contro il daemon residente sostituendo il
 registro per TB-24: tutte le dieci voci devono passare. Il probe non aggiunge
 dipendenze e non cambia i binari di produzione.
 
-Il collaudo fra due host resta da eseguire e registrare: finché non è svolto,
-D13 resta aperta.
+Il collaudo fra due host è stato eseguito il 15 dicembre 2026 e D13 è chiuso;
+l'esito è registrato sopra.
 
 Le prove di processo in `crates/totum-cli/tests/d13_channel.rs` (6) coprono:
 stato su radice assente senza creare nulla; accensione senza `--confirm` che
@@ -603,10 +614,10 @@ del perimetro con i grafi esatti di `cargo metadata`.
 - Un errore di accettazione non spegne il canale: il ciclo riprende dopo un
   secondo. Un guasto del thread del canale non è ancora riportato nel riepilogo
   dell'hub (`is_serving_channel` è interno alle prove).
-- Il collaudo fra due host sulla rete di sviluppo è una verifica manuale del
-  proprietario, ora eseguibile con l'esempio `channel_probe`; finché non viene
-  eseguito e registrato, D13 resta aperta. Il client reale (Flutter) e la
-  verifica sul telefono restano fuori dalla chiusura di D13 lato Rust.
+- Il collaudo fra due host sulla rete di sviluppo è stato eseguito il 15
+  dicembre 2026 con l'esempio `channel_probe` e D13 è chiuso. Il client reale
+  (Flutter) e la verifica sul telefono restano fuori dalla chiusura di D13 lato
+  Rust.
 - Non esiste ancora una cerimonia di pairing di rete: il pairing di D12 usa
   soltanto il canale di prova stdio.
 - Non esiste discovery: nessun mDNS, nessun annuncio e nessuna pubblicazione
