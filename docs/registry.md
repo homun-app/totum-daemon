@@ -211,8 +211,9 @@ journalare `AdapterLost`.
 
 - L'host e il riferimento restano attrezzatura di prova: il daemon residente
   avvia gli adapter che `totum agents` ha elencato in `adapters.json` — il
-  riferimento e, dal M7.1 (AD-035), l'adapter di prodotto `claude-code` con gli
-  argomenti della voce — e nessun adapter di prodotto è pubblico.
+  riferimento, dal M7.1 (AD-035) l'adapter di prodotto `claude-code` e da AD-049
+  l'adapter di prodotto `zcode`, con gli argomenti della voce — e nessun adapter
+  di prodotto è pubblico.
 - Il catalogo è in memoria; la persistenza è il journal e il replay dal floor.
 - Lo stato `offline` è una riconciliazione, non una prova che l'esecuzione sia
   terminata.

@@ -151,9 +151,9 @@ pub fn backoff_delay(consecutive_failures: u32) -> Duration {
 /// un errore che nomina il file.
 ///
 /// I nomi ammessi sono quelli di [`administration::declared_identity`]:
-/// `reference`, l'adapter sintetico di D6, e `claude-code`, l'adapter di
-/// prodotto privato (M7.1). Prodotto e superficie attesi sono quelli dichiarati
-/// dalla tabella e quindi quelli che l'adapter deve dichiarare nell'hello: una
+/// `reference`, l'adapter sintetico di D6, `claude-code`, l'adapter di
+/// prodotto privato (M7.1), e `zcode`, l'adapter di prodotto privato
+/// (AD-049). Prodotto e superficie attesi sono quelli dichiarati dalla tabella e quindi quelli che l'adapter deve dichiarare nell'hello: una
 /// discrepanza ferma la generazione. Gli argomenti della voce sono passati
 /// verbatim. Il nome è verificato anche qui, voce per voce, e non soltanto dal
 /// lettore di D10: se un incremento futuro ammettesse nel file altri adapter,
@@ -199,7 +199,7 @@ pub enum ResidentError {
     /// Un identificatore della configurazione non ha il formato del contratto.
     InvalidIdentifier(totum_contract::ids::InvalidValue),
     /// Una voce di `adapters.json` nomina un adapter che l'hub residente non
-    /// avvia: oggi soltanto `reference` e `claude-code` sono ammessi.
+    /// avvia: oggi soltanto `reference`, `claude-code` e `zcode` sono ammessi.
     UnsupportedAdapter {
         /// Nome dell'adapter non ammesso.
         name: String,
@@ -252,10 +252,11 @@ impl fmt::Display for ResidentError {
             }
             Self::UnsupportedAdapter { name } => write!(
                 formatter,
-                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}` e `{}`",
+                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}`, `{}` e `{}`",
                 administration::ADAPTERS_FILE,
                 administration::REFERENCE_ADAPTER,
-                administration::CLAUDE_CODE_ADAPTER
+                administration::CLAUDE_CODE_ADAPTER,
+                administration::ZCODE_ADAPTER
             ),
             Self::AlreadyStarted => {
                 formatter.write_str("l'hub residente è già stato avviato su questo stato")
@@ -2105,6 +2106,10 @@ mod tests {
         );
         assert!(
             message.contains(administration::CLAUDE_CODE_ADAPTER),
+            "il messaggio nomina i nomi ammessi: {message}"
+        );
+        assert!(
+            message.contains(administration::ZCODE_ADAPTER),
             "il messaggio nomina i nomi ammessi: {message}"
         );
 

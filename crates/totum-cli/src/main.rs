@@ -658,9 +658,10 @@ fn agents_enable(words: &[String]) -> ExitCode {
     }
     let Some((product, surface)) = administration::declared_identity(&name) else {
         return usage_error(format!(
-            "adapter {name} non ammesso: esistono soltanto {} e {}",
+            "adapter {name} non ammesso: esistono soltanto {}, {} e {}",
             administration::REFERENCE_ADAPTER,
-            administration::CLAUDE_CODE_ADAPTER
+            administration::CLAUDE_CODE_ADAPTER,
+            administration::ZCODE_ADAPTER
         ));
     };
     if let Some(given) = options.value("product")

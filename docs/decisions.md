@@ -1552,3 +1552,16 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Conseguenze.** La Parte B del collaudo fra due host è eseguibile da un secondo computer con il probe compilato dal repository pubblico, senza strumenti di prodotto né segreti in evidenza. Il probe non esegue comandi di prodotto e non modifica registri: la provvisione iniziale resta dell'operatore con il daemon fermo e, per TB-24, l'operatore sostituisce atomicamente il registro dell'host A mentre il daemon è in esecuzione. Il collaudo fra due host è stato eseguito il 15 dicembre 2026 e registrato in [controller-channel.md](controller-channel.md) con dieci voci superate su dieci e D13 chiuso; il client Flutter reale e la verifica sul telefono restano condizioni della release.
 
 **Revisione.** Con l'esecuzione del collaudo fra due host sulla rete di sviluppo il 15 dicembre 2026 e la registrazione dell'esito in [controller-channel.md](controller-channel.md).
+
+
+## AD-049 — Adapter privato ZCode nell'elenco degli adapter ammessi
+
+**Data:** 16 dicembre 2026. **Stato:** autorizzata dal proprietario ed attuata nel monorepo privato; il repository pubblico aggiorna soltanto la tabella chiusa di `adapters.json`. **Ambito:** `crates/totum-daemon/src/administration/adapters.rs`, messaggi della CLI e di `resident`, documentazione.
+
+**Contesto.** L'adapter privato `totum-adapter-zcode` parla la superficie `app-server` di ZCode e dichiara prodotto `zcode`. Senza una voce nella tabella chiusa di `declared_identity`, né `totum agents enable zcode` né una voce schema 2 di `adapters.json` possono avviarlo dal daemon residente. Il sorgente dell'adapter e la sua configurazione restano nel monorepo privato.
+
+**Decisione.** La tabella degli adapter ammessi aggiunge `zcode` con prodotto `zcode` e superficie `app-server`, oltre a `reference` (`reference`/`synthetic`, schema 1, senza argomenti) e `claude-code` (`claude-code`/`cli`). Lo schema 1 resta invariato e ammette il solo riferimento. Lo schema 2 accetta una voce `zcode` con argomenti verbatim, prodotto e superficie coerenti con la tabella, e l'host continua a confrontarli con l'`adapterHello` all'avvio. Nessun binario, sorgente o parametro specifico di ZCode entra nel repository pubblico: gli argomenti li fornisce l'amministratore locale.
+
+**Conseguenze.** `totum agents enable zcode` e una voce schema 2 possono avviare l'adapter nel daemon residente; i messaggi di rifiuto nominano i tre adapter ammessi. Le prove unitarie coprono l'identità dichiarata e il round-trip schema 2 di `zcode`; il collaudo dal vivo resta nel monorepo privato con credenziali e sessioni dell'utente.
+
+**Revisione.** Nessuna modifica ai contratti, al journal o alle altre politiche di sicurezza.

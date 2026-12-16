@@ -5,7 +5,7 @@
 //! schema 1, di D10, ammette il solo adapter di riferimento sintetico, senza
 //! argomenti; lo schema 2 (M7.1, AD-035) aggiunge prodotto, superficie tecnica
 //! e argomenti a ogni voce. I nomi ammessi sono quelli di [`declared_identity`]:
-//! `reference` e `claude-code`.
+//! `reference`, `claude-code` e `zcode` (AD-049).
 //!
 //! Il file non è il catalogo di D7 e non dichiara capacità: abilitare un
 //! percorso non dimostra che il programma esista, che sia eseguibile o che
@@ -32,6 +32,9 @@ pub const REFERENCE_ADAPTER: &str = "reference";
 /// Adapter di prodotto di Claude Code, privato: il repository pubblico lo
 /// avvia soltanto e non ne contiene il sorgente.
 pub const CLAUDE_CODE_ADAPTER: &str = "claude-code";
+/// Adapter di prodotto di ZCode, privato: il repository pubblico lo avvia
+/// soltanto e non ne contiene il sorgente.
+pub const ZCODE_ADAPTER: &str = "zcode";
 /// Massima lunghezza di un percorso di programma.
 pub const MAX_PROGRAM_CHARS: usize = 4096;
 /// Massimo numero di argomenti di una voce.
@@ -43,6 +46,8 @@ const REFERENCE_PRODUCT: &str = "reference";
 const REFERENCE_SURFACE: &str = "synthetic";
 const CLAUDE_CODE_PRODUCT: &str = "claude-code";
 const CLAUDE_CODE_SURFACE: &str = "cli";
+const ZCODE_PRODUCT: &str = "zcode";
+const ZCODE_SURFACE: &str = "app-server";
 
 /// Prodotto e superficie tecnica che un adapter ammesso dichiara nel proprio
 /// `adapterHello`. Un nome fuori da questa tabella non è abilitabile e non
@@ -51,6 +56,7 @@ pub fn declared_identity(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         REFERENCE_ADAPTER => Some((REFERENCE_PRODUCT, REFERENCE_SURFACE)),
         CLAUDE_CODE_ADAPTER => Some((CLAUDE_CODE_PRODUCT, CLAUDE_CODE_SURFACE)),
+        ZCODE_ADAPTER => Some((ZCODE_PRODUCT, ZCODE_SURFACE)),
         _ => None,
     }
 }
@@ -127,7 +133,7 @@ impl Adapters {
             return Err(AdminError::Adapters {
                 detail: format!(
                     "adapter {name:?} non ammesso: esistono soltanto \
-                     {REFERENCE_ADAPTER:?} e {CLAUDE_CODE_ADAPTER:?}"
+                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}"
                 ),
             });
         }
@@ -381,7 +387,7 @@ fn parse_v2(bytes: &[u8]) -> Result<Adapters, AdminError> {
             return Err(AdminError::Adapters {
                 detail: format!(
                     "adapter {:?} non ammesso: esistono soltanto \
-                     {REFERENCE_ADAPTER:?} e {CLAUDE_CODE_ADAPTER:?}",
+                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}",
                     entry.name
                 ),
             });
