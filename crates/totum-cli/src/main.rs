@@ -6,7 +6,9 @@
 //! del daemon:
 //! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
 //! in esecuzione; le modifiche richiedono la radice libera e falliscono con
-//! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
+//! una diagnosi esplicita se il lock è già detenuto. Da D14 `controllers
+//! [list]` e `controllers revoke` passano dal daemon quando è in esecuzione,
+//! sul canale amministrativo, e dal registro su disco quando è fermo. Le operazioni che
 //! ampliano capacità richiedono `--confirm`. `controllers local-test enable`
 //! e `disable` attivano e disattivano il controller di prova locale, con nome
 //! e grant fissi (M3.1). `watch`, `decide` e `reply` parlano con l'endpoint
@@ -47,7 +49,7 @@ Comandi:
   controllers [list]            elenca i controller registrati
   controllers rename <id> <nome>
   controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
-  controllers revoke <id>
+  controllers revoke <id>       revoca; con il daemon in esecuzione ha effetto subito
   controllers local-test enable [--confirm]
   controllers local-test disable
   watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux, Windows)
@@ -74,7 +76,8 @@ Comandi:
   doctor                        controlli locali in sola lettura
   --version
 
-Le modifiche richiedono che il daemon non sia in esecuzione.
+Le modifiche richiedono che il daemon non sia in esecuzione; fanno eccezione
+controllers list e controllers revoke, serviti dal daemon quando è attivo.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
 channel enable richiede --confirm: configura l'ascolto del canale sulla rete locale.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
@@ -200,10 +203,12 @@ fn usage_error(message: impl std::fmt::Display) -> ExitCode {
 ///
 /// Se il rapporto porta il riepilogo dell'hub (M2.3), dopo le righe di sempre
 /// seguono lo stato dell'hub, una riga per adapter e il conteggio delle
-/// sessioni; un rapporto senza riepilogo non stampa nulla di nuovo.
+/// sessioni; un rapporto senza riepilogo non stampa nulla di nuovo. Da D14
+/// l'ultima riga è lo stato del canale TLS del controller, quando il rapporto
+/// lo porta.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn report_status() -> ExitCode {
-    use totum_daemon::admin::{query_status, status_endpoint};
+    use totum_daemon::admin::{ChannelSummary, query_status, status_endpoint};
 
     let endpoint = match status_endpoint() {
         Ok(endpoint) => endpoint,
@@ -221,6 +226,13 @@ fn report_status() -> ExitCode {
             }
             if let Some(hub) = &report.hub {
                 print_hub_summary(hub);
+            }
+            match report.channel {
+                Some(ChannelSummary::Listening { port }) => {
+                    println!("Canale del controller: in ascolto sulla porta {port}");
+                }
+                Some(ChannelSummary::Off) => println!("Canale del controller: spento"),
+                None => {}
             }
             ExitCode::SUCCESS
         }
@@ -274,7 +286,130 @@ fn controllers(rest: &[OsString]) -> ExitCode {
     match words.as_slice() {
         [] => list_controllers(),
         [word] if word == "list" => list_controllers(),
-        [word, id] if word == "revoke" => mutate(|shared| {
+        [word, id] if word == "revoke" => revoke_controller(id),
+        _ => controllers_offline(&words),
+    }
+}
+
+/// Elenca i controller: dal daemon in esecuzione quando risponde (D14),
+/// altrimenti dal registro su disco.
+fn list_controllers() -> ExitCode {
+    match daemon_controllers() {
+        Some(code) => code,
+        None => list_controllers_offline(),
+    }
+}
+
+/// `controllers list` servito dal daemon; `None` quando il daemon non è in
+/// esecuzione e la lettura passa al registro su disco.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_controllers() -> Option<ExitCode> {
+    use totum_daemon::admin::{
+        self, AdminError, AdminMessage, ControllerViewState, ListControllers,
+    };
+
+    match admin::admin_exchange(AdminMessage::ListControllers(ListControllers {})) {
+        Ok(AdminMessage::ControllerList(list)) => {
+            if list.controllers.is_empty() {
+                println!("Nessun controller registrato.");
+            }
+            for controller in &list.controllers {
+                let kinds: Vec<&str> = controller
+                    .kinds
+                    .iter()
+                    .map(|kind| request_kind_name(*kind))
+                    .collect();
+                let mut destinations = if controller.destinations.is_empty() {
+                    "-".to_owned()
+                } else {
+                    controller.destinations.join(",")
+                };
+                let listed = u64::try_from(controller.destinations.len()).unwrap_or(u64::MAX);
+                if controller.destination_count > listed {
+                    destinations.push_str(&format!(
+                        " (+{} non elencate)",
+                        controller.destination_count - listed
+                    ));
+                }
+                let state = match controller.state {
+                    ControllerViewState::Active => "active",
+                    ControllerViewState::Revoked => "revoked",
+                };
+                let fingerprint = controller
+                    .fingerprint
+                    .as_deref()
+                    .map(|value| format!(" fingerprint={value}"))
+                    .unwrap_or_default();
+                // Come nella lettura su disco (M3.2): una voce `local-test`
+                // attiva con grant diversi da quelli fissi non abilita
+                // l'endpoint finché `enable --confirm` non la ripristina.
+                let suffix = if controller_registry::is_local_test(&controller.controller_id)
+                    && controller.state == ControllerViewState::Active
+                    && !has_fixed_local_test_grants(controller)
+                {
+                    " (grant diversi da quelli fissi: riabilita con --confirm)"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} {:?} {state} rev={} maxClass={} kinds={} destinations={destinations}{fingerprint}{suffix}",
+                    controller.controller_id,
+                    controller.name,
+                    controller.revision,
+                    risk_class_name(controller.max_class),
+                    if kinds.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        kinds.join(",")
+                    },
+                );
+            }
+            if list.truncated {
+                println!("Elenco accorciato: il registro contiene altre voci.");
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ControllerError(error)) => Some(fail(format!(
+            "elenco rifiutato dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per listControllers")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+/// Vero se la voce elencata dal daemon ha i grant fissi del controller di
+/// prova locale.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn has_fixed_local_test_grants(controller: &totum_daemon::admin::ControllerView) -> bool {
+    let fixed = ControllerGrants::local_test();
+    let destinations: Vec<String> = fixed
+        .destinations
+        .iter()
+        .map(controller_registry::destination_to_str)
+        .collect();
+    let kinds: Vec<_> = fixed.kinds.iter().copied().collect();
+    controller.max_class == fixed.max_class
+        && controller.destinations == destinations
+        && controller.destination_count == u64::try_from(destinations.len()).unwrap_or(u64::MAX)
+        && controller.kinds == kinds
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_controllers() -> Option<ExitCode> {
+    None
+}
+
+/// Revoca un controller: dal daemon in esecuzione quando risponde (D14), con
+/// effetto immediato sulle connessioni del canale; altrimenti sul registro su
+/// disco, con la radice libera.
+fn revoke_controller(id: &str) -> ExitCode {
+    match daemon_revoke(id) {
+        Some(code) => code,
+        None => mutate(|shared| {
             let (mut journal, _) =
                 Journal::open(shared.clone()).map_err(|error| error.to_string())?;
             let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
@@ -284,6 +419,51 @@ fn controllers(rest: &[OsString]) -> ExitCode {
             report_registry_applied("revoca", &applied);
             Ok(())
         }),
+    }
+}
+
+/// `controllers revoke` servito dal daemon; `None` quando il daemon non è in
+/// esecuzione.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_revoke(id: &str) -> Option<ExitCode> {
+    use totum_daemon::admin::{self, AdminError, AdminMessage, RevokeController};
+
+    let request = AdminMessage::RevokeController(RevokeController {
+        controller_id: id.to_owned(),
+    });
+    match admin::admin_exchange(request) {
+        Ok(AdminMessage::ControllerRevoked(revoked)) => {
+            if revoked.changed {
+                println!(
+                    "revoca: controller {} con revisione {}.",
+                    revoked.controller_id, revoked.grant_revision
+                );
+            } else {
+                println!("revoca: nessuna modifica per {}.", revoked.controller_id);
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ControllerError(error)) => Some(fail(format!(
+            "revoca rifiutata dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per revokeController")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_revoke(_id: &str) -> Option<ExitCode> {
+    None
+}
+
+/// Le modifiche ai controller che restano sul registro su disco, con la radice
+/// libera: rinomina, grant e controller di prova locale.
+fn controllers_offline(words: &[String]) -> ExitCode {
+    match words {
         [word, id, name] if word == "rename" => mutate(|shared| {
             let (mut journal, _) =
                 Journal::open(shared.clone()).map_err(|error| error.to_string())?;
@@ -406,7 +586,7 @@ fn local_test(action: &str, rest: &[String]) -> ExitCode {
     }
 }
 
-fn list_controllers() -> ExitCode {
+fn list_controllers_offline() -> ExitCode {
     match read_registry() {
         Ok(Some(registry)) => {
             if registry.controllers().is_empty() {

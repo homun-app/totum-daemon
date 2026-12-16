@@ -27,7 +27,7 @@ use crate::platform;
 use super::endpoint::Bound;
 use super::error::AdminError;
 use super::status::Status;
-use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS, PairingHandle};
+use super::{EXCHANGE_TIMEOUT, MAX_CONNECTIONS, ResidentHandle};
 use crate::resident::SummaryCell;
 
 /// Endpoint in ascolto con il conteggio delle connessioni servite.
@@ -36,7 +36,7 @@ pub struct Listener {
     bound: Bound,
     live: Arc<AtomicUsize>,
     status: Status,
-    pairing: PairingHandle,
+    pairing: ResidentHandle,
 }
 
 impl Listener {
@@ -49,13 +49,13 @@ impl Listener {
             bound: Bound::bind(root, super::EndpointKind::Admin)?,
             live: Arc::new(AtomicUsize::new(0)),
             status: Status::new(identity),
-            pairing: PairingHandle::default(),
+            pairing: ResidentHandle::default(),
         })
     }
 
     /// Finestra di pairing del processo residente (D12 P6); il thread
     /// dell'hub vi collega il servizio all'avvio.
-    pub(crate) fn pairing(&self) -> &PairingHandle {
+    pub(crate) fn pairing(&self) -> &ResidentHandle {
         &self.pairing
     }
 
@@ -141,7 +141,7 @@ impl Drop for Slot {
     }
 }
 
-fn handle(mut stream: UnixStream, status: Status, pairing: PairingHandle) {
+fn handle(mut stream: UnixStream, status: Status, pairing: ResidentHandle) {
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     let Ok(document) = super::frame::read_document(&mut stream, deadline) else {
         return;

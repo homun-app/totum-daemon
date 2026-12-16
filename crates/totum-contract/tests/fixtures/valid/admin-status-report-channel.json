@@ -1,0 +1,10 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-status-report-channel",
+  "correlationId": "fixture-get-status",
+  "type": "statusReport",
+  "hubVersion": "0.1.0",
+  "identity": { "state": "present", "fingerprint": "0123456789abcdef" },
+  "channel": { "state": "listening", "port": 7777 }
+}

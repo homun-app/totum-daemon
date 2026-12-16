@@ -6,8 +6,9 @@ use serde_json::Value;
 use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{
-    GetHubIdentity, GetStatus, HubIdentityReport, OpenPairing, PairingConfirm, PairingDecision,
-    PairingError, PairingOpened, PairingStatus, PairingStatusReport, StatusReport,
+    ControllerError, ControllerList, ControllerRevoked, GetHubIdentity, GetStatus,
+    HubIdentityReport, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
+    PairingOpened, PairingStatus, PairingStatusReport, RevokeController, StatusReport,
 };
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
@@ -34,6 +35,11 @@ pub enum AdminMessage {
     PairingConfirm(PairingConfirm),
     PairingDecision(PairingDecision),
     PairingError(PairingError),
+    ListControllers(ListControllers),
+    ControllerList(ControllerList),
+    RevokeController(RevokeController),
+    ControllerRevoked(ControllerRevoked),
+    ControllerError(ControllerError),
 }
 
 impl AdminMessage {
@@ -51,6 +57,11 @@ impl AdminMessage {
             Self::PairingConfirm(_) => MessageType::PairingConfirm,
             Self::PairingDecision(_) => MessageType::PairingDecision,
             Self::PairingError(_) => MessageType::PairingError,
+            Self::ListControllers(_) => MessageType::ListControllers,
+            Self::ControllerList(_) => MessageType::ControllerList,
+            Self::RevokeController(_) => MessageType::RevokeController,
+            Self::ControllerRevoked(_) => MessageType::ControllerRevoked,
+            Self::ControllerError(_) => MessageType::ControllerError,
         }
     }
 
@@ -88,6 +99,21 @@ impl AdminMessage {
             MessageType::PairingError => {
                 Ok(Self::PairingError(PairingError::from_payload(reader)?))
             }
+            MessageType::ListControllers => Ok(Self::ListControllers(
+                ListControllers::from_payload(reader)?,
+            )),
+            MessageType::ControllerList => {
+                Ok(Self::ControllerList(ControllerList::from_payload(reader)?))
+            }
+            MessageType::RevokeController => Ok(Self::RevokeController(
+                RevokeController::from_payload(reader)?,
+            )),
+            MessageType::ControllerRevoked => Ok(Self::ControllerRevoked(
+                ControllerRevoked::from_payload(reader)?,
+            )),
+            MessageType::ControllerError => Ok(Self::ControllerError(
+                ControllerError::from_payload(reader)?,
+            )),
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Admin,
                 message_type: other.wire_name().to_string(),
@@ -109,6 +135,11 @@ impl AdminMessage {
             Self::PairingConfirm(body) => body.validate(),
             Self::PairingDecision(body) => body.validate(),
             Self::PairingError(body) => body.validate(),
+            Self::ListControllers(body) => body.validate(),
+            Self::ControllerList(body) => body.validate(),
+            Self::RevokeController(body) => body.validate(),
+            Self::ControllerRevoked(body) => body.validate(),
+            Self::ControllerError(body) => body.validate(),
         }
     }
 
@@ -125,6 +156,11 @@ impl AdminMessage {
             Self::PairingConfirm(body) => to_value(body),
             Self::PairingDecision(body) => to_value(body),
             Self::PairingError(body) => to_value(body),
+            Self::ListControllers(body) => to_value(body),
+            Self::ControllerList(body) => to_value(body),
+            Self::RevokeController(body) => to_value(body),
+            Self::ControllerRevoked(body) => to_value(body),
+            Self::ControllerError(body) => to_value(body),
         }
     }
 }

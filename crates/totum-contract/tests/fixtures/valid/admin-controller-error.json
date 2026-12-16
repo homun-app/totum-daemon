@@ -1,0 +1,9 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-error",
+  "correlationId": "fixture-revoke-controller",
+  "type": "controllerError",
+  "code": "unknownController",
+  "detail": "no controller with this identifier"
+}

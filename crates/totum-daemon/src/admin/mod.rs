@@ -43,6 +43,7 @@
 //!   limitate; un client lento o malformato non arresta il daemon.
 
 mod error;
+pub(crate) mod manage;
 mod protocol;
 mod status;
 
@@ -98,21 +99,23 @@ pub(crate) enum Lead {
 }
 
 #[cfg(unix)]
-pub use client::{pairing_exchange, query_status, status_endpoint};
+pub use client::{admin_exchange, pairing_exchange, query_status, status_endpoint};
 pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
 pub use totum_contract::surface_a::{
-    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, OpenPairing, PairingConfirm,
-    PairingDecision, PairingError, PairingOpened, PairingPending, PairingPhase, PairingReason,
-    PairingStatus, PairingStatusReport, SessionCounts, SessionStateCount,
+    AdapterSummary, AdapterSummaryState, ChannelSummary, ControllerError, ControllerErrorCode,
+    ControllerList, ControllerRevoked, ControllerView, ControllerViewState, HubSummary,
+    HubSummaryState, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
+    PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
+    RevokeController, SessionCounts, SessionStateCount,
 };
 pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
 pub use windows::Listener;
 #[cfg(windows)]
-pub use windows::{pairing_exchange, query_status, status_endpoint};
+pub use windows::{admin_exchange, pairing_exchange, query_status, status_endpoint};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform::Consumer;
@@ -233,23 +236,39 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// eccesso vengono chiuse subito, senza coda applicativa illimitata.
 pub const MAX_CONNECTIONS: usize = 8;
 
-/// Finestra di pairing collegata al processo residente (D12 P6).
+/// Servizi del processo residente collegati al canale amministrativo: la
+/// finestra di pairing (D12 P6) e l'amministrazione dei controller (D14).
 ///
-/// Il listener la crea vuota e il thread dell'hub vi collega il servizio
+/// Il listener la crea vuota e il thread dell'hub vi collega i servizi
 /// all'avvio, prima che il canale serva connessioni. Una richiesta arrivata
 /// senza servizio riceve `unavailable`: non esiste un cambio di cornice.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PairingHandle(Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>);
+pub(crate) struct ResidentHandle {
+    pairing: Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>,
+    manage: Arc<Mutex<Option<manage::Link>>>,
+}
 
-impl PairingHandle {
+impl ResidentHandle {
     /// Collega il servizio della finestra; un secondo collegamento sostituisce
     /// il primo.
-    pub(crate) fn attach(&self, service: Arc<crate::pairing::endpoint::Service>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
+    pub(crate) fn attach_pairing(&self, service: Arc<crate::pairing::endpoint::Service>) {
+        *self.pairing.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
+    }
+
+    /// Collega l'amministrazione dei controller e lo stato del canale (D14).
+    pub(crate) fn attach_manage(&self, link: manage::Link) {
+        *self.manage.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
     }
 
     fn service(&self) -> Option<Arc<crate::pairing::endpoint::Service>> {
-        self.0
+        self.pairing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn manage(&self) -> Option<manage::Link> {
+        self.manage
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -260,7 +279,7 @@ impl PairingHandle {
 /// richiesta; `None` per una richiesta che il canale non serve.
 pub(crate) fn respond(
     status: &Status,
-    pairing: &PairingHandle,
+    pairing: &ResidentHandle,
     envelope: Envelope,
     body: Body,
 ) -> Option<Message> {
@@ -271,7 +290,36 @@ pub(crate) fn respond(
         return None;
     };
     match body {
-        AdminMessage::GetStatus(_) => status.report(&envelope).ok(),
+        AdminMessage::GetStatus(_) => {
+            let channel = pairing.manage().map(|link| link.channel);
+            status.report(&envelope, channel).ok()
+        }
+        AdminMessage::ListControllers(_) => {
+            let body = match pairing.manage() {
+                Some(link) => match manage::list(&link.shared) {
+                    Ok(list) => AdminMessage::ControllerList(list),
+                    Err(refusal) => manage::refusal_message(refusal),
+                },
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        AdminMessage::RevokeController(revoke) => {
+            let body = match pairing.manage() {
+                Some(link) => match manage::request_revoke(&link, &revoke.controller_id) {
+                    Ok(revoked) => AdminMessage::ControllerRevoked(
+                        totum_contract::surface_a::ControllerRevoked {
+                            controller_id: revoke.controller_id,
+                            changed: revoked.changed,
+                            grant_revision: revoked.grant_revision,
+                        },
+                    ),
+                    Err(refusal) => manage::refusal_message(refusal),
+                },
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
         AdminMessage::OpenPairing(_) => {
             let Some(service) = pairing.service() else {
                 return pairing_error(
@@ -330,6 +378,14 @@ pub(crate) fn respond(
             }
         }
         _ => None,
+    }
+}
+
+/// Rifiuto di un processo che non amministra i controller.
+fn unmanaged() -> manage::Refusal {
+    manage::Refusal {
+        code: totum_contract::surface_a::ControllerErrorCode::Unavailable,
+        detail: "il processo non amministra i controller".to_owned(),
     }
 }
 

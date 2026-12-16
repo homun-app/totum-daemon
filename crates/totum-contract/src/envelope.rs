@@ -61,6 +61,11 @@ pub enum MessageType {
     PairingConfirm,
     PairingDecision,
     PairingError,
+    ListControllers,
+    ControllerList,
+    RevokeController,
+    ControllerRevoked,
+    ControllerError,
     AdapterHello,
     HubHello,
     Discover,
@@ -109,6 +114,11 @@ impl MessageType {
             Self::PairingConfirm => "pairingConfirm",
             Self::PairingDecision => "pairingDecision",
             Self::PairingError => "pairingError",
+            Self::ListControllers => "listControllers",
+            Self::ControllerList => "controllerList",
+            Self::RevokeController => "revokeController",
+            Self::ControllerRevoked => "controllerRevoked",
+            Self::ControllerError => "controllerError",
             Self::AdapterHello => "adapterHello",
             Self::HubHello => "hubHello",
             Self::Discover => "discover",
@@ -156,7 +166,12 @@ impl MessageType {
             | Self::PairingStatusReport
             | Self::PairingConfirm
             | Self::PairingDecision
-            | Self::PairingError => ApiSurface::Admin,
+            | Self::PairingError
+            | Self::ListControllers
+            | Self::ControllerList
+            | Self::RevokeController
+            | Self::ControllerRevoked
+            | Self::ControllerError => ApiSurface::Admin,
             Self::SessionUpdate
             | Self::RequestUpdate
             | Self::CommandSubmit
@@ -188,6 +203,11 @@ impl MessageType {
             "pairingConfirm" => Self::PairingConfirm,
             "pairingDecision" => Self::PairingDecision,
             "pairingError" => Self::PairingError,
+            "listControllers" => Self::ListControllers,
+            "controllerList" => Self::ControllerList,
+            "revokeController" => Self::RevokeController,
+            "controllerRevoked" => Self::ControllerRevoked,
+            "controllerError" => Self::ControllerError,
             "adapterHello" => Self::AdapterHello,
             "hubHello" => Self::HubHello,
             "discover" => Self::Discover,
@@ -237,6 +257,9 @@ impl MessageType {
             | Self::PairingStatusReport
             | Self::PairingDecision
             | Self::PairingError
+            | Self::ControllerList
+            | Self::ControllerRevoked
+            | Self::ControllerError
             | Self::StreamSnapshot
             | Self::StreamResumed => Correlation::Required,
             // `resyncRequired` risponde a uno `streamOpen` oppure arriva, senza

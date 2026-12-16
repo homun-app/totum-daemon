@@ -41,7 +41,6 @@
 
 use std::fmt;
 use std::io;
-use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,10 +62,10 @@ pub const WELCOME_ACK_TYPE: &str = "welcomeAck";
 /// Tipo dell'esito positivo del primo contatto.
 pub const ACK_OK_TYPE: &str = "ackOk";
 
-static DELIVERY: Mutex<()> = Mutex::new(());
-
+/// La preparazione e il riscontro scrivono il registro: si serializzano con
+/// le altre scritture del processo (D14).
 fn lock_delivery() -> std::sync::MutexGuard<'static, ()> {
-    DELIVERY.lock().unwrap_or_else(PoisonError::into_inner)
+    crate::administration::exclusive()
 }
 
 /// Consegna preparata: la credenziale restituita esiste già nel registro.

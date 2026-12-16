@@ -81,6 +81,8 @@ use crate::pairing::endpoint;
 use crate::platform::SharedRoot;
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use totum_contract::surface_a::ChannelSummary;
 use totum_contract::surface_a::{
     AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, SessionCounts,
     SessionStateCount,
@@ -1022,6 +1024,44 @@ impl PairingWorker {
     }
 }
 
+/// Lavori dell'amministrazione dei controller serviti dal thread dell'hub
+/// (D14): la revoca scrive il registro e pubblica l'evento nel journal, che ha
+/// un solo proprietario (AD-029).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+struct ManageWorker {
+    jobs: mpsc::Receiver<crate::admin::manage::Job>,
+    shared: SharedRoot,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl ManageWorker {
+    fn new(jobs: mpsc::Receiver<crate::admin::manage::Job>, shared: SharedRoot) -> Self {
+        Self { jobs, shared }
+    }
+
+    /// Serve i lavori già in coda; vero se ne ha servito almeno uno.
+    fn drain(&mut self, hub: &mut Hub) -> bool {
+        let mut served = false;
+        while let Ok(job) = self.jobs.try_recv() {
+            served = true;
+            match job {
+                crate::admin::manage::Job::Revoke {
+                    controller_id,
+                    reply,
+                } => {
+                    let result = crate::admin::manage::serve_revoke(
+                        &self.shared,
+                        &controller_id,
+                        hub.journal_mut(),
+                    );
+                    let _ = reply.send(result);
+                }
+            }
+        }
+        served
+    }
+}
+
 /// Richieste in attesa del thread dell'hub: l'endpoint del controller (M3.2,
 /// AD-032; M3.3, AD-033) e, se il canale è acceso, la superficie B del canale
 /// (D13 P5). Il servizio del controller e il broker della superficie B girano
@@ -1048,6 +1088,8 @@ struct Requests {
     /// Lavori della finestra di pairing (D12 P6), `None` quando il processo
     /// non la serve.
     pairing: Option<PairingWorker>,
+    /// Lavori dell'amministrazione dei controller (D14).
+    manage: Option<ManageWorker>,
 }
 
 /// Prima richiesta letta in un giro, con il canale da cui arriva.
@@ -1063,8 +1105,10 @@ impl Requests {
         inbox: mpsc::Receiver<controller::Request>,
         surface: Option<mpsc::Receiver<surface::Request>>,
         pairing: Option<PairingWorker>,
+        manage: Option<ManageWorker>,
     ) -> Self {
         Self {
+            manage,
             inbox,
             service: controller::Service::new(controller_registry::LOCAL_TEST_ID),
             connected: true,
@@ -1080,6 +1124,9 @@ impl Requests {
             Some(pairing) => pairing.drain(hub),
             None => false,
         };
+        if let Some(manage) = &mut self.manage {
+            served |= manage.drain(hub);
+        }
         let mut budget = controller::REQUEST_BATCH;
         let first = self.wait_for_first(wait);
         let now = Instant::now();
@@ -1387,7 +1434,21 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
     startup
         .admin()
         .pairing()
-        .attach(Arc::clone(&pairing_service));
+        .attach_pairing(Arc::clone(&pairing_service));
+    // D14: l'elenco e la revoca dei controller dal canale amministrativo; la
+    // revoca è un lavoro del thread dell'hub, proprietario del journal.
+    let (manage_jobs, manage_receiver) = mpsc::channel();
+    startup
+        .admin()
+        .pairing()
+        .attach_manage(crate::admin::manage::Link {
+            shared: startup.shared().clone(),
+            jobs: manage_jobs,
+            channel: match channel_port {
+                Some(port) => ChannelSummary::Listening { port },
+                None => ChannelSummary::Off,
+            },
+        });
     let inbox = Requests::new(
         requests,
         surface,
@@ -1395,6 +1456,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
             pairing_receiver,
             startup.shared().clone(),
         )),
+        Some(ManageWorker::new(manage_receiver, startup.shared().clone())),
     );
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())

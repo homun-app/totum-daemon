@@ -73,6 +73,15 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 
 La specifica della finestra, del QR e dei due percorsi è in [pairing-endpoint.md](pairing-endpoint.md).
 
+Da D14 (AD-050) il canale serve anche l'amministrazione dei controller con il daemon acceso:
+
+- `listControllers` risponde `controllerList`, letto dal registro senza occupare lo slot dell'amministrazione: nome, stato, revisione, grant e impronta `SHA-256[..8]` della chiave, mai la chiave intera né la credenziale del relay;
+- `revokeController` è eseguito dal thread dell'hub e risponde `controllerRevoked`; le connessioni del canale TLS rileggono il registro ogni secondo e il controller revocato riceve il solo `appError revoked`;
+- un rifiuto è `controllerError` con `unknownController`, `unsupported` (`local-test`), `unavailable`, `timeout` o `internal`;
+- lo `statusReport` porta `channel`: `off` oppure `listening` con la porta effettiva.
+
+La specifica è in [d14-admin.md](d14-admin.md).
+
 ### Riepilogo dell'hub
 
 Il daemon ospita l'hub in un thread proprio, che ne è l'unico proprietario (AD-029). `getStatus` non legge il journal e non parla con quel thread: legge una **cella del riepilogo**, l'unica memoria condivisa fra i due thread, che il thread dell'hub aggiorna alla fine di un giro in cui qualcosa è cambiato. Il lock della cella è tenuto soltanto per copiare l'`Arc` del riepilogo o sostituire il valore — il riepilogo stesso è copiato fuori dal lock — e mai durante un'operazione di I/O: `getStatus` non attende mai il thread dell'hub, e viceversa.

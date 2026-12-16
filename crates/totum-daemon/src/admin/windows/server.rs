@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use totum_contract::{Message, decode, encode};
 
 use crate::admin::status::Status;
-use crate::admin::{EndpointKind, MAX_CONNECTIONS, PairingHandle};
+use crate::admin::{EndpointKind, MAX_CONNECTIONS, ResidentHandle};
 use crate::identity;
 use crate::platform;
 
@@ -45,7 +45,7 @@ use super::security::authenticate_client;
 pub struct Listener {
     endpoint: PipeEndpoint,
     status: Status,
-    pairing: PairingHandle,
+    pairing: ResidentHandle,
 }
 
 impl Listener {
@@ -61,13 +61,13 @@ impl Listener {
         Ok(Self {
             endpoint: PipeEndpoint::bind(EndpointKind::Admin, MAX_CONNECTIONS)?,
             status: Status::new(identity),
-            pairing: PairingHandle::default(),
+            pairing: ResidentHandle::default(),
         })
     }
 
     /// Finestra di pairing del processo residente (D12 P6); il thread
     /// dell'hub vi collega il servizio all'avvio.
-    pub(crate) fn pairing(&self) -> &PairingHandle {
+    pub(crate) fn pairing(&self) -> &ResidentHandle {
         &self.pairing
     }
 
@@ -82,7 +82,7 @@ impl Listener {
         Ok(Self {
             endpoint: PipeEndpoint::bind_test_name(name, max_instances)?,
             status: Status::new(&identity::Identity::initial()),
-            pairing: PairingHandle::default(),
+            pairing: ResidentHandle::default(),
         })
     }
 
@@ -144,7 +144,7 @@ impl Listener {
 }
 
 /// Ciclo di una singola istanza: attende, serve e si riconnette.
-fn worker(pipe: Pipe, sid: String, status: Status, pairing: PairingHandle) {
+fn worker(pipe: Pipe, sid: String, status: Status, pairing: ResidentHandle) {
     loop {
         if let Err(error) = pipe.connect() {
             eprintln!("totum-daemon: attesa di connessione amministrativa fallita: {error}");
@@ -162,7 +162,7 @@ fn worker(pipe: Pipe, sid: String, status: Status, pairing: PairingHandle) {
     }
 }
 
-fn handle(pipe: &Pipe, sid: &str, status: &Status, pairing: &PairingHandle) {
+fn handle(pipe: &Pipe, sid: &str, status: &Status, pairing: &ResidentHandle) {
     let deadline = Instant::now() + crate::admin::EXCHANGE_TIMEOUT;
     let Ok(length) = super::frame::read_header(pipe, deadline) else {
         return;

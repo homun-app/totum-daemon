@@ -26,7 +26,7 @@
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
 
-Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione. Con il daemon fermo `pair` e `pair cancel` acquisiscono il lock esclusivo per l'intera cerimonia o per l'annullamento, mentre `pair recover` è una lettura senza lock e senza transizioni; con il residente vivo `pair` parla soltanto il canale amministrativo e non prende il lock. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
+Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione, salvo `controllers revoke`, che da D14 passa dal daemon. Con il daemon fermo `pair` e `pair cancel` acquisiscono il lock esclusivo per l'intera cerimonia o per l'annullamento, mentre `pair recover` è una lettura senza lock e senza transizioni; con il residente vivo `pair` parla soltanto il canale amministrativo e non prende il lock. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
 
 ## Ordine di avvio
 
@@ -242,6 +242,22 @@ richiede conferma:
 ```text
 $ totum controllers revoke ctrl-1
 revoca: controller ctrl-1 con revisione 3.
+```
+
+Da D14 (AD-050, [d14-admin.md](d14-admin.md)) `totum controllers [list]` e
+`totum controllers revoke <id>` parlano con il daemon quando è in esecuzione,
+sul canale amministrativo: l'elenco aggiunge l'impronta della chiave fissata
+dal pairing e la revoca chiude entro circa un secondo la connessione del
+controller sul canale TLS. Con il daemon fermo i due comandi leggono e scrivono
+il registro su disco come prima. Rinomina, grant e `local-test` restano comandi
+a daemon fermo; `controllers revoke local-test` con il daemon acceso è rifiutato
+con `Unsupported`.
+
+```text
+$ totum controllers
+1f2e3d4c5b6a79881f2e3d4c5b6a7988 "Telefono" active rev=0 maxClass=high kinds=approval,input destinations=hub fingerprint=0123456789abcdef
+$ totum controllers revoke 1f2e3d4c5b6a79881f2e3d4c5b6a7988
+revoca: controller 1f2e3d4c5b6a79881f2e3d4c5b6a7988 con revisione 1.
 ```
 
 Il controller di prova `local-test` (M3.1) ha nome e grant fissi: si attiva e

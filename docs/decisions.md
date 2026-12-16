@@ -1565,3 +1565,17 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Conseguenze.** `totum agents enable zcode` e una voce schema 2 possono avviare l'adapter nel daemon residente; i messaggi di rifiuto nominano i tre adapter ammessi. Le prove unitarie coprono l'identità dichiarata e il round-trip schema 2 di `zcode`; il collaudo dal vivo resta nel monorepo privato con credenziali e sessioni dell'utente.
 
 **Revisione.** Nessuna modifica ai contratti, al journal o alle altre politiche di sicurezza.
+
+## AD-050 — Elenco e revoca dei controller con il daemon acceso (D14)
+
+**Data:** 16 dicembre 2026. **Stato:** autorizzata dal proprietario lo stesso giorno e attuata. **Ambito:** `crates/totum-contract/src/surface_a.rs`, `crates/totum-daemon/src/admin/`, `crates/totum-daemon/src/resident.rs`, `crates/totum-daemon/src/administration/mod.rs`, `crates/totum-cli/src/main.rs`, specifica [d14-admin.md](d14-admin.md).
+
+**Contesto.** Il daemon deve diventare installabile e avere un'applicazione desktop per il pairing e per vedere che cosa è collegato. Fino a D13 le modifiche al registro richiedono la radice libera e il canale amministrativo serve soltanto lo stato e la finestra di pairing: un'applicazione accesa accanto al daemon non potrebbe elencare né revocare un telefono.
+
+**Decisione.** La superficie A aggiunge `listControllers`/`controllerList`, `revokeController`/`controllerRevoked` e il rifiuto `controllerError`, e lo `statusReport` porta il campo facoltativo `channel`. L'elenco è letto dal thread della connessione senza occupare lo slot dell'amministrazione e non porta mai la chiave pubblica intera né la credenziale del relay, soltanto l'impronta `SHA-256[..8]`. La revoca è eseguita dal thread dell'hub, unico proprietario del journal (AD-029), con la stessa amministrazione e lo stesso evento della revoca a daemon fermo; il controller di prova locale resta fuori. Le tre scritture del registro nel residente — prima consegna, commit del pairing, revoca — si serializzano con un lock di processo. La CLI usa il daemon quando risponde e il registro su disco quando non è in esecuzione. La versione della superficie resta 1.0, come per i messaggi di D12 P6.
+
+**Alternative scartate.** Un secondo percorso che notifichi la revoca al broker della superficie B: le connessioni rileggono già il registro ogni secondo, e un secondo canale verso l'hub aggiungerebbe uno stato da tenere coerente senza un guadagno percepibile. Esporre la chiave pubblica intera nell'elenco: l'impronta basta a riconoscere il telefono e coincide con quella della conferma del pairing.
+
+**Conseguenze.** `totum controllers` e `totum controllers revoke` funzionano con il daemon acceso e la revoca chiude la connessione del telefono entro circa un secondo; `totum status` riporta il canale. Rinomina, grant e `local-test` restano comandi a daemon fermo. Nessuna dipendenza nuova. Il passo successivo è l'installazione con avvio al login e l'applicazione desktop, che consumerà questi messaggi.
+
+**Revisione.** Q31 resta aperta: il canale identifica l'account, non l'eseguibile.

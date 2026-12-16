@@ -56,6 +56,13 @@ stato appena scoperto dalla discovery), capability insieme efficace e assente
 I casi fuori limite (65 capability, testo oltre 4096 caratteri, messaggio oltre
 64 KiB) sono costruiti nei test per restare leggibili.
 
+Di D14 (AD-050): `admin-list-controllers.json`, `admin-controller-list.json`,
+`admin-revoke-controller.json`, `admin-controller-revoked.json`,
+`admin-controller-error.json` e `admin-status-report-channel.json`, verificate da
+`d14_acceptance.rs`. Le voci di `controllerList` sono chiuse ai campi
+sconosciuti: la chiave pubblica intera e la credenziale del relay non vi
+compaiono.
+
 ## `incompatible/`
 
 `adapter-hello-v2.json` dichiara la maggiore 2.0: la decodifica la rifiuta come

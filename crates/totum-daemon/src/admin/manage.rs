@@ -1,0 +1,282 @@
+//! Amministrazione dei controller con il daemon acceso (D14, AD-050).
+//!
+//! Fino a D13 le modifiche al registro richiedevano la radice libera: con il
+//! daemon in esecuzione `totum controllers revoke` era rifiutato, e un'app
+//! desktop sempre accesa non avrebbe potuto revocare un telefono. Questo
+//! modulo porta sul canale amministrativo:
+//!
+//! - `listControllers`, servito dal thread della connessione con una lettura
+//!   del registro che non occupa lo slot dell'amministrazione, come fa il
+//!   canale del controller ([`crate::channel::surface`]);
+//! - `revokeController`, che il thread della connessione affida al thread
+//!   dell'hub, unico proprietario del journal (AD-029): lì l'amministrazione
+//!   scrive il registro e pubblica `controllerChanged`, sotto il lock di
+//!   processo che serializza le scritture del registro
+//!   ([`crate::administration::exclusive`]).
+//!
+//! Le connessioni del canale TLS rileggono il registro ogni
+//! [`REGISTRY_RECHECK`](crate::channel::surface::REGISTRY_RECHECK): un
+//! controller revocato riceve il solo `appError revoked` e la connessione si
+//! chiude, e una nuova connessione è rifiutata alla prima consegna.
+//!
+//! L'elenco non porta mai la chiave pubblica intera né la credenziale del
+//! relay: soltanto l'impronta `SHA-256[..8]` della chiave, la stessa che la
+//! conferma del pairing mostra.
+
+use std::fmt;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use totum_contract::surface_a::{
+    ChannelSummary, ControllerErrorCode, ControllerList, ControllerView, ControllerViewState,
+};
+use totum_contract::{AdminMessage, limits};
+
+use crate::administration::{self, AdminError, Administration, load_registry};
+use crate::controller_registry::{self, Controller, ControllerState, RegistryError, hex_lower};
+use crate::journal::Journal;
+use crate::platform::SharedRoot;
+
+/// Attesa massima della risposta del thread dell'hub a una revoca: resta
+/// entro lo scambio di [`EXCHANGE_TIMEOUT`](super::EXCHANGE_TIMEOUT), così il
+/// client riceve un `controllerError` `timeout` invece di una chiusura muta.
+pub const REVOKE_WAIT: Duration = Duration::from_secs(3);
+
+/// Lavoro affidato al thread dell'hub.
+pub(crate) enum Job {
+    Revoke {
+        controller_id: String,
+        reply: mpsc::SyncSender<Result<Revoked, Refusal>>,
+    },
+}
+
+/// Esito di una revoca applicata o già in vigore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Revoked {
+    pub changed: bool,
+    pub grant_revision: u64,
+}
+
+/// Rifiuto tipizzato, con un dettaglio breve senza contenuti.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Refusal {
+    pub code: ControllerErrorCode,
+    pub detail: String,
+}
+
+impl Refusal {
+    fn new(code: ControllerErrorCode, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Collegamento del processo residente: radice condivisa per le letture,
+/// coda dei lavori verso il thread dell'hub e stato del canale.
+#[derive(Clone)]
+pub(crate) struct Link {
+    pub shared: SharedRoot,
+    pub jobs: mpsc::Sender<Job>,
+    pub channel: ChannelSummary,
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Link")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Elenco dei controller del registro, letto senza occupare lo slot
+/// dell'amministrazione.
+///
+/// Le voci sono in ordine di identificativo, come nel registro. Se l'elenco
+/// completo non entra nel limite del messaggio, le voci in coda sono omesse e
+/// `truncated` lo dichiara: nessuna voce è mai riportata a metà.
+pub(crate) fn list(shared: &SharedRoot) -> Result<ControllerList, Refusal> {
+    let registry = load_registry(shared.verified_root()).map_err(internal)?;
+    let mut list = ControllerList {
+        grant_revision: registry.grant_revision(),
+        controllers: Vec::new(),
+        truncated: false,
+    };
+    for controller in registry.controllers() {
+        if list.controllers.len() >= limits::MAX_LISTED_CONTROLLERS {
+            list.truncated = true;
+            break;
+        }
+        list.controllers.push(view(controller));
+    }
+    while encoded_len(&list) > BODY_BUDGET {
+        if list.controllers.pop().is_none() {
+            break;
+        }
+        list.truncated = true;
+    }
+    Ok(list)
+}
+
+/// Spazio per il corpo dell'elenco: il limite del messaggio meno un margine
+/// per l'envelope, che porta identificativo e correlazione della richiesta.
+const BODY_BUDGET: usize = limits::MAX_MESSAGE_BYTES - 1024;
+
+fn encoded_len(list: &ControllerList) -> usize {
+    serde_json::to_vec(list).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn view(controller: &Controller) -> ControllerView {
+    let destinations: Vec<String> = controller
+        .grants
+        .destinations
+        .iter()
+        .take(limits::MAX_LISTED_DESTINATIONS)
+        .map(controller_registry::destination_to_str)
+        .collect();
+    ControllerView {
+        controller_id: controller.id.clone(),
+        name: controller.name.clone(),
+        state: match controller.state {
+            ControllerState::Active => ControllerViewState::Active,
+            ControllerState::Revoked => ControllerViewState::Revoked,
+        },
+        revision: controller.revision,
+        max_class: controller.grants.max_class,
+        destinations,
+        destination_count: u64::try_from(controller.grants.destinations.len()).unwrap_or(u64::MAX),
+        kinds: controller.grants.kinds.iter().copied().collect(),
+        fingerprint: controller.public_key.as_deref().and_then(fingerprint),
+        first_contact_ms: controller.first_contact.filter(|&value| value > 0),
+    }
+}
+
+/// Impronta `SHA-256[..8]` della chiave pubblica compressa, come nella
+/// conferma del pairing. Una chiave non esadecimale non ha impronta.
+fn fingerprint(public_key: &str) -> Option<String> {
+    let bytes = decode_hex(public_key)?;
+    Some(hex_lower(&Sha256::digest(&bytes)[..8]))
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(value.get(index..index + 2)?, 16).ok())
+        .collect()
+}
+
+/// Affida la revoca al thread dell'hub e ne attende l'esito entro
+/// [`REVOKE_WAIT`].
+///
+/// Senza risposta entro l'attesa l'esito non è noto: la revoca potrebbe
+/// essere applicata più tardi, e il rifiuto `timeout` lo dichiara.
+pub(crate) fn request_revoke(link: &Link, controller_id: &str) -> Result<Revoked, Refusal> {
+    let (reply, outcome) = mpsc::sync_channel(1);
+    let job = Job::Revoke {
+        controller_id: controller_id.to_owned(),
+        reply,
+    };
+    if link.jobs.send(job).is_err() {
+        return Err(Refusal::new(
+            ControllerErrorCode::Unavailable,
+            "il thread dell'hub non è in esecuzione",
+        ));
+    }
+    match outcome.recv_timeout(REVOKE_WAIT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Refusal::new(
+            ControllerErrorCode::Timeout,
+            "l'hub non ha risposto: esito non noto, verifica con l'elenco dei controller",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Refusal::new(
+            ControllerErrorCode::Unavailable,
+            "il thread dell'hub è terminato prima di rispondere",
+        )),
+    }
+}
+
+/// Esegue la revoca sul thread dell'hub.
+///
+/// Il controller di prova locale non si amministra da qui: il suo endpoint è
+/// deciso all'avvio e si disattiva con il daemon fermo. Una pubblicazione
+/// dell'evento fallita dopo il commit non annulla la revoca: il registro è
+/// riletto e, se la voce risulta revocata, l'esito è la revoca applicata.
+pub(crate) fn serve_revoke(
+    shared: &SharedRoot,
+    controller_id: &str,
+    journal: &mut Journal,
+) -> Result<Revoked, Refusal> {
+    if controller_registry::is_local_test(controller_id) {
+        return Err(Refusal::new(
+            ControllerErrorCode::Unsupported,
+            "il controller di prova locale si disattiva con il daemon fermo",
+        ));
+    }
+    let _exclusive = administration::exclusive();
+    let administration = Administration::open(shared).map_err(internal)?;
+    match administration.revoke(controller_id, journal) {
+        Ok(applied) => Ok(Revoked {
+            changed: applied.change.changed,
+            grant_revision: applied.change.grant_revision,
+        }),
+        Err(AdminError::Registry(RegistryError::Unknown { .. })) => Err(Refusal::new(
+            ControllerErrorCode::UnknownController,
+            "nessun controller con questo identificativo",
+        )),
+        Err(AdminError::Stream(_)) => {
+            let registry = administration.registry().map_err(internal)?;
+            match registry.get(controller_id) {
+                Some(controller) if controller.state == ControllerState::Revoked => Ok(Revoked {
+                    changed: true,
+                    grant_revision: registry.grant_revision(),
+                }),
+                _ => Err(Refusal::new(
+                    ControllerErrorCode::Internal,
+                    "revoca non confermata dal registro",
+                )),
+            }
+        }
+        Err(error) => Err(internal(error)),
+    }
+}
+
+fn internal(error: AdminError) -> Refusal {
+    // Il dettaglio dell'amministrazione può nominare percorsi della radice:
+    // al client arriva soltanto la categoria.
+    let detail = match error {
+        AdminError::Registry(_) => "registro dei controller non interpretabile",
+        AdminError::AlreadyOpen { .. } => "amministrazione occupata",
+        AdminError::Journal(_) => "journal non scrivibile",
+        _ => "lettura o scrittura del registro fallita",
+    };
+    Refusal::new(ControllerErrorCode::Internal, detail)
+}
+
+/// Risposta tipizzata a un rifiuto.
+pub(crate) fn refusal_message(refusal: Refusal) -> AdminMessage {
+    AdminMessage::ControllerError(totum_contract::surface_a::ControllerError {
+        code: refusal.code,
+        detail: refusal.detail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fingerprint_is_the_first_eight_bytes_of_the_key_digest() {
+        let key = format!("02{}", "11".repeat(32));
+        let expected = hex_lower(&Sha256::digest(decode_hex(&key).expect("hex"))[..8]);
+        assert_eq!(fingerprint(&key).as_deref(), Some(expected.as_str()));
+        assert_eq!(expected.len(), 16);
+        assert_eq!(fingerprint("0g"), None);
+        assert_eq!(fingerprint("012"), None);
+    }
+}

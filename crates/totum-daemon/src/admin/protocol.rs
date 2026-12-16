@@ -73,8 +73,18 @@ pub(super) fn interpret(document: &[u8], request: &Envelope) -> Result<StatusRep
     }
 }
 
-/// Decodifica una risposta della finestra di pairing e ne verifica la
-/// correlazione.
+/// Vero per le tre richieste della finestra di pairing: le loro risposte sono
+/// quelle della finestra, mentre le richieste sui controller (D14) ricevono
+/// soltanto le risposte sui controller.
+fn is_pairing_request(request: &Envelope) -> bool {
+    matches!(
+        request.message_type,
+        MessageType::OpenPairing | MessageType::PairingStatus | MessageType::PairingConfirm
+    )
+}
+
+/// Decodifica una risposta della finestra di pairing o dell'amministrazione
+/// dei controller (D14) e ne verifica la correlazione.
 ///
 /// Sono ammesse le quattro risposte del contratto, compreso `pairingError`:
 /// un rifiuto tipizzato è una risposta valida, non un guasto del canale.
@@ -102,11 +112,17 @@ pub(super) fn interpret_pairing(
             | AdminMessage::PairingStatusReport(_)
             | AdminMessage::PairingDecision(_)
             | AdminMessage::PairingError(_)),
-        ) => Ok(body),
+        ) if is_pairing_request(request) => Ok(body),
+        Body::Admin(
+            body @ (AdminMessage::ControllerList(_)
+            | AdminMessage::ControllerRevoked(_)
+            | AdminMessage::ControllerError(_)),
+        ) if !is_pairing_request(request) => Ok(body),
         _ => Err(AdminError::UnexpectedResponse {
             detail: format!(
-                "tipo {}, atteso una risposta della finestra di pairing",
-                response.message_type().wire_name()
+                "tipo {}, atteso una risposta a {}",
+                response.message_type().wire_name(),
+                request.message_type.wire_name()
             ),
         }),
     }

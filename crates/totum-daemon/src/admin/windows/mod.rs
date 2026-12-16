@@ -29,8 +29,8 @@ mod tests;
 
 pub(super) use super::error::AdminError;
 
+pub use client::{admin_exchange, pairing_exchange, query_status, status_endpoint};
 pub(crate) use client::{expected_daemon_path, pipe_connect_error, verify_server};
-pub use client::{pairing_exchange, query_status, status_endpoint};
 pub(crate) use endpoint::PipeEndpoint;
 pub(crate) use name::pipe_name;
 pub(crate) use security::authenticate_client;

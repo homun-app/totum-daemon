@@ -74,6 +74,14 @@ pub fn pairing_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> 
     pairing_exchange_at(&endpoint, &expected, body)
 }
 
+/// Invia una richiesta sui controller (D14) — `listControllers` o
+/// `revokeController` — al daemon in esecuzione e restituisce la risposta
+/// tipizzata. Scoperta, verifica del server e correlazione sono quelle della
+/// finestra di pairing; un `controllerError` è una risposta valida.
+pub fn admin_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    pairing_exchange(body)
+}
+
 fn pairing_exchange_at(
     endpoint: &Path,
     expected_daemon: &Path,
