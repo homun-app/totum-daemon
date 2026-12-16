@@ -21,7 +21,7 @@
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) o `claude-code` (schema 2, `agents enable`) con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code` o `zcode` (schema 2, `agents enable`) con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
@@ -50,7 +50,7 @@ Nessun documento viene letto o scritto prima dei controlli di percorso, elevazio
 
 ### Supervisione degli adapter
 
-Gli adapter avviati dal daemon sono quelli elencati in `adapters.json` con un nome ammesso: `reference`, l'adapter sintetico di D6, e dal M7.1 (schema 2) `claude-code`, il cui sorgente resta privato. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
+Gli adapter avviati dal daemon sono quelli elencati in `adapters.json` con un nome ammesso: `reference`, l'adapter sintetico di D6, dal M7.1 (schema 2) `claude-code` e da AD-049 `zcode`, i cui sorgenti restano privati. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
 
 ## Output
 
@@ -310,7 +310,7 @@ linked e controllable non sono disponibili in D10.
 ```
 
 Prodotto e superficie sono impliciti nel nome (`reference` dichiara
-`reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`); se
+`reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`, `zcode` dichiara `zcode`/`app-server`); se
 indicati devono coincidere, altrimenti il comando esce con 2. Gli argomenti
 sono ripetuti con `--arg` e passano al programma verbatim, virgole comprese.
 

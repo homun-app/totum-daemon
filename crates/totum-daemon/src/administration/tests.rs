@@ -259,6 +259,37 @@ fn adapter_documents_reject_foreign_names_and_incoherent_identities() {
 }
 
 #[test]
+fn the_zcode_adapter_declares_product_and_app_server_surface() {
+    assert_eq!(
+        declared_identity(ZCODE_ADAPTER),
+        Some(("zcode", "app-server"))
+    );
+    let mut adapters = Adapters::empty();
+    let arguments = vec![
+        "--node".to_owned(),
+        absolute("node"),
+        "--zcode".to_owned(),
+        absolute("zcode.cjs"),
+        "--observe-root".to_owned(),
+        absolute("project"),
+    ];
+    let change = adapters
+        .enable(ZCODE_ADAPTER, &absolute("totum-adapter-zcode"), &arguments)
+        .expect("abilitazione zcode");
+    assert!(change.changed);
+    assert_eq!(adapters.schema_version(), ADAPTERS_SCHEMA_VERSION_PRODUCT);
+    let entry = adapters.get(ZCODE_ADAPTER).expect("voce zcode");
+    assert_eq!(
+        (entry.product.as_str(), entry.surface.as_str()),
+        ("zcode", "app-server")
+    );
+    assert_eq!(entry.arguments, arguments);
+    let bytes = adapters::serialize(&adapters).expect("serializzazione");
+    let parsed = adapters::parse(&bytes).expect("revisione");
+    assert_eq!(parsed, adapters);
+}
+
+#[test]
 fn the_schema_1_document_stays_exactly_as_d10_wrote_it() {
     let program = absolute("reference");
     let document = serde_json::to_vec(&serde_json::json!({
