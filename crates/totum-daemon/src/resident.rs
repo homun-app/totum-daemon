@@ -2108,6 +2108,10 @@ mod tests {
             message.contains(administration::CLAUDE_CODE_ADAPTER),
             "il messaggio nomina i nomi ammessi: {message}"
         );
+        assert!(
+            message.contains(administration::ZCODE_ADAPTER),
+            "il messaggio nomina i nomi ammessi: {message}"
+        );
 
         // La voce di riferimento è ammessa con il programma della voce e senza
         // quarantena: la politica di riavvio appartiene al supervisore. Il
