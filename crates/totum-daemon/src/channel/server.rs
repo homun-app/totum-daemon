@@ -402,6 +402,13 @@ impl Accepted {
 fn dual_stack_listener(port: u16) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
+    // Dopo un arresto ordinato con connessioni aperte, su Linux la porta resta
+    // in `FIN_WAIT_2` o `TIME_WAIT` per circa un minuto e un riavvio subito
+    // dopo fallirebbe con `EADDRINUSE`. Su Unix `SO_REUSEADDR` ammette il bind
+    // in quegli stati ma non accanto a un listener attivo. Su Windows lo stesso
+    // flag consentirebbe di sottrarre una porta in ascolto, quindi non si usa.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
     socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
     socket.listen(128)?;
     Ok(TcpListener::from(socket))

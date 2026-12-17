@@ -254,6 +254,13 @@ fn send_signal(pid: u32, signal: rustix::process::Signal) {
     .expect("segnale inviato");
 }
 
+/// Esito dell'attesa della prontezza: il log con la riga dichiarata, oppure
+/// il motivo dell'uscita.
+enum Wait {
+    Ready(String),
+    Exited(String),
+}
+
 struct Daemon {
     child: Child,
     stderr: PathBuf,
@@ -284,22 +291,33 @@ impl Daemon {
         self.child.try_wait().expect("stato del figlio")
     }
 
-    fn wait_ready(&mut self) -> String {
+    /// Attende la prontezza; se il daemon esce prima, restituisce il motivo
+    /// dell'uscita al chiamante, che decide se riprovare.
+    fn attempt_ready(&mut self) -> Wait {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let stderr = self.stderr();
             // La scrittura può avvenire a metà: la riga deve essere completa.
             if ready(&stderr) {
-                return stderr;
+                return Wait::Ready(stderr);
             }
             if let Some(status) = self.exited() {
-                panic!("daemon terminato prima della prontezza: {status}\nstderr:\n{stderr}");
+                return Wait::Exited(format!("{status}\nstderr:\n{stderr}"));
             }
             assert!(
                 Instant::now() < deadline,
                 "daemon non pronto entro {READY_TIMEOUT:?}\nstderr:\n{stderr}"
             );
             std::thread::sleep(POLL);
+        }
+    }
+
+    fn wait_ready(&mut self) -> String {
+        match self.attempt_ready() {
+            Wait::Ready(stderr) => stderr,
+            Wait::Exited(detail) => {
+                panic!("daemon terminato prima della prontezza: {detail}")
+            }
         }
     }
 
@@ -504,8 +522,9 @@ fn assert_orderly(status: ExitStatus, stderr: &str, source: &str) {
 }
 
 /// Un secondo daemon sulla stessa radice parte e diventa pronto senza
-/// recupero del residuo; restituisce il daemon ancora in esecuzione.
-fn restart_without_residue(scratch: &Scratch) -> Daemon {
+/// recupero del residuo: restituisce il daemon ancora in esecuzione, avviato
+/// e atteso da `start`.
+fn restarted(scratch: &Scratch, start: impl FnOnce(&Scratch) -> Daemon) -> Daemon {
     let state = scratch.state();
     assert!(
         fs::symlink_metadata(state.join(SOCKET_FILE)).is_err(),
@@ -522,14 +541,34 @@ fn restart_without_residue(scratch: &Scratch) -> Daemon {
         ),
         "dopo l'arresto l'endpoint non risponde"
     );
-    let mut second = Daemon::spawn(scratch);
-    let log = second.wait_ready();
+    let second = start(scratch);
+    let log = second.stderr();
     assert!(
         !log.contains("residuo rimosso"),
         "nessun recupero del residuo dopo un arresto ordinato:\n{log}"
     );
     admin::query_status(&scratch.endpoint()).expect("il secondo daemon risponde");
     second
+}
+
+/// Un secondo daemon sulla stessa radice, senza il canale acceso, parte e
+/// diventa pronto; restituisce il daemon ancora in esecuzione.
+fn restart_without_residue(scratch: &Scratch) -> Daemon {
+    restarted(scratch, |scratch| {
+        let mut second = Daemon::spawn(scratch);
+        second.wait_ready();
+        second
+    })
+}
+
+/// Come [`restart_without_residue`], con il canale acceso sulla porta `port`:
+/// il secondo daemon riparte con la configurazione lasciata dal primo e, se
+/// quella porta non si apre, con una porta nuova come
+/// [`started_with_channel`].
+fn restart_with_channel(scratch: &Scratch, port: u16) -> Daemon {
+    restarted(scratch, |scratch| {
+        started_on_a_channel_port(scratch, Some(port)).0
+    })
 }
 
 // --- prove -------------------------------------------------------------------
@@ -913,8 +952,23 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Avvia il daemon con il registro e il canale acceso, riprovando con una
-/// porta nuova se un'altra istanza l'ha occupata fra la scelta e il bind.
+/// Porta effimera scelta dal sistema, diversa da quelle già provate: un
+/// tentativo con una porta «nuova» non ripete una che ha già rifiutato.
+fn fresh_port(tried: &[u16]) -> u16 {
+    loop {
+        let port = free_port();
+        if !tried.contains(&port) {
+            return port;
+        }
+    }
+}
+
+/// `channel.json` con il canale acceso sulla porta indicata.
+fn channel_document(port: u16) -> Vec<u8> {
+    format!("{{\"schemaVersion\":1,\"enabled\":true,\"port\":{port}}}\n").into_bytes()
+}
+
+/// Avvia il daemon con il registro e il canale acceso.
 fn started_with_channel(scratch: &Scratch, controller: &Controller) -> (Daemon, u16) {
     let grants =
         r#"{"maxClass":"high","destinations":[{"kind":"hub"}],"kinds":["approval","input"]}"#;
@@ -924,33 +978,44 @@ fn started_with_channel(scratch: &Scratch, controller: &Controller) -> (Daemon, 
         hex(&controller.spki)
     );
     scratch.write_document(CONTROLLERS_FILE, registry.as_bytes());
+    started_on_a_channel_port(scratch, None)
+}
+
+/// Avvia il daemon con il canale acceso, ne attende la prontezza e restituisce
+/// la porta effettiva. Senza `current` ogni tentativo sceglie una porta nuova
+/// e la scrive in `channel.json`; con `current` il primo tentativo usa la
+/// porta già scritta — alla riapertura è quella lasciata dal daemon
+/// precedente — e soltanto dopo un rifiuto ne viene scritta una nuova.
+///
+/// Si riprova — al massimo cinque volte, mai con una porta già provata —
+/// soltanto quando l'avvio fallisce con la diagnosi di un ascolto non aperto:
+/// una porta occupata da un'altra istanza fra la scelta e il bind, oppure
+/// quella della connessione che il daemon precedente ha chiuso per primo e
+/// che su Linux resta in `FIN_WAIT_2` finché l'altro capo non chiude. Ogni
+/// altro rifiuto è un guasto.
+fn started_on_a_channel_port(scratch: &Scratch, current: Option<u16>) -> (Daemon, u16) {
+    let mut tried = Vec::new();
     let mut last = String::new();
-    for _ in 0..5 {
-        let port = free_port();
-        scratch.write_document(
-            channel::CHANNEL_FILE,
-            format!("{{\"schemaVersion\":1,\"enabled\":true,\"port\":{port}}}\n").as_bytes(),
-        );
+    for attempt in 0..5 {
+        let port = match current {
+            Some(port) if attempt == 0 => port,
+            _ => {
+                let port = fresh_port(&tried);
+                scratch.write_document(channel::CHANNEL_FILE, channel_document(port).as_slice());
+                port
+            }
+        };
+        tried.push(port);
         let mut daemon = Daemon::spawn(scratch);
-        let deadline = Instant::now() + READY_TIMEOUT;
-        loop {
-            let stderr = daemon.stderr();
-            if ready(&stderr) {
-                return (daemon, port);
-            }
-            if let Some(status) = daemon.exited() {
+        match daemon.attempt_ready() {
+            Wait::Ready(_) => return (daemon, port),
+            Wait::Exited(detail) => {
                 assert!(
-                    format!("{status}\n{stderr}").contains("non aperto"),
-                    "avvio non riuscito:\n{status}\n{stderr}"
+                    detail.contains("non aperto"),
+                    "avvio non riuscito:\n{detail}"
                 );
-                last = stderr;
-                break;
+                last = detail;
             }
-            assert!(
-                Instant::now() < deadline,
-                "daemon non pronto entro {READY_TIMEOUT:?}\nstderr:\n{stderr}"
-            );
-            std::thread::sleep(POLL);
         }
     }
     panic!("canale non aperto dopo cinque porte diverse:\n{last}");
@@ -1001,7 +1066,10 @@ fn s06_shutdown_closes_an_open_channel_connection() {
         channel_loopback::connect(port).is_err(),
         "dopo l'uscita il canale non è più in ascolto"
     );
-    let second = restart_without_residue(&scratch);
+    // Il client di prova tiene ancora aperta la propria estremità della
+    // connessione chiusa dal daemon: su Linux la porta resta occupata e il
+    // riavvio passa a una nuova.
+    let second = restart_with_channel(&scratch, port);
     second.stop();
 }
 

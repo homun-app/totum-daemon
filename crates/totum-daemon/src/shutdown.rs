@@ -425,6 +425,9 @@ mod tests {
     /// secondi della scadenza.
     const CHILD_LIMIT: Duration = Duration::from_secs(1);
 
+    /// Pazienza con cui una prova attende che il thread di guardia termini.
+    const GUARD_PATIENCE: Duration = Duration::from_secs(5);
+
     /// Guardia di prova: la stessa macchina di [`Shutdown::new`] con la
     /// scadenza breve e, al posto dell'uscita, un canale su cui arriva la
     /// scadenza dichiarata.
@@ -588,26 +591,44 @@ mod tests {
         );
     }
 
-    /// Un arresto concluso in tempo disarma la guardia: oltre la scadenza non
-    /// interviene più, né dalla guardia né da chi applica la scadenza.
+    /// Un arresto concluso in tempo disarma la guardia: da lì non interviene
+    /// più, né dalla guardia né da chi applica la scadenza.
+    ///
+    /// La scadenza è larga — due secondi, non i cento millisecondi della
+    /// prima versione, superati da un runner Windows carico nel run
+    /// 50051343191 — perché fra la richiesta e la conclusione stanno la
+    /// scrittura su standard error e l'avvio del thread di guardia. La prova
+    /// resta breve lo stesso: non attende che la scadenza passi, ma che il
+    /// thread di guardia termini, perché una guardia conclusa non può più
+    /// intervenire a qualunque distanza da essa.
     #[test]
     fn a_shutdown_completed_in_time_disarms_the_guard() {
-        let limit = Duration::from_millis(100);
+        let limit = Duration::from_secs(2);
         let (shutdown, expired) = guarded(limit);
         assert!(shutdown.request(CHANNEL));
-        assert!(shutdown.complete());
+        assert!(
+            shutdown.complete(),
+            "l'arresto è concluso prima della scadenza"
+        );
         assert!(shutdown.complete(), "concludere due volte non cambia nulla");
         shutdown.enforce_deadline();
         assert!(!shutdown.expired());
-        // Oltre la scadenza la guardia non è scattata: l'attesa è necessaria
-        // per osservare che qualcosa non avvenga.
-        assert!(
-            matches!(
-                expired.recv_timeout(limit * 4),
-                Err(RecvTimeoutError::Timeout)
-            ),
-            "la guardia di un arresto concluso non applica la scadenza"
-        );
+
+        // Rilasciato il clone della prova, la guardia è l'ultima a tenere lo
+        // stato condiviso: quando il suo thread termina, l'azione della
+        // scadenza — con il suo canale — è rilasciata e `expired` si scollega.
+        // L'attesa serve perché il thread termina dopo la conclusione; se non
+        // concludesse mai, la prova lo dice invece di restare bloccata.
+        drop(shutdown);
+        match expired.recv_timeout(GUARD_PATIENCE) {
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("la guardia di un arresto concluso non termina entro {GUARD_PATIENCE:?}")
+            }
+            Ok(declared) => {
+                panic!("la guardia di un arresto concluso applica la scadenza: {declared:?}")
+            }
+        }
     }
 
     /// La scadenza passata fra un passo e l'altro è applicata da chi esegue
