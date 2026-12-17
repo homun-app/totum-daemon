@@ -13,6 +13,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/channel_loopback.rs"]
+mod channel_loopback;
+
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::TcpStream;
@@ -426,7 +429,7 @@ fn connect(port: u16, pin: [u8; 32], identity: &Controller) -> Client {
         ServerName::try_from("hub.local").expect("nome"),
     )
     .expect("connessione del client");
-    let tcp = TcpStream::connect(("127.0.0.1", port)).expect("connessione al canale");
+    let tcp = channel_loopback::connect(port).expect("connessione al canale");
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("scadenza di lettura");
     let mut stream = rustls::StreamOwned::new(connection, tcp);

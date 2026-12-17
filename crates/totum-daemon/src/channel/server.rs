@@ -270,6 +270,14 @@ impl Server {
             .unwrap_or(0)
     }
 
+    /// Indirizzo legato dal listener: `[::]:porta` con il socket dual-stack,
+    /// `0.0.0.0:porta` dopo il ripiego. Le prove ne traggono il loopback della
+    /// stessa famiglia, senza presumere quella dell'ascolto.
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
     /// Accetta una connessione e completa l'handshake.
     ///
     /// `Ok(None)` significa connessione rifiutata dai limiti o dall'handshake:

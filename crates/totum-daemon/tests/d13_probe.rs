@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/channel_loopback.rs"]
+mod channel_loopback;
 #[path = "support/channel_probe.rs"]
 mod probe;
 
@@ -358,7 +360,7 @@ fn probe_passes_against_the_resident_daemon() {
             .map_err(|error| format!("sostituzione del registro: {error}"))?;
         Ok(())
     };
-    let mut config = probe::Config::new("127.0.0.1", port, pin, identities);
+    let mut config = probe::Config::new(channel_loopback::loopback_host(), port, pin, identities);
     config.daemon_log = Some(daemon.stderr.clone());
     let mut output = Vec::new();
     let report = probe::execute(&config, &mut output, &mut hook).expect("probe eseguito");

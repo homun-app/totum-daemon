@@ -9,6 +9,8 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "support/channel_loopback.rs"]
+mod channel_loopback;
 #[path = "support/controller.rs"]
 mod controller;
 
@@ -127,6 +129,12 @@ struct Running {
     stderr: PathBuf,
 }
 
+/// Esito dell'attesa della prontezza: la riga dichiarata o l'uscita.
+enum Wait {
+    Ready(String),
+    Exited(String),
+}
+
 impl Running {
     fn spawn(scratch: &Scratch) -> Self {
         let stderr = scratch.file(&format!(
@@ -150,23 +158,32 @@ impl Running {
         fs::read_to_string(&self.stderr).unwrap_or_default()
     }
 
-    fn wait_ready(&mut self) -> String {
+    fn attempt_ready(&mut self) -> Wait {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
-            let stderr = self.stderr();
-            if let Some(marker) = stderr.find(" pronto:")
-                && stderr[marker..].contains('\n')
+            let text = self.stderr();
+            if let Some(marker) = text.find(" pronto:")
+                && text[marker..].contains('\n')
             {
-                return stderr;
+                return Wait::Ready(text);
             }
             if let Some(status) = self.child.try_wait().expect("stato del figlio") {
-                panic!("il daemon è terminato prima della prontezza: {status}\nstderr:\n{stderr}");
+                return Wait::Exited(format!("{status}\n{text}"));
             }
             assert!(
                 Instant::now() < deadline,
-                "il daemon non è pronto entro {READY_TIMEOUT:?}\nstderr:\n{stderr}"
+                "il daemon non è pronto entro {READY_TIMEOUT:?}\nstderr:\n{text}"
             );
             thread::sleep(POLL);
+        }
+    }
+
+    fn wait_ready(&mut self) -> String {
+        match self.attempt_ready() {
+            Wait::Ready(text) => text,
+            Wait::Exited(detail) => {
+                panic!("il daemon è terminato prima della prontezza: {detail}")
+            }
         }
     }
 
@@ -183,6 +200,31 @@ impl Drop for Running {
             let _ = self.child.wait();
         }
     }
+}
+
+/// Avvia il daemon con `channel.json` già scritto, riprovando con una porta
+/// nuova se un'altra istanza l'ha occupata fra la scelta della porta effimera
+/// e il bind del residente.
+fn started_with_channel(scratch: &Scratch) -> (Running, u16) {
+    let mut last = String::new();
+    for _ in 0..5 {
+        let port = free_port();
+        scratch.write_document("channel.json", &channel_document(port));
+        let mut daemon = Running::spawn(scratch);
+        match daemon.attempt_ready() {
+            Wait::Ready(_) => return (daemon, port),
+            Wait::Exited(detail) => {
+                // Una porta occupata fra la scelta e il bind è l'unico esito
+                // che la prova riprova: ogni altro rifiuto è un guasto.
+                assert!(
+                    detail.contains("non aperto"),
+                    "avvio non riuscito:\n{detail}"
+                );
+                last = detail;
+            }
+        }
+    }
+    panic!("canale non aperto dopo cinque porte diverse:\n{last}");
 }
 
 /// Una richiesta della superficie A sul canale reale della radice, con una
@@ -335,10 +377,7 @@ fn p6_08_the_resident_pairs_a_controller_and_registers_it_without_grants() {
 #[test]
 fn p7_02_the_open_window_publishes_the_channel_port() {
     let scratch = Scratch::new("channel");
-    let port = free_port();
-    scratch.write_document("channel.json", &channel_document(port));
-    let mut daemon = Running::spawn(&scratch);
-    daemon.wait_ready();
+    let (daemon, port) = started_with_channel(&scratch);
     let socket = scratch.state().join("admin.sock");
 
     let opened = open_pairing(&socket);
@@ -366,7 +405,7 @@ fn p7_02_the_open_window_publishes_the_channel_port() {
     );
 
     // La porta dichiarata è quella del listener vero: il canale risponde.
-    TcpStream::connect(("127.0.0.1", port)).expect("canale in ascolto");
+    channel_loopback::connect(port).expect("canale in ascolto");
 
     daemon.stop();
 }

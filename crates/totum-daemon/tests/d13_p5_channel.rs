@@ -20,6 +20,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/channel_loopback.rs"]
+mod channel_loopback;
+
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -48,7 +51,7 @@ use totum_contract::ids::MessageId;
 use totum_contract::message::{Body, ControllerMessage, Message};
 use totum_contract::surface_b::{
     CommandBody, CommandReceipt, CommandState, CommandSubmit, RequestState, RequestUpdate,
-    ResyncReason, RiskBasis, RiskClass, StreamOpen,
+    ResyncReason, RiskBasis, RiskClass, SessionUpdate, StreamOpen,
 };
 use totum_daemon::channel::{self, cert::HUB_CERT_FILE};
 use totum_daemon::controller_registry::CONTROLLERS_FILE;
@@ -58,6 +61,12 @@ use x509_cert::der::Decode;
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const PATIENCE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
+
+/// Scadenza dell'attesa della vista della sessione sullo stream. La riga di
+/// prontezza del daemon non attende gli adapter, quindi la vista può arrivare
+/// con le consegne dopo lo snapshot; sotto il carico dell'intera suite in
+/// parallelo l'adapter di riferimento impiega di più a registrare le sessioni.
+const SESSION_VIEW_TIMEOUT: Duration = Duration::from_secs(20);
 
 const APPROVAL: &str = "req.approval.one";
 const INPUT: &str = "req.input.two";
@@ -536,7 +545,8 @@ struct Client {
     stream: ClientStream,
     sent: Arc<Mutex<Vec<u8>>>,
     received: Arc<Mutex<Vec<u8>>>,
-    /// Eventi dello snapshot già letti e non ancora consumati dalle attese.
+    /// Messaggi già letti e non ancora consumati dalle attese: eventi dello
+    /// snapshot e consegne trattenute da `wait_session_view`.
     queued: VecDeque<Message>,
 }
 
@@ -546,7 +556,7 @@ fn connect(port: u16, pin: [u8; 32], identity: Option<&Controller>) -> Client {
     let connection =
         ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
             .expect("connessione del client");
-    let tcp = TcpStream::connect(("127.0.0.1", port)).expect("connessione al canale");
+    let tcp = channel_loopback::connect(port).expect("connessione al canale");
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("scadenza di lettura");
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
@@ -641,6 +651,65 @@ fn open_snapshot(client: &mut Client) -> Vec<Message> {
             }
             Body::Controller(ControllerMessage::Heartbeat(_)) => {}
             other => panic!("risposta inattesa allo streamOpen: {other:?}"),
+        }
+    }
+}
+
+/// La vista di sessione dentro un messaggio, se c'è: nuda, o dentro una
+/// consegna o una parte di snapshot.
+fn session_view(message: &Message) -> Option<SessionUpdate> {
+    match &message.body {
+        Body::Controller(ControllerMessage::SessionUpdate(view)) => Some(view.clone()),
+        Body::Controller(ControllerMessage::StreamDelivery(delivery)) => {
+            session_view(&delivery.message)
+        }
+        Body::Controller(ControllerMessage::StreamSnapshot(snapshot)) => {
+            snapshot.events.iter().find_map(session_view)
+        }
+        _ => None,
+    }
+}
+
+/// Attende che la vista di una sessione diventi visibile sullo stream già
+/// aperto e la restituisce.
+///
+/// La riga di prontezza del daemon non attende gli adapter e il listener del
+/// canale apre prima dell'hub: la prima `streamOpen` del controller può
+/// precedere la registrazione delle sessioni dell'adapter di riferimento —
+/// con l'intera suite in parallelo succede — e lo snapshot è allora
+/// legittimamente vuoto, senza che sia un guasto del daemon. La vista arriva
+/// comunque, con le consegne dello stream già aperto. L'attesa è sugli eventi
+/// del protocollo, con una scadenza esplicita e non con sonni fissi.
+///
+/// I messaggi letti durante l'attesa, quello con la vista compresa, tornano in
+/// coda nell'ordine di lettura: le attese successive li ritrovano e nessuna
+/// consegna si perde.
+fn wait_session_view(client: &mut Client) -> SessionUpdate {
+    // La vista può già essere fra gli eventi dello snapshot, accodati da
+    // `open_snapshot`: si cercano senza consumarli.
+    if let Some(view) = client.queued.iter().find_map(session_view) {
+        return view;
+    }
+    // Ciò che si legge durante l'attesa si trattiene in un elenco, non in
+    // coda: `receive_message` consuma la coda e rimettervelo farebbe
+    // ripercorrere in ciclo gli stessi messaggi.
+    let mut held: Vec<Message> = client.queued.drain(..).collect();
+    let deadline = Instant::now() + SESSION_VIEW_TIMEOUT;
+    loop {
+        let message = receive_message(client);
+        let found = session_view(&message);
+        held.push(message);
+        if let Some(view) = found {
+            client.queued.extend(held);
+            return view;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "la vista della sessione non è diventata visibile sullo stream \
+                 entro {SESSION_VIEW_TIMEOUT:?}: l'adapter di riferimento non ha \
+                 registrato le proprie sessioni nell'hub, oppure lo stream non \
+                 consegna"
+            );
         }
     }
 }
@@ -813,7 +882,7 @@ fn submit_reply(
 /// risposta fino alla chiusura del peer o alla scadenza. Il secondo valore è
 /// vero solo quando la chiusura è stata osservata (`read` tornato a zero).
 fn raw_exchange(port: u16, payload: &[u8]) -> (Vec<u8>, bool) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione grezza");
+    let mut stream = channel_loopback::connect(port).expect("connessione grezza");
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .expect("scadenza");
@@ -915,13 +984,19 @@ fn p5_w02_the_real_path_serves_delivery_and_decisions() {
         .expect("credenziale del relay")
         .to_owned();
 
-    let snapshot = open_snapshot(&mut client);
-    assert!(
-        snapshot.iter().any(|event| matches!(
-            &event.body,
-            Body::Controller(ControllerMessage::SessionUpdate(_))
-        )),
-        "lo snapshot porta la vista della sessione"
+    // La riga di prontezza non attende gli adapter e il listener del canale
+    // apre prima dell'hub: la prima `streamOpen` può precedere la registrazione
+    // delle sessioni dell'adapter di riferimento — con la suite in parallelo
+    // succede — e lo snapshot è allora legittimamente vuoto, senza che sia un
+    // guasto del daemon. La vista della sessione arriva comunque sullo stream:
+    // la si attende con gli eventi del protocollo invece di presumere che lo
+    // snapshot la contenesse già.
+    open_snapshot(&mut client);
+    let view = wait_session_view(&mut client);
+    assert_eq!(
+        view.session.product_id.as_str(),
+        "reference",
+        "la vista visibile è una sessione dell'adapter di riferimento"
     );
 
     // TB-06: la classe riportata `low` non indebolisce la policy `high`.
@@ -1172,8 +1247,19 @@ fn p5_w07_a_grant_reduction_resyncs_without_content() {
     let pin = scratch.hub_pin();
     let mut client = connect(port, pin, Some(&alice));
     contact_client(&mut client);
-    let before = open_snapshot(&mut client);
-    assert!(!before.is_empty(), "lo snapshot iniziale non è vuoto");
+    // La riduzione deve confrontarsi con uno stato in cui il controller vede
+    // qualcosa. La riga di prontezza non attende gli adapter, quindi lo
+    // snapshot della prima `streamOpen` può essere legittimamente vuoto: la
+    // vista della sessione si attende con gli eventi del protocollo, nello
+    // snapshot o con le consegne successive, così il contrasto con lo snapshot
+    // vuoto dopo la riduzione resta deterministico.
+    open_snapshot(&mut client);
+    let view = wait_session_view(&mut client);
+    assert_eq!(
+        view.session.product_id.as_str(),
+        "reference",
+        "la vista visibile prima della riduzione è una sessione dell'adapter di riferimento"
+    );
     let approval = wait_pending(&mut client, APPROVAL);
 
     // La riduzione è scritta come il resto dello stato: documento nuovo,
