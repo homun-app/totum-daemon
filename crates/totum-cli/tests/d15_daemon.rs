@@ -22,7 +22,7 @@
 use std::ffi::c_int;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -727,12 +727,15 @@ fn stop_after_an_unorderly_death_reports_not_running_and_leaves_the_residue() {
     let out = stdout(&output);
     let mut started = Started::new(reported_pid(&out, "Daemon avviato (pid ", ").\n"));
     assert!(started.running());
-    assert_ne!(
-        std::os::unix::fs::MetadataExt::ino(
-            &fs::symlink_metadata(state.join(SOCKET_FILE)).expect("endpoint del daemon nuovo")
-        ),
-        inode,
-        "l'endpoint è quello creato dal processo nuovo"
+    // Il numero di inode non distingue il socket nuovo dal residuo: Linux può
+    // riassegnare subito l'inode appena liberato. Che l'endpoint sia del
+    // processo nuovo lo prova `status`, che riceve una risposta valida.
+    assert!(
+        fs::symlink_metadata(state.join(SOCKET_FILE))
+            .expect("endpoint del daemon nuovo")
+            .file_type()
+            .is_socket(),
+        "il daemon nuovo ha ricreato l'endpoint"
     );
     let output = scratch.run(&["status"]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
