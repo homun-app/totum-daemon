@@ -11,7 +11,10 @@
 //! due sessioni distinte.
 //!
 //! Le modalità di guasto servono soltanto alle prove di D6 e non sono opzioni
-//! del daemon di produzione. La modalità predefinita è `normal`. Le modalità
+//! del daemon di produzione. La modalità predefinita è `normal`. In
+//! `ignore-shutdown` l'adapter ignora il messaggio di arresto e, dal D15, anche
+//! la fine dello standard input che l'host chiude subito dopo: resta vivo
+//! finché l'host non lo termina. Le modalità
 //! `requests`, `local-decision` e `stray-request` servono alle prove di M2.1 e
 //! M2.2: l'adapter segnala le richieste del runtime con `requestRaised`;
 //! soltanto in `local-decision` chiude nel terminale quella di `sess.one` con
@@ -505,7 +508,18 @@ fn serve(
     // In M5.1 la richiesta di `sess.late` si segnala una sola volta per processo.
     let mut late_request_sent = false;
     loop {
-        let message = peer.receive()?;
+        // `ignore-shutdown` rifiuta anche la fine dello standard input (D15):
+        // l'host chiude il canale subito dopo il messaggio di arresto, e un
+        // adapter che rifiuta l'arresto deve restare vivo finché l'host non lo
+        // termina, come prova C10 di D6.
+        let message = match peer.receive() {
+            Ok(message) => message,
+            Err(_) if mode == "ignore-shutdown" => {
+                std::thread::sleep(Duration::from_secs(3600));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match message {
             AdapterMessage::Discover(discover) => {
                 discoveries.served += 1;

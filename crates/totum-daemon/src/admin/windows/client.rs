@@ -25,7 +25,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::admin::EXCHANGE_TIMEOUT;
-use crate::admin::protocol::{interpret, interpret_pairing, request, request_with};
+use crate::admin::protocol::{
+    interpret, interpret_pairing, interpret_shutdown, request, request_with, shutdown_request,
+};
 use crate::platform;
 
 use super::AdminError;
@@ -80,6 +82,25 @@ pub fn pairing_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> 
 /// finestra di pairing; un `controllerError` è una risposta valida.
 pub fn admin_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
     pairing_exchange(body)
+}
+
+/// Chiede al daemon in esecuzione l'arresto ordinato (D15) e attende la
+/// risposta `shutdownAccepted`.
+///
+/// Scoperta, verifica del processo server e correlazione sono quelle di
+/// `getStatus`. `Ok(())` significa soltanto che la richiesta è stata accettata:
+/// l'arresto procede nel daemon e la pipe smette di rispondere subito dopo.
+pub fn request_shutdown(endpoint: &Path) -> Result<(), AdminError> {
+    let expected = expected_daemon_path()?;
+    let pipe = Pipe::open(endpoint.as_os_str())
+        .map_err(|error| pipe_connect_error(EndpointKind::Admin, endpoint, &error))?;
+    verify_server(&pipe, &expected)?;
+    let request = shutdown_request()?;
+    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    super::frame::write_document(&pipe, text.as_bytes(), deadline)?;
+    let document = super::frame::read_document(&pipe, deadline)?;
+    interpret_shutdown(&document, &request.envelope)
 }
 
 fn pairing_exchange_at(

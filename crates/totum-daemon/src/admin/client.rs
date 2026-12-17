@@ -1,5 +1,6 @@
 //! Client del canale amministrativo: scoperta in sola lettura, verifica
-//! dell'account del server, una richiesta `getStatus` e una risposta.
+//! dell'account del server, una richiesta — `getStatus`, della finestra di
+//! pairing, dei controller o `shutdown` — e una risposta.
 //!
 //! La scoperta non crea directory o file, non apre `state.lock` e non ripara
 //! protezioni: usa la stessa verifica della radice del daemon in variante non
@@ -12,12 +13,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use totum_contract::{AdminMessage, StatusReport};
+use totum_contract::{AdminMessage, Message, StatusReport};
 
 use crate::platform;
 
 use super::error::AdminError;
-use super::protocol::{interpret, interpret_pairing, request, request_with};
+use super::protocol::{
+    interpret, interpret_pairing, interpret_shutdown, request, request_with, shutdown_request,
+};
 use super::{EXCHANGE_TIMEOUT, EndpointKind, SOCKET_FILE};
 
 /// Percorso dell'endpoint amministrativo, ricavato senza scrivere nulla.
@@ -45,10 +48,7 @@ pub fn query_status(endpoint: &Path) -> Result<StatusReport, AdminError> {
     require_server_account(platform::peer_uid(&stream), platform::euid())?;
 
     let request = request()?;
-    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
-    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-    super::frame::write_document(&mut stream, text.as_bytes(), deadline)?;
-    let document = super::frame::read_document(&mut stream, deadline)?;
+    let document = round_trip(&mut stream, &request)?;
     interpret(&document, &request.envelope)
 }
 
@@ -72,17 +72,39 @@ pub fn admin_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
     pairing_exchange(body)
 }
 
+/// Chiede al daemon in esecuzione l'arresto ordinato (D15) e attende la
+/// risposta `shutdownAccepted`.
+///
+/// Scoperta, verifica dell'account del server e correlazione sono quelle di
+/// `getStatus`. `Ok(())` significa soltanto che la richiesta è stata accettata:
+/// l'arresto procede nel daemon e l'endpoint smette di rispondere subito dopo.
+pub fn request_shutdown(endpoint: &Path) -> Result<(), AdminError> {
+    let mut stream =
+        UnixStream::connect(endpoint).map_err(|error| connect_error(endpoint, &error))?;
+    require_server_account(platform::peer_uid(&stream), platform::euid())?;
+
+    let request = shutdown_request()?;
+    let document = round_trip(&mut stream, &request)?;
+    interpret_shutdown(&document, &request.envelope)
+}
+
 fn pairing_exchange_at(endpoint: &Path, body: AdminMessage) -> Result<AdminMessage, AdminError> {
     let mut stream =
         UnixStream::connect(endpoint).map_err(|error| connect_error(endpoint, &error))?;
     require_server_account(platform::peer_uid(&stream), platform::euid())?;
 
     let request = request_with(body)?;
-    let text = totum_contract::encode(&request).map_err(AdminError::Encode)?;
-    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-    super::frame::write_document(&mut stream, text.as_bytes(), deadline)?;
-    let document = super::frame::read_document(&mut stream, deadline)?;
+    let document = round_trip(&mut stream, &request)?;
     interpret_pairing(&document, &request.envelope)
+}
+
+/// Scrive la richiesta e legge la risposta entro il limite complessivo dello
+/// scambio, dalla connessione alla chiusura.
+fn round_trip(stream: &mut UnixStream, request: &Message) -> Result<Vec<u8>, AdminError> {
+    let text = totum_contract::encode(request).map_err(AdminError::Encode)?;
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    super::frame::write_document(stream, text.as_bytes(), deadline)?;
+    super::frame::read_document(stream, deadline)
 }
 
 fn connect_error(endpoint: &Path, error: &io::Error) -> AdminError {

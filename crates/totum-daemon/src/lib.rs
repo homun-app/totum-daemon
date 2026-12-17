@@ -88,6 +88,12 @@
 //! che ne resta l'unico proprietario; il canale amministrativo serve
 //! `openPairing`, `pairingStatus` e `pairingConfirm` (AD-046) e `totum pair`
 //! diventa la console della finestra, restando a stdio con il daemon fermo.
+//! D15 aggiunge [`shutdown`]: la richiesta di arresto ordinato condivisa fra
+//! il messaggio `shutdown` del canale amministrativo, i segnali di macOS e
+//! Linux — bloccati all'avvio e letti con `sigwait`, senza gestori asincroni —
+//! e la sequenza del binario, che chiude hub e journal sul thread dell'hub,
+//! ferma i listener, rimuove `admin.sock` con la sua evidenza e rilascia lo
+//! stato (AD-051).
 
 pub mod adapter_host;
 pub mod administration;
@@ -109,6 +115,7 @@ pub mod platform;
 pub mod registry;
 pub mod requests;
 pub mod resident;
+pub mod shutdown;
 pub mod startup;
 pub mod streaming;
 

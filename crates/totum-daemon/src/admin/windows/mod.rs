@@ -15,6 +15,11 @@
 //! lettura del solo prefisso; il client verifica PID, token e percorso immagine
 //! del processo server. Framing, limiti e scadenze restano quelli del canale
 //! Unix.
+//!
+//! Dal D15 (AD-051) l'arresto ordinato passa di qui anche su Windows, dove un
+//! processo senza console non riceve segnali: `shutdown` è servito come sul
+//! socket e il listener esce dal ciclo di accettazione con un evento di
+//! risveglio dell'I/O sovrapposto, perché la pipe sparisca con l'ultimo handle.
 
 mod client;
 mod endpoint;
@@ -29,7 +34,9 @@ mod tests;
 
 pub(super) use super::error::AdminError;
 
-pub use client::{admin_exchange, pairing_exchange, query_status, status_endpoint};
+pub use client::{
+    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+};
 pub(crate) use client::{expected_daemon_path, pipe_connect_error, verify_server};
 pub(crate) use endpoint::PipeEndpoint;
 pub(crate) use name::pipe_name;

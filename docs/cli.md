@@ -523,24 +523,24 @@ Lo stato è in sola lettura, non richiede il lock e non crea la radice; su una r
 
 ## Terminazione
 
-`totum-daemon` non installa gestori di segnale e non stampa un messaggio di arresto.
+Dal D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) `totum-daemon` ha un percorso di arresto ordinato, attivato dal messaggio `shutdown` del canale amministrativo su tutti i sistemi e da SIGTERM, SIGINT e SIGHUP su macOS e Linux. La sequenza è in [d15-service.md](d15-service.md) e i messaggi in [admin.md](admin.md#arresto-ordinato-d15). Il processo non installa gestori di segnale asincroni: i tre segnali sono bloccati all'avvio e letti con `sigwait` da un thread dedicato.
 
-- Su Unix la terminazione predefinita dei segnali (per esempio `SIGTERM` o `SIGINT`) chiude il processo; il sistema operativo rilascia il lock e `state.lock` non viene cancellato né riscritto. Su macOS e Linux i file `admin.sock` e, se esisteva, `controller.sock` restano nel filesystem con le loro evidenze e vengono recuperati dal riavvio soltanto se la voce è riconosciuta come propria e senza listener.
-- Su Windows la chiusura della console o del processo ha lo stesso effetto; non esiste un percorso di arresto ordinato diverso.
-- Gli adapter avviati dal daemon non ricevono un arresto ordinato: alla morte del daemon vedono chiudersi il proprio canale. Al riavvio le loro sessioni non concluse passano a `unknown` finché l'adapter non ne ridichiara lo stato.
-- Un risveglio non richiesto dell'attesa non termina il processo: l'attesa riprende.
+- Con l'arresto ordinato il canale smette di accettare, il thread dell'hub ferma gli adapter e chiude il journal, i listener si chiudono, `admin.sock` e la sua evidenza sono rimossi — soltanto se sono ancora le voci create dal processo — e lo stato è rilasciato. Standard error riporta `totum-daemon: arresto ordinato richiesto (<sorgente>)` e `totum-daemon: arresto ordinato completato`, con uscita 0. Oltre 10 secondi l'uscita è 1 con `totum-daemon: arresto non completato entro 10 secondi`; un secondo segnale durante l'arresto esce subito con 1; un errore in un passo è riportato e l'uscita è 1, ma i passi successivi sono tentati.
+- Un arresto non ordinato — `SIGKILL`, un crash, una scadenza o un secondo segnale — rilascia il lock con la morte del processo e `state.lock` non viene cancellato né riscritto. Su macOS e Linux i file `admin.sock` e, se esisteva, `controller.sock` restano nel filesystem con le loro evidenze e vengono recuperati dal riavvio soltanto se la voce è riconosciuta come propria e senza listener.
+- Su Windows un processo senza console non riceve segnali di arresto: l'arresto ordinato passa soltanto dal canale amministrativo. La chiusura della console o la terminazione del processo non è un arresto ordinato.
+- Gli adapter avviati dal daemon ricevono il messaggio `shutdown` della superficie C e la chiusura del proprio standard input; se non escono entro due secondi vengono terminati. Alla morte non ordinata del daemon vedono chiudersi il proprio canale. Al riavvio le loro sessioni non concluse passano a `unknown` finché l'adapter non ne ridichiara lo stato.
 
 ## Codici di uscita
 
 | Codice | Significato |
 | --- | --- |
-| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito. Per il processo residente è il codice dell'eventuale uscita ordinaria, non della permanenza in esecuzione |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), `totum status` senza risposta valida oppure un comando D10 o `channel enable|disable` rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. Anche `totum channel [status]` esce con 1 per un `channel.json` inutilizzabile. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
+| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), arresto ordinato del processo residente completato (D15), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), arresto ordinato non completato entro 10 secondi, interrotto da un secondo segnale o con un passo fallito (D15), `totum status` senza risposta valida oppure un comando D10 o `channel enable|disable` rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. Anche `totum channel [status]` esce con 1 per un `channel.json` inutilizzabile. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
 | 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 | 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione, server che non dà una conversazione valida oppure — su Windows — processo server non verificato |
 | 4 | `decide` e `reply`: esito sconosciuto — `outcomeUnknown`, oppure nessun esito entro dieci secondi o una connessione caduta dopo l'invio. Il comando non si ripete |
 
-Una terminazione per segnale non produce un codice di uscita del processo: è il segnale a essere riportato dal sistema.
+Un arresto non ordinato per segnale — `SIGKILL`, o su macOS e Linux un segnale diverso da SIGTERM, SIGINT e SIGHUP — non produce un codice di uscita del processo: è il segnale a essere riportato dal sistema.
 
 ## Versione
 

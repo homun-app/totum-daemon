@@ -494,6 +494,13 @@ impl AdapterHost {
     }
 
     /// Richiede l'arresto cooperativo, poi termina entro il secondo limite.
+    ///
+    /// Dal D15 (AD-051), subito dopo il messaggio `shutdown` lo standard input
+    /// dell'adapter viene chiuso ([`Self::close_stdin`]): un adapter che attende
+    /// il messaggio successivo vede la fine del canale invece di restare in
+    /// attesa, e uno che risponde soltanto alla fine del canale esce lo stesso.
+    /// Seguono l'attesa breve ([`SHUTDOWN_GRACE`]) e, se il processo non è
+    /// uscito, `kill` e `wait`.
     pub fn stop(&mut self) -> Result<(), HostError> {
         if self.child.is_none() {
             if self.state != HostState::Quarantined {
@@ -506,6 +513,7 @@ impl AdapterHost {
         let _ = self.send(AdapterMessage::Shutdown(Shutdown {
             reason: ShutdownReason::Requested,
         }));
+        self.close_stdin();
         if !self.wait_for_exit(SHUTDOWN_GRACE) {
             self.terminate_process();
         } else {
@@ -513,6 +521,20 @@ impl AdapterHost {
         }
         self.state = HostState::Stopped;
         Ok(())
+    }
+
+    /// Chiude lo standard input della generazione corrente (D15).
+    ///
+    /// Il messaggio di arresto è già scritto — `send` attende la conferma
+    /// della scrittura — quindi la fine del canale arriva dopo di lui. Il thread
+    /// che scrive conclude la coda, anch'essa ormai vuota, e rilascia lo
+    /// standard input: da qui l'adapter legge la fine del file. Una chiamata
+    /// senza processo non fa nulla.
+    fn close_stdin(&mut self) {
+        self.outbound = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
     }
 
     /// Richiede una discovery e valida i riferimenti contestuali.
@@ -867,6 +889,12 @@ impl AdapterHost {
         if let Some(system_root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system_root);
         }
+        // D15: il daemon blocca SIGTERM, SIGINT e SIGHUP in tutti i suoi thread
+        // e un figlio eredita la maschera del thread che lo avvia. Nel figlio la
+        // maschera torna quella predefinita, così l'adapter resta fermabile da
+        // `launchd`, `systemd` o dall'utente come qualunque processo.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::shutdown::signals::clear_mask_in_child(&mut command);
 
         let mut child = command.spawn().map_err(|error| HostError::Spawn {
             detail: error.to_string(),

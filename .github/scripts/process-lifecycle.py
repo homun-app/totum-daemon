@@ -4,6 +4,11 @@
 Il modo non privilegiato usa solo la home sintetica del processo. Il modo
 root e' riservato a GitHub-hosted e cambia UID soltanto nel processo figlio.
 SIGCHLD ignorato e' un controllo negativo: uno stato perso non e' uscita 0.
+
+Dal D15 (AD-051) SIGTERM e' l'arresto ordinato del daemon: i casi `baseline`
+e `restored` richiedono uscita 0 e le righe di avvio e di completamento
+dell'arresto su standard error. Il caso `ignored` resta il controllo negativo
+sulla perdita dello stato e non accetta mai uno 0 assunto.
 """
 
 import argparse
@@ -31,6 +36,15 @@ def require_ci_root():
                        ("RUNNER_ENVIRONMENT", "github-hosted"),
                        ("TOTUM_PROCESS_LIFECYCLE_CI", "1")):
         require(os.environ.get(key) == value, "contesto CI mancante: " + key)
+
+
+# L'arresto ordinato (docs/d15-service.md) dichiara di concludersi entro 10
+# secondi e oltre quella scadenza esce con 1. L'attesa va oltre la scadenza
+# dichiarata: cosi' sia l'uscita 0 sia l'uscita 1 per scadenza sono osservate
+# dal daemon stesso e non sostituite da un SIGKILL di ripiego.
+SHUTDOWN_WAIT = 12
+SHUTDOWN_REQUESTED = "totum-daemon: arresto ordinato richiesto (SIGTERM)"
+SHUTDOWN_COMPLETED = "totum-daemon: arresto ordinato completato"
 
 
 def normalize_child_status():
@@ -136,7 +150,7 @@ def worker(binary, case, uid):
             result["ready"] = True
             child.send_signal(signal.SIGTERM)
             try:
-                result.update(strict_wait(child, 5))
+                result.update(strict_wait(child, SHUTDOWN_WAIT))
             except subprocess.TimeoutExpired:
                 result["fallback_kill_used"] = True
                 child.kill()
@@ -145,13 +159,21 @@ def worker(binary, case, uid):
                 # Solo diagnosi del vecchio osservatore: MAI accettata come
                 # esito del daemon. Il kernel ha gia' eliminato lo stato.
                 result["legacy_popen_wait"] = child.wait(timeout=1)
+            # Le righe dell'arresto ordinato si leggono dal log dopo l'uscita:
+            # sono l'unica osservazione che non dipende dallo stato del figlio.
+            log = stderr.read_text(errors="replace")
+            result["shutdown_requested_line"] = SHUTDOWN_REQUESTED in log
+            result["shutdown_completed_line"] = SHUTDOWN_COMPLETED in log
 
         if case == "ignored":
             require(not result["status_available"], "controllo negativo non riprodotto")
             require(result["legacy_popen_wait"] == 0, "comportamento Popen inatteso")
         else:
-            require(result["status_available"] and result["exit_code"] == -signal.SIGTERM,
-                    "SIGTERM non osservato: " + json.dumps(result))
+            require(result["status_available"] and result["exit_code"] == 0,
+                    "SIGTERM non osservato come arresto ordinato con uscita 0: "
+                    + json.dumps(result))
+            require(result["shutdown_requested_line"] and result["shutdown_completed_line"],
+                    "righe dell'arresto ordinato assenti: " + json.dumps(result))
         require(not result["fallback_kill_used"], "SIGKILL di ripiego: prova fallita")
         result["passed"] = True
     except Exception as error:

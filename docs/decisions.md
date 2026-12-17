@@ -1579,3 +1579,17 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Conseguenze.** `totum controllers` e `totum controllers revoke` funzionano con il daemon acceso e la revoca chiude la connessione del telefono entro circa un secondo; `totum status` riporta il canale. Rinomina, grant e `local-test` restano comandi a daemon fermo. Nessuna dipendenza nuova. Il passo successivo è l'installazione con avvio al login e l'applicazione desktop, che consumerà questi messaggi.
 
 **Revisione.** Q31 resta aperta: il canale identifica l'account, non l'eseguibile.
+
+## AD-051 — Avvio e arresto ordinato del daemon (D15)
+
+**Data:** 16 dicembre 2026. **Stato:** autorizzata dal proprietario lo stesso giorno, in attuazione. **Ambito:** `crates/totum-contract/src/surface_a.rs`, `crates/totum-daemon/src/main.rs`, `crates/totum-daemon/src/admin/`, `crates/totum-daemon/src/resident.rs`, `crates/totum-cli/src/main.rs`, `.github/scripts/process-lifecycle.py`, specifica [d15-service.md](d15-service.md).
+
+**Contesto.** Il daemon non ha un'uscita riuscita: SIGTERM lo termina senza chiudere il journal, senza fermare gli adapter in modo esplicito e lasciando `admin.sock` come residuo. launchd e systemd fermano i servizi con SIGTERM, l'applicazione desktop ha bisogno di «Esci» e di un avvio senza terminale, e su Windows un processo senza console non riceve un segnale di arresto. `totum autostart install` registra per errore il binario della CLI invece di `totum-daemon`.
+
+**Decisione.** Un unico percorso di arresto ordinato, attivato dal messaggio `shutdown`/`shutdownAccepted` della superficie A su tutti i sistemi e da SIGTERM, SIGINT e SIGHUP su macOS e Linux: il canale amministrativo smette di accettare, il thread dell'hub ferma gli adapter e chiude il journal, i listener vengono chiusi, `admin.sock` ed evidenza sono rimossi dopo il controllo dell'identità, lo stato viene rilasciato e il processo esce con 0 entro 10 secondi, altrimenti con 1. I segnali sono bloccati all'inizio di `main` e letti da un thread con `sigwait`, con dichiarazioni `extern "C"` e senza gestori asincroni. La CLI aggiunge `totum daemon start` (avvio staccato del binario accanto alla CLI, attesa della prontezza) e `totum daemon stop`; `autostart install` registra `totum-daemon`.
+
+**Alternative scartate.** La crate `signal-hook` o `ctrlc`: sarebbero dipendenze nuove per un solo `sigwait`. Gestori di segnale con una pipe interna: più codice in contesto asincrono senza vantaggi rispetto a `sigwait`. Attivare subito l'avvio automatico con `launchctl` o `systemctl`: appartiene al passo dell'installer, che dovrà scegliere anche fra Launch Agent e `SMAppService`. Un arresto via Windows `CTRL_CLOSE_EVENT`: richiederebbe una feature nuova e non raggiunge un processo staccato.
+
+**Conseguenze.** Dopo SIGTERM l'esito atteso è 0 e non più la morte per segnale: l'harness `process-lifecycle` va aggiornato. Un arresto non ordinato (SIGKILL, crash) continua a essere recuperato all'avvio seguente. Nessuna dipendenza nuova.
+
+**Revisione.** Q31 resta aperta: `shutdown` è servito a qualunque processo dello stesso account, come il resto del canale.

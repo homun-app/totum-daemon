@@ -8,6 +8,9 @@
 //! dell'hub residente: stato dell'hub, adapter configurati con la loro
 //! supervisione e conteggio delle sessioni del catalogo. Sono numeri e nomi,
 //! mai contenuto di sessioni o identificativi del runtime.
+//!
+//! Dal D15 (AD-051) la superficie chiede anche l'arresto ordinato del daemon
+//! con `shutdown`/`shutdownAccepted`, due messaggi senza campi.
 
 use std::fmt;
 
@@ -891,6 +894,44 @@ pub enum ControllerErrorCode {
     Timeout,
     /// Guasto interno nella lettura o nella scrittura del registro.
     Internal,
+}
+
+/// Richiesta di arresto ordinato del daemon residente (D15, AD-051). Non ha
+/// campi, e un campo sconosciuto è rifiutato.
+///
+/// È servita a qualunque peer che superi la verifica dell'account già valida
+/// per il canale: non introduce un'autorizzazione nuova.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AdminShutdown {}
+
+impl AdminShutdown {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Risposta a [`AdminShutdown`]: l'arresto ordinato è iniziato. Non ha campi,
+/// e un campo sconosciuto è rifiutato.
+///
+/// È scritta e svuotata prima che l'arresto chiuda i listener; una seconda
+/// richiesta arrivata mentre l'arresto è in corso riceve la stessa risposta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ShutdownAccepted {}
+
+impl ShutdownAccepted {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
 }
 
 /// Regola dei nomi mostrati: da 1 a 64 caratteri, nessun carattere di

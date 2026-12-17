@@ -39,16 +39,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use crate::admin::AdminError;
+use crate::admin::is_foreign_entry;
 use crate::admin::server::require_same_account;
 use crate::platform::{self, SharedRoot};
+use crate::shutdown::Shutdown as ShutdownSignal;
 
 use super::connection::{Held, HubHandle, serve};
 use super::endpoint::Endpoint;
 use super::service::ConnId;
 use super::transport::UnixIo;
 use super::{ACCEPT_BACKOFF, MAX_CONTROLLER_CONNECTIONS};
+
+/// Attesa del ciclo di accettazione quando nessuna connessione è in arrivo
+/// (D15): la richiesta di arresto la interrompe subito.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// Endpoint del controller in ascolto.
 #[derive(Debug)]
@@ -69,29 +76,62 @@ impl Listener {
         self.endpoint.path()
     }
 
-    /// Accetta e serve connessioni finché il listener è valido.
+    /// Accetta e serve connessioni finché l'endpoint è valido.
     ///
-    /// Non esiste un'uscita riuscita. Un errore di accettazione non termina il
-    /// daemon: è segnalato e seguito da un'attesa, così un errore persistente
-    /// non diventa un ciclo attivo. Se il ciclo va in panico, l'endpoint viene
-    /// rilasciato con esso — il socket sparisce e i client vedono l'endpoint
-    /// assente — e nulla resta in ascolto senza nessuno che lo serve.
+    /// Senza richiesta di arresto non esiste un'uscita: è la forma delle prove
+    /// e di chi serve l'endpoint senza arresto ordinato. Il processo residente
+    /// usa [`Self::serve_until`].
+    #[cfg(test)]
     pub(crate) fn serve(self, hub: HubHandle) {
-        let panicked = catch_unwind(AssertUnwindSafe(|| self.accept_loop(&hub))).is_err();
+        self.serve_until(hub, &ShutdownSignal::new());
+    }
+
+    /// Accetta e serve connessioni finché l'endpoint è valido o finché non è
+    /// richiesto l'arresto ordinato (D15).
+    ///
+    /// Un errore di accettazione non termina il daemon: è segnalato e seguito
+    /// da un'attesa, così un errore persistente non diventa un ciclo attivo.
+    /// Se il ciclo va in panico, l'endpoint viene rilasciato con esso — il
+    /// socket sparisce e i client vedono l'endpoint assente — e nulla resta in
+    /// ascolto senza nessuno che lo serve. Alla richiesta di arresto il ciclo
+    /// esce senza più accettare, le connessioni già accettate si chiudono con
+    /// l'uscita dell'hub e le voci dell'endpoint sono rimosse con il ricontrollo
+    /// dell'identità: una voce che non è più quella creata da questo processo
+    /// resta al suo posto ed è una diagnosi, ogni altro errore è un passo
+    /// dell'arresto fallito.
+    pub(crate) fn serve_until(self, hub: HubHandle, shutdown: &ShutdownSignal) {
+        let mut endpoint = self;
+        let panicked =
+            catch_unwind(AssertUnwindSafe(|| endpoint.accept_loop(&hub, shutdown))).is_err();
         if panicked {
             eprintln!(
                 "totum-daemon: il servizio dell'endpoint del controller è terminato per un panico; l'endpoint è stato rimosso"
             );
         }
+        if let Err(error) = endpoint.endpoint.remove() {
+            if shutdown.is_requested() && !is_foreign_entry(&error) {
+                shutdown.fail("endpoint del controller", error);
+            } else {
+                eprintln!("totum-daemon: endpoint del controller non rilasciato: {error}");
+            }
+        }
     }
 
-    fn accept_loop(&self, hub: &HubHandle) {
+    fn accept_loop(&self, hub: &HubHandle, shutdown: &ShutdownSignal) {
+        // Il listener non bloccante è ciò che fa uscire il ciclo sulla
+        // richiesta di arresto; se non si imposta, il ciclo resta bloccante e
+        // riprende a ogni connessione.
+        if let Err(error) = self.endpoint.set_nonblocking(true) {
+            eprintln!(
+                "totum-daemon: endpoint del controller non impostabile in modalità non bloccante: {error}"
+            );
+        }
         let live = Arc::new(AtomicUsize::new(0));
         let mut next = 0_u64;
         // Connessioni rifiutate per il limite: già chiuse in scrittura e
         // mai lette, trattenute per un po' (vedi `dispatch`).
         let mut refused: VecDeque<UnixStream> = VecDeque::new();
-        loop {
+        while !shutdown.is_requested() {
             match self.endpoint.accept() {
                 Ok((stream, _address)) => {
                     next = next.wrapping_add(1);
@@ -110,13 +150,16 @@ impl Listener {
                         }
                     }
                 }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    shutdown.wait_timeout(ACCEPT_POLL);
+                }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => {
                     eprintln!(
                         "totum-daemon: accettazione sull'endpoint del controller fallita: {error}; nuovo tentativo entro {:?}",
                         ACCEPT_BACKOFF
                     );
-                    thread::sleep(ACCEPT_BACKOFF);
+                    shutdown.wait_timeout(ACCEPT_BACKOFF);
                 }
             }
         }
@@ -132,6 +175,13 @@ impl Listener {
         hub: &HubHandle,
         live: &Arc<AtomicUsize>,
     ) -> io::Result<Option<UnixStream>> {
+        // Il listener è non bloccante e su BSD e macOS lo stato del listener
+        // è ereditato dal socket accettato: la connessione torna bloccante,
+        // perché il suo servizio attende il primo messaggio senza scadenza.
+        if let Err(error) = stream.set_nonblocking(false) {
+            eprintln!("totum-daemon: connessione del controller chiusa: {error}");
+            return Ok(None);
+        }
         // Un peer di un altro account o con credenziali illeggibili chiude solo
         // la propria connessione e non occupa slot: la radice 0700 rende
         // comunque l'endpoint irraggiungibile dagli altri account.

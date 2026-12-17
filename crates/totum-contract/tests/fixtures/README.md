@@ -63,6 +63,16 @@ Di D14 (AD-050): `admin-list-controllers.json`, `admin-controller-list.json`,
 sconosciuti: la chiave pubblica intera e la credenziale del relay non vi
 compaiono.
 
+Di D15 (AD-051): `admin-shutdown.json` e `admin-shutdown-accepted.json`, due
+messaggi della superficie A senza campi, verificati da `d15_acceptance.rs` e
+nell'elenco `VALID_FIXTURES` di `fixtures.rs`. `admin-shutdown.json` è la
+richiesta di arresto ordinato del daemon: il nome wire `shutdown` è lo stesso
+del `shutdown.json` della superficie C, che chiede l'arresto dell'adapter e porta
+`reason`; la superficie dichiarata nell'envelope decide quale dei due è.
+`admin-shutdown-accepted.json` è la risposta `shutdownAccepted`, con la
+correlazione obbligatoria pari all'`id` della richiesta. Entrambi rifiutano i
+campi sconosciuti.
+
 ## `incompatible/`
 
 `adapter-hello-v2.json` dichiara la maggiore 2.0: la decodifica la rifiuta come

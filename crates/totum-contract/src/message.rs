@@ -6,9 +6,10 @@ use serde_json::Value;
 use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{
-    ControllerError, ControllerList, ControllerRevoked, GetHubIdentity, GetStatus,
+    AdminShutdown, ControllerError, ControllerList, ControllerRevoked, GetHubIdentity, GetStatus,
     HubIdentityReport, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
-    PairingOpened, PairingStatus, PairingStatusReport, RevokeController, StatusReport,
+    PairingOpened, PairingStatus, PairingStatusReport, RevokeController, ShutdownAccepted,
+    StatusReport,
 };
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
@@ -40,6 +41,9 @@ pub enum AdminMessage {
     RevokeController(RevokeController),
     ControllerRevoked(ControllerRevoked),
     ControllerError(ControllerError),
+    /// Arresto ordinato del daemon residente (D15).
+    AdminShutdown(AdminShutdown),
+    ShutdownAccepted(ShutdownAccepted),
 }
 
 impl AdminMessage {
@@ -62,6 +66,8 @@ impl AdminMessage {
             Self::RevokeController(_) => MessageType::RevokeController,
             Self::ControllerRevoked(_) => MessageType::ControllerRevoked,
             Self::ControllerError(_) => MessageType::ControllerError,
+            Self::AdminShutdown(_) => MessageType::AdminShutdown,
+            Self::ShutdownAccepted(_) => MessageType::ShutdownAccepted,
         }
     }
 
@@ -114,6 +120,12 @@ impl AdminMessage {
             MessageType::ControllerError => Ok(Self::ControllerError(
                 ControllerError::from_payload(reader)?,
             )),
+            MessageType::AdminShutdown => {
+                Ok(Self::AdminShutdown(AdminShutdown::from_payload(reader)?))
+            }
+            MessageType::ShutdownAccepted => Ok(Self::ShutdownAccepted(
+                ShutdownAccepted::from_payload(reader)?,
+            )),
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Admin,
                 message_type: other.wire_name().to_string(),
@@ -140,6 +152,8 @@ impl AdminMessage {
             Self::RevokeController(body) => body.validate(),
             Self::ControllerRevoked(body) => body.validate(),
             Self::ControllerError(body) => body.validate(),
+            Self::AdminShutdown(body) => body.validate(),
+            Self::ShutdownAccepted(body) => body.validate(),
         }
     }
 
@@ -161,6 +175,8 @@ impl AdminMessage {
             Self::RevokeController(body) => to_value(body),
             Self::ControllerRevoked(body) => to_value(body),
             Self::ControllerError(body) => to_value(body),
+            Self::AdminShutdown(body) => to_value(body),
+            Self::ShutdownAccepted(body) => to_value(body),
         }
     }
 }

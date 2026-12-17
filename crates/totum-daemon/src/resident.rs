@@ -56,6 +56,15 @@
 //!
 //! Le costanti sono pubbliche per le prove e non sono configurabili in questo
 //! incremento. Il modulo non apre canali e non espone comandi.
+//!
+//! Dal D15 (AD-051) ogni thread del residente condivide la richiesta di
+//! arresto ordinato ([`crate::shutdown::Shutdown`]): il ciclo di supervisione
+//! esce prima di un nuovo giro — nessun adapter parte dopo la richiesta — e
+//! chiude l'hub e il journal sul thread dell'hub, che ne resta il solo
+//! proprietario; i cicli di accettazione dell'endpoint del controller e del
+//! canale TLS escono senza più accettare; [`Resident::stop`] attende i loro
+//! thread entro la scadenza complessiva. Le connessioni aperte si chiudono con
+//! il rilascio dei canali in uscita, lo stesso percorso dell'hub che si blocca.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -67,6 +76,8 @@ use std::time::{Duration, Instant};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::sync::mpsc;
 
+#[cfg(windows)]
+use crate::admin::pipe::Wake;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::channel;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -79,6 +90,7 @@ use crate::controller_registry::{self, ControllerGrants};
 use crate::pairing::endpoint;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use crate::platform::SharedRoot;
+use crate::shutdown::Shutdown;
 
 use totum_contract::ids::{ProductId, TechnicalSurfaceId};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -135,6 +147,15 @@ pub const REQUEST_BATCH: usize = controller::REQUEST_BATCH;
 /// persistente non diventa un ciclo attivo.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Attesa del thread che accetta le connessioni del canale quando nessuna è in
+/// arrivo (D15): la richiesta di arresto la interrompe subito.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
+/// Attesa fra due controlli della fine di un thread nell'arresto ordinato.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const RELEASE_POLL: Duration = Duration::from_millis(10);
 
 /// Attesa prima del tentativo successivo, in base ai fallimenti consecutivi:
 /// zero con nessun fallimento, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da
@@ -931,36 +952,54 @@ fn adapter_summary_state(hub: &Hub, name: &str, supervision: &Supervision) -> Ad
 }
 
 /// Ciclo del thread dell'hub: un giro dopo l'altro finché una chiamata non
-/// blocca l'hub. Un giro senza lavoro è seguito da un'attesa di al più
-/// [`IDLE_WAIT`], così il thread non fa mai attesa attiva: l'attesa è la
-/// prima fase del giro seguente, che una richiesta del controller interrompe
+/// blocca l'hub o finché non è richiesto l'arresto ordinato (D15). Un giro
+/// senza lavoro è seguito da un'attesa di al più [`IDLE_WAIT`], così il thread
+/// non fa mai attesa attiva: l'attesa è la prima fase del giro seguente, che
+/// una richiesta del controller — o la richiesta di arresto — interrompe
 /// subito. Il ciclo è protetto da [`guarded`]: quando termina, le richieste
 /// dell'endpoint e i canali in uscita delle connessioni vengono rilasciati con
 /// esso, così l'hub bloccato chiude tutte le connessioni del controller.
-fn supervise(supervisor: &mut Supervisor, mut requests: Requests) {
-    guarded(supervisor, |supervisor| {
-        let mut wait = Duration::ZERO;
-        loop {
-            match requests.serve(supervisor.hub_mut(), wait) {
-                Ok(served) => {
-                    match supervisor.tick(Instant::now()) {
-                        Ok(Round::Busy) => wait = Duration::ZERO,
-                        Ok(Round::Idle) => {
-                            wait = if served { Duration::ZERO } else { IDLE_WAIT };
+///
+/// All'arresto ordinato il ciclo esce prima di un nuovo giro — nessun adapter
+/// parte dopo la richiesta — e l'hub si chiude qui, con [`Supervisor::close`]:
+/// gli adapter supervisionati vengono fermati e il journal, che resta di
+/// proprietà esclusiva di questo thread fino alla fine (AD-029), si chiude con
+/// il suo rilascio. Un errore della chiusura non impedisce il rilascio del
+/// journal, che avviene comunque, ed è un passo dell'arresto fallito.
+fn supervise(slot: &mut Option<Supervisor>, mut requests: Requests, shutdown: Shutdown) {
+    if let Some(supervisor) = slot.as_mut() {
+        guarded(supervisor, |supervisor| {
+            let mut wait = Duration::ZERO;
+            while !shutdown.is_requested() {
+                match requests.serve(supervisor.hub_mut(), wait) {
+                    Ok(served) => {
+                        if shutdown.is_requested() {
+                            break;
                         }
-                        Err(_) => break,
+                        match supervisor.tick(Instant::now()) {
+                            Ok(Round::Busy) => wait = Duration::ZERO,
+                            Ok(Round::Idle) => {
+                                wait = if served { Duration::ZERO } else { IDLE_WAIT };
+                            }
+                            Err(_) => break,
+                        }
+                        if requests.poll(supervisor.hub_mut(), Instant::now()) {
+                            wait = Duration::ZERO;
+                        }
                     }
-                    if requests.poll(supervisor.hub_mut(), Instant::now()) {
-                        wait = Duration::ZERO;
+                    Err(error) => {
+                        supervisor.halt(&error.to_string());
+                        break;
                     }
-                }
-                Err(error) => {
-                    supervisor.halt(&error.to_string());
-                    break;
                 }
             }
-        }
-    });
+        });
+    }
+    match slot.take().map(Supervisor::close) {
+        Some(Ok(journal)) => drop(journal),
+        Some(Err(error)) => shutdown.fail("chiusura dell'hub", error),
+        None => {}
+    }
 }
 
 /// Lavori della finestra di pairing serviti dal thread dell'hub (D12 P6).
@@ -1301,9 +1340,39 @@ impl Resident {
     }
 
     /// Vero finché il thread dell'hub sta girando: diventa falso quando una
-    /// scrittura fallita, o un panico, ha bloccato l'hub.
+    /// scrittura fallita, un panico o l'arresto ordinato hanno fermato l'hub.
     pub fn is_running(&self) -> bool {
         !self.thread.is_finished()
+    }
+
+    /// Arresto ordinato (D15): attende la fine del thread dell'hub — che ha
+    /// fermato gli adapter e chiuso il journal — e poi quella dei thread che
+    /// servono l'endpoint del controller e il canale TLS, ciascuno al più fino
+    /// a `deadline`. Le connessioni attive si chiudono con il rilascio dei
+    /// loro canali in uscita, che segue la fine del thread dell'hub.
+    ///
+    /// `Err` nomina il primo thread che non ha fatto in tempo: la scadenza
+    /// complessiva decide dell'uscita, e un thread rimasto indietro termina con
+    /// il processo. Un thread già terminato per un guasto non costa alcuna
+    /// attesa.
+    pub fn stop(self, deadline: Instant) -> Result<(), String> {
+        // Il journal si chiude sul thread dell'hub: è lui il primo atteso.
+        finished("il thread dell'hub", self.thread, deadline)?;
+        if let Some(controller) = self.controller {
+            finished(
+                "il servizio dell'endpoint del controller",
+                controller.thread,
+                deadline,
+            )?;
+        }
+        if let Some(channel) = self.channel {
+            finished(
+                "l'accettazione del canale del controller",
+                channel.thread,
+                deadline,
+            )?;
+        }
+        Ok(())
     }
 
     /// Indirizzo dell'endpoint del controller creato all'avvio (M3.2): il
@@ -1342,6 +1411,22 @@ impl Resident {
     }
 }
 
+/// Attende la fine di un thread, al più fino a `deadline`, e lo raccoglie.
+/// `Err` se non ha fatto in tempo: il suo handle è rilasciato e il thread
+/// termina con il processo, perché raccoglierlo a forza bloccherebbe oltre la
+/// scadenza.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn finished(what: &str, thread: thread::JoinHandle<()>, deadline: Instant) -> Result<(), String> {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(format!("{what} non è terminato entro la scadenza"));
+        }
+        thread::sleep(RELEASE_POLL);
+    }
+    let _ = thread.join();
+    Ok(())
+}
+
 /// Avvio dell'hub residente sullo stato che [`Startup`](crate::startup::Startup)
 /// ha già aperto (M2.3), nell'ordine fissato dalla specifica: `adapters.json`
 /// viene letto una sola volta, l'hub si apre sul journal dello `Startup` — che
@@ -1376,8 +1461,16 @@ impl Resident {
 /// L'hub usa la policy prudente di AD-019: non legge `policy.json`. Dal M3.2
 /// il controller di prova decide, ma la policy locale dell'amministrazione
 /// non alimenta ancora l'hub.
+///
+/// Dal D15 (AD-051) `shutdown` è la richiesta di arresto ordinato condivisa con
+/// il canale amministrativo e con i segnali: qui viene collegata al canale — che
+/// da questo momento serve `shutdown` — e a ogni thread, così il ciclo di
+/// supervisione e i cicli di accettazione escono quando è richiesta.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, ResidentError> {
+pub fn start(
+    startup: &mut crate::startup::Startup,
+    shutdown: &Shutdown,
+) -> Result<Resident, ResidentError> {
     let adapters = configured_adapters(startup.verified_root())?;
     let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
     let channel = match settings {
@@ -1387,10 +1480,17 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
             let config =
                 channel::tls::server_config(&certificate, channel::AnyP256ClientVerifier::new())
                     .map_err(ResidentError::Channel)?;
-            Some(
-                channel::Server::bind(settings.port(), config, channel::Limits::default())
-                    .map_err(ResidentError::Channel)?,
-            )
+            let server = channel::Server::bind(settings.port(), config, channel::Limits::default())
+                .map_err(ResidentError::Channel)?;
+            // Il listener non bloccante è ciò che fa uscire il suo thread sulla
+            // richiesta di arresto; se non si imposta, quel thread resta dentro
+            // `accept` e la scadenza complessiva decide dell'uscita.
+            if let Err(error) = server.set_nonblocking(true) {
+                eprintln!(
+                    "totum-daemon: listener del canale non impostabile in modalità non bloccante: {error}; l'arresto ordinato potrà non completarsi"
+                );
+            }
+            Some(server)
         }
         _ => None,
     };
@@ -1414,7 +1514,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         .map_err(ResidentError::Hub)?;
     }
     let summary = startup.hub_summary();
-    let mut supervisor = Supervisor::new(hub, summary.clone());
+    let supervisor = Supervisor::new(hub, summary.clone());
     supervisor.publish();
     let (handle, requests) = mailbox();
     let (sink, surface) = if channel.is_some() {
@@ -1458,16 +1558,20 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         )),
         Some(ManageWorker::new(manage_receiver, startup.shared().clone())),
     );
+    // D15: il canale amministrativo serve `shutdown` da questo momento, prima
+    // della prontezza.
+    startup.admin().pairing().attach_shutdown(shutdown.clone());
+    let stopping = shutdown.clone();
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
-        .spawn(move || supervise(&mut supervisor, inbox))
+        .spawn(move || supervise(&mut Some(supervisor), inbox, stopping))
         .map_err(|error| ResidentError::Thread {
             detail: error.to_string(),
         })?;
     let controller = match controller {
         Some(listener) => {
             let path = listener.endpoint_path().to_path_buf();
-            let thread = serve_controller(listener, handle)?;
+            let thread = serve_controller(listener, handle, shutdown)?;
             Some(Serving { path, thread })
         }
         None => None,
@@ -1476,7 +1580,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
         Some(server) => {
             let port = server.port();
             let sink = sink.expect("il canale è acceso soltanto con un Sink");
-            let thread = serve_channel(server, startup.shared(), sink)?;
+            let thread = serve_channel(server, startup.shared(), sink, shutdown.clone())?;
             Some(ChannelServing { port, thread })
         }
         None => None,
@@ -1491,7 +1595,7 @@ pub fn start(startup: &mut crate::startup::Startup) -> Result<Resident, Resident
 
 /// Canale TLS in ascolto, con la porta effettiva e il thread che accetta le
 /// connessioni (D13 P5). Il listener appartiene a quel thread: se il processo
-/// termina, il canale si chiude con esso.
+/// termina o è richiesto l'arresto ordinato, il canale si chiude con esso.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 #[derive(Debug)]
 struct ChannelServing {
@@ -1499,7 +1603,8 @@ struct ChannelServing {
     thread: thread::JoinHandle<()>,
 }
 
-/// Avvia il thread che accetta le connessioni del canale (D13 P5).
+/// Avvia il thread che accetta le connessioni del canale (D13 P5), finché non
+/// è richiesto l'arresto ordinato (D15).
 ///
 /// Un errore qui è un avvio non riuscito, prima della prontezza.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1507,36 +1612,53 @@ fn serve_channel(
     server: channel::Server,
     shared: SharedRoot,
     sink: Sink,
+    shutdown: Shutdown,
 ) -> Result<thread::JoinHandle<()>, ResidentError> {
     thread::Builder::new()
         .name("totum-channel".to_owned())
-        .spawn(move || accept_channel(server, shared, sink))
+        .spawn(move || accept_channel(server, shared, sink, shutdown))
         .map_err(|error| ResidentError::ChannelThread {
             detail: error.to_string(),
         })
 }
 
-/// Accetta le connessioni del canale e affida ciascuna a un thread.
+/// Accetta le connessioni del canale e affida ciascuna a un thread, finché non
+/// è richiesto l'arresto ordinato (D15).
 ///
-/// Un errore di accettazione dopo [`ACCEPT_BACKOFF`] riprende il ciclo; una
-/// connessione rifiutata dai limiti o un thread che non parte chiudono la sola
-/// connessione, senza un byte applicativo.
+/// Un errore di accettazione riprende il ciclo dopo [`ACCEPT_BACKOFF`], che la
+/// richiesta di arresto interrompe; una connessione rifiutata dai limiti o un
+/// thread che non parte chiudono la sola connessione, senza un byte
+/// applicativo. Con il listener non bloccante, l'attesa senza connessioni è
+/// interrotta subito dalla richiesta di arresto; con quello bloccante — se la
+/// modalità non si è potuta impostare — il ciclo esce alla connessione
+/// successiva. Alla richiesta il listener si chiude con il thread e nessuna
+/// connessione nuova è più accettata.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink) {
-    loop {
+fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink, shutdown: Shutdown) {
+    while !shutdown.is_requested() {
         let accepted = match server.accept_raw() {
             Ok(Some(accepted)) => accepted,
             Ok(None) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                shutdown.wait_timeout(ACCEPT_POLL);
+                continue;
+            }
             Err(_) => {
-                thread::sleep(ACCEPT_BACKOFF);
+                shutdown.wait_timeout(ACCEPT_BACKOFF);
                 continue;
             }
         };
+        // Una connessione accettata mentre l'arresto è richiesto non inizia
+        // l'handshake: si chiude subito, senza alcun byte.
+        if shutdown.is_requested() {
+            return;
+        }
         let shared = shared.clone();
         let sink = sink.clone();
+        let stopping = shutdown.clone();
         let _ = thread::Builder::new()
             .name("totum-channel-conn".to_owned())
-            .spawn(move || serve_channel_connection(accepted, &shared, &sink));
+            .spawn(move || serve_channel_connection(accepted, &shared, &sink, &stopping));
     }
 }
 
@@ -1547,11 +1669,24 @@ fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink) {
 /// sconosciuto chiude la connessione senza contenuti. Un errore interrompe la
 /// sola connessione, in silenzio: nessun dato applicativo, di percorso o di
 /// credenziale finisce sui log.
+///
+/// Con l'arresto ordinato (D15) la connessione si chiude in due punti: dopo
+/// l'handshake, se la richiesta è arrivata mentre era in corso, e durante la
+/// superficie B, quando la fine del thread dell'hub rilascia i canali in uscita
+/// — lo stesso percorso con cui l'hub bloccato chiude le connessioni.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn serve_channel_connection(accepted: channel::server::Accepted, shared: &SharedRoot, sink: &Sink) {
+fn serve_channel_connection(
+    accepted: channel::server::Accepted,
+    shared: &SharedRoot,
+    sink: &Sink,
+    shutdown: &Shutdown,
+) {
     let Ok(Some(mut session)) = accepted.handshake() else {
         return;
     };
+    if shutdown.is_requested() {
+        return;
+    }
     match channel::contact::run(shared, &mut session, now_unix_ms()) {
         Ok(channel::contact::Outcome::Delivered { .. }) => {
             let _ = channel::surface::serve_connection(shared, &mut session, sink);
@@ -1572,29 +1707,65 @@ fn now_unix_ms() -> u64 {
 }
 
 /// Avvia il servizio dell'endpoint del controller e restituisce il thread che
-/// lo tiene in ascolto (M3.2, M3.3).
+/// lo tiene in ascolto (M3.2, M3.3), finché non è richiesto l'arresto
+/// ordinato (D15).
 ///
-/// Su macOS e Linux è il thread che accetta le connessioni del socket; su
-/// Windows il listener crea qui le istanze della pipe e il thread restituito
-/// trattiene i thread che le servono, quindi il nome resta in ascolto finché
-/// vive. Un errore qui è un avvio non riuscito, prima della prontezza.
+/// Su macOS e Linux è il thread che accetta le connessioni del socket, e alla
+/// richiesta di arresto esce e rimuove le voci dell'endpoint; su Windows il
+/// listener crea qui le istanze della pipe e il thread restituito trattiene i
+/// thread che le servono, quindi il nome resta in ascolto finché vive — e
+/// sparisce quando la richiesta di arresto li fa terminare. Un errore qui è un
+/// avvio non riuscito, prima della prontezza.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn serve_controller(
     listener: controller::Listener,
     hub: controller::HubHandle,
+    shutdown: &Shutdown,
 ) -> Result<thread::JoinHandle<()>, ResidentError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        let shutdown = shutdown.clone();
         thread::Builder::new()
             .name("totum-controller".to_owned())
-            .spawn(move || listener.serve(hub))
+            .spawn(move || listener.serve_until(hub, &shutdown))
             .map_err(|error| ResidentError::ControllerThread {
                 detail: error.to_string(),
             })
     }
     #[cfg(target_os = "windows")]
     {
-        listener.start(hub).map_err(ResidentError::Controller)
+        use crate::admin::AdminError;
+        let wake = Wake::new().map_err(|error| {
+            ResidentError::Controller(AdminError::PipeCreate {
+                endpoint: listener.endpoint_path().to_path_buf(),
+                detail: format!("evento di risveglio dell'arresto ordinato non creato: {error}"),
+            })
+        })?;
+        let serving = listener
+            .start_until(hub, Some(wake.clone()))
+            .map_err(ResidentError::Controller)?;
+        // Il risveglio delle istanze segue la richiesta di arresto: un thread
+        // attende la richiesta e segnala l'evento, che le istanze attendono
+        // insieme al completamento di `ConnectNamedPipe`.
+        let stop = shutdown.clone();
+        let relayer = thread::Builder::new()
+            .name("totum-controller-stop".to_owned())
+            .spawn(move || {
+                stop.wait();
+                let _ = wake.signal();
+            })
+            .map_err(|error| ResidentError::ControllerThread {
+                detail: error.to_string(),
+            })?;
+        thread::Builder::new()
+            .name("totum-controller".to_owned())
+            .spawn(move || {
+                let _ = serving.join();
+                let _ = relayer.join();
+            })
+            .map_err(|error| ResidentError::ControllerThread {
+                detail: error.to_string(),
+            })
     }
 }
 

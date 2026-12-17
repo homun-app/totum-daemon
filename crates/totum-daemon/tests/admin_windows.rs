@@ -7,8 +7,10 @@
 //! il nome della pipe deriva dal SID dell'account e non da un percorso, quindi
 //! due esecuzioni concorrenti sullo stesso account si escludono a vicenda.
 //!
-//! La prova è unica e sequenziale: crea, interroga, osteggia il listener e
-//! verifica il rifiuto di una seconda istanza. Nessun profilo reale è toccato.
+//! La prova è unica e sequenziale: crea, interroga, osteggia il listener,
+//! verifica il rifiuto di una seconda istanza e lo arresta in modo ordinato
+//! con `shutdown` (D15, AD-051), l'unico percorso su Windows. Nessun profilo
+//! reale è toccato.
 
 #![cfg(target_os = "windows")]
 
@@ -98,9 +100,25 @@ impl Running {
         }
     }
 
-    fn stop(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Attende la fine del processo entro la pazienza della prova (D15).
+    fn wait_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("stato del figlio") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "il daemon non termina entro {EXIT_TIMEOUT:?}\nstderr:\n{}",
+                    self.stderr()
+                );
+            }
+            std::thread::sleep(POLL);
+        }
     }
 }
 
@@ -243,12 +261,32 @@ fn run_daemon_and_refuse_second(binary: &Path) {
     );
     admin::query_status(&endpoint).expect("la pipe della prima istanza resta in servizio");
 
+    // Arresto ordinato del D15 (AD-051): su Windows un processo senza console
+    // non riceve segnali e l'arresto passa soltanto dal canale. `shutdown` è
+    // accettato, il processo esce con 0 e la pipe — che sparisce con l'ultimo
+    // handle — non è più raggiungibile.
+    admin::request_shutdown(&endpoint).expect("shutdownAccepted sulla pipe");
+    let status = first.wait_exit();
+    let stderr = first.stderr();
+    assert_eq!(status.code(), Some(0), "uscita ordinata:\n{stderr}");
+    assert!(
+        stderr.contains("totum-daemon: arresto ordinato richiesto (canale amministrativo)")
+            && stderr.contains("totum-daemon: arresto ordinato completato"),
+        "righe di avvio e di fine dell'arresto:\n{stderr}"
+    );
+    assert!(!stderr.contains(" fallito: "), "{stderr}");
+
     // Un endpoint inesistente è una diagnosi di daemon non in esecuzione.
-    first.stop();
     match admin::query_status(&endpoint) {
         Err(AdminError::EndpointAbsent { .. }) => {}
-        other => panic!("atteso EndpointAbsent dopo la terminazione, osservato {other:?}"),
+        other => panic!("atteso EndpointAbsent dopo l'arresto, osservato {other:?}"),
     }
+    // La richiesta di arresto, a daemon fermo, non è mai accettata per
+    // assenza di risposta.
+    assert!(matches!(
+        admin::request_shutdown(&endpoint),
+        Err(AdminError::EndpointAbsent { .. })
+    ));
 }
 
 #[test]

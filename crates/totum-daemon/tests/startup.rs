@@ -252,8 +252,8 @@ impl Drop for Running {
 fn terminate(child: &mut Child) {
     #[cfg(unix)]
     {
-        // Terminazione predefinita del sistema: il prodotto non installa
-        // gestori di segnale e il sistema rilascia il lock alla morte.
+        // Dal D15 (AD-051) SIGTERM è l'arresto ordinato del daemon: il
+        // processo esce con 0 dopo avere chiuso hub, journal ed endpoint.
         if let Ok(pid) = i32::try_from(child.id()) {
             let _ = rustix::process::kill_process(
                 rustix::process::Pid::from_raw(pid).expect("PID del figlio valido"),
@@ -263,6 +263,9 @@ fn terminate(child: &mut Child) {
     }
     #[cfg(not(unix))]
     {
+        // Su Windows non esiste SIGTERM: l'arresto ordinato del D15 passa dal
+        // solo canale amministrativo e la prova termina il processo senza
+        // ordinalità.
         let _ = child.kill();
     }
 }
@@ -423,7 +426,65 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         stderr.contains(r"endpoint amministrativo \\.\pipe\totum-admin-S-1-5-"),
         "la prontezza dichiara la named pipe derivata dal SID:\n{stderr}"
     );
-    first.stop();
+    let mut expected = vec![
+        CONFIG_FILE.to_owned(),
+        CONTROLLERS_FILE.to_owned(),
+        IDENTITY_FILE.to_owned(),
+        JOURNAL_FILE.to_owned(),
+        KEY_ARCHIVE_FILE.to_owned(),
+        LOCK_FILE.to_owned(),
+    ];
+    // Finché il processo è in servizio, l'endpoint e la sua evidenza esistono
+    // e sono protetti; con l'arresto ordinato del D15 vengono rimossi.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        let socket = state.join(totum_daemon::admin::SOCKET_FILE);
+        let metadata = fs::symlink_metadata(&socket).expect("endpoint presente in servizio");
+        assert!(
+            metadata.file_type().is_socket(),
+            "l'endpoint è un socket di dominio Unix"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o600,
+            "l'endpoint è protetto con modalità 0600"
+        );
+        let evidence = state.join(totum_daemon::admin::EVIDENCE_FILE);
+        let metadata = fs::symlink_metadata(&evidence).expect("evidenza presente in servizio");
+        assert!(
+            metadata.file_type().is_file(),
+            "l'evidenza della creazione è un file regolare"
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o600,
+            "l'evidenza è protetta con modalità 0600"
+        );
+        let mut running = expected.clone();
+        running.extend([
+            totum_daemon::admin::EVIDENCE_FILE.to_owned(),
+            totum_daemon::admin::SOCKET_FILE.to_owned(),
+        ]);
+        running.sort();
+        assert_eq!(
+            names(&state),
+            running,
+            "in servizio: documenti, endpoint ed evidenza"
+        );
+    }
+    expected.sort();
+
+    // Dal D15 (AD-051) SIGTERM è un arresto ordinato: uscita 0 e nessun
+    // residuo. Su Windows la prova termina il processo con `TerminateProcess`,
+    // che non è un arresto ordinato, e non lascia residui in ogni caso.
+    let status = first.stop();
+    #[cfg(unix)]
+    assert_eq!(status.code(), Some(0), "arresto ordinato: {status}");
+    #[cfg(not(unix))]
+    let _ = status;
+    assert_eq!(names(&state), expected, "nessun temporaneo o file inatteso");
 
     assert_eq!(read(&state, IDENTITY_FILE), IDENTITY_INITIAL);
     assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
@@ -434,47 +495,6 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         String::from_utf8_lossy(&archive).contains("\"hubKey\""),
         "l'archivio contiene la chiave dell'hub"
     );
-    let mut expected = vec![
-        CONFIG_FILE.to_owned(),
-        CONTROLLERS_FILE.to_owned(),
-        IDENTITY_FILE.to_owned(),
-        JOURNAL_FILE.to_owned(),
-        KEY_ARCHIVE_FILE.to_owned(),
-        LOCK_FILE.to_owned(),
-    ];
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::FileTypeExt;
-
-        let socket = state.join(totum_daemon::admin::SOCKET_FILE);
-        let metadata =
-            fs::symlink_metadata(&socket).expect("endpoint presente dopo la terminazione");
-        assert!(
-            metadata.file_type().is_socket(),
-            "l'endpoint è un socket di dominio Unix"
-        );
-        assert_eq!(
-            metadata.permissions().mode() & 0o7777,
-            0o600,
-            "l'endpoint è protetto con modalità 0600"
-        );
-        expected.push(totum_daemon::admin::SOCKET_FILE.to_owned());
-        let evidence = state.join(totum_daemon::admin::EVIDENCE_FILE);
-        let metadata =
-            fs::symlink_metadata(&evidence).expect("evidenza presente dopo la terminazione");
-        assert!(
-            metadata.file_type().is_file(),
-            "l'evidenza della creazione è un file regolare"
-        );
-        assert_eq!(
-            metadata.permissions().mode() & 0o7777,
-            0o600,
-            "l'evidenza è protetta con modalità 0600"
-        );
-        expected.push(totum_daemon::admin::EVIDENCE_FILE.to_owned());
-    }
-    expected.sort();
-    assert_eq!(names(&state), expected, "nessun temporaneo o file inatteso");
     #[cfg(unix)]
     let before = inodes(&state);
 
@@ -484,6 +504,10 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         !stderr.contains("prima esecuzione"),
         "il riavvio non è una prima esecuzione:\n{stderr}"
     );
+    assert!(
+        !stderr.contains("residuo rimosso"),
+        "l'arresto ordinato non lascia residui da recuperare:\n{stderr}"
+    );
     assert_eq!(read(&state, IDENTITY_FILE), IDENTITY_INITIAL);
     assert_eq!(read(&state, CONTROLLERS_FILE), CONTROLLERS_INITIAL);
     assert_eq!(read(&state, CONFIG_FILE), CONFIG_INITIAL);
@@ -491,12 +515,14 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
     assert_eq!(inodes(&state), before, "il riavvio non riscrive i file");
     let status = second.stop();
     #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(15), "SIGTERM predefinito: {status}");
-    }
+    assert_eq!(status.code(), Some(0), "arresto ordinato: {status}");
     #[cfg(not(unix))]
     let _ = status;
+    assert_eq!(
+        names(&state),
+        expected,
+        "anche il secondo arresto ordinato non lascia residui"
+    );
 }
 
 #[cfg(unix)]
