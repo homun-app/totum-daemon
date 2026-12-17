@@ -444,7 +444,6 @@ fn the_controller_endpoint_is_protected_and_recovered_after_a_kill() {
     );
 
     // Arresto non ordinato: socket ed evidenze restano.
-    let first_inode = inode(&socket);
     daemon.kill();
     assert!(
         fs::symlink_metadata(&socket)
@@ -476,7 +475,16 @@ fn the_controller_endpoint_is_protected_and_recovered_after_a_kill() {
         )),
         "il recupero del residuo amministrativo è dichiarato:\n{log}"
     );
-    assert_ne!(inode(&socket), first_inode, "il socket è ricreato");
+    // Il numero di inode non prova la ricreazione: Linux può riassegnare
+    // subito l'inode appena liberato. La rimozione del residuo è dichiarata
+    // nel log qui sopra; qui basta che al suo posto ci sia un socket nuovo.
+    assert!(
+        fs::symlink_metadata(&socket)
+            .expect("socket ricreato")
+            .file_type()
+            .is_socket(),
+        "il socket è ricreato"
+    );
     assert!(
         fs::read(&evidence)
             .expect("evidenza")
