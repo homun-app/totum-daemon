@@ -61,3 +61,44 @@ Fuori: qualunque chiamata al daemon, pairing, notifiche, impostazioni, autostart
 4. `pnpm tauri dev` su macOS: compare l'icona nella barra dei menu, nessuna icona nel Dock; clic sinistro apre il popover sotto l'icona, un secondo clic o un clic fuori lo chiude; il menu del clic destro funziona; «Quit» chiude l'applicazione.
 5. Un secondo `pnpm tauri dev` non apre una seconda icona.
 6. Nessuna stringa visibile fuori dai file di lingua.
+
+## DA2 — Popover e Connections con lo stato reale del daemon
+
+Riferimento visivo: le schermate «Schermata principale» e «Connections window» della bozza approvata. Si riproducono struttura, gerarchia e testi inglesi; i dati che il daemon non espone oggi non si inventano e non si mostrano (indirizzo di rete, uptime, «connected now» del telefono, aggiornamenti, LAN IP).
+
+### Processo Rust
+
+- **Dipendenze per percorso**: `totum-daemon = { path = "../../../crates/totum-daemon" }` e `totum-contract = { path = "../../../crates/totum-contract" }`. Nessuna dipendenza esterna nuova in Rust.
+- **Avvio del daemon senza duplicare la CLI**: la logica di `totum daemon start` (D15: avvio staccato del binario `totum-daemon`, attesa della prontezza) passa dalla CLI a una funzione pubblica della libreria `totum-daemon` (per esempio `admin::launch::start_detached(binary: &Path, timeout) -> Result<…>`), usata sia dalla CLI sia dall'applicazione. Il comportamento della CLI e le sue prove non cambiano. È l'unica modifica al codice del daemon in DA2.
+- **Binario del daemon** per l'applicazione: la variabile `TOTUM_DAEMON_BIN` se presente (sviluppo), altrimenti `totum-daemon` nella cartella dell'eseguibile dell'applicazione. Il pacchetto che lo mette lì arriva in DA7.
+- **Modulo `daemon`** con un tipo serializzabile verso la webview (`DaemonView`, `camelCase`):
+  - `stopped` (endpoint assente o connessione rifiutata), `starting`, `stopping`, `running { hubVersion, identity, hub, channel }`, `error { kind, message }` dove `kind` distingue almeno radice di stato assente, account del server diverso, risposta non valida, piattaforma non supportata;
+  - `hub` riporta stato dell'hub, adapter (nome, stato, fallimenti consecutivi) e conteggi delle sessioni per stato; `channel` è `off` o `listening { port }`.
+- **Osservazione**: un thread interroga `query_status` ogni 2 secondi e, solo quando la vista cambia, emette l'evento Tauri `daemon-status` con la nuova `DaemonView`; l'ultima vista resta in uno stato condiviso.
+- **Comandi Tauri**: `daemon_status` (ultima vista), `daemon_start`, `daemon_stop` (`request_shutdown`), `daemon_restart` (stop, attesa della scomparsa dell'endpoint, start), `list_controllers` e `revoke_controller(controllerId)` attraverso `admin_exchange` (D14). Ogni comando restituisce un errore tipizzato e leggibile, mai un panic. Le chiamate bloccanti girano fuori dal thread dell'interfaccia.
+- **«Quit Totum»** (menu e popover), come dice la bozza: chiede l'arresto ordinato del daemon (D15) e poi chiude l'applicazione; se il daemon non risponde entro 10 secondi l'applicazione si chiude comunque e lo scrive su standard error. Chiudere il popover non ferma niente.
+- **Finestra `connections`**: 980×680, ridimensionabile (minimo 820×560), con decorazioni, nascosta all'avvio; aperta dal pulsante «Connections…» del popover e dalla voce «Open Totum» del menu. Quando è visibile, su macOS la politica di attivazione passa a `Regular` (icona nel Dock); alla chiusura la finestra si nasconde e la politica torna `Accessory`.
+- **Windows**: se il canale amministrativo della libreria non è disponibile per il client su Windows, la vista è `error { kind: "unsupported" }` e l'applicazione compila comunque.
+
+### Interfaccia
+
+- **Popover** (`360×560`): intestazione con nome e riga di stato («Running · channel listening on port N», «Stopped», «Starting…»); se ci sono sessioni in `approval` o `input`, un riquadro «N sessions are waiting for you» con il dettaglio per tipo; le pillole dei conteggi (working, approval, question, error); «Paired phones» dai controller attivi (nome, permessi in breve); «Agents» dagli adapter (nome, stato: Ready, Starting…, Retrying · N failures); in fondo «Connections…» e «Quit Totum». Con il daemon fermo: stato vuoto con il pulsante «Start daemon». Niente banner degli aggiornamenti né «Pair a phone» (DA3, DA7).
+- **Connections**: barra laterale con la sola voce «Connections» attiva (le altre arrivano nei loro passi e non si mostrano); sezioni «Daemon» (stato, Stop, Restart, Start), «Phone channel» (Off o Listening con la porta), «Sessions» (conteggi, con la nota che i dettagli stanno sul telefono), «Phones» (tabella: nome, stato, impronta a gruppi di 4, permessi, prima connessione, «Revoke» con conferma), «Agents» (tabella: nome, stato, avvii = `generation`, note sui fallimenti).
+- **Aggiornamento**: l'interfaccia ascolta `daemon-status` e ricarica i controller quando la vista cambia e all'apertura della finestra; nessun polling nella webview.
+- **Stile**: dalla bozza, carattere Geist (incluso nel pacchetto con `@fontsource-variable/geist`, licenza OFL), fondo chiaro `#F2F2F2`, testo `#1a1a1a`, accento `#D97757` per ciò che aspetta l'utente, tema scuro con `prefers-color-scheme`. Componenti in CSS semplice, nessuna libreria di UI.
+- Tutti i testi in `en.json` e `it.json`; numeri al plurale con le forme plurali di i18next.
+
+### Dipendenze nuove
+
+JavaScript: `@fontsource-variable/geist`. Nessun'altra.
+
+### Prove
+
+- Rust: conversione da `StatusReport`/`ControllerList` a `DaemonView`/vista dei controller su fixture costruite in prova; mappatura degli errori del client in `kind`; il thread di osservazione emette soltanto sui cambi (funzione pura di confronto).
+- Daemon: le prove esistenti della CLI su `daemon start` restano verdi dopo lo spostamento in libreria.
+- Frontend (Vitest + `react-dom/server`): popover con daemon fermo, in esecuzione senza sessioni, con sessioni in attesa; Connections con un telefono revocato; parità delle chiavi fra le lingue.
+
+### Accettazione
+
+1. Controlli di DA1 verdi in `apps/desktop`; nella radice `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` verdi.
+2. Prova a mano su macOS con un daemon vero: il popover mostra «Stopped» e «Start daemon»; Start lo avvia e lo stato diventa Running entro pochi secondi; `totum daemon stop` da terminale fa tornare il popover a Stopped da solo; Connections mostra canale, adapter e telefoni accoppiati; Revoke revoca davvero (`totum controllers` lo conferma); «Quit Totum» ferma il daemon e chiude l'applicazione.
