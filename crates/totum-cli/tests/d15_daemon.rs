@@ -127,10 +127,25 @@ impl Scratch {
         command.args(args).output().expect("totum eseguito")
     }
 
+    /// Esegue una copia scritta da questa prova. Su Linux l'`exec` può
+    /// fallire con `ETXTBSY`: il figlio avviato da un'altra prova dello stesso
+    /// processo, fra `fork` ed `exec`, tiene ancora una copia del descrittore
+    /// di scrittura del file. La finestra si chiude da sola, quindi si ritenta.
     fn run_binary(&self, binary: &Path, args: &[&str]) -> Output {
-        let mut command = Command::new(binary);
-        self.environment(&mut command);
-        command.args(args).output().expect("totum eseguito")
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut command = Command::new(binary);
+            self.environment(&mut command);
+            match command.args(args).output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result.expect("totum eseguito"),
+            }
+        }
     }
 }
 
