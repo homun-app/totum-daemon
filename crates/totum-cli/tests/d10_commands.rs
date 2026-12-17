@@ -406,6 +406,15 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
 fn autostart_status_install_and_remove() {
     let scratch = Scratch::new("autostart");
     scratch.create_state();
+    // Dal D15 `install` registra `totum-daemon` accanto alla CLI, non la CLI:
+    // la prova richiede anche quel binario, compilato dalla build del
+    // workspace (`cargo test --workspace`).
+    let daemon = Path::new(env!("CARGO_BIN_EXE_totum")).with_file_name("totum-daemon");
+    assert!(
+        daemon.is_file(),
+        "binario {} assente: esegui `cargo test --workspace` per compilare anche il daemon",
+        daemon.display()
+    );
 
     let output = scratch.run(&["autostart", "status"]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
@@ -417,7 +426,14 @@ fn autostart_status_install_and_remove() {
 
     let output = scratch.run(&["autostart", "install"]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
-    assert!(stdout(&output).contains("Avvio automatico registrato"));
+    assert!(
+        stdout(&output).contains(&format!(
+            "Avvio automatico registrato verso {}.",
+            daemon.display()
+        )),
+        "{}",
+        stdout(&output)
+    );
 
     let output = scratch.run(&["autostart", "status"]);
     assert!(

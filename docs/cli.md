@@ -1,6 +1,6 @@
 # CLI, binari e avvio del daemon
 
-**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033); archivio delle chiavi e azzeramento dell'identità dall'11 dicembre 2026 (D11, AD-039); trasporto del canale del controller dall'11 dicembre 2026 (D13 P1, AD-041); ascolto del canale nel residente dal 12 dicembre 2026 (D13 P5, AD-045); finestra di pairing nel residente dal 13 dicembre 2026 (D12 P6, AD-046); porta del canale TLS nel QR dal 13 dicembre 2026 (D12 P7, AD-047).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete persistente, installer, pairing su rete non locale, client mobile, prova di possesso e servizio di sistema non esistono: nessun comando li simula; durante una finestra di pairing aperta il residente ascolta due porte effimere per il controller (D12 P6). Il canale del controller è collegato al residente da D13 P5: il daemon legge `channel.json` all'avvio e apre il listener TLS soltanto se il canale è acceso, altrimenti non apre porte; la finestra di pairing di D12 P6 è l'unica altra eccezione e dura al massimo 120 secondi. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra o rimuove la voce per account senza attivare la sessione corrente; da D13 P1 `totum channel` legge, accende e spegne la configurazione dell'ascolto, che vale dal prossimo avvio.
+**Ambito: D1, D3 P8, D4, D5.1, D5.2, D5.3 e D10, 3 dicembre 2026; hub residente dal 4 dicembre 2026 (M2.3, AD-030); controller di prova `local-test` dal 4 dicembre 2026 (M3.1); endpoint del controller dal 5 dicembre 2026 (M3.2, AD-032), su Windows dal 5 dicembre 2026 (M3.3, AD-033); archivio delle chiavi e azzeramento dell'identità dall'11 dicembre 2026 (D11, AD-039); trasporto del canale del controller dall'11 dicembre 2026 (D13 P1, AD-041); ascolto del canale nel residente dal 12 dicembre 2026 (D13 P5, AD-045); finestra di pairing nel residente dal 13 dicembre 2026 (D12 P6, AD-046); porta del canale TLS nel QR dal 13 dicembre 2026 (D12 P7, AD-047); avvio e arresto ordinato dal 16 dicembre 2026 (D15, AD-051).** Descrive ciò che i due binari fanno oggi. `totum-daemon` senza argomenti inizializza lo stato per account, apre il journal e un solo endpoint amministrativo locale — socket di dominio Unix su macOS e Linux, named pipe su Windows —, apre l'hub residente e poi resta residente; se il controller di prova `local-test` è attivo con i grant fissi, apre anche l'endpoint del controller — `controller.sock` su macOS e Linux, la named pipe `\\.\pipe\totum-controller-<SID>` su Windows —. Rete persistente, installer, pairing su rete non locale, client mobile, prova di possesso e servizio di sistema non esistono: nessun comando li simula; durante una finestra di pairing aperta il residente ascolta due porte effimere per il controller (D12 P6). Il canale del controller è collegato al residente da D13 P5: il daemon legge `channel.json` all'avvio e apre il listener TLS soltanto se il canale è acceso, altrimenti non apre porte; la finestra di pairing di D12 P6 è l'unica altra eccezione e dura al massimo 120 secondi. `totum` espone `status` e, da D10, i comandi locali di amministrazione e diagnostica: `controllers`, `policy`, `agents`, `autostart` e `doctor`; da D15 `daemon start` avvia il daemon staccato dal terminale e `daemon stop` ne chiede l'arresto ordinato; da M3.1 `controllers` attiva e disattiva anche il controller di prova `local-test`; da M3.2 `watch`, `decide` e `reply` parlano con quel controller sull'endpoint locale, su macOS e Linux, e dal M3.3 anche su Windows. L'avvio automatico è esposto da `totum autostart`, che registra — da D15 `totum-daemon`, non più la CLI — o rimuove la voce per account senza attivare la sessione corrente; da D13 P1 `totum channel` legge, accende e spegne la configurazione dell'ascolto, che vale dal prossimo avvio.
 
 ## Invocazioni
 
@@ -10,6 +10,8 @@
 | `totum-daemon` | risolve, verifica, ancora e blocca la radice, inizializza o recupera lo stato sotto il lock, apre il journal e l'endpoint amministrativo e — con `local-test` attivo e con i grant fissi — l'endpoint del controller, apre l'hub residente e avvia gli adapter elencati in `adapters.json`, segnala l'esito su standard error e resta residente | 0 all'avvio riuscito; 1 se l'avvio è rifiutato |
 | `totum --version` | stampa `totum` e la versione della CLI; non contatta il daemon | 0 |
 | `totum status` | interroga il daemon in esecuzione su macOS, Linux e Windows e riporta versione, stato dell'identità e riepilogo dell'hub; su Windows verifica processo e token del server prima di accettare la risposta | 0 solo dopo una risposta valida; 1 se il daemon non risponde o il server non è verificato |
+| `totum daemon start` | se un daemon risponde a `getStatus` dichiara che è già in esecuzione; altrimenti avvia `totum-daemon` dalla stessa directory della CLI, senza `PATH` né variabili d'ambiente, staccato dal terminale e ne attende la prontezza con `getStatus` (D15) | 0 se il daemon è già in esecuzione o risponde entro 15 secondi; 1 se `totum-daemon` manca accanto alla CLI, il processo esce prima della prontezza, la scadenza passa o l'endpoint dà una risposta non valida; 2 per uso non valido |
+| `totum daemon stop` | se nessun daemon risponde dichiara che non è in esecuzione; altrimenti invia `shutdown`, attende `shutdownAccepted` e poi che l'endpoint smetta di rispondere (D15) | 0 se nessun daemon era in esecuzione oppure l'endpoint smette di rispondere entro 15 secondi; 1 se l'endpoint dà una risposta non valida, l'arresto non è accettato o il daemon risponde ancora dopo 15 secondi; 2 per uso non valido |
 | `totum identity [status]` | mostra stato dell'identità, archivio delle chiavi e protezione ridotta; non crea né modifica nulla (D11) | 0; 1 se identità o archivio sono inutilizzabili; 2 per uso non valido |
 | `totum identity reset --confirm` | azzera l'identità sotto il lock esclusivo: registro vuoto, nuova epoca del journal, log cancellati, chiave nuova (D11) | 0 se applicato; 1 se rifiutato (conferma, lock occupato, identità mai inizializzata, stato inutilizzabile); 2 per uso non valido |
 | `totum controllers [list|rename|grants|revoke|local-test]` | elenca i controller oppure rinomina, cambia i grant o revoca una voce sotto il lock; `local-test enable [--confirm]` e `local-test disable` attivano e disattivano il controller di prova (M3.1) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
@@ -22,11 +24,11 @@
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code` o `zcode` (schema 2, `agents enable`) con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
+| `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione; `install` registra `totum-daemon` dalla stessa directory della CLI (D15) | 0; 1 se rifiutato oppure se `totum-daemon` manca accanto alla CLI; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
 
-Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione, salvo `controllers revoke`, che da D14 passa dal daemon. Con il daemon fermo `pair` e `pair cancel` acquisiscono il lock esclusivo per l'intera cerimonia o per l'annullamento, mentre `pair recover` è una lettura senza lock e senza transizioni; con il residente vivo `pair` parla soltanto il canale amministrativo e non prende il lock. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
+Qualunque altra combinazione di argomenti è rifiutata con uscita 2 prima di toccare il file system: opzioni sconosciute, comandi sconosciuti, argomenti in più dopo `--version`, `status` o `doctor`, qualunque cosa diversa da `start` e `stop` dopo `daemon`, valori fuori formato, comando mancante per `totum`. Per `decide` e `reply` sono usi errati anche un argomento posizionale in più o in meno, `--reason` senza `reject`, un'opzione ripetuta e un motivo o un testo fuori dai limiti del contratto. I comandi di lettura non acquisiscono il lock; quelli di modifica lo richiedono e vengono rifiutati con uscita 1 mentre il daemon è in esecuzione, salvo `controllers revoke`, che da D14 passa dal daemon. Con il daemon fermo `pair` e `pair cancel` acquisiscono il lock esclusivo per l'intera cerimonia o per l'annullamento, mentre `pair recover` è una lettura senza lock e senza transizioni; con il residente vivo `pair` parla soltanto il canale amministrativo e non prende il lock. `watch`, `decide` e `reply` hanno gli stessi messaggi e codici di uscita sui tre sistemi.
 
 ## Ordine di avvio
 
@@ -216,6 +218,51 @@ totum: argomenti non supportati per "status": --json
 Uso: totum <status | --version>
 ```
 
+### Avvio e arresto del daemon (D15)
+
+`totum daemon start` e `totum daemon stop` parlano con il daemon come `totum status`, sul canale amministrativo dei tre sistemi:
+
+```text
+$ totum daemon start
+Daemon avviato (pid 4242).
+$ totum daemon start
+Il daemon è già in esecuzione.
+$ totum daemon stop
+Daemon fermato.
+$ totum daemon stop
+Il daemon non è in esecuzione.
+```
+
+`start` avvia soltanto `totum-daemon` (`totum-daemon.exe` su Windows) dalla stessa directory di questo eseguibile: il percorso nasce da `current_exe()`, e nessuna variabile d'ambiente, nessun `PATH` e nessuna directory di lavoro entra nella ricerca. Il processo è avviato senza argomenti, con i tre flussi su null e staccato dal terminale — su Unix in un nuovo gruppo di processi, così Ctrl-C nella CLI non lo raggiunge; su Windows con `DETACHED_PROCESS` e `CREATE_NEW_PROCESS_GROUP` — e la prontezza è attesa interrogando `getStatus` ogni 100 millisecondi fino a 15 secondi. Dopo l'uscita della CLI il processo non è atteso: su Unix l'orfano è adottato dal sistema. Se `totum-daemon` manca, nulla è avviato:
+
+```text
+$ totum daemon start
+totum: totum-daemon non trovato accanto a questo eseguibile: cercato /percorso/del/binario/totum-daemon (nessun PATH né variabile d'ambiente è consultato)
+```
+
+Se il processo avviato esce prima di rispondere, il comando ne riporta il codice d'uscita e come avere la diagnosi: lo standard error del daemon è su null e non passa alla CLI, mentre `totum doctor` legge lo stesso stato:
+
+```text
+$ totum daemon start
+totum: /percorso/del/binario/totum-daemon è terminato prima di diventare pronto (codice 1); per la diagnosi esegui `/percorso/del/binario/totum-daemon` in primo piano oppure `totum doctor`
+```
+
+Oltre i 15 secondi l'uscita è 1 e il processo avviato non viene ucciso:
+
+```text
+$ totum daemon start
+totum: totum-daemon (pid 4242) non risponde a `getStatus` entro 15 secondi ed è lasciato in esecuzione; controlla con `totum status` oppure `totum doctor`
+```
+
+`stop` invia `shutdown` al daemon che risponde, attende `shutdownAccepted` e poi che l'endpoint smetta di rispondere, interrogandolo ogni 100 millisecondi fino a 15 secondi. Un endpoint che c'è ma non dà una risposta valida — un'altra versione, un processo estraneo, una scadenza — non è né un daemon in esecuzione né un daemon fermo: entrambi i comandi escono con 1 e la diagnosi, senza avviare né fermare nulla, perché in quello stato sarebbe il daemon stesso a rifiutare l'avvio:
+
+```text
+$ totum daemon stop
+totum: canale amministrativo non disponibile: correlazione della risposta assente o diversa
+```
+
+Se dopo `shutdownAccepted` l'endpoint risponde ancora a `getStatus` oltre 15 secondi, l'uscita è 1 e la diagnosi lo dichiara. L'arresto ordinato del processo è descritto in [d15-service.md](d15-service.md).
+
 ### Amministrazione e diagnostica (D10)
 
 Gli esempi seguono l'ordine dei comandi e usano una radice con un controller
@@ -334,16 +381,20 @@ sono ripetuti con `--arg` e passano al programma verbatim, virgole comprese.
 $ totum autostart status
 Absent
 $ totum autostart install
-Avvio automatico registrato verso /percorso/del/binario/totum.
-Durabilità: Synced
+Avvio automatico registrato verso /percorso/del/binario/totum-daemon.
+Durabilità: Confirmed
 $ totum autostart remove
 Avvio automatico rimosso.
-Durabilità: Synced
+Durabilità: Confirmed
 ```
 
-`install` non attiva la sessione: la presenza della registrazione non dimostra
-che il daemon sia attivo o che partirà. Su un sistema senza systemd lo stato è
-`Unavailable` e la registrazione è rifiutata.
+Dal D15 il programma registrato è `totum-daemon`, cercato accanto alla CLI
+con la stessa regola di `daemon start`: fino al D14 `install` registrava la
+CLI stessa, che al login sarebbe partita senza argomenti. Se `totum-daemon`
+manca, il comando esce con 1 nominando il percorso cercato, prima di qualunque
+scrittura. `install` non attiva la sessione: la presenza della registrazione
+non dimostra che il daemon sia attivo o che partirà. Su un sistema senza
+systemd lo stato è `Unavailable` e la registrazione è rifiutata.
 
 ```text
 $ totum identity
@@ -482,6 +533,7 @@ L'adapter di riferimento, su Windows, non può essere avvolto in uno script che 
 - Il processo residente non legge lo standard input.
 - I comandi di D10 scrivono l'esito o il referto su standard output; le diagnosi di rifiuto vanno su standard error. `doctor` scrive il referto su standard output anche quando contiene controlli in errore, e in quel caso esce con 1.
 - `totum channel` scrive su standard output la configurazione letta o applicata; i rifiuti e le diagnosi vanno su standard error. Lo stato stampa una sola riga.
+- `totum daemon` scrive su standard output una sola riga — `Daemon avviato (pid N).`, `Il daemon è già in esecuzione.`, `Daemon fermato.` oppure `Il daemon non è in esecuzione.` — con uscita 0; le diagnosi vanno su standard error con uscita 1 e lo standard output resta vuoto. Il daemon avviato da `start` ha i tre flussi su null: le sue righe non passano alla CLI.
 - `totum watch` scrive le righe dello snapshot e delle consegne su standard output, svuotato a ogni riga; con `--json` soltanto i messaggi ricevuti, uno per riga, e nient'altro. Le cadute della connessione e le riconnessioni sono segnalate su standard error. `totum decide` e `totum reply` scrivono su standard output soltanto la riga dell'esito; i rifiuti decisi prima di inviare e le diagnosi vanno su standard error.
 
 ### Pairing (D12)
@@ -523,7 +575,7 @@ Lo stato è in sola lettura, non richiede il lock e non crea la radice; su una r
 
 ## Terminazione
 
-Dal D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) `totum-daemon` ha un percorso di arresto ordinato, attivato dal messaggio `shutdown` del canale amministrativo su tutti i sistemi e da SIGTERM, SIGINT e SIGHUP su macOS e Linux. La sequenza è in [d15-service.md](d15-service.md) e i messaggi in [admin.md](admin.md#arresto-ordinato-d15). Il processo non installa gestori di segnale asincroni: i tre segnali sono bloccati all'avvio e letti con `sigwait` da un thread dedicato.
+Dal D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) `totum-daemon` ha un percorso di arresto ordinato, attivato dal messaggio `shutdown` del canale amministrativo su tutti i sistemi e da SIGTERM, SIGINT e SIGHUP su macOS e Linux. La sequenza è in [d15-service.md](d15-service.md) e i messaggi in [admin.md](admin.md#arresto-ordinato-d15). `totum daemon stop` è il lato CLI del messaggio: chiede l'arresto e attende che l'endpoint smetta di rispondere; `totum daemon start` avvia il processo staccato dal terminale e ne attende la prontezza. Il processo non installa gestori di segnale asincroni: i tre segnali sono bloccati all'avvio e letti con `sigwait` da un thread dedicato.
 
 - Con l'arresto ordinato il canale smette di accettare, il thread dell'hub ferma gli adapter e chiude il journal, i listener si chiudono, `admin.sock` e la sua evidenza sono rimossi — soltanto se sono ancora le voci create dal processo — e lo stato è rilasciato. Standard error riporta `totum-daemon: arresto ordinato richiesto (<sorgente>)` e `totum-daemon: arresto ordinato completato`, con uscita 0. Oltre 10 secondi l'uscita è 1 con `totum-daemon: arresto non completato entro 10 secondi`; un secondo segnale durante l'arresto esce subito con 1; un errore in un passo è riportato e l'uscita è 1, ma i passi successivi sono tentati.
 - Un arresto non ordinato — `SIGKILL`, un crash, una scadenza o un secondo segnale — rilascia il lock con la morte del processo e `state.lock` non viene cancellato né riscritto. Su macOS e Linux i file `admin.sock` e, se esisteva, `controller.sock` restano nel filesystem con le loro evidenze e vengono recuperati dal riavvio soltanto se la voce è riconosciuta come propria e senza listener.
@@ -534,9 +586,9 @@ Dal D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15))
 
 | Codice | Significato |
 | --- | --- |
-| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), arresto ordinato del processo residente completato (D15), `totum status` con risposta valida, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito |
-| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), arresto ordinato non completato entro 10 secondi, interrotto da un secondo segnale o con un passo fallito (D15), `totum status` senza risposta valida oppure un comando D10 o `channel enable|disable` rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. Anche `totum channel [status]` esce con 1 per un `channel.json` inutilizzabile. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
-| 2 | Uso non valido: comando o argomento non supportato, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
+| 0 | Versione stampata, avvio riuscito (prontezza raggiunta), arresto ordinato del processo residente completato (D15), `totum status` con risposta valida, `totum daemon start` con il daemon già in esecuzione o pronto entro 15 secondi, `totum daemon stop` con nessun daemon in esecuzione o con l'endpoint che smette di rispondere entro 15 secondi, un comando D10 applicato o invariato, `totum watch` concluso o un `decide` e `reply` riuscito |
+| 1 | Avvio rifiutato o fallito prima della prontezza (percorso, elevazione, lock, classificazione, inizializzazione, recupero, migrazione, journal, endpoint, `adapters.json` o hub), arresto ordinato non completato entro 10 secondi, interrotto da un secondo segnale o con un passo fallito (D15), `totum status` senza risposta valida oppure un comando D10 o `channel enable|disable` rifiutato: lock occupato dal daemon, conferma mancante, documento invalido, schema futuro o errore di scrittura. `totum daemon start` esce con 1 anche se `totum-daemon` manca accanto alla CLI, se il processo avviato esce prima della prontezza, se non risponde entro 15 secondi o se l'endpoint dà una risposta non valida; `totum daemon stop` se l'endpoint dà una risposta non valida, l'arresto non è accettato o il daemon risponde ancora dopo 15 secondi. `totum autostart install` esce con 1 se `totum-daemon` manca accanto alla CLI, prima di qualunque scrittura. Anche `totum channel [status]` esce con 1 per un `channel.json` inutilizzabile. `totum identity reset` esce con 1 anche per un'identità mai inizializzata o inutilizzabile. `totum doctor` esce con 1 se almeno un controllo è in errore. `totum decide` e `totum reply` escono con 1 per una richiesta sconosciuta, non più decidibile o di un altro tipo, per una classe `high` senza `--confirm` e per un comando `rejected`, `failed` o `expired`; un server di un altro account è `negato` |
+| 2 | Uso non valido: comando o argomento non supportato — per `daemon` qualunque cosa diversa da `start` e `stop` —, valore fuori formato o conferma senza modifica; nessun accesso allo stato |
 | 3 | `watch`, `decide` e `reply`: daemon non raggiungibile, radice o endpoint assente, `local-test` non abilitato, connessione caduta senza riconnessione, server che non dà una conversazione valida oppure — su Windows — processo server non verificato |
 | 4 | `decide` e `reply`: esito sconosciuto — `outcomeUnknown`, oppure nessun esito entro dieci secondi o una connessione caduta dopo l'invio. Il comando non si ripete |
 
@@ -549,11 +601,12 @@ La versione stampata è quella dei pacchetti del workspace (`0.1.0` in questa fa
 ## Ciò che questi comandi non fanno
 
 - `totum-daemon` non apre porte TCP e non contatta la rete. Su macOS e Linux apre soltanto il socket locale `admin.sock` nella propria radice e, con `local-test` attivo e con i grant fissi, il socket locale `controller.sock` nella stessa radice; su Windows soltanto le named pipe locali derivate dal SID, quella amministrativa e, con `local-test` attivo e con i grant fissi, quella del controller. Avvia come processi figli soltanto gli adapter elencati in `adapters.json`, con la sola `SystemRoot` nell'ambiente su Windows e senza shell.
-- `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario e non esiste un comando che le esponga.
+- `totum-daemon` non si registra per l'avvio automatico, non si installa e non crea un servizio di sistema. Le primitive di `totum_daemon::autostart` non sono richiamate dal binario: le espone `totum autostart`.
 - `totum status` non legge il journal e non modifica lo stato persistito: interroga il daemon in esecuzione su tutte e tre le piattaforme. Non crea directory o file e non avvia il daemon.
+- `totum daemon start` avvia soltanto `totum-daemon` dalla stessa directory della CLI, con i tre flussi su null: non lo cerca nel `PATH` né nelle variabili d'ambiente, non installa nulla, non registra l'avvio automatico e, dopo la prontezza, non attende la fine del processo. Un processo che non risponde entro 15 secondi resta vivo: `totum daemon stop` e i segnali di D15 restano i modi per fermarlo. `totum daemon stop` chiede soltanto l'arresto ordinato sul canale amministrativo: non invia segnali, non termina processi e non tocca i file della radice.
 - `totum controllers`, `policy` e `agents` leggono o modificano soltanto il registro, la policy e gli adapter elencati nella radice dell'account; non aggiungono controller associati, non abilitano adapter fuori dai nomi dichiarati e non aprono canali. L'unica voce che `controllers` crea è il controller di prova `local-test`, a nome e grant fissi. Le modifiche richiedono che il daemon sia fermo.
 - `totum watch`, `decide` e `reply` non leggono il journal e non modificano lo stato persistito: parlano con l'endpoint del controller, come `status` con quello amministrativo, e non aprono alcun canale di rete. Ogni processo dello stesso account parla come `local-test`: non esiste un controller remoto né una sua identità.
-- `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon.
+- `totum autostart` scrive o rimuove soltanto la voce di avvio automatico per account; non attiva la sessione, non esegue strumenti di sistema e non avvia il daemon. Il programma registrato è `totum-daemon`, accanto alla CLI: se manca, nulla è scritto.
 - `totum identity status` è in sola lettura e non crea la radice; `totum identity reset --confirm` è l'unico comando D11 che scrive, revoca le associazioni, cancella i log e sostituisce la chiave, e richiede il lock esclusivo, quindi il daemon fermo. Rotazione e prova di possesso non hanno comandi; il pairing ha i soli `totum pair`, `pair cancel` e `pair recover`.
 - `totum doctor` è in sola lettura: non crea file, non applica retention, non cancella log e non ripara nulla.
 - `totum channel` legge o scrive soltanto `channel.json` nella radice dell'account: non apre porte, non genera il certificato dell'hub e non collega il canale al daemon. Dal D13 P5 il binario residente legge la configurazione all'avvio e apre il listener TLS soltanto se il canale è acceso; il pairing di rete locale ha la finestra di D12 P6 e dal D12 P7 il QR dichiara la porta del canale; il client reale resta C2.

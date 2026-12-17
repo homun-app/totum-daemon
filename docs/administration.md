@@ -257,11 +257,12 @@ non validi, compresi opzioni sconosciute e valori fuori formato, escono con 2
 prima di qualunque accesso allo stato. Una modifica che non cambia nulla è
 riportata come tale ed esce con 0.
 
-`totum autostart install` registra il percorso assoluto del binario `totum`
-stesso: non attiva la sessione corrente, non esegue `launchctl`, `systemctl` o
-`reg.exe` e non dimostra che il daemon sia attivo o partirà. La registrazione
-può essere rimossa con `totum autostart remove`. Su un sistema senza systemd il
-meccanismo riporta `Unavailable`.
+`totum autostart install` registra il percorso assoluto di `totum-daemon`, il
+binario accanto alla CLI (dal D15; prima registrava la CLI stessa): se manca,
+esce con 1 prima di qualunque scrittura. Non attiva la sessione corrente, non
+esegue `launchctl`, `systemctl` o `reg.exe` e non dimostra che il daemon sia
+attivo o partirà. La registrazione può essere rimossa con `totum autostart
+remove`. Su un sistema senza systemd il meccanismo riporta `Unavailable`.
 
 ## `totum doctor`
 
