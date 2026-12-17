@@ -1,0 +1,15 @@
+{
+  "tray": {
+    "open": "Open Totum",
+    "quit": "Quit Totum"
+  },
+  "popover": {
+    "title": "Totum",
+    "tagline": "All your agents. One place.",
+    "daemon": {
+      "status": "Daemon status: {{status}}",
+      "unknown": "not checked yet"
+    },
+    "quit": "Quit"
+  }
+}
