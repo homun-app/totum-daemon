@@ -47,6 +47,8 @@ pub struct MenuLabels {
 pub struct WindowLabels {
     /// Titolo della finestra Connections.
     pub connections: String,
+    /// Titolo della stessa finestra sulla pagina degli agenti (DA4b).
+    pub agents: String,
     /// Titolo della stessa finestra sulla pagina delle impostazioni.
     pub settings: String,
     /// Titolo della finestra di pairing.
@@ -98,6 +100,7 @@ struct TrayKeys {
 #[derive(Deserialize)]
 struct WindowKeys {
     connections: String,
+    agents: String,
     settings: String,
     pairing: String,
 }
@@ -127,6 +130,7 @@ impl Labels {
             },
             windows: WindowLabels {
                 connections: messages.windows.connections,
+                agents: messages.windows.agents,
                 settings: messages.windows.settings,
                 pairing: messages.windows.pairing,
             },
@@ -194,6 +198,7 @@ mod tests {
         assert_eq!(labels.menu.settings, "Settings…");
         assert_eq!(labels.menu.quit, "Quit Totum");
         assert_eq!(labels.windows.connections, "Connections");
+        assert_eq!(labels.windows.agents, "Agents");
         assert_eq!(labels.windows.settings, "Settings");
         assert_eq!(labels.windows.pairing, "Pair a phone");
     }
@@ -208,6 +213,7 @@ mod tests {
                 &labels.menu.settings,
                 &labels.menu.quit,
                 &labels.windows.connections,
+                &labels.windows.agents,
                 &labels.windows.settings,
                 &labels.windows.pairing,
                 &labels.notifications.daemon_stopped.title,
@@ -225,7 +231,10 @@ mod tests {
             assert_ne!(labels.menu.open, labels.menu.settings);
             assert_ne!(labels.menu.settings, labels.menu.quit);
             assert_ne!(labels.windows.connections, labels.windows.pairing);
+            assert_ne!(labels.windows.connections, labels.windows.agents);
             assert_ne!(labels.windows.connections, labels.windows.settings);
+            assert_ne!(labels.windows.agents, labels.windows.settings);
+            assert_ne!(labels.windows.agents, labels.windows.pairing);
             assert_ne!(labels.windows.settings, labels.windows.pairing);
         }
     }
@@ -240,6 +249,7 @@ mod tests {
         let italian = Labels::for_language("it").expect("it.json ha i testi nativi");
         assert_eq!(italian.menu.open, "Apri Totum");
         assert_eq!(italian.menu.settings, "Impostazioni…");
+        assert_eq!(italian.windows.agents, "Agenti");
         assert_eq!(italian.windows.settings, "Impostazioni");
         // Il nome delle lingue è lo stesso del file di lingua dell'interfaccia.
         assert_eq!(
@@ -275,54 +285,68 @@ mod tests {
 
     #[test]
     fn a_language_file_without_the_native_texts_is_rejected() {
-        // Le tre notifiche, con i soli campi che il processo Rust legge.
+        // Le tre notifiche, con i soli campi che il processo Rust legge, e i
+        // titoli delle finestre con quello degli agenti.
         const NOTICES: &str = r#""notifications":{"daemonStopped":{"title":"t","body":"b"},"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}"#;
-        let cases: [(&str, &str); 9] = [
+        const TRAY: &str = r#""tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"}"#;
+        let cases: [(&str, &str); 11] = [
             // Manca tutta la sezione delle notifiche.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"}}"#,
                 "notifications",
             ),
             // Manca il titolo di una finestra.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"},NOTICES}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","pairing":"Pair"},NOTICES}"#,
                 "settings",
+            ),
+            // Manca il titolo della pagina degli agenti.
+            (
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                "agents",
             ),
             // Manca una voce del menu.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
                 "settings",
             ),
             // Manca il menu.
             (
-                r#"{"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                r#"{"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
                 "tray",
             ),
             // Manca una notifica.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "agentWontStart",
             ),
             // Manca la forma plurale di una notifica.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
                 "body_one",
             ),
             // Manca una notifica intera.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "daemonStopped",
             ),
             (r#"{"popover":{"title":"Totum"}}"#, "tray"),
             // Il menu senza la voce delle impostazioni.
             (r#"{"tray":{"open":"Open","quit":"Quit"}}"#, "settings"),
+            // La finestra senza i titoli.
+            (
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"}}"#,
+                "windows",
+            ),
         ];
         for (document, missing) in cases {
-            let document = document.replace("NOTICES", NOTICES);
+            let document = document.replace("NOTICES", NOTICES).replace("TRAY", TRAY);
             let error =
                 Labels::parse(&document).expect_err("a file without the keys must not be accepted");
             assert!(error.to_string().contains(missing), "{error}");
         }
+        // Con tutto al suo posto, anche scritto con le costanti, si accetta.
+        Labels::parse(&format!("{{{TRAY},{NOTICES}}}")).expect("il documento completo è accettato");
     }
 
     #[test]

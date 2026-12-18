@@ -168,10 +168,11 @@ describe("Connections", () => {
     expect(html).not.toContain("open ·");
   });
 
-  it("la barra laterale ha le due pagine della finestra, con Connections in rilievo", () => {
+  it("la barra laterale ha le tre pagine della finestra, con Connections in rilievo", () => {
     const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
 
     expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">Agents</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html).toMatch(/class="nav nav--active" aria-current="page">/);
@@ -181,6 +182,8 @@ describe("Connections", () => {
     // La pagina delle impostazioni non è aperta: niente delle sue sezioni.
     expect(html).not.toContain("Appearance");
     expect(html).not.toContain("Notifications");
+    // E nemmeno quella degli agenti.
+    expect(html).not.toContain("On this computer");
   });
 
   it("mostra l'elenco non disponibile quando il daemon non lo serve", () => {

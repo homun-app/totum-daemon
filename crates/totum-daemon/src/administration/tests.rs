@@ -317,6 +317,69 @@ fn the_schema_1_document_stays_exactly_as_d10_wrote_it() {
 }
 
 #[test]
+fn disable_removes_the_entry_advances_its_revision_and_is_idempotent() {
+    let mut adapters = Adapters::empty();
+    // Un nome fuori dalla tabella non si disabilita, come non si abilita.
+    assert!(adapters.disable("other").is_err());
+
+    // Una voce assente non è un errore: nulla è cambiato.
+    let absent = adapters.disable(CLAUDE_CODE_ADAPTER).expect("voce assente");
+    assert!(!absent.changed);
+    assert_eq!(absent.revision, 0);
+
+    let arguments = vec!["--claude".to_owned(), absolute("claude")];
+    adapters
+        .enable(CLAUDE_CODE_ADAPTER, &absolute("adapter"), &arguments)
+        .expect("abilitazione");
+    adapters
+        .enable(ZCODE_ADAPTER, &absolute("zcode"), &[])
+        .expect("abilitazione zcode");
+
+    // La voce esce, con la revisione che la voce aveva più uno.
+    let removed = adapters
+        .disable(CLAUDE_CODE_ADAPTER)
+        .expect("disabilitazione");
+    assert!(removed.changed);
+    assert_eq!(removed.name, CLAUDE_CODE_ADAPTER);
+    assert_eq!(removed.revision, 2);
+    assert!(adapters.get(CLAUDE_CODE_ADAPTER).is_none());
+    assert_eq!(adapters.entries().len(), 1);
+    assert_eq!(adapters.entries()[0].name, ZCODE_ADAPTER);
+
+    // Lo schema del documento non torna indietro e il documento resta leggibile.
+    assert_eq!(adapters.schema_version(), ADAPTERS_SCHEMA_VERSION_PRODUCT);
+    let bytes = adapters::serialize(&adapters).expect("serializzazione");
+    assert_eq!(adapters::parse(&bytes).expect("revisione"), adapters);
+
+    // Ripetere la disabilitazione non cambia più nulla.
+    let again = adapters
+        .disable(CLAUDE_CODE_ADAPTER)
+        .expect("voce già tolta");
+    assert!(!again.changed);
+    assert_eq!(again.revision, 0);
+
+    // Una nuova abilitazione riparte da una voce nuova, alla revisione 1.
+    let re_enabled = adapters
+        .enable(CLAUDE_CODE_ADAPTER, &absolute("adapter"), &arguments)
+        .expect("nuova abilitazione");
+    assert!(re_enabled.changed);
+    assert_eq!(re_enabled.revision, 1);
+
+    // Anche il riferimento si toglie, restando nello schema 1.
+    let mut reference = Adapters::empty();
+    reference
+        .enable(REFERENCE_ADAPTER, &absolute("reference"), &[])
+        .expect("abilitazione");
+    let removed = reference
+        .disable(REFERENCE_ADAPTER)
+        .expect("disabilitazione");
+    assert!(removed.changed);
+    assert_eq!(removed.revision, 2);
+    assert!(reference.entries().is_empty());
+    assert_eq!(reference.schema_version(), ADAPTERS_SCHEMA_VERSION);
+}
+
+#[test]
 fn agent_status_never_claims_linked_or_controllable() {
     let mut adapters = Adapters::empty();
     adapters

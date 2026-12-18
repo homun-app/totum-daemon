@@ -315,6 +315,76 @@ fn adapter_enablement_requires_confirmation_and_publishes_adapter_changed() {
     assert!(!agents[0].linked && !agents[0].controllable);
 }
 
+/// AD-054: la disabilitazione è l'inverso dell'abilitazione — nessuna conferma,
+/// la voce esce dal documento, un solo `adapterChanged` con la revisione
+/// avanzata — e ripeterla non cambia nulla.
+#[test]
+fn adapter_removal_takes_the_entry_out_and_publishes_adapter_changed_once() {
+    let scratch = Scratch::new();
+    let program = scratch.0.join("reference-adapter");
+    let adapters_path = scratch.0.join(administration::ADAPTERS_FILE);
+
+    let shared = shared_root(&scratch.0);
+    let (mut journal, _) = Journal::open(shared.clone()).expect("journal");
+    let admin = Administration::open(&shared).expect("amministrazione");
+    admin
+        .enable_adapter(
+            administration::REFERENCE_ADAPTER,
+            program.to_str().expect("percorso UTF-8"),
+            &[],
+            Confirmation::Confirmed,
+            &mut journal,
+        )
+        .expect("abilitazione confermata");
+
+    // Un nome fuori dalla tabella non si disabilita, come non si abilita.
+    assert!(matches!(
+        admin.disable_adapter("other", &mut journal),
+        Err(AdminError::Adapters { .. })
+    ));
+
+    let removed = admin
+        .disable_adapter(administration::REFERENCE_ADAPTER, &mut journal)
+        .expect("disabilitazione");
+    assert!(removed.change.changed);
+    assert_eq!(removed.change.revision, 2);
+    assert!(removed.durability.is_some());
+    assert!(removed.event_seq.is_some());
+    let document = std::fs::read_to_string(&adapters_path).expect("adapters.json");
+    assert!(
+        document.contains("\"adapters\":[]"),
+        "la voce è uscita dal documento: {document}"
+    );
+    assert!(
+        admin.adapters().expect("adapter").entries().is_empty(),
+        "nessun adapter abilitato"
+    );
+
+    // Una voce già tolta non cambia nulla e non pubblica un secondo evento.
+    let again = admin
+        .disable_adapter(administration::REFERENCE_ADAPTER, &mut journal)
+        .expect("voce già tolta");
+    assert!(!again.change.changed);
+    assert!(again.durability.is_none());
+    assert!(again.event_seq.is_none());
+
+    let published = payloads(&events(&journal));
+    let changed: Vec<&String> = published
+        .iter()
+        .filter(|payload| payload.contains("\"adapterChanged\""))
+        .collect();
+    assert_eq!(changed.len(), 2, "attesi due adapterChanged: {published:?}");
+    assert!(
+        changed[1].contains("\"revision\":2"),
+        "la rimozione porta la revisione avanzata: {}",
+        changed[1]
+    );
+    assert!(
+        changed[1].contains("\"change\":\"removed\"") && !changed[0].contains("\"change\""),
+        "soltanto la rimozione porta change=removed: {changed:?}"
+    );
+}
+
 #[test]
 fn doctor_reports_without_creating_files() {
     let scratch = Scratch::new();

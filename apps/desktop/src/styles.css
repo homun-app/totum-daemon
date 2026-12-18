@@ -194,6 +194,12 @@ body {
   font-size: 12px;
 }
 
+/* Un'azione primaria in una riga resta piccola come le altre. */
+.button--small.button--primary {
+  height: 30px;
+  padding: 0 12px;
+}
+
 .button--primary {
   height: 38px;
   padding: 0 16px;
@@ -867,7 +873,10 @@ body {
 
 /* --- dialogo di conferma ------------------------------------------------- */
 
-/* Copre la finestra e intercetta il puntatore; la finestra sotto è `inert`. */
+/* Copre la finestra e intercetta il puntatore; la finestra sotto è `inert`.
+   Se il dialogo è più alto della finestra si scorre dal suo inizio: i margini
+   automatici lo centrano quando c'è spazio e lo lasciano partire dall'alto
+   quando non c'è. */
 .overlay {
   position: fixed;
   inset: 0;
@@ -875,16 +884,23 @@ body {
   display: grid;
   place-items: center;
   padding: 24px;
+  overflow-y: auto;
   background: var(--color-backdrop);
 }
 
 .dialog {
   width: min(360px, 100%);
+  margin: auto;
   padding: 18px;
   border: 1px solid var(--color-border);
   border-radius: 12px;
   background: var(--color-surface);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+}
+
+/* Un dialogo con comandi e percorsi da leggere. */
+.dialog--wide {
+  width: min(440px, 100%);
 }
 
 .dialog__title {
@@ -1131,6 +1147,333 @@ body {
 /* L'esito di un'azione riuscita: lo stesso riquadro dell'errore, senza il rosso. */
 .notice--success {
   border-color: var(--color-border-strong);
+}
+
+/* --- pagina Agents (DA4b) ------------------------------------------ */
+
+.agents__header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agents__intro {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+/* Con il daemon fermo lo si avvia da qui: la voce si scrive soltanto con uno
+   stato che esiste. */
+.agents__daemon {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface);
+}
+
+.agents__daemonText {
+  flex: 1;
+  color: var(--color-text-secondary);
+}
+
+.agents {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agents__caption {
+  margin: 0 0 2px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.agents__waiting {
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+}
+
+/* La riga di un agente: piastrella, stato, dettaglio e azione. Quella che si
+   può collegare ha il bordo dell'accento, come nella bozza. */
+.agentRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+
+.agentRow--connectable {
+  border-color: var(--color-accent);
+}
+
+.agentRow__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agentRow__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agentRow__name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.agentRow__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.agentRow__status--connected {
+  color: var(--color-running);
+}
+
+.agentRow__status--waiting {
+  color: var(--color-attention-text);
+}
+
+.agentRow__status--installed {
+  color: var(--color-attention-text);
+}
+
+.agentRow__detail {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.agentRow__path {
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.agentRow__actions {
+  display: flex;
+  flex: none;
+  align-self: center;
+  gap: 8px;
+}
+
+/* Il passo che non è riuscito, sulla riga: cosa, dettaglio e «Try again». */
+.agentRow__failure {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-danger-border);
+  border-radius: 9px;
+  background: var(--color-background);
+}
+
+.agentRow__failure .icon--warning {
+  margin-top: 3px;
+  color: var(--color-danger);
+}
+
+.agentRow__failureText {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.agentRow__failureDetail {
+  margin-top: 2px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.agentRow__failure .button {
+  align-self: center;
+}
+
+.agents__more {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 12px 16px;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: 12px;
+  color: var(--color-text-secondary);
+}
+
+.agents__more > span {
+  flex: 1;
+}
+
+/* La piastrella di un agente: più grande di quella delle tabelle, con un
+   colore fisso per agente come nella bozza. */
+.agentTile {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--tile-1);
+  color: #1a1a1a;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.agentTile[data-agent="claude-code"] {
+  background: #d97757;
+}
+
+/* Il foglio di conferma, dentro il dialogo: cosa cambia, le modifiche
+   esatte e la nota sulle sessioni. */
+.sheet__title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sheet__title .agentTile {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  font-size: 18px;
+}
+
+.sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.sheet__caption {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.sheet__changes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  line-height: 1.45;
+}
+
+.sheet__line {
+  display: flex;
+  gap: 10px;
+}
+
+.sheet__marker {
+  flex: none;
+  width: 1em;
+  text-align: center;
+}
+
+.sheet__marker--add {
+  color: var(--color-running);
+}
+
+.sheet__marker--remove {
+  color: var(--color-danger);
+}
+
+.sheet__marker--daemon {
+  color: var(--color-text-muted);
+}
+
+.sheet__toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font: 500 12px var(--font-family);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.sheet__toggle:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
+/* Comandi e percorsi stanno in un riquadro che scorre da sé: con molti file
+   il foglio non diventa più alto della finestra. */
+.sheet__exact {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 28vh;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--color-background);
+  overflow-y: auto;
+}
+
+.sheet__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sheet__groupLabel {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* Comandi e percorsi si copiano, a differenza del resto del foglio. */
+.sheet__code {
+  margin: 0;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.sheet__note {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 /* --- finestra di pairing (420×560) ---------------------------------------- */

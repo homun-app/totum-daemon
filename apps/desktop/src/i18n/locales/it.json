@@ -6,6 +6,7 @@
   },
   "windows": {
     "connections": "Connessioni",
+    "agents": "Agenti",
     "settings": "Impostazioni",
     "pairing": "Associa un telefono"
   },
@@ -161,6 +162,83 @@
       "failures_other": "{{count}} fallimenti di fila",
       "notStarted": "Mai avviato",
       "firstStart": "Primo avvio"
+    }
+  },
+  "agentsPage": {
+    "title": "Agenti",
+    "intro": "Totum collega ogni agente attraverso il sistema di estensioni dell'agente stesso. Scollegare rimuove ciò che Totum ha aggiunto.",
+    "onThisComputer": "Su questo computer",
+    "names": {
+      "claude-code": "Claude Code",
+      "zcode": "ZCode"
+    },
+    "state": {
+      "connected": "Collegato",
+      "starting": "Avvio in corso…",
+      "waiting": "In attesa di un nuovo tentativo",
+      "installed": "Installato, non collegato",
+      "notFound": "Non trovato",
+      "unavailable": "Non disponibile in questa build",
+      "notOnWindows": "Non ancora supportato su Windows",
+      "notOnSystem": "Non ancora supportato su questo sistema"
+    },
+    "detail": {
+      "ready": "Adapter pronto in Totum",
+      "starting": "Adapter in avvio in Totum",
+      "enabled": "Adapter abilitato in Totum",
+      "retry": "Riprova da solo.",
+      "installed": "Trovato su questo computer. Totum non vede ancora le sue sessioni.",
+      "notFound": "Non installato su questo computer",
+      "unavailable": "Questa build di Totum non include il suo connettore.",
+      "notOnWindows": "Il suo connettore gira soltanto su macOS e Linux.",
+      "notOnSystem": "Il suo connettore gira soltanto su macOS."
+    },
+    "failures_one": "{{count}} fallimento di fila",
+    "failures_other": "{{count}} fallimenti di fila",
+    "connect": "Collega…",
+    "disconnect": "Scollega",
+    "tryAgain": "Riprova",
+    "lookingFor": "Cerchi un altro strumento? Le nuove integrazioni compaiono in Novità.",
+    "rescan": "Cerca di nuovo",
+    "scanning": "Cerco gli agenti su questo computer…",
+    "unavailableNow": "Gli agenti su questo computer non sono disponibili adesso.",
+    "sheet": {
+      "connectTitle": "Collega {{name}}",
+      "disconnectTitle": "Scollega {{name}}",
+      "connectIntro": {
+        "claude-code": "Totum installa il suo plugin in Claude Code, così il telefono vede le sessioni di Claude Code e può rispondere alle sue richieste.",
+        "zcode": "Totum abilita l'adapter di ZCode, così il telefono vede le sessioni di ZCode e può rispondere alle sue richieste."
+      },
+      "disconnectIntro": {
+        "claude-code": "Totum rimuove il suo plugin da Claude Code e disabilita l'adapter.",
+        "zcode": "Totum disabilita l'adapter di ZCode."
+      },
+      "whatsChanges": "Cosa cambia",
+      "change": {
+        "plugin": "Il plugin di Totum, installato in Claude Code con i suoi hook",
+        "adapter": "L'adapter {{name}}, abilitato in Totum",
+        "pluginRemoval": "Il plugin di Totum, rimosso da Claude Code con i suoi hook",
+        "adapterRemoval": "L'adapter {{name}}, rimosso da Totum"
+      },
+      "showExact": "Mostra le modifiche esatte",
+      "hideExact": "Nascondi le modifiche esatte",
+      "exact": {
+        "command": "Comandi eseguiti",
+        "file": "File scritti",
+        "adapter": "Aggiunto ad adapters.json",
+        "removal": "Rimosso da adapters.json"
+      },
+      "sessionsNote": "Le sessioni già aperte compaiono dopo il loro riavvio.",
+      "connect": "Collega",
+      "connecting": "Collegamento…",
+      "disconnecting": "Scollegamento…"
+    },
+    "stepFailed": "Questo passo non è riuscito: {{step}}",
+    "step": {
+      "marketplace": "la cartella locale del plugin",
+      "plugin": "il plugin di Claude Code",
+      "adapter": "l'adapter in Totum",
+      "restart": "il riavvio del daemon"
     }
   },
   "pairing": {
@@ -355,6 +433,13 @@
     "channelConfig": "Le impostazioni del canale del telefono non sono utilizzabili",
     "restartFailed": "La modifica è stata applicata, ma il daemon non è ripartito",
     "resetFailed": "L'identità non è stata azzerata",
+    "agentBinaryMissing": "Connettore dell'agente non trovato",
+    "agentNotFound": "Lo strumento non è installato su questo computer",
+    "agentUnsupported": "Questo agente non si può collegare su questo sistema",
+    "hookSocketPath": "Il percorso del socket degli hook è troppo lungo per questo account",
+    "adaptersConfig": "Le impostazioni degli adapter non sono utilizzabili",
+    "marketplace": "La cartella locale del plugin non si è potuta preparare",
+    "pluginCommand": "Claude Code non ha completato il comando",
     "internal": "Qualcosa è andato storto"
   },
   "common": {

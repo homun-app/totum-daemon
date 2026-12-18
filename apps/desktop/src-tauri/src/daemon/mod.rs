@@ -12,8 +12,12 @@
 //!   sistema che non lo ha;
 //! - [`monitor`]: la vista condivisa, il thread di osservazione e i flussi;
 //! - [`offline`]: le modifiche che richiedono il daemon fermo (DA4) — canale
-//!   del controller e azzeramento dell'identità — e la lettura dell'ascolto;
+//!   del controller, azzeramento dell'identità e voci di `adapters.json`
+//!   (DA4b) — e le letture senza lock;
 //! - [`error`]: gli errori tipizzati dei comandi.
+//!
+//! Gli agenti che l'applicazione collega — Claude Code e ZCode — sono in
+//! [`super::agents`], che usa le funzioni di [`offline`] per le voci.
 
 pub(crate) mod channel;
 pub(crate) mod error;
@@ -24,12 +28,15 @@ mod view;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub use error::{CommandError, DaemonError};
+pub use error::{CommandError, DaemonError, Step};
 pub use monitor::{
     Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome, list_controllers,
     restart, revoke, shutdown, start, stop,
 };
-pub use offline::{ChannelConfigView, ResetView, channel_config, reset_identity, set_channel};
+pub use offline::{
+    ChannelConfigView, ResetView, adapters_config, channel_config, disable_adapter, enable_adapter,
+    reset_identity, set_channel,
+};
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,
     ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState, HubView, IdentityView,

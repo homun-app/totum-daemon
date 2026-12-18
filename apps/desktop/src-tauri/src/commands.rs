@@ -20,15 +20,23 @@
 //! Le preferenze dell'applicazione (DA4) sono lette e scritte da `settings_get`
 //! e `settings_set`: un cambiamento è annunciato a tutte le finestre con
 //! l'evento [`SETTINGS_EVENT`] e cambia subito anche il menu e i titoli.
+//!
+//! Gli agenti (DA4b) hanno tre comandi: `agents_scan` dice dove sono gli
+//! strumenti e che cosa cambierebbe, `agents_connect` e `agents_disconnect`
+//! eseguono i flussi — il plugin di Claude Code, poi la voce in
+//! `adapters.json` con lo schema di DA4. Anche qui la conferma è già stata
+//! data dall'utente nella webview.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
+use crate::agents::{self, Agent, AgentsView, Places};
 use crate::connections;
 use crate::daemon::{
-    self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonView,
-    Monitor, ResetView,
+    self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonError,
+    DaemonView, Monitor, ResetView,
 };
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
 use crate::settings::{SettingsPatch, SettingsView, Store};
@@ -114,6 +122,7 @@ pub fn show_page(app: AppHandle, page: String) -> Result<(), CommandError> {
 pub fn current_page(app: AppHandle) -> &'static str {
     match connections::current_page(&app) {
         connections::Page::Connections => "connections",
+        connections::Page::Agents => "agents",
         connections::Page::Settings => "settings",
     }
 }
@@ -190,6 +199,76 @@ pub async fn reset_identity(monitor: State<'_, Arc<Monitor>>) -> Result<ResetVie
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+/// Le cartelle e l'ambiente con cui l'applicazione cerca gli strumenti degli
+/// agenti (DA4b): quelli del processo, letti sul thread dell'interfaccia
+/// prima di passare al lavoro.
+fn places(app: &AppHandle) -> Result<Places, CommandError> {
+    Ok(Places {
+        home: app
+            .path()
+            .home_dir()
+            .map_err(|error| CommandError::internal(error.to_string()))?,
+        data: app.path().app_data_dir().ok(),
+        state_root: totum_daemon::platform::state_root().map_err(DaemonError::Platform)?,
+        applications: Path::new(agents::SYSTEM_APPLICATIONS).to_path_buf(),
+        system_directories: agents::SYSTEM_DIRECTORIES
+            .iter()
+            .map(|directory| Path::new(directory).to_path_buf())
+            .collect(),
+        path: std::env::var_os("PATH"),
+        adapters_variable: std::env::var_os(agents::ADAPTERS_VARIABLE),
+        executable_directory: std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf)),
+    })
+}
+
+/// Le righe degli agenti (DA4b): dove sono gli strumenti su questo computer,
+/// se questa build può collegarli e che cosa cambierebbe, per collegarli e
+/// per scollegarli.
+#[tauri::command]
+pub async fn agents_scan(app: AppHandle) -> Result<AgentsView, CommandError> {
+    let places = places(&app)?;
+    on_worker(move || agents::scan(&places).map_err(CommandError::from)).await
+}
+
+/// Collega un agente (DA4b): per Claude Code installa il plugin con i comandi
+/// ufficiali, poi scrive la voce in `adapters.json` come `totum agents
+/// enable --confirm` — il daemon è fermato se è in esecuzione e riavviato.
+/// L'errore di un passo dice quale è stato. La conferma è già stata data
+/// dall'utente nella webview.
+#[tauri::command]
+pub async fn agents_connect(
+    app: AppHandle,
+    monitor: State<'_, Arc<Monitor>>,
+    agent: Agent,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    let places = places(&app)?;
+    on_worker(move || {
+        agents::connect(&monitor, &places, agent, daemon::daemon_binary).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Scollega un agente (DA4b): per Claude Code toglie il plugin con i comandi
+/// ufficiali, poi toglie la voce da `adapters.json` come `totum agents
+/// disable`. La conferma è già stata data dall'utente nella webview.
+#[tauri::command]
+pub async fn agents_disconnect(
+    app: AppHandle,
+    monitor: State<'_, Arc<Monitor>>,
+    agent: Agent,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    let places = places(&app)?;
+    on_worker(move || {
+        agents::disconnect(&monitor, &places, agent, daemon::daemon_binary)
+            .map_err(CommandError::from)
+    })
+    .await
 }
 
 /// Apre la finestra di pairing, dal popover o dall'intestazione di

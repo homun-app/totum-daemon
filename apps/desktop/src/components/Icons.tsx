@@ -66,6 +66,25 @@ export function ConnectionsIcon() {
   );
 }
 
+/** Il glifo degli agenti: un terminale con il prompt. */
+export function AgentsIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="3" y="4" width="18" height="14" rx="2" />
+      <path d="M7 9l3 2.5L7 14M12 14h5" />
+    </svg>
+  );
+}
+
 /** Il glifo delle impostazioni: un ingranaggio. */
 export function SettingsIcon() {
   return (

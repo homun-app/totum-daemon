@@ -3,11 +3,12 @@
 //! dal menu. Connections è 980×680 e ridimensionabile, con l'etichetta
 //! [`LABEL`]; il pairing è in [`crate::pairing::window`].
 //!
-//! Da DA4 la finestra Connections ha due pagine, Connections e le impostazioni,
-//! con la navigazione nella barra laterale: la pagina corrente è una verità del
-//! processo — il titolo nativo la nomina e la webview la rilegge ogni volta che
-//! la finestra viene mostrata, con l'evento [`WINDOW_SHOWN_EVENT`], così menu
-//! dell'icona e barra laterale passano dallo stesso percorso.
+//! Da DA4 la finestra Connections ha pagine, con la navigazione nella barra
+//! laterale: Connections e le impostazioni, e da DA4b anche Agents. La pagina
+//! corrente è una verità del processo — il titolo nativo la nomina e la
+//! webview la rilegge ogni volta che la finestra viene mostrata, con l'evento
+//! [`WINDOW_SHOWN_EVENT`], così menu dell'icona e barra laterale passano dallo
+//! stesso percorso.
 //!
 //! Chiuderla non distrugge nulla: la finestra si nasconde e resta pronta per la
 //! volta successiva. Su macOS l'applicazione vive senza icona nel Dock
@@ -29,6 +30,8 @@ pub const LABEL: &str = "connections";
 pub enum Page {
     #[default]
     Connections,
+    /// Gli agenti che Totum collega (DA4b).
+    Agents,
     /// Le impostazioni dell'applicazione (DA4).
     Settings,
 }
@@ -38,6 +41,7 @@ impl Page {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "connections" => Some(Self::Connections),
+            "agents" => Some(Self::Agents),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -91,6 +95,7 @@ pub fn retitle<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::Result
 fn page_title(page: Page, labels: &Labels) -> &str {
     match page {
         Page::Connections => &labels.windows.connections,
+        Page::Agents => &labels.windows.agents,
         Page::Settings => &labels.windows.settings,
     }
 }
@@ -154,10 +159,11 @@ mod tests {
     #[test]
     fn a_page_is_named_as_the_webview_and_the_menu_name_it() {
         assert_eq!(Page::parse("connections"), Some(Page::Connections));
+        assert_eq!(Page::parse("agents"), Some(Page::Agents));
         assert_eq!(Page::parse("settings"), Some(Page::Settings));
         assert_eq!(Page::default(), Page::Connections);
         // Un nome che non si conosce non è una pagina: niente ripieghi.
-        for unknown in ["", "Settings", "agents", "pairing", "connection"] {
+        for unknown in ["", "Settings", "Agenti", "agent", "pairing", "connection"] {
             assert_eq!(Page::parse(unknown), None, "{unknown:?}");
         }
     }

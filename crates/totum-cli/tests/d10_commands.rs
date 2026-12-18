@@ -402,6 +402,72 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
     assert!(stderr(&output).contains("superficie"));
 }
 
+/// AD-054: `totum agents disable <nome>` toglie la voce dal documento, non
+/// richiede conferma, pubblica un solo `adapterChanged` e ripeterlo non
+/// cambia nulla.
+#[test]
+fn agents_disable_removes_the_entry_without_confirmation_and_is_idempotent() {
+    let scratch = Scratch::new("agents-disable");
+    let state = scratch.initialize();
+    let program = scratch.path.join("claude adapter");
+    let program = program.to_str().expect("percorso UTF-8");
+
+    // Un adapter mai configurato non è un errore e non scrive nulla.
+    let output = scratch.run(&["agents", "disable", "claude-code"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter claude-code non era configurato."));
+    assert!(!state.join("adapters.json").exists());
+    assert!(journal_events(&state).is_empty());
+
+    let enabled = scratch.run(&[
+        "agents",
+        "enable",
+        "claude-code",
+        "--program",
+        program,
+        "--arg",
+        "--claude",
+        "--confirm",
+    ]);
+    assert_eq!(code(&enabled), 0, "stderr: {}", stderr(&enabled));
+    let before = fs::read_to_string(state.join("adapters.json")).expect("adapters.json");
+
+    let output = scratch.run(&["agents", "disable", "claude-code"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Adapter claude-code disabilitato, revisione 2."),
+        "{}",
+        stdout(&output)
+    );
+    let document = fs::read_to_string(state.join("adapters.json")).expect("adapters.json");
+    assert!(document.contains("\"schemaVersion\":2"), "{document}");
+    assert!(document.contains("\"adapters\":[]"), "{document}");
+
+    // Una sola pubblicazione per la rimozione, oltre a quella dell'abilitazione.
+    let published = journal_events(&state);
+    let removals: Vec<&String> = published
+        .iter()
+        .filter(|payload| payload.contains("\"adapterChanged\""))
+        .collect();
+    assert_eq!(
+        removals.len(),
+        2,
+        "attesi due adapterChanged: {published:?}"
+    );
+    assert!(removals[1].contains("\"claude-code\""));
+    assert!(removals[1].contains("\"revision\":2"));
+
+    // Il daemon fermo legge l'elenco vuoto; ripetere la disabilitazione non
+    // pubblica altro.
+    let output = scratch.run(&["agents"]);
+    assert!(stdout(&output).contains("Nessun adapter configurato."));
+    let output = scratch.run(&["agents", "disable", "claude-code"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("non era configurato"));
+    assert_eq!(journal_events(&state).len(), published.len());
+    assert_ne!(before, document, "la voce è uscita dal documento");
+}
+
 #[test]
 fn autostart_status_install_and_remove() {
     let scratch = Scratch::new("autostart");
@@ -463,6 +529,10 @@ fn unknown_arguments_exit_two_without_touching_state() {
         vec!["agents", "enable"],
         vec!["agents", "enable", "claude-code"],
         vec!["agents", "enable", "other", "--program", "/opt/adapter"],
+        vec!["agents", "disable"],
+        vec!["agents", "disable", "other"],
+        vec!["agents", "disable", "claude-code", "--confirm"],
+        vec!["agents", "disable", "claude-code", "extra"],
         vec!["autostart"],
         vec!["doctor", "extra"],
         vec!["unknown"],

@@ -224,7 +224,9 @@ generato dall'amministrazione:
   controller di prova `local-test` (M3.1), creato o riportato attivo; `paired`
   per la voce nata da una cerimonia di pairing confermata (D12 P3), sempre con
   grant vuoti.
-- `adapterChanged`: `adapter` e `revision`.
+- `adapterChanged`: `adapter` e `revision`; la rimozione di una voce (AD-054)
+  aggiunge `change` = `removed`. Una voce abilitata di nuovo riparte dalla
+  revisione 1: l'ordine fra gli eventi è quello del journal.
 
 Gli eventi non contengono percorsi, prompt, impronte o altri contenuti. Ogni
 modifica è un punto di commit sul proprio file, scritto con un temporaneo
@@ -249,6 +251,7 @@ non esiste un nuovo tentativo automatico.
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |
 | `totum agents` | elenca gli adapter configurati con gli stati osservati |
 | `totum agents --enable-adapter <percorso> [--confirm]` | abilita o aggiorna il percorso dell'adapter di riferimento |
+| `totum agents disable <nome>` | toglie la voce dell'adapter senza conferma; una voce assente non cambia nulla (AD-054) |
 | `totum autostart [status\|install\|remove]` | stato, registrazione o rimozione dell'avvio automatico per account |
 | `totum doctor` | controlli locali in sola lettura |
 

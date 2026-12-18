@@ -78,6 +78,20 @@ pub enum ErrorKind {
     RestartFailed,
     /// L'azzeramento dell'identità è stato rifiutato o è fallito.
     ResetFailed,
+    /// Un binario dell'adapter di un agente manca (DA4b).
+    AgentBinaryMissing,
+    /// Lo strumento dell'agente non è installato su questo computer (DA4b).
+    AgentNotFound,
+    /// L'agente non ha un adapter su questo sistema (DA4b).
+    AgentUnsupported,
+    /// Il percorso del socket degli hook è troppo lungo per il sistema (DA4b).
+    HookSocketPath,
+    /// `adapters.json` non è leggibile o la voce non è stata accettata (DA4b).
+    AdaptersConfig,
+    /// La cartella locale del plugin di Claude Code non si è composta (DA4b).
+    Marketplace,
+    /// Un comando `claude plugin` non ha dato l'esito atteso (DA4b).
+    PluginCommand,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }

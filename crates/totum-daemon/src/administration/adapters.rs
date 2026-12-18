@@ -177,6 +177,43 @@ impl Adapters {
             changed: true,
         })
     }
+
+    /// Toglie un adapter dall'insieme (AD-054): l'inverso di [`enable`].
+    ///
+    /// La revisione riportata è quella che la voce aveva, più uno, come quella
+    /// di un'abilitazione che cambia una voce: l'evento pubblicato per la
+    /// voce tolta porta una revisione maggiore dell'ultima che l'ha abilitata.
+    /// È idempotente: una voce assente non è un errore e non cambia nulla. Lo
+    /// schema del documento non torna indietro, come per le migrazioni.
+    pub fn disable(&mut self, name: &str) -> Result<AdapterChange, AdminError> {
+        if declared_identity(name).is_none() {
+            return Err(AdminError::Adapters {
+                detail: format!(
+                    "adapter {name:?} non ammesso: esistono soltanto \
+                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}"
+                ),
+            });
+        }
+        let Some(index) = self.entries.iter().position(|entry| entry.name == name) else {
+            return Ok(AdapterChange {
+                name: name.to_owned(),
+                revision: 0,
+                changed: false,
+            });
+        };
+        let removed = self.entries.remove(index);
+        let revision = removed
+            .revision
+            .checked_add(1)
+            .ok_or(AdminError::Adapters {
+                detail: "revisione dell'adapter al massimo".to_owned(),
+            })?;
+        Ok(AdapterChange {
+            name: removed.name,
+            revision,
+            changed: true,
+        })
+    }
 }
 
 /// Esito di un'abilitazione.

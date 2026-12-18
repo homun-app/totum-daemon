@@ -72,6 +72,7 @@ Comandi:
   agents                        elenca gli adapter configurati
   agents --enable-adapter <percorso> [--confirm]
   agents enable <nome> --program <percorso> [--product <id>] [--surface <id>] [--arg <valore>]... [--confirm]
+  agents disable <nome>         toglie un adapter da adapters.json; non richiede conferma
   autostart [status|install|remove]
                                 avvio automatico al login: registra totum-daemon, accanto a questa CLI
   identity [status]             identità dell'hub: impronta e archivio (sola lettura)
@@ -771,6 +772,9 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
     if words.first().is_some_and(|word| word == "enable") {
         return agents_enable(&words);
     }
+    if words.first().is_some_and(|word| word == "disable") {
+        return agents_disable(&words);
+    }
     let options = match Options::parse(&words) {
         Ok(options) => options,
         Err(message) => return usage_error(message),
@@ -903,6 +907,48 @@ fn report_adapter(change: &administration::AdapterChange) {
     } else {
         println!("Adapter {} già configurato.", change.name);
     }
+}
+
+/// `totum agents disable <nome>` (AD-054): toglie la voce dell'adapter da
+/// `adapters.json`, con la radice libera come ogni modifica. Non richiede
+/// conferma perché toglie capacità; un adapter che non era configurato non è
+/// un errore.
+fn agents_disable(words: &[String]) -> ExitCode {
+    let Some(name) = words.get(1).cloned() else {
+        return usage_error("serve il nome dell'adapter: agents disable <nome>");
+    };
+    if !words[2..].is_empty() {
+        return usage_error(
+            "agents disable non prende opzioni: la disabilitazione non richiede conferma",
+        );
+    }
+    if administration::declared_identity(&name).is_none() {
+        return usage_error(format!(
+            "adapter {name} non ammesso: esistono soltanto {}, {} e {}",
+            administration::REFERENCE_ADAPTER,
+            administration::CLAUDE_CODE_ADAPTER,
+            administration::ZCODE_ADAPTER
+        ));
+    }
+    mutate(move |shared| {
+        let (mut journal, _) = Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+        let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+        let applied = admin
+            .disable_adapter(&name, &mut journal)
+            .map_err(|error| error.to_string())?;
+        if applied.change.changed {
+            println!(
+                "Adapter {} disabilitato, revisione {}.",
+                applied.change.name, applied.change.revision
+            );
+        } else {
+            println!("Adapter {} non era configurato.", applied.change.name);
+        }
+        if applied.durability == Some(administration::Durability::Unknown) {
+            println!("Durabilità della voce di directory non confermata.");
+        }
+        Ok(())
+    })
 }
 
 /// Nome del binario del daemon accanto a questo eseguibile.

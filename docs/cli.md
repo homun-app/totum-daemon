@@ -23,7 +23,7 @@
 | `totum decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]` | decide una richiesta di approvazione (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code` o `zcode` (schema 2, `agents enable`) con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code` o `zcode` (schema 2, `agents enable`) con `--confirm`; `agents disable <nome>` toglie una voce senza conferma (AD-054) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione; `install` registra `totum-daemon` dalla stessa directory della CLI (D15) | 0; 1 se rifiutato oppure se `totum-daemon` manca accanto alla CLI; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | argomenti non supportati | messaggio su standard error con l'argomento rifiutato e l'uso; nessun accesso allo stato | 2 |
@@ -376,6 +376,19 @@ Prodotto e superficie sono impliciti nel nome (`reference` dichiara
 `reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`, `zcode` dichiara `zcode`/`app-server`); se
 indicati devono coincidere, altrimenti il comando esce con 2. Gli argomenti
 sono ripetuti con `--arg` e passano al programma verbatim, virgole comprese.
+
+`totum agents disable <nome>` (AD-054) è l'inverso: toglie la voce da
+`adapters.json` senza chiedere conferma, perché toglie capacità, e pubblica un
+evento `adapterChanged` con la revisione che la voce aveva più uno. Non prende
+opzioni; un nome fuori dalla tabella esce con 2 e un adapter che non era
+configurato non è un errore. Lo schema del documento non torna indietro.
+
+```text
+$ totum agents disable claude-code
+Adapter claude-code disabilitato, revisione 2.
+$ totum agents disable claude-code
+Adapter claude-code non era configurato.
+```
 
 ```text
 $ totum autostart status

@@ -14,6 +14,8 @@ export type ConfirmDialogProps = {
   confirmLabel: string;
   /** L'azione è distruttiva: la colora di rosso e la stacca dall'azione sicura. */
   danger?: boolean;
+  /** Il dialogo ha contenuto da leggere — comandi e percorsi: è più largo. */
+  wide?: boolean;
   /** Un'azione è in corso: i pulsanti attendono il suo esito. */
   busy?: boolean;
   /** L'azione confermata resta spenta finché chi mostra il dialogo non lo
@@ -32,6 +34,7 @@ export function ConfirmDialog({
   body,
   confirmLabel,
   danger = false,
+  wide = false,
   busy = false,
   disabled = false,
   initialFocus = "cancel",
@@ -52,7 +55,7 @@ export function ConfirmDialog({
   return (
     <div className="overlay">
       <div
-        className="dialog"
+        className={`dialog${wide ? " dialog--wide" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

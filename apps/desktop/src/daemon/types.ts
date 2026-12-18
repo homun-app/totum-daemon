@@ -1,6 +1,7 @@
 // Specchio dei tipi serializzabili del processo Rust (`src-tauri/src/daemon`):
 // la stessa forma in camelCase, tenuta a mano allineata a `daemon::view`.
 
+import type { AgentStep } from "../agents/types";
 import type { PairingReason } from "../pairing/types";
 
 /** Categoria di un errore: l'interfaccia la traduce in un'etichetta. */
@@ -28,6 +29,13 @@ export type ErrorKind =
   | "channelConfig"
   | "restartFailed"
   | "resetFailed"
+  | "agentBinaryMissing"
+  | "agentNotFound"
+  | "agentUnsupported"
+  | "hookSocketPath"
+  | "adaptersConfig"
+  | "marketplace"
+  | "pluginCommand"
   | "internal";
 
 export type DaemonView =
@@ -116,4 +124,7 @@ export type CommandError = {
   kind: ErrorKind;
   message: string;
   reason?: PairingReason | null;
+  /** Il passo di un collegamento o di uno scollegamento che non è riuscito
+   * (DA4b): quando c'è, la riga dell'agente lo nomina e offre «Try again». */
+  step?: AgentStep | null;
 };
