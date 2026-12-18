@@ -14,7 +14,8 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-const WORKSPACE_PACKAGES: [&str; 6] = [
+const WORKSPACE_PACKAGES: [&str; 7] = [
+    "totum-adapter-acp",
     "totum-adapter-claude-code",
     "totum-adapter-zcode",
     "totum-cli",
@@ -170,8 +171,10 @@ const APPROVED_DEPENDENCIES: [&str; 126] = [
 /// i contratti in produzione e la libreria del daemon soltanto nelle prove
 /// d'integrazione dell'host. Il nome dell'edge è il nome del crate, con il
 /// trattino trasformato in underscore.
-const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 7] = [
-    // Adapter di prodotto nel repository pubblico (AD-053): soltanto i contratti.
+const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 8] = [
+    // Adapter di prodotto nel repository pubblico (AD-053) e adapter ACP
+    // generico (AD-056): soltanto i contratti.
+    ("totum-adapter-acp", "totum_contract", &["normal"]),
     ("totum-adapter-claude-code", "totum_contract", &["normal"]),
     ("totum-adapter-zcode", "totum_contract", &["normal"]),
     ("totum-daemon", "totum_contract", &["normal"]),
@@ -185,7 +188,12 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 7] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 30] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 33] = [
+    // Adapter ACP generico (AD-056): i tipi del protocollo sono scritti a
+    // mano, con le stesse crate già approvate per gli altri adapter.
+    ("totum-adapter-acp", "serde", &["normal"]),
+    ("totum-adapter-acp", "serde_json", &["normal"]),
+    ("totum-adapter-acp", "sha2", &["normal"]),
     // Adapter di Claude Code e ZCode (AD-053): crate già approvati.
     ("totum-adapter-claude-code", "serde", &["normal"]),
     ("totum-adapter-claude-code", "serde_json", &["normal"]),
