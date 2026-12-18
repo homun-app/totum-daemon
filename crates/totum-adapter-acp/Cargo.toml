@@ -1,0 +1,26 @@
+[package]
+name = "totum-adapter-acp"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Adapter di Totum per gli agenti che parlano ACP (profilo Gemini CLI)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "totum-adapter-acp"
+path = "src/main.rs"
+
+# Agente ACP finto delle prove di integrazione: non è un prodotto e non viene
+# avviato dal daemon.
+[[bin]]
+name = "totum-acp-fake-agent"
+path = "src/bin/fake_agent.rs"
+
+# Tipi ACP scritti a mano: nessuna crate del protocollo (AD-056).
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.3"
+totum-contract = { path = "../totum-contract" }

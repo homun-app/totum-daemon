@@ -4,6 +4,7 @@ members = [
     "crates/totum-contract",
     "crates/totum-daemon",
     "crates/totum-reference-adapter",
+    "crates/totum-adapter-acp",
     "crates/totum-adapter-claude-code",
     "crates/totum-adapter-zcode",
 ]
