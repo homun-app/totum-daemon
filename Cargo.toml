@@ -4,6 +4,8 @@ members = [
     "crates/totum-contract",
     "crates/totum-daemon",
     "crates/totum-reference-adapter",
+    "crates/totum-adapter-claude-code",
+    "crates/totum-adapter-zcode",
 ]
 # L'applicazione desktop (AD-052) è un workspace Cargo a sé: l'albero di Tauri
 # resta fuori dal `Cargo.lock` e dai controlli del daemon.

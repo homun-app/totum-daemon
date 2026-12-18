@@ -1031,6 +1031,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "totum-adapter-claude-code"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "totum-contract",
+]
+
+[[package]]
+name = "totum-adapter-zcode"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "totum-contract",
+]
+
+[[package]]
 name = "totum-cli"
 version = "0.1.0"
 dependencies = [

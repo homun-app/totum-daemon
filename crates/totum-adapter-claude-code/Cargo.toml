@@ -1,0 +1,34 @@
+[package]
+name = "totum-adapter-claude-code"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Adapter di Totum per Claude Code: osservazione delle sessioni (M4)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "totum-adapter-claude-code"
+path = "src/main.rs"
+
+[[bin]]
+name = "totum-claude-hook"
+path = "src/bin/totum-claude-hook.rs"
+
+[[bin]]
+name = "totum-claude-channel"
+path = "src/bin/totum-claude-channel.rs"
+
+[[bin]]
+name = "totum-claude"
+path = "src/bin/totum-claude.rs"
+
+# Dipendenze ammesse da ADR-025 (`sha2` da ADR-026: impronta dell'azione).
+# Nessuna aggiunta senza una decisione registrata.
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Impronta SHA-256 dell'azione richiesta (M5), feature predefinite.
+sha2 = "0.11.3"
+totum-contract = { path = "../totum-contract" }

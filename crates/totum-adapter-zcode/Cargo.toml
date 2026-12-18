@@ -1,0 +1,19 @@
+[package]
+name = "totum-adapter-zcode"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Adapter di Totum per ZCode (app-server)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "totum-adapter-zcode"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11.3"
+totum-contract = { path = "../totum-contract" }
