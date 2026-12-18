@@ -1,7 +1,8 @@
 //! Ciò che richiede il daemon fermo (DA4): la lettura e la modifica
 //! dell'ascolto del canale del controller e l'azzeramento dell'identità, con
 //! le stesse funzioni della libreria di `totum channel enable|disable` e di
-//! `totum identity reset --confirm`.
+//! `totum identity reset --confirm`. Da DA4b anche le voci degli adapter in
+//! `adapters.json`, con le stesse funzioni di `totum agents enable|disable`.
 //!
 //! Le modifiche avvengono sotto il lock esclusivo della radice di stato, che il
 //! daemon residente detiene per tutta la sua vita: [`paused`] lo ferma se
@@ -20,8 +21,10 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
+use totum_daemon::administration::{self, Administration, Confirmation};
 use totum_daemon::channel;
 use totum_daemon::identity;
+use totum_daemon::journal::Journal;
 use totum_daemon::platform::{self, SharedRoot, VerifiedRoot};
 
 use super::channel::Presence;
@@ -98,6 +101,86 @@ pub fn reset_identity(
         })
     })
     .map(|(value, _)| value)
+}
+
+/// Gli adapter abilitati in `adapters.json`, letti senza lock e senza creare
+/// nulla: una radice assente è un insieme vuoto.
+pub fn adapters_config() -> Result<administration::Adapters, DaemonError> {
+    let Some(root) = root()? else {
+        return Ok(administration::Adapters::empty());
+    };
+    administration::load_adapters(&root).map_err(DaemonError::Adapters)
+}
+
+/// Abilita un adapter come `totum agents enable <nome> --confirm` (DA4b): la
+/// voce è scritta sotto lock con il daemon fermato, se era in esecuzione, e il
+/// daemon è riavviato. La conferma — che ampliare gli adapter richiede — è
+/// già stata data dall'utente nella webview. Al ritorno il daemon è com'era
+/// prima.
+pub fn enable_adapter(
+    monitor: &Monitor,
+    binary: impl FnOnce() -> Result<PathBuf, DaemonError>,
+    name: &str,
+    program: &str,
+    arguments: &[String],
+) -> Result<DaemonView, DaemonError> {
+    paused(monitor, binary, || {
+        let shared = lock_root(true)?;
+        write_adapter(&shared, |admin, journal| {
+            admin.enable_adapter(name, program, arguments, Confirmation::Confirmed, journal)
+        })
+    })
+    .map(|(_, view)| view)
+}
+
+/// Toglie un adapter come `totum agents disable <nome>` (DA4b): non richiede
+/// conferma, perché toglie capacità. Al ritorno il daemon è com'era prima.
+pub fn disable_adapter(
+    monitor: &Monitor,
+    binary: impl FnOnce() -> Result<PathBuf, DaemonError>,
+    name: &str,
+) -> Result<DaemonView, DaemonError> {
+    paused(monitor, binary, || {
+        let shared = lock_root(true)?;
+        write_adapter(&shared, |admin, journal| {
+            admin.disable_adapter(name, journal)
+        })
+    })
+    .map(|(_, view)| view)
+}
+
+/// Apre journal e amministrazione sulla radice bloccata e applica la modifica
+/// alla voce di un adapter, come fa la CLI.
+fn write_adapter(
+    shared: &SharedRoot,
+    change: impl FnOnce(
+        &Administration,
+        &mut Journal,
+    ) -> Result<administration::AdapterApplied, administration::AdminError>,
+) -> Result<(), DaemonError> {
+    let (mut journal, _) = Journal::open(shared.clone())
+        .map_err(|error| DaemonError::Adapters(administration::AdminError::Journal(error)))?;
+    let admin = Administration::open(shared).map_err(DaemonError::Adapters)?;
+    let applied = change(&admin, &mut journal).map_err(DaemonError::Adapters)?;
+    if applied.durability == Some(administration::Durability::Unknown) {
+        eprintln!(
+            "totum-desktop: adapters.json: durabilità della voce di directory non confermata"
+        );
+    }
+    Ok(())
+}
+
+/// La radice di stato deve esserci, prima di una modifica che ne dipende ma
+/// la tocca soltanto alla fine — come installare il plugin di Claude Code
+/// prima di scrivere la sua voce. L'applicazione non la crea: è il daemon, al
+/// primo avvio.
+pub fn require_root() -> Result<(), DaemonError> {
+    if root()?.is_none() {
+        return Err(DaemonError::StateAbsent {
+            path: platform::state_root().map_err(DaemonError::Platform)?,
+        });
+    }
+    Ok(())
 }
 
 /// Ferma il daemon se risponde, esegue la modifica sotto lock e, se era in

@@ -2,6 +2,7 @@
 // telefono e come sta un agente. Sono funzioni pure del dato e della lingua.
 
 import type { TFunction } from "i18next";
+import type { AgentDetail } from "../agents/format";
 import type { AdapterView, ControllerEntry } from "../daemon/types";
 import { agentNote, scopeOf } from "../daemon/format";
 
@@ -92,4 +93,13 @@ export function agentNoteText(adapter: AdapterView, t: TFunction): string {
     default:
       return t("agents.note.clean");
   }
+}
+
+/** Il dettaglio della riga di un agente nella pagina Agents (DA4b): ciò che
+ * si sa dello strumento e dell'adapter, non di più. */
+export function agentDetailText(detail: AgentDetail, t: TFunction): string {
+  if (detail.key === "failures") {
+    return t("agents.note.failures", { count: detail.failures });
+  }
+  return t(`agentsPage.detail.${detail.key}`);
 }

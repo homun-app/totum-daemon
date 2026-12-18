@@ -6,6 +6,7 @@
   },
   "windows": {
     "connections": "Connections",
+    "agents": "Agents",
     "settings": "Settings",
     "pairing": "Pair a phone"
   },
@@ -161,6 +162,83 @@
       "failures_other": "{{count}} failures in a row",
       "notStarted": "Not started yet",
       "firstStart": "First start"
+    }
+  },
+  "agentsPage": {
+    "title": "Agents",
+    "intro": "Totum connects to each agent through the agent's own extension system. Disconnecting removes what Totum added.",
+    "onThisComputer": "On this computer",
+    "names": {
+      "claude-code": "Claude Code",
+      "zcode": "ZCode"
+    },
+    "state": {
+      "connected": "Connected",
+      "starting": "Starting…",
+      "waiting": "Waiting to retry",
+      "installed": "Installed, not connected",
+      "notFound": "Not found",
+      "unavailable": "Not available in this build",
+      "notOnWindows": "Not supported on Windows yet",
+      "notOnSystem": "Not supported on this system yet"
+    },
+    "detail": {
+      "ready": "Adapter ready in Totum",
+      "starting": "Adapter starting in Totum",
+      "enabled": "Adapter enabled in Totum",
+      "retry": "It tries again on its own.",
+      "installed": "Found on this computer. Totum can't see its sessions yet.",
+      "notFound": "Not installed on this computer",
+      "unavailable": "This build of Totum doesn't include its connector.",
+      "notOnWindows": "Its connector runs on macOS and Linux only.",
+      "notOnSystem": "Its connector runs on macOS only."
+    },
+    "failures_one": "{{count}} failure in a row",
+    "failures_other": "{{count}} failures in a row",
+    "connect": "Connect…",
+    "disconnect": "Disconnect",
+    "tryAgain": "Try again",
+    "lookingFor": "Looking for another tool? New integrations appear in What's new.",
+    "rescan": "Rescan",
+    "scanning": "Looking for the agents on this computer…",
+    "unavailableNow": "The agents on this computer are not available right now.",
+    "sheet": {
+      "connectTitle": "Connect {{name}}",
+      "disconnectTitle": "Disconnect {{name}}",
+      "connectIntro": {
+        "claude-code": "Totum installs its plugin in Claude Code, so your phone sees Claude Code sessions and can answer their requests.",
+        "zcode": "Totum enables the ZCode adapter, so your phone sees ZCode sessions and can answer its requests."
+      },
+      "disconnectIntro": {
+        "claude-code": "Totum removes its plugin from Claude Code and disables the adapter.",
+        "zcode": "Totum disables the ZCode adapter."
+      },
+      "whatsChanges": "What changes",
+      "change": {
+        "plugin": "The Totum plugin, installed in Claude Code with its hooks",
+        "adapter": "The {{name}} adapter, enabled in Totum",
+        "pluginRemoval": "The Totum plugin, removed from Claude Code with its hooks",
+        "adapterRemoval": "The {{name}} adapter, removed from Totum"
+      },
+      "showExact": "Show the exact changes",
+      "hideExact": "Hide the exact changes",
+      "exact": {
+        "command": "Commands run",
+        "file": "Files written",
+        "adapter": "Added to adapters.json",
+        "removal": "Removed from adapters.json"
+      },
+      "sessionsNote": "Sessions already open show up after they restart.",
+      "connect": "Connect",
+      "connecting": "Connecting…",
+      "disconnecting": "Disconnecting…"
+    },
+    "stepFailed": "This step didn't complete: {{step}}",
+    "step": {
+      "marketplace": "the local plugin folder",
+      "plugin": "the Claude Code plugin",
+      "adapter": "the adapter in Totum",
+      "restart": "the daemon restart"
     }
   },
   "pairing": {
@@ -355,6 +433,13 @@
     "channelConfig": "The phone channel settings can't be used",
     "restartFailed": "The change was applied, but the daemon didn't restart",
     "resetFailed": "The identity couldn't be reset",
+    "agentBinaryMissing": "Agent connector not found",
+    "agentNotFound": "The tool isn't installed on this computer",
+    "agentUnsupported": "This agent can't be connected on this system",
+    "hookSocketPath": "The hook socket path is too long for this account",
+    "adaptersConfig": "The adapter settings can't be used",
+    "marketplace": "The local plugin folder couldn't be prepared",
+    "pluginCommand": "Claude Code didn't complete the command",
     "internal": "Something went wrong"
   },
   "common": {

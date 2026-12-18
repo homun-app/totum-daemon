@@ -1877,42 +1877,9 @@ fn spawn_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     command.env_clear();
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(parent) = cfg.node.parent() {
-        paths.push(parent.to_path_buf());
+    for (name, value) in child_environment(cfg) {
+        command.env(name, value);
     }
-    for candidate in [
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ] {
-        let path = std::path::PathBuf::from(candidate);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    if let Ok(path) = std::env::join_paths(paths) {
-        command.env("PATH", path);
-    }
-    if let Some(home) = &cfg.home {
-        command.env("HOME", home);
-    }
-    if let Some(data_base) = cfg.data_base.as_ref().or(cfg.home.as_ref()) {
-        command.env("ZCODE_DATA_BASE_DIR", data_base);
-    }
-    if let Some(credentials) = &cfg.credentials {
-        command.env("ZCODE_CREDENTIALS_FILE", credentials);
-    }
-    if let Some(builtin) = &cfg.builtin_provider {
-        command.env("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", builtin);
-    }
-    if let Some(personal) = &cfg.personal_provider {
-        command.env("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", personal);
-    }
-    command.env("NO_COLOR", "1");
 
     let mut child = command
         .spawn()
@@ -1951,6 +1918,60 @@ fn spawn_child(
         }
     });
     Ok(ChildHandle { child, stdin })
+}
+
+/// L'ambiente pulito del processo figlio: soltanto ciò che serve a ZCode,
+/// mai l'ambiente ereditato dall'host.
+///
+/// Con `--node-is-electron` (AD-054) `node` è l'eseguibile Electron di ZCode:
+/// `ELECTRON_RUN_AS_NODE=1` gli fa fare da runtime Node, quello dell'app
+/// (verificato: Node 24), così non serve un Node di sistema che le
+/// applicazioni grafiche non vedono.
+fn child_environment(cfg: &Config) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut environment: Vec<(&'static str, std::ffi::OsString)> = Vec::new();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(parent) = cfg.node.parent() {
+        paths.push(parent.to_path_buf());
+    }
+    for candidate in [
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        let path = std::path::PathBuf::from(candidate);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(paths) {
+        environment.push(("PATH", path));
+    }
+    if let Some(home) = &cfg.home {
+        environment.push(("HOME", home.clone().into()));
+    }
+    if let Some(data_base) = cfg.data_base.as_ref().or(cfg.home.as_ref()) {
+        environment.push(("ZCODE_DATA_BASE_DIR", data_base.clone().into()));
+    }
+    if let Some(credentials) = &cfg.credentials {
+        environment.push(("ZCODE_CREDENTIALS_FILE", credentials.clone().into()));
+    }
+    if let Some(builtin) = &cfg.builtin_provider {
+        environment.push(("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", builtin.clone().into()));
+    }
+    if let Some(personal) = &cfg.personal_provider {
+        environment.push((
+            "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE",
+            personal.clone().into(),
+        ));
+    }
+    environment.push(("NO_COLOR", "1".into()));
+    if cfg.node_is_electron {
+        environment.push(("ELECTRON_RUN_AS_NODE", "1".into()));
+    }
+    environment
 }
 
 fn spawn_hub_reader(tx: Sender<MainEvent>) {
@@ -2134,5 +2155,108 @@ mod permission_tests {
         ]);
         let (allow, _) = permission_responses(Some(&options));
         assert_eq!(allow, json!({"decision": "once"}));
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    const NODE: &str = "/Applications/ZCode.app/Contents/MacOS/ZCode";
+    const ZCODE: &str = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
+
+    fn config(extra: &[&str]) -> Config {
+        // `Config::parse` non salta il nome del programma.
+        let mut args: Vec<String> = [
+            "--node",
+            NODE,
+            "--zcode",
+            ZCODE,
+            "--observe-root",
+            "/Users/example",
+        ]
+        .iter()
+        .map(|argument| (*argument).to_owned())
+        .collect();
+        args.extend(extra.iter().map(|argument| (*argument).to_owned()));
+        Config::parse(args).expect("argomenti validi")
+    }
+
+    fn names(environment: &[(&'static str, std::ffi::OsString)]) -> Vec<&'static str> {
+        environment.iter().map(|(name, _)| *name).collect()
+    }
+
+    #[test]
+    fn the_electron_flag_adds_run_as_node_to_the_clean_environment() {
+        let plain = child_environment(&config(&[]));
+        assert_eq!(names(&plain), ["PATH", "NO_COLOR"]);
+        assert!(
+            !plain
+                .iter()
+                .any(|(name, _)| *name == "ELECTRON_RUN_AS_NODE")
+        );
+
+        let electron = child_environment(&config(&["--node-is-electron"]));
+        assert_eq!(
+            names(&electron),
+            ["PATH", "NO_COLOR", "ELECTRON_RUN_AS_NODE"]
+        );
+        assert_eq!(
+            electron.last(),
+            Some(&("ELECTRON_RUN_AS_NODE", std::ffi::OsString::from("1"))),
+            "ELECTRON_RUN_AS_NODE=1, lettere maiuscole e valore uno"
+        );
+        // Tutto il resto dell'ambiente è identico, Path compreso.
+        let rest = |environment: Vec<(&'static str, std::ffi::OsString)>| {
+            environment
+                .into_iter()
+                .filter(|(name, _)| *name != "ELECTRON_RUN_AS_NODE")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rest(electron), plain);
+    }
+
+    #[test]
+    fn the_environment_holds_only_what_zcode_needs() {
+        let environment = child_environment(&config(&["--node-is-electron"]));
+        // Il Path comincia dalla cartella del runtime e prosegue con quelli di
+        // sistema: nessuna cartella dell'ambiente ereditato.
+        let path = environment[0]
+            .1
+            .to_string_lossy()
+            .split(':')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            path,
+            [
+                "/Applications/ZCode.app/Contents/MacOS",
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]
+        );
+        assert_eq!(environment[1].1, "1");
+        // Le opzioni facoltative aggiungono soltanto le loro variabili.
+        let home = child_environment(&config(&[
+            "--home",
+            "/Users/example/zcode",
+            "--credentials",
+            "/Users/example/zcode/credentials.json",
+        ]));
+        assert_eq!(
+            names(&home),
+            [
+                "PATH",
+                "HOME",
+                "ZCODE_DATA_BASE_DIR",
+                "ZCODE_CREDENTIALS_FILE",
+                "NO_COLOR",
+            ]
+        );
+        assert_eq!(home[2].1, std::ffi::OsString::from("/Users/example/zcode"));
     }
 }

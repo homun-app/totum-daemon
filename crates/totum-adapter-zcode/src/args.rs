@@ -18,6 +18,10 @@ pub struct Config {
     pub builtin_provider: Option<PathBuf>,
     pub personal_provider: Option<PathBuf>,
     pub decision_timeout: Duration,
+    /// Con `--node-is-electron` (AD-054) `node` è l'eseguibile Electron di
+    /// ZCode e il figlio riceve `ELECTRON_RUN_AS_NODE=1`: il runtime è quello
+    /// dell'applicazione, senza un Node di sistema.
+    pub node_is_electron: bool,
 }
 
 impl Config {
@@ -35,6 +39,7 @@ impl Config {
         let mut builtin_provider = None;
         let mut personal_provider = None;
         let mut decision_timeout_ms = DEFAULT_DECISION_TIMEOUT_MS;
+        let mut node_is_electron = false;
 
         let mut iter = args.into_iter().map(Into::into);
         while let Some(flag) = iter.next() {
@@ -43,6 +48,8 @@ impl Config {
                     .ok_or_else(|| Exit::usage(format!("missing value for {flag}")))
             };
             match flag.as_str() {
+                // Opzione senza valore (AD-054): ripeterla non cambia nulla.
+                "--node-is-electron" => node_is_electron = true,
                 "--node" => node = Some(absolute_path("--node", &value()?)?),
                 "--zcode" => zcode = Some(absolute_path("--zcode", &value()?)?),
                 "--observe-root" => {
@@ -87,6 +94,7 @@ impl Config {
             builtin_provider,
             personal_provider,
             decision_timeout: Duration::from_millis(decision_timeout_ms),
+            node_is_electron,
         })
     }
 }
@@ -123,6 +131,34 @@ mod tests {
         assert_eq!(config.observe_root, PathBuf::from("/tmp/work"));
         assert_eq!(config.decision_timeout, Duration::from_millis(300_000));
         assert!(config.home.is_none());
+        // Senza `--node-is-electron` il figlio è un Node di sistema.
+        assert!(!config.node_is_electron);
+    }
+
+    #[test]
+    fn the_electron_flag_is_a_switch_that_takes_no_value() {
+        // All'inizio, in mezzo e in fondo — mai fra un'opzione e il suo
+        // valore —: l'opzione non consuma l'argomento che segue.
+        for position in [0, 2, 4, 6] {
+            let mut args = base();
+            args.insert(position, "--node-is-electron".into());
+            let config = Config::parse(args).expect("--node-is-electron accettato ovunque");
+            assert!(config.node_is_electron, "posizione {position}");
+            assert_eq!(config.node, PathBuf::from("/usr/local/bin/node"));
+            assert_eq!(
+                config.zcode,
+                PathBuf::from("/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs")
+            );
+            assert_eq!(config.observe_root, PathBuf::from("/tmp/work"));
+        }
+        // Ripeterla non è un errore.
+        let mut args = base();
+        args.extend(["--node-is-electron".into(), "--node-is-electron".into()]);
+        assert!(
+            Config::parse(args)
+                .expect("opzione ripetuta")
+                .node_is_electron
+        );
     }
 
     #[test]

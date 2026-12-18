@@ -32,8 +32,9 @@ describe("finestra Connections", () => {
     expect(html).toContain("Agents");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");
-    // La barra laterale ha già le due pagine, con Connections in rilievo.
+    // La barra laterale ha già le tre pagine, con Connections in rilievo.
     expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">Agents</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
   });

@@ -5,8 +5,9 @@
 //! [`ErrorKind`] che l'interfaccia traduce in un'etichetta della propria lingua
 //! e un messaggio tecnico che resta un dettaglio. Il rifiuto di una richiesta
 //! della finestra di pairing porta anche il suo [`PairingReason`], che è la
-//! categoria del rifiuto. Nessun comando va in panic: un errore è sempre un
-//! valore.
+//! categoria del rifiuto; l'errore di un passo del collegamento di un agente
+//! (DA4b) porta il suo [`Step`]. Nessun comando va in panic: un errore è
+//! sempre un valore.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -14,10 +15,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 use totum_contract::surface_a::{ControllerErrorCode, PairingError, PairingReason};
+use totum_daemon::administration;
 use totum_daemon::channel::ChannelError;
 use totum_daemon::identity::ResetError;
 use totum_daemon::platform::PlatformError;
 
+use super::super::agents::Agent;
 use super::channel::{self, AdminError, launch::LaunchError};
 use super::view::{ControllerRevokedView, ErrorKind};
 
@@ -70,6 +73,28 @@ pub enum DaemonError {
     /// La modifica è stata rifiutata e il daemon non è ripartito: l'errore è
     /// quello del rifiuto, col riavvio nel dettaglio.
     Refused { refusal: Box<Self>, restart: String },
+    /// Un binario dell'adapter manca nella cartella dell'applicazione (DA4b).
+    AgentBinaryMissing { path: PathBuf },
+    /// Lo strumento dell'agente non è su questo computer (DA4b).
+    AgentNotFound(Agent),
+    /// L'agente non ha un adapter su questo sistema (DA4b).
+    AgentUnsupported(Agent),
+    /// Il percorso del socket degli hook non entra in `sockaddr_un` (DA4b).
+    HookSocketPath {
+        path: PathBuf,
+        bytes: usize,
+        limit: usize,
+    },
+    /// `adapters.json` non è leggibile oppure la voce non è stata accettata
+    /// (DA4b).
+    Adapters(administration::AdminError),
+    /// La cartella locale del plugin non si è composta (DA4b).
+    Marketplace(String),
+    /// Un comando `claude plugin` non ha dato l'esito atteso (DA4b).
+    Claude(String),
+    /// Un passo del collegamento o dello scollegamento non è riuscito: la
+    /// categoria è quella del passo, che la webview nomina nella riga.
+    FailedStep { step: Step, refusal: Box<Self> },
 }
 
 impl DaemonError {
@@ -98,6 +123,7 @@ impl DaemonError {
                 kind: ErrorKind::Pairing,
                 message: detail.clone(),
                 reason: Some(*reason),
+                step: None,
             },
             Self::UnexpectedReply { found } => {
                 CommandError::new(ErrorKind::Internal, format!("unexpected reply: {found}"))
@@ -132,6 +158,30 @@ impl DaemonError {
             Self::Refused { refusal, restart } => {
                 let mut error = refusal.command_error();
                 error.message = format!("{}; {restart}", error.message);
+                error
+            }
+            Self::AgentBinaryMissing { path } => {
+                CommandError::new(ErrorKind::AgentBinaryMissing, path.display().to_string())
+            }
+            Self::AgentNotFound(agent) => {
+                CommandError::new(ErrorKind::AgentNotFound, agent.tool().to_owned())
+            }
+            Self::AgentUnsupported(agent) => {
+                CommandError::new(ErrorKind::AgentUnsupported, agent.adapter_name().to_owned())
+            }
+            Self::HookSocketPath { path, bytes, limit } => CommandError::new(
+                ErrorKind::HookSocketPath,
+                format!("{}: {bytes} bytes, limit {limit}", path.display()),
+            ),
+            Self::Adapters(error) => match error {
+                administration::AdminError::Platform(error) => platform_error(error),
+                other => CommandError::new(ErrorKind::AdaptersConfig, other.to_string()),
+            },
+            Self::Marketplace(detail) => CommandError::new(ErrorKind::Marketplace, detail.clone()),
+            Self::Claude(detail) => CommandError::new(ErrorKind::PluginCommand, detail.clone()),
+            Self::FailedStep { step, refusal } => {
+                let mut error = refusal.command_error();
+                error.step = Some(*step);
                 error
             }
         }
@@ -180,6 +230,26 @@ pub struct CommandError {
     /// [`ErrorKind::Pairing`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PairingReason>,
+    /// Il passo di un collegamento o di uno scollegamento che non è riuscito
+    /// (DA4b): quando c'è, la riga dell'agente lo nomina e offre «Try again».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<Step>,
+}
+
+/// Il passo di un collegamento o di uno scollegamento che non è riuscito
+/// (DA4b). Un passo fallito lascia gli altri come sono: ripetere l'azione
+/// riparte da lì, perché i passi che sono riusciti si ripetono senza effetto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Step {
+    /// La cartella locale del plugin, che l'applicazione compone.
+    Marketplace,
+    /// I comandi di `claude plugin`.
+    Plugin,
+    /// La voce in `adapters.json`.
+    Adapter,
+    /// Il riavvio del daemon dopo la modifica scritta.
+    Restart,
 }
 
 impl CommandError {
@@ -188,6 +258,7 @@ impl CommandError {
             kind,
             message,
             reason: None,
+            step: None,
         }
     }
 

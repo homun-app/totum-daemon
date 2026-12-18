@@ -1,5 +1,6 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4): l'applicazione Tauri 2
-//! che vive nella barra dei menu e governa il daemon dal canale amministrativo.
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b): l'applicazione
+//! Tauri 2 che vive nella barra dei menu e governa il daemon dal canale
+//! amministrativo.
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
 //!   sinistro e apre un menu con il clic destro («Open Totum», «Settings…»,
@@ -13,7 +14,8 @@
 //! - La finestra Connections, con decorazioni e nascosta all'avvio, si apre
 //!   dal popover e da «Open Totum» e si nasconde alla chiusura; da DA4 ha due
 //!   pagine, Connections e le impostazioni, con la navigazione nella barra
-//!   laterale. Su macOS l'applicazione ha l'icona nel Dock soltanto finché è
+//!   laterale, e da DA4b una terza, Agents, che collega Claude Code e ZCode.
+//!   Su macOS l'applicazione ha l'icona nel Dock soltanto finché è
 //!   visibile.
 //! - La finestra di pairing (D12), con decorazioni, si apre da «Pair a phone»:
 //!   mostra il QR disegnato nel processo Rust, chiede la conferma locale e
@@ -24,6 +26,11 @@
 //! - Le preferenze dell'applicazione (DA4) — lingua, aspetto e notifiche —
 //!   vivono in `settings.json` e sono una verità del processo: la lingua in
 //!   uso decide i testi nativi e arriva alla webview, che applica l'aspetto.
+//! - Gli agenti (DA4b) — Claude Code e ZCode — si collegano dalla pagina
+//!   Agents: il processo installa il plugin di Claude Code con i comandi
+//!   ufficiali di `claude plugin` e scrive le voci di `adapters.json` con lo
+//!   schema di DA4, fermando e riavviando il daemon; la webview riceve le
+//!   righe e le modifiche esatte.
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -38,6 +45,9 @@
 //! dietro conferma, oppure `totum daemon stop`. Chiudere il popover non
 //! ferma niente.
 
+/// Gli agenti che l'applicazione collega (DA4b): pubblici per le prove di
+/// flusso, che li guidano come i comandi Tauri.
+pub mod agents;
 mod commands;
 mod connections;
 pub mod daemon;
@@ -87,6 +97,9 @@ pub fn run() {
             commands::channel_config,
             commands::set_channel,
             commands::reset_identity,
+            commands::agents_scan,
+            commands::agents_connect,
+            commands::agents_disconnect,
             commands::open_pairing,
             commands::pairing_open,
             commands::pairing_status,

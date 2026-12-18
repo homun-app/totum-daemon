@@ -11,7 +11,8 @@
 //! Dopo il commit viene pubblicato nel journal, nel dominio `stream`, un evento
 //! già redatto destinato all'hub: `controllerChanged` per nome, grant, revoca,
 //! policy e per l'abilitazione del controller di prova locale (M3.1),
-//! `adapterChanged` per l'abilitazione dell'adapter di riferimento. Se
+//! `adapterChanged` per l'abilitazione di un adapter e, da AD-054, per la sua
+//! rimozione. Se
 //! la pubblicazione fallisce la modifica resta applicata: l'errore lo dichiara.
 //!
 //! Conferme: revoca e riduzione dei grant non ne richiedono, un ampliamento dei
@@ -656,6 +657,47 @@ impl Administration {
             kind: "adapterChanged",
             adapter: &change.name,
             revision: change.revision,
+            change: None,
+        })
+        .map_err(|_| AdminError::Adapters {
+            detail: "evento non codificabile".to_owned(),
+        })?;
+        let event_seq = publish_event(journal, payload)?;
+        Ok(AdapterApplied {
+            change,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
+    /// Toglie un adapter abilitato (AD-054): l'inverso di
+    /// [`Administration::enable_adapter`].
+    ///
+    /// Non richiede conferma: toglie capacità, non la aggiunge. Pubblica
+    /// `adapterChanged` con la revisione della voce tolta; una voce assente
+    /// non cambia nulla e non pubblica alcun evento.
+    pub fn disable_adapter(
+        &self,
+        name: &str,
+        journal: &mut Journal,
+    ) -> Result<AdapterApplied, AdminError> {
+        let mut adapters = load_adapters(self.root())?;
+        let change = adapters.disable(name)?;
+        if !change.changed {
+            return Ok(AdapterApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        let bytes = adapters::serialize(&adapters)?;
+        let durability = write_document(self.root(), ADAPTERS_FILE, &bytes)?;
+        let payload = serde_json::to_string(&AdapterChangedEvent {
+            schema_version: 1,
+            kind: "adapterChanged",
+            adapter: &change.name,
+            revision: change.revision,
+            change: Some("removed"),
         })
         .map_err(|_| AdminError::Adapters {
             detail: "evento non codificabile".to_owned(),
@@ -890,6 +932,11 @@ struct AdapterChangedEvent<'a> {
     kind: &'static str,
     adapter: &'a str,
     revision: u64,
+    /// `removed` soltanto per la rimozione (AD-054): senza, l'evento di una
+    /// voce tolta non si distinguerebbe da quello di una voce cambiata. Le
+    /// abilitazioni non lo portano, così i loro byte restano quelli di D10.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<&'static str>,
 }
 
 #[cfg(test)]

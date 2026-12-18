@@ -8,7 +8,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
-import { ConnectionsIcon, Mascot, SettingsIcon } from "./Icons";
+import { AgentsIcon, ConnectionsIcon, Mascot, SettingsIcon } from "./Icons";
 import { stateLabel } from "./status";
 
 export type ShellProps = {
@@ -44,6 +44,15 @@ export function Shell({ page, view, modal = false, dialog = null, onNavigate, ch
             >
               <ConnectionsIcon />
               {t("connections.title")}
+            </button>
+            <button
+              type="button"
+              className={`nav${page === "agents" ? " nav--active" : ""}`}
+              aria-current={page === "agents" ? "page" : undefined}
+              onClick={() => onNavigate("agents")}
+            >
+              <AgentsIcon />
+              {t("agentsPage.title")}
             </button>
             <button
               type="button"

@@ -11,6 +11,7 @@ import type {
   DaemonView,
   ErrorKind,
 } from "./types";
+import type { AgentStep } from "../agents/types";
 import type { PairingReason } from "../pairing/types";
 
 export const STATUS_EVENT = "daemon-status";
@@ -31,12 +32,18 @@ export async function call<T>(command: string, args?: Record<string, unknown>): 
 /** Un errore rifiutato da un comando, nella sua forma tipizzata. */
 export function toCommandError(error: unknown): CommandError {
   if (typeof error === "object" && error !== null && "kind" in error && "message" in error) {
-    const { kind, message, reason } = error as { kind: unknown; message: unknown; reason: unknown };
+    const { kind, message, reason, step } = error as {
+      kind: unknown;
+      message: unknown;
+      reason: unknown;
+      step: unknown;
+    };
     if (typeof kind === "string" && typeof message === "string") {
       return {
         kind: kind as ErrorKind,
         message,
         ...(typeof reason === "string" ? { reason: reason as PairingReason } : {}),
+        ...(typeof step === "string" ? { step: step as AgentStep } : {}),
       };
     }
   }
