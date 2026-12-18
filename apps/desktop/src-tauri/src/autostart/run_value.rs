@@ -140,7 +140,7 @@ mod registry {
     use crate::autostart::{Error, Part, Registration};
 
     /// La registrazione dell'applicazione nel valore `Totum` di una chiave.
-    pub(super) struct RunValue {
+    pub(crate) struct RunValue {
         /// Il percorso della chiave: quello di produzione, oppure una
         /// sottochiave isolata nelle prove.
         key_path: String,
@@ -149,7 +149,7 @@ mod registry {
 
     impl RunValue {
         /// La registrazione nella chiave `Run` dell'utente.
-        pub(super) fn production(executable: &Path) -> Self {
+        pub(crate) fn production(executable: &Path) -> Self {
             Self::new(super::KEY_PATH, executable)
         }
 
@@ -458,9 +458,9 @@ mod registry {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn registry_error(path: PathBuf, status: u32) -> Error {
+    fn registry_error(path: impl Into<PathBuf>, status: u32) -> Error {
         Error::Io {
-            path,
+            path: path.into(),
             source: io::Error::from_raw_os_error(status as i32),
         }
     }
@@ -647,13 +647,13 @@ mod tests {
             let program = Path::new(r"C:\Program Files\Totum\totum-desktop.exe");
             let registration = registry::RunValue::isolated(&isolated.key_path, program);
 
-            assert_eq!(registration.status(), Ok(Part::Absent));
+            assert_eq!(registration.status().expect("stato"), Part::Absent);
             registration.install().expect("registrazione");
             assert_eq!(
-                registration.status(),
-                Ok(Part::Registered {
+                registration.status().expect("stato"),
+                Part::Registered {
                     program: program.to_path_buf()
-                })
+                }
             );
             let stored = read(&isolated);
             assert_eq!(stored.kind, REG_SZ);
@@ -676,14 +676,14 @@ mod tests {
             );
             moved.install().expect("sostituzione");
             assert_eq!(
-                registration.status(),
-                Ok(Part::Registered {
+                registration.status().expect("stato"),
+                Part::Registered {
                     program: PathBuf::from(r"C:\Altro\totum-desktop.exe")
-                })
+                }
             );
 
             moved.remove().expect("rimozione");
-            assert_eq!(registration.status(), Ok(Part::Absent));
+            assert_eq!(registration.status().expect("stato"), Part::Absent);
             registration.remove().expect("seconda rimozione");
         }
 
@@ -700,7 +700,7 @@ mod tests {
 
             let refused = registration.status().expect_err("non è di Totum");
             assert!(
-                matches!(&refused, Error::Foreign { ref path, .. } if *path == value_path(&isolated))
+                matches!(&refused, Error::Foreign { path, .. } if *path == value_path(&isolated))
             );
             assert_eq!(refused.kind(), ErrorKind::AutostartForeign);
             assert_eq!(
