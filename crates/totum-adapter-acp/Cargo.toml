@@ -18,6 +18,12 @@ path = "src/main.rs"
 name = "totum-acp-fake-agent"
 path = "src/bin/fake_agent.rs"
 
+# Eseguibile invocato dagli hook dell'estensione di Gemini CLI (AD-057): la
+# logica è nella libreria, in `hook`.
+[[bin]]
+name = "totum-gemini-hook"
+path = "src/bin/totum-gemini-hook.rs"
+
 # Tipi ACP scritti a mano: nessuna crate del protocollo (AD-056).
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

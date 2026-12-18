@@ -17,6 +17,20 @@
 //!   non partono mai;
 //! - un documento dell'agente che non si capisce degrada il runtime e basta:
 //!   nessun panico.
+//!
+//! Con `--hook-socket` l'adapter osserva anche le sessioni di Gemini CLI
+//! avviate a mano nel terminale (AD-057): i segnali degli hook arrivano dal
+//! socket locale come eventi del ciclo principale e fanno le stesse cose dei
+//! messaggi dell'agente — dichiarare una sessione, cambiarne lo stato — ma
+//! senza alcuna operazione. Una sessione osservata non si collega mai
+//! all'agente, anche se compare in `session/list`: il processo vive nel
+//! terminale e Totum lo guarda soltanto. Per lo stesso motivo, con il socket
+//! degli hook l'osservazione del terminale non dipende dall'agente ACP: se
+//! l'agente non parte, non completa l'handshake o termina, l'adapter resta
+//! sulla superficie C con il runtime `degraded` — il motivo sta nel messaggio
+//! di salute — e dichiara le sole sessioni osservate. Senza il socket degli
+//! hook nulla cambia: un agente che non parte è un errore operativo e uno che
+//! si perde lascia il runtime `unavailable`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
@@ -59,7 +73,13 @@ use crate::acp::{
 };
 use crate::args::{Config, SURFACE};
 use crate::child;
+#[cfg(unix)]
+use crate::hook::{self, Effect};
+#[cfg(unix)]
+use crate::hook_socket;
 use crate::line::{Line, read_bounded_line};
+#[cfg(unix)]
+use crate::native;
 use crate::root::ObserveRoot;
 use crate::{action, ids};
 
@@ -89,6 +109,11 @@ const SESSION_CAPABILITIES: &[&str] = &[
 /// Capacità di una sessione che l'adapter non sa collegare: resta la sola
 /// lettura dello stato, che è sempre `unknown`.
 const OBSERVED_CAPABILITIES: &[&str] = &["readStatus"];
+
+/// Capacità del runtime che non dipendono dall'agente ACP: con il socket
+/// degli hook e l'agente assente (AD-057) il runtime dichiara le sessioni
+/// osservate dal terminale e ne legge lo stato, e nient'altro.
+const OBSERVATION_CAPABILITIES: &[&str] = &["discoverSessions", "readStatus"];
 
 /// Le operazioni che mancano a una sessione non collegabile all'agente.
 const OPERATION_CAPABILITIES: &[&str] = &[
@@ -138,10 +163,26 @@ const MAX_AGENT_SESSION_ID_BYTES: usize = 1024;
 
 const CHILD_LINE_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Intervallo fra un controllo e l'altro sulla vita dei processi delle
+/// sessioni osservate dal terminale (AD-057): una chiusura brusca, senza
+/// `SessionEnd`, toglie la sessione dalla discovery entro questo tempo.
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Sessioni osservate dal terminale rappresentate al massimo: quante una
+/// discovery può dichiararne. Oltre, un segnale nuovo non si rappresenta.
+#[cfg(unix)]
+const MAX_OBSERVED_SESSIONS: usize = MAX_DISCOVERED_SESSIONS;
+
 const AUTH_REQUIRED_DETAIL: &str = "the agent requires authentication: sign in to the agent \
     from a terminal, because the adapter never sends authenticate";
 const NO_LIST_DETAIL: &str = "the agent does not advertise session/list: discovery stays empty \
     until the agent supports it";
+const NO_LIST_WITH_HOOKS_DETAIL: &str = "the agent does not advertise session/list: discovery \
+    holds only the sessions observed from the terminal, until the agent supports it";
+const AGENT_NOT_STARTED_DETAIL: &str = "the agent could not be started: ACP sessions are \
+    unavailable and only the sessions observed from the terminal are declared";
+const AGENT_NOT_STARTED_NOTE: &str = "the agent could not be started: ACP sessions are \
+    unavailable, the sessions observed from the terminal stay observed";
 const INPUT_DESCRIPTION: &str = "Scrivi un messaggio a questa sessione";
 
 #[derive(Clone, Debug)]
@@ -260,6 +301,10 @@ fn read_exact_frame(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(), Fra
 enum MainEvent {
     Hub(HubEvent),
     Child(ChildEvent),
+    /// Un segnale degli hook di Gemini CLI: stato minimo di una sessione
+    /// del terminale.
+    #[cfg(unix)]
+    Hook(hook::SignalFrame),
 }
 
 enum HubEvent {
@@ -445,6 +490,17 @@ struct PendingStop {
     deadline: Instant,
 }
 
+/// Osservazione di una sessione dal terminale, tramite gli hook di Gemini
+/// CLI (AD-057). Il processo vive nel terminale: Totum ne legge lo stato e
+/// nulla più.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Observed {
+    /// PID del processo `gemini` dell'ultimo segnale: la sua vita si
+    /// controlla periodicamente, perché una chiusura brusca non manda
+    /// `SessionEnd`.
+    pid: u32,
+}
+
 #[derive(Clone, Debug)]
 struct SessionEntry {
     acp_id: String,
@@ -452,7 +508,11 @@ struct SessionEntry {
     conversation_id: ConversationId,
     execution_id: ExecutionId,
     cwd: String,
+    /// Elencata dall'ultimo `session/list` completato.
     listed: bool,
+    /// Osservata dal terminale con gli hook: `Some` da un segnale accettato
+    /// fino a `SessionEnd` o alla morte del processo.
+    observed: Option<Observed>,
     attached: bool,
     link: Link,
     /// Vero durante `session/load`: gli aggiornamenti replicati si ignorano.
@@ -465,7 +525,9 @@ struct SessionEntry {
 
 impl SessionEntry {
     fn mode(&self) -> SessionMode {
-        if self.link == Link::Linked {
+        // Una sessione osservata dal terminale non è mai preparata, qualunque
+        // collegamento abbia avuto dall'agente.
+        if self.link == Link::Linked && self.observed.is_none() {
             SessionMode::Prepared
         } else {
             SessionMode::Observed
@@ -577,6 +639,18 @@ struct Adapter {
     /// Sessioni dichiarate dall'ultimo elenco completato: è la risposta di
     /// riserva quando un elenco nuovo non arriva in tempo.
     last_complete: Option<BTreeSet<String>>,
+    /// PID del processo dell'agente avviato da questo adapter, che resta
+    /// noto anche dopo la sua perdita: anche `gemini --acp` esegue gli hook
+    /// di Gemini CLI, e i segnali con questo PID si ignorano perché quella
+    /// sessione è già governata da ACP (AD-057).
+    agent_pid: Option<u32>,
+    /// Prossimo controllo periodico sulla vita dei processi delle sessioni
+    /// osservate dal terminale.
+    next_liveness_check: Instant,
+    /// Sessioni che l'hub ha collegato mentre questo adapter non le
+    /// rappresentava: se tornano, nascono già collegate, perché l'hub non
+    /// manda un secondo `attach` per una sessione che ritiene collegata.
+    late_attaches: BTreeSet<String>,
     next_call: u64,
     next_request: u64,
     last_health: Option<Health>,
@@ -619,6 +693,9 @@ impl Adapter {
             listing: None,
             listing_generation: 0,
             last_complete: None,
+            agent_pid: None,
+            next_liveness_check: Instant::now() + LIVENESS_INTERVAL,
+            late_attaches: BTreeSet::new(),
             next_call: 0,
             next_request: 0,
             // Stato assunto finché l'agente non dà motivo di dire altro.
@@ -690,9 +767,32 @@ impl Adapter {
         })
     }
 
+    /// Vero con `--hook-socket` quando l'agente ACP manca: non è partito, non
+    /// ha completato l'handshake o è terminato. L'osservazione del terminale
+    /// non dipende da lui (AD-057): l'adapter resta sulla superficie C, il
+    /// runtime è `degraded` e dichiara le sole sessioni osservate.
+    fn observing_without_agent(&self) -> bool {
+        self.cfg.hook_socket.is_some() && matches!(self.agent, Agent::Unavailable { .. })
+    }
+
+    /// Vero se `session` rientra nell'elenco che una discovery dichiara:
+    /// elencata dall'agente — finché l'adapter può dichiarare le sessioni
+    /// dell'agente — oppure osservata dal terminale, che non dipende da lui.
+    /// Una che non è più nessuna delle due non si dichiara, e il catalogo la
+    /// porta a `offline`.
+    fn is_declared(&self, session: &SessionEntry, listed: bool) -> bool {
+        (listed && !self.observing_without_agent()) || session.observed.is_some()
+    }
+
     fn runtime_state(&self) -> RuntimeState {
         if self.child.is_none() {
-            RuntimeState::Unavailable
+            // Con il socket degli hook la perdita dell'agente non toglie il
+            // runtime: resta l'osservazione del terminale.
+            if self.observing_without_agent() {
+                RuntimeState::Degraded
+            } else {
+                RuntimeState::Unavailable
+            }
         } else if self.auth_required || self.protocol_fault.is_some() {
             RuntimeState::Degraded
         } else {
@@ -701,6 +801,12 @@ impl Adapter {
     }
 
     fn runtime_capabilities(&self) -> Result<Vec<CapabilityId>, Exit> {
+        // Senza l'agente, con il socket degli hook, restano le capacità che
+        // non dipendono da lui: le sessioni osservate si dichiarano e se ne
+        // legge lo stato, nessuna operazione.
+        if self.observing_without_agent() {
+            return capability_list(OBSERVATION_CAPABILITIES);
+        }
         match self.agent_capabilities() {
             // Senza una risposta di `initialize` non si sa cosa l'agente
             // supporti: restano le capacità dell'adapter.
@@ -742,6 +848,17 @@ impl Adapter {
             UNAVAILABLE_CAPABILITIES,
             UnavailableCapabilityReason::NotImplemented,
         )?;
+        // Una sessione osservata dal terminale (AD-057): il processo vive
+        // nel terminale, non è nata tramite Totum e non riceve alcuna
+        // operazione; l'approvazione resta nel terminale e Totum ne mostra
+        // soltanto lo stato.
+        if session.observed.is_some() {
+            unavailable.extend(unavailable_capabilities(
+                OPERATION_CAPABILITIES,
+                UnavailableCapabilityReason::SessionNotPrepared,
+            )?);
+            return Ok((capability_list(OBSERVED_CAPABILITIES)?, unavailable));
+        }
         // L'agente non può collegare sessioni, oppure ha rifiutato questa.
         let (reason, linkable) = match session.link {
             Link::Unsupported => (
@@ -782,7 +899,16 @@ impl Adapter {
             .agent_capabilities()
             .is_some_and(|capabilities| !capabilities.supports_list())
         {
-            return Some(NO_LIST_DETAIL.to_string());
+            // Con il socket degli hook la discovery non è vuota lo stesso:
+            // dichiara le sessioni osservate dal terminale.
+            return Some(
+                if self.cfg.hook_socket.is_some() {
+                    NO_LIST_WITH_HOOKS_DETAIL
+                } else {
+                    NO_LIST_DETAIL
+                }
+                .to_string(),
+            );
         }
         None
     }
@@ -907,6 +1033,7 @@ impl Adapter {
         };
         if !session.attached
             || session.link != Link::Linked
+            || session.observed.is_some()
             || session.state != SessionState::Input
             || session.prompt.is_some()
             || self.child.is_none()
@@ -1124,44 +1251,21 @@ impl Adapter {
             listing.capped = true;
             return Ok(());
         }
-        let totum_id = ids::session_ref(&info.session_id);
         // Due sessioni dell'agente non possono condividere un identificativo
         // di Totum: la seconda non si dichiara.
-        if self.sessions.values().any(|session| {
-            session.acp_id != info.session_id && session.totum_id.as_str() == totum_id
-        }) {
+        if self.totum_id_taken(&info.session_id) {
             return Ok(());
         }
         match self.sessions.get_mut(&info.session_id) {
             Some(session) => {
                 session.listed = true;
-                session.cwd = info.cwd.clone();
+                // Una sessione osservata dal terminale tiene la directory dei
+                // suoi segnali: è quella del processo, non l'elenco.
+                if session.observed.is_none() {
+                    session.cwd = info.cwd.clone();
+                }
             }
-            None => {
-                self.sessions.insert(
-                    info.session_id.clone(),
-                    SessionEntry {
-                        totum_id: SessionId::new(totum_id)
-                            .map_err(|_| Exit::internal("session id"))?,
-                        conversation_id: ConversationId::new(ids::conversation_ref(
-                            &info.session_id,
-                        ))
-                        .map_err(|_| Exit::internal("conversation id"))?,
-                        execution_id: ExecutionId::new(ids::execution_ref(&info.session_id))
-                            .map_err(|_| Exit::internal("execution id"))?,
-                        acp_id: info.session_id.clone(),
-                        cwd: info.cwd.clone(),
-                        listed: true,
-                        attached: false,
-                        link: Link::None,
-                        replaying: false,
-                        state: SessionState::Unknown,
-                        revision: 0,
-                        prompt: None,
-                        stops: Vec::new(),
-                    },
-                );
-            }
+            None => self.insert_session(&info.session_id, info.cwd.clone(), true, None)?,
         }
         let Some(listing) = self.listing.as_mut() else {
             return Ok(());
@@ -1169,6 +1273,84 @@ impl Adapter {
         listing.cwds.insert(info.cwd.clone());
         listing.seen.insert(info.session_id.clone());
         Ok(())
+    }
+
+    /// Rappresenta una sessione nuova, con lo stato `unknown`. Se l'hub l'ha
+    /// collegata mentre questo adapter non la rappresentava, nasce già
+    /// collegata: l'hub non manda un secondo `attach` per una sessione che
+    /// ritiene collegata.
+    fn insert_session(
+        &mut self,
+        acp_id: &str,
+        cwd: String,
+        listed: bool,
+        observed: Option<Observed>,
+    ) -> Result<(), Exit> {
+        let totum_id = ids::session_ref(acp_id);
+        let attached = self.late_attaches.remove(totum_id.as_str());
+        self.sessions.insert(
+            acp_id.to_owned(),
+            SessionEntry {
+                totum_id: SessionId::new(totum_id).map_err(|_| Exit::internal("session id"))?,
+                conversation_id: ConversationId::new(ids::conversation_ref(acp_id))
+                    .map_err(|_| Exit::internal("conversation id"))?,
+                execution_id: ExecutionId::new(ids::execution_ref(acp_id))
+                    .map_err(|_| Exit::internal("execution id"))?,
+                acp_id: acp_id.to_owned(),
+                cwd,
+                listed,
+                observed,
+                attached,
+                link: Link::None,
+                replaying: false,
+                state: SessionState::Unknown,
+                revision: 0,
+                prompt: None,
+                stops: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Le sessioni che una discovery dichiara a partire da un elenco:
+    /// quelle dell'elenco più quelle osservate dal terminale, che non
+    /// dipendono dall'agente. Senza l'agente e con il socket degli hook
+    /// restano le sole osservate ([`Self::is_declared`]).
+    fn declared_set(&self, listed: Option<&BTreeSet<String>>) -> BTreeSet<String> {
+        self.sessions
+            .iter()
+            .filter(|(key, session)| {
+                let listed = listed.map_or(session.listed, |listed| listed.contains(*key));
+                self.is_declared(session, listed)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Toglie le sessioni che non sono più nulla: non elencate, non osservate,
+    /// mai collegate all'hub e senza collegamento all'agente. Restano come
+    /// concluse quelle che l'hub ha collegato — la stessa sorte delle sessioni
+    /// che spariscono da `session/list` — perché lo stesso identificativo
+    /// può tornare (`resume`, `clear`) e l'hub le ritiene ancora collegate.
+    fn prune_undeclared(&mut self) {
+        let doomed: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(key, session)| {
+                !session.listed
+                    && session.observed.is_none()
+                    && !session.attached
+                    && session.link == Link::None
+                    && !self
+                        .interactions
+                        .values()
+                        .any(|interaction| &interaction.session_key == *key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in doomed {
+            self.sessions.remove(&key);
+        }
     }
 
     fn finish_listing(&mut self) -> Result<(), Exit> {
@@ -1181,10 +1363,12 @@ impl Adapter {
         self.answer_discovery(&listing.waiting, None)?;
         // La discovery era già stata risposta, per esempio con l'elenco
         // precedente: l'hub viene avvisato soltanto se l'elenco è cambiato.
+        // Il confronto è fra le sessioni dichiarate, elenco e osservazioni
+        // insieme: un avviso per un elenco che non cambia nulla non serve.
         if listing
             .answered
             .as_ref()
-            .is_some_and(|answered| *answered != listing.seen)
+            .is_some_and(|answered| *answered != self.declared_set(None))
         {
             self.send_discovery_hint()?;
         }
@@ -1196,7 +1380,7 @@ impl Adapter {
         let session_ids: Vec<SessionId> = self
             .sessions
             .values()
-            .filter(|session| session.listed)
+            .filter(|session| self.is_declared(session, session.listed))
             .take(MAX_HINTED_SESSIONS)
             .map(|session| session.totum_id.clone())
             .collect();
@@ -1208,7 +1392,10 @@ impl Adapter {
     }
 
     /// Risponde alle discovery in attesa. Con `keys` dichiara soltanto quelle
-    /// sessioni (l'elenco di riserva); altrimenti le sessioni elencate.
+    /// sessioni (l'elenco di riserva) e, come sempre, quelle osservate dal
+    /// terminale, che non dipendono dall'agente; altrimenti le sessioni
+    /// dichiarate. Senza l'agente e con il socket degli hook l'elenco sono le
+    /// sole osservate: una discovery non attende e non chiede nulla all'agente.
     fn answer_discovery(
         &mut self,
         waiting: &[DiscoveryId],
@@ -1217,18 +1404,22 @@ impl Adapter {
         if waiting.is_empty() {
             return Ok(());
         }
+        self.prune_undeclared();
         let runtime = self.runtime_instance()?;
         let mut projects: BTreeMap<String, ProjectDescriptor> = BTreeMap::new();
         let mut descriptors = Vec::new();
         for session in self.sessions.values() {
-            let declared = match keys {
-                Some(keys) => keys.contains(&session.acp_id),
-                None => session.listed,
-            };
-            if !declared {
+            let listed = keys.map_or(session.listed, |keys| keys.contains(&session.acp_id));
+            // I limiti del contratto valgono anche con le sessioni osservate.
+            if !self.is_declared(session, listed) || descriptors.len() >= MAX_DISCOVERED_SESSIONS {
                 continue;
             }
             let project_id = project_id_for(&session.cwd)?;
+            if !projects.contains_key(project_id.as_str())
+                && projects.len() >= MAX_DISCOVERED_PROJECTS
+            {
+                continue;
+            }
             projects
                 .entry(project_id.as_str().to_owned())
                 .or_insert_with(|| ProjectDescriptor {
@@ -1275,6 +1466,11 @@ impl Adapter {
 
     fn handle_attach(&mut self, attach: Attach) -> Result<(), Exit> {
         let Some(key) = self.lookup_totum(&attach.session_id) else {
+            // L'hub collega soltanto sessioni che una discovery ha dichiarato:
+            // se non c'è più, è finita nel frattempo. L'hub la riterrà
+            // collegata, quindi se torna nascerà già tale.
+            self.late_attaches
+                .insert(attach.session_id.as_str().to_owned());
             return Ok(());
         };
         let Some(session) = self.sessions.get_mut(&key) else {
@@ -1292,9 +1488,14 @@ impl Adapter {
         }
         let snapshot = session.clone();
         self.send_event(&snapshot, snapshot.state)?;
-        if self.agent_linkable() {
+        // Una sessione osservata dal terminale non si collega all'agente
+        // (AD-057): l'agente non deve caricare una conversazione che un
+        // processo dell'utente ha aperta, e Totum non le offre operazioni.
+        if snapshot.observed.is_none() && self.agent_linkable() {
             self.link_session(&key)?;
-        } else if let Some(session) = self.sessions.get_mut(&key) {
+        } else if snapshot.observed.is_none()
+            && let Some(session) = self.sessions.get_mut(&key)
+        {
             // L'attach è rifiutato: l'agente non ha un modo di collegarla.
             session.link = Link::Unsupported;
         }
@@ -1381,6 +1582,19 @@ impl Adapter {
                 "session is not represented",
             );
         };
+        // Una sessione osservata dal terminale non riceve operazioni: il
+        // processo vive nel terminale e Totum ne legge soltanto lo stato.
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|session| session.observed.is_some())
+        {
+            return self.reject_operation(
+                operation.operation_id,
+                ErrorCode::TargetUnavailable,
+                "the session lives in a terminal: Totum only reads its status",
+            );
+        }
         match operation.operation {
             OperationBody::Stop => self.handle_stop(operation.operation_id, key),
             OperationBody::Approve { request_id, .. } => {
@@ -1799,15 +2013,19 @@ impl Adapter {
                 }
                 Ok(())
             }
-            // Una versione di protocollo diversa non si negozia: runtime
-            // `unavailable`, figlio chiuso in ordine e uscita ordinata.
+            // Una versione di protocollo diversa non si negozia: l'agente è
+            // perso. Senza il socket degli hook l'adapter non ha più nulla da
+            // servire ed esce in ordine; con il socket (AD-057) resta a
+            // osservare il terminale, con il runtime `degraded`.
             Some(Ok(response)) => {
-                self.exit_notice = Some(format!(
-                    "the agent answered initialize with protocol version {}, this adapter supports version {}; exiting",
-                    response.protocol_version,
-                    acp::PROTOCOL_VERSION
-                ));
-                self.stop = true;
+                if self.cfg.hook_socket.is_none() {
+                    self.exit_notice = Some(format!(
+                        "the agent answered initialize with protocol version {}, this adapter supports version {}; exiting",
+                        response.protocol_version,
+                        acp::PROTOCOL_VERSION
+                    ));
+                    self.stop = true;
+                }
                 self.shutdown_child();
                 self.agent_lost("the agent speaks an ACP version this adapter does not support")
             }
@@ -1995,27 +2213,38 @@ impl Adapter {
 
     /// Applica la perdita dell'agente: runtime `unavailable`, richieste aperte
     /// chiuse con esito incerto, sessioni in stato `unknown`. L'adapter resta
-    /// sulla superficie C finché l'hub non la chiude.
+    /// sulla superficie C finché l'hub non la chiude. Con il socket degli hook
+    /// (AD-057) il runtime è invece `degraded` e restano dichiarate le sole
+    /// sessioni osservate, con lo stato che gli hook gli hanno dato.
     fn agent_lost(&mut self, reason: &'static str) -> Result<(), Exit> {
         self.child = None;
         self.agent = Agent::Unavailable { reason };
         self.protocol_fault = None;
         self.auth_required = false;
         self.calls.clear();
-        if let Some(listing) = self.listing.take() {
+        let answered = if let Some(listing) = self.listing.take() {
             self.answer_discovery(&listing.waiting, None)?;
-        }
+            true
+        } else {
+            false
+        };
         let mut lost_stops = Vec::new();
         let snapshots: Vec<SessionEntry> = self
             .sessions
             .values_mut()
-            .map(|session| {
+            .filter_map(|session| {
+                // Una sessione osservata dal terminale non dipende dal figlio:
+                // il suo stato è quello degli hook e non cambia.
+                let observed_only = session.observed.is_some() && session.prompt.is_none();
                 session.prompt = None;
                 lost_stops.append(&mut session.stops);
                 session.replaying = false;
+                if observed_only {
+                    return None;
+                }
                 session.state = SessionState::Unknown;
                 session.revision += 1;
-                session.clone()
+                Some(session.clone())
             })
             .collect();
         let open: Vec<String> = self.interactions.keys().cloned().collect();
@@ -2032,6 +2261,14 @@ impl Adapter {
         }
         for snapshot in snapshots {
             self.send_event(&snapshot, SessionState::Unknown)?;
+        }
+        // Con il socket degli hook la perdita cambia l'elenco che la discovery
+        // dichiara — ne escono le sessioni dell'agente e restano le
+        // osservate —: l'hub lo apprende con una discovery, che un avviso
+        // sollecita se resta una sessione osservata da nominare. Una
+        // discovery appena risposta porta già l'elenco nuovo.
+        if self.cfg.hook_socket.is_some() && !answered {
+            self.send_discovery_hint()?;
         }
         self.report_health()
     }
@@ -2111,7 +2348,167 @@ impl Adapter {
                 },
             )?;
         }
+        self.check_observed(now)
+    }
+
+    /// Controllo periodico sulla vita dei processi delle sessioni osservate
+    /// dal terminale (AD-057): un processo `gemini` terminato senza
+    /// `SessionEnd` — chiusura brusca, interruzione del terminale — toglie la
+    /// sessione dalla discovery entro [`LIVENESS_INTERVAL`].
+    fn check_observed(&mut self, now: Instant) -> Result<(), Exit> {
+        if now < self.next_liveness_check
+            || !self
+                .sessions
+                .values()
+                .any(|session| session.observed.is_some())
+        {
+            return Ok(());
+        }
+        self.next_liveness_check = now + LIVENESS_INTERVAL;
+        #[cfg(unix)]
+        {
+            let dead: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|(_, session)| {
+                    session
+                        .observed
+                        .is_some_and(|observed| !native::process_alive(observed.pid))
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in dead {
+                self.end_observation(&key)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Fine dell'osservazione di una sessione del terminale (`SessionEnd` o
+    /// processo terminato): non è più osservata e, se l'agente non la elenca,
+    /// non è più dichiarata — il catalogo la porta a `offline`. L'hub viene
+    /// avvisato, perché l'elenco che dichiara è cambiato.
+    #[cfg(unix)]
+    fn end_observation(&mut self, key: &str) -> Result<(), Exit> {
+        let Some(session) = self.sessions.get_mut(key) else {
+            return Ok(());
+        };
+        if session.observed.take().is_none() {
+            return Ok(());
+        }
+        let listed = session.listed;
+        if !listed {
+            session.state = SessionState::Unknown;
+        }
+        if listed {
+            // Resta una sessione dell'agente, del cui stato non si sa più
+            // nulla finché non la collega.
+            self.set_state(key, SessionState::Unknown)?;
+        }
+        // L'elenco che la discovery dichiara, o le capacità di una sessione
+        // che vi resta, sono cambiati: l'hub lo apprende con una discovery.
+        self.send_discovery_hint()
+    }
+
+    /// Vero se un'altra sessione ha già l'identificativo di Totum che
+    /// deriverebbe da `key`: due sessioni dell'agente non possono
+    /// condividerlo, quindi la seconda non si dichiara.
+    fn totum_id_taken(&self, key: &str) -> bool {
+        let totum_id = ids::session_ref(key);
+        self.sessions
+            .values()
+            .any(|session| session.acp_id != key && session.totum_id.as_str() == totum_id)
+    }
+
+    /// Un segnale degli hook di Gemini CLI (AD-057): lo stato minimo di una
+    /// sessione avviata a mano nel terminale.
+    #[cfg(unix)]
+    fn handle_hook_signal(&mut self, frame: hook::SignalFrame) -> Result<(), Exit> {
+        // Anche il figlio di questo adapter esegue gli hook: la sua sessione
+        // è già governata da ACP e una seconda rappresentazione la
+        // confonderebbe.
+        if self.agent_pid == Some(frame.pid()) {
+            return Ok(());
+        }
+        // Garanzia della radice osservata, come per la discovery: un segnale
+        // con `cwd` fuori radice si scarta, anche se la sessione è nota.
+        if !self.root.admits(Path::new(frame.cwd())) {
+            return Ok(());
+        }
+        let Some(effect) = hook::effect(&frame) else {
+            return Ok(());
+        };
+        let key = frame.session_id().to_owned();
+        if effect == Effect::End {
+            return self.end_observation(&key);
+        }
+        let observed = Observed { pid: frame.pid() };
+        // Vero se con questo segnale la sessione entra nell'elenco che la
+        // discovery dichiara, oppure ne cambia le capacità: l'hub lo apprende
+        // soltanto con una discovery.
+        let declared_changed = match self.sessions.get_mut(&key) {
+            Some(session) => {
+                let fresh = session.observed.is_none();
+                session.observed = Some(observed);
+                session.cwd = frame.cwd().to_owned();
+                fresh
+            }
+            None => {
+                if self.observed_count() >= MAX_OBSERVED_SESSIONS || self.totum_id_taken(&key) {
+                    return Ok(());
+                }
+                self.insert_session(&key, frame.cwd().to_owned(), false, Some(observed))?;
+                true
+            }
+        };
+        if let Effect::State(state) = effect {
+            self.set_state(&key, state)?;
+        } else if effect == Effect::Declare {
+            // `SessionStart`: dichiarata, con stato non noto finché non
+            // arriva un altro segnale.
+            self.declare_observed(&key)?;
+        }
+        if declared_changed {
+            self.send_discovery_hint()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn observed_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|session| session.observed.is_some())
+            .count()
+    }
+
+    /// `SessionStart` su una sessione osservata: stato `unknown`. Una
+    /// sessione che l'hub ha già collegato e che torna (`resume`, `clear`)
+    /// riceve l'evento anche a stato invariato: il catalogo la dava
+    /// `offline` e soltanto un evento lo aggiorna.
+    #[cfg(unix)]
+    fn declare_observed(&mut self, key: &str) -> Result<(), Exit> {
+        let forced = self
+            .sessions
+            .get(key)
+            .is_some_and(|session| session.attached && session.state == SessionState::Unknown);
+        if forced {
+            self.set_state_forced(key, SessionState::Unknown)
+        } else {
+            self.set_state(key, SessionState::Unknown)
+        }
+    }
+
+    /// Come [`Self::set_state`], ma l'evento parte anche a stato invariato.
+    #[cfg(unix)]
+    fn set_state_forced(&mut self, key: &str, new_state: SessionState) -> Result<(), Exit> {
+        let Some(session) = self.sessions.get_mut(key) else {
+            return Ok(());
+        };
+        session.state = new_state;
+        session.revision += 1;
+        let snapshot = session.clone();
+        self.send_event(&snapshot, new_state)
     }
 
     /// Una discovery non attende oltre il proprio budget. Se l'elenco non è
@@ -2136,12 +2533,19 @@ impl Adapter {
             let reserve = last_complete
                 .clone()
                 .unwrap_or_else(|| listing.seen.clone());
-            listing.answered = Some(reserve.clone());
             listing.deadline = now + BACKGROUND_LIST_BUDGET;
             Some((waiting, reserve))
         });
         match overdue {
-            Some(Some((waiting, reserve))) => self.answer_discovery(&waiting, Some(&reserve)),
+            Some(Some((waiting, reserve))) => {
+                // Ciò che la risposta di riserva dichiarerà: l'elenco di
+                // riserva e le sessioni osservate dal terminale.
+                let declared = self.declared_set(Some(&reserve));
+                if let Some(listing) = self.listing.as_mut() {
+                    listing.answered = Some(declared);
+                }
+                self.answer_discovery(&waiting, Some(&reserve))
+            }
             // Abbandonato.
             Some(None) => {
                 self.listing = None;
@@ -2212,6 +2616,9 @@ impl Adapter {
 
     fn start_agent(&mut self, tx: Sender<MainEvent>) -> Result<(), Exit> {
         let handle = spawn_child(&self.cfg, &self.root, tx)?;
+        // Il PID resta noto anche dopo la perdita del figlio: gli hook di
+        // quel processo non devono mai diventare una sessione del terminale.
+        self.agent_pid = Some(handle.child.id());
         self.child = Some(handle);
         self.agent = Agent::Initializing {
             deadline: Instant::now() + AGENT_HANDSHAKE_TIMEOUT,
@@ -2233,10 +2640,23 @@ impl Adapter {
         Ok(())
     }
 
+    /// L'agente non è partito e il socket degli hook è aperto (AD-057): vale
+    /// come una perdita dell'agente, ma senza uscire. La salute si dice
+    /// all'hub soltanto quando il suo hello è arrivato, in [`Self::serve`]:
+    /// `last_health` a `None` dice che l'hub non può assumere nulla.
+    fn agent_not_started(&mut self) {
+        self.agent = Agent::Unavailable {
+            reason: AGENT_NOT_STARTED_DETAIL,
+        };
+        self.last_health = None;
+        note(AGENT_NOT_STARTED_NOTE);
+    }
+
     fn serve(&mut self, rx: &Receiver<MainEvent>) -> Result<(), Exit> {
-        // Ciò che l'agente scrive prima dell'hello dell'hub resta in coda e
-        // si legge subito dopo: prima dell'hello all'hub non si scrive nulla.
-        let mut backlog = VecDeque::new();
+        // Ciò che l'agente o gli hook scrivono prima dell'hello dell'hub resta
+        // in coda e si legge subito dopo: prima dell'hello all'hub non si
+        // scrive nulla.
+        let mut backlog: VecDeque<MainEvent> = VecDeque::new();
         let deadline = Instant::now() + HUB_HANDSHAKE_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2259,13 +2679,24 @@ impl Adapter {
                 | Ok(MainEvent::Hub(HubEvent::InvalidOperation(_))) => {
                     return Err(Exit::fatal("unexpected handshake message"));
                 }
-                Ok(MainEvent::Child(event)) => backlog.push_back(event),
+                Ok(MainEvent::Child(event)) => backlog.push_back(MainEvent::Child(event)),
+                #[cfg(unix)]
+                Ok(MainEvent::Hook(frame)) => backlog.push_back(MainEvent::Hook(frame)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
+        // L'hub è collegato. Se l'agente non è partito e il socket degli hook
+        // è aperto (AD-057), il runtime è `degraded` da subito: lo si dice
+        // ora, perché prima dell'hello dell'hub non si scrive nulla.
+        self.report_health()?;
         while let Some(event) = backlog.pop_front() {
-            self.handle_child_event(event)?;
+            match event {
+                MainEvent::Child(event) => self.handle_child_event(event)?,
+                #[cfg(unix)]
+                MainEvent::Hook(frame) => self.handle_hook_signal(frame)?,
+                MainEvent::Hub(_) => return Err(Exit::internal("hub message in the backlog")),
+            }
         }
 
         loop {
@@ -2285,6 +2716,8 @@ impl Adapter {
                     )?;
                 }
                 Ok(MainEvent::Child(event)) => self.handle_child_event(event)?,
+                #[cfg(unix)]
+                Ok(MainEvent::Hook(frame)) => self.handle_hook_signal(frame)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -2390,16 +2823,65 @@ fn note(message: &str) {
     let _ = writeln!(io::stderr(), "totum-adapter-acp: {message}");
 }
 
+/// Apre, se richiesto, il socket degli hook e avvia il thread che lo serve.
+/// Avviene prima dell'hello dell'adapter: quando l'hub lo riceve, i segnali
+/// delle sessioni del terminale sono già accettati. La guardia che viene
+/// restituita rimuove il socket all'uscita.
+#[cfg(unix)]
+fn start_hook_listener(
+    cfg: &Config,
+    tx: &Sender<MainEvent>,
+) -> Result<Option<hook_socket::SocketGuard>, Exit> {
+    let Some(path) = &cfg.hook_socket else {
+        return Ok(None);
+    };
+    let (guard, listener) = hook_socket::bind(path).map_err(Exit::usage)?;
+    let tx = tx.clone();
+    thread::Builder::new()
+        .name("totum-acp-hooks".to_owned())
+        .spawn(move || {
+            hook_socket::serve(listener, |frame| tx.send(MainEvent::Hook(frame)).is_ok());
+        })
+        .map_err(|_| Exit::fatal("could not start the hook socket thread"))?;
+    Ok(Some(guard))
+}
+
+/// Senza il socket degli hook (sistemi diversi da macOS e Linux)
+/// l'argomento che lo chiede è un errore d'uso: non si osserva in silenzio.
+#[cfg(not(unix))]
+fn start_hook_listener(cfg: &Config, _tx: &Sender<MainEvent>) -> Result<(), Exit> {
+    if cfg.hook_socket.is_some() {
+        return Err(Exit::usage(
+            "--hook-socket is not supported on this platform",
+        ));
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<(), Exit> {
     let cfg = Config::parse(std::env::args().skip(1))?;
     let root = ObserveRoot::new(&cfg.observe_root).map_err(Exit::usage)?;
     let (tx, rx): (Sender<MainEvent>, Receiver<MainEvent>) = mpsc::channel();
+    // Prima dell'hello: vedi `start_hook_listener`. La guardia vive fino
+    // alla fine di `run`, così il file del socket si rimuove all'uscita.
+    #[cfg(unix)]
+    let _hook_socket = start_hook_listener(&cfg, &tx)?;
+    #[cfg(not(unix))]
+    start_hook_listener(&cfg, &tx)?;
     spawn_hub_reader(tx.clone());
     let mut adapter = Adapter::new(cfg, root)?;
     adapter
         .peer
         .send(AdapterMessage::AdapterHello(adapter.hello.clone()))?;
-    adapter.start_agent(tx)?;
+    match adapter.start_agent(tx) {
+        Ok(()) => {}
+        // Con il socket degli hook l'osservazione del terminale non dipende
+        // dall'agente (AD-057): l'adapter resta sulla superficie C, con il
+        // runtime `degraded`. Senza, un agente che non parte è un errore
+        // operativo.
+        Err(_) if adapter.cfg.hook_socket.is_some() => adapter.agent_not_started(),
+        Err(exit) => return Err(exit),
+    }
     let outcome = adapter.serve(&rx);
     adapter.shutdown_child();
     if let Some(notice) = &adapter.exit_notice {
@@ -2412,6 +2894,7 @@ pub fn run() -> Result<(), Exit> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn adapter() -> Adapter {
         Adapter::new(
@@ -2422,6 +2905,7 @@ mod tests {
                 observe_root: "/tmp/work".into(),
                 home: None,
                 path: None,
+                hook_socket: None,
                 decision_timeout: Duration::from_secs(5),
             },
             ObserveRoot::new(Path::new("/tmp/work")).expect("radice"),
@@ -2450,6 +2934,7 @@ mod tests {
             acp_id: "s".into(),
             cwd: "/tmp/work".into(),
             listed: true,
+            observed: None,
             attached: false,
             link,
             replaying: false,
@@ -2458,6 +2943,21 @@ mod tests {
             prompt: None,
             stops: Vec::new(),
         }
+    }
+
+    /// Una sessione osservata dal terminale, con il PID dato.
+    fn observed(pid: u32) -> SessionEntry {
+        SessionEntry {
+            observed: Some(Observed { pid }),
+            ..session(Link::None)
+        }
+    }
+
+    /// Vero se la sessione `key` rientra nell'elenco che la discovery
+    /// dichiara.
+    fn declared(adapter: &Adapter, key: &str) -> bool {
+        let entry = &adapter.sessions[key];
+        adapter.is_declared(entry, entry.listed)
     }
 
     #[test]
@@ -2711,5 +3211,508 @@ mod tests {
             Some("the agent has not been started")
         );
         assert_eq!(adapter.runtime_version(), "unknown");
+    }
+
+    /// Un adapter con il socket degli hook (AD-057).
+    fn observing_adapter() -> Adapter {
+        let mut adapter = adapter();
+        adapter.cfg.hook_socket = Some(PathBuf::from("/t/hooks/gemini.sock"));
+        adapter
+    }
+
+    #[test]
+    fn without_the_agent_the_hook_socket_keeps_the_terminal_observed() {
+        // Senza il socket degli hook nulla cambia: un agente che non parte o
+        // che si perde lascia il runtime `unavailable`, con le capacità
+        // dell'adapter.
+        let mut plain = adapter();
+        plain.agent_not_started();
+        assert_eq!(plain.runtime_state(), RuntimeState::Unavailable);
+        assert_eq!(
+            names(&plain.runtime_capabilities().expect("capability")),
+            ADAPTER_CAPABILITIES
+        );
+        assert_eq!(
+            plain.health_detail().as_deref(),
+            Some(AGENT_NOT_STARTED_DETAIL)
+        );
+        assert!(plain.last_health.is_none(), "l'hub non può assumere nulla");
+        plain.report_health().expect("salute");
+        assert_eq!(
+            plain.last_health.as_ref().map(|health| health.state),
+            Some(HealthState::Unavailable)
+        );
+
+        // Con il socket degli hook la stessa perdita lascia il runtime
+        // `degraded`, con il motivo nella salute e le sole capacità che non
+        // dipendono dall'agente.
+        let mut observing = observing_adapter();
+        observing.agent_not_started();
+        assert_eq!(observing.runtime_state(), RuntimeState::Degraded);
+        assert_eq!(
+            names(&observing.runtime_capabilities().expect("capability")),
+            ["discoverSessions", "readStatus"]
+        );
+        assert_eq!(
+            observing.health_detail().as_deref(),
+            Some(AGENT_NOT_STARTED_DETAIL)
+        );
+        // La salute parte all'hub solo a questo punto: degradata, col motivo.
+        observing.report_health().expect("salute");
+        assert_eq!(
+            observing.last_health,
+            Some(Health {
+                state: HealthState::Degraded,
+                detail: Some(AGENT_NOT_STARTED_DETAIL.to_owned()),
+            })
+        );
+
+        // Una sessione elencata dall'agente prima della perdita non si
+        // dichiara più: le sessioni ACP non sono disponibili. Una osservata
+        // dal terminale, anche se elencata, resta dichiarata.
+        observing
+            .sessions
+            .insert("s-listed".into(), session(Link::Linked));
+        observing.sessions.insert("s-seen".into(), observed(4242));
+        assert!(!declared(&observing, "s-listed"));
+        assert!(declared(&observing, "s-seen"));
+        let declared_set = observing.declared_set(None);
+        assert!(declared_set.contains("s-seen") && !declared_set.contains("s-listed"));
+        // Senza il socket degli hook la sessione elencata si dichiara.
+        let mut plain = adapter();
+        plain
+            .sessions
+            .insert("s-listed".into(), session(Link::Linked));
+        assert!(declared(&plain, "s-listed"));
+
+        // L'handshake non completato entro la scadenza è la stessa perdita.
+        let mut late = observing_adapter();
+        late.agent = Agent::Initializing {
+            deadline: Instant::now() - Duration::from_secs(1),
+        };
+        late.tick().expect("scadenza");
+        assert_eq!(late.runtime_state(), RuntimeState::Degraded);
+        assert_eq!(
+            late.health_detail().as_deref(),
+            Some("the agent did not answer initialize in time")
+        );
+        let mut late = adapter();
+        late.agent = Agent::Initializing {
+            deadline: Instant::now() - Duration::from_secs(1),
+        };
+        late.tick().expect("scadenza");
+        assert_eq!(late.runtime_state(), RuntimeState::Unavailable);
+
+        // Una versione di protocollo diversa: senza il socket degli hook
+        // l'adapter esce in ordine; con il socket resta a osservare.
+        let other_version = json!({"protocolVersion": 2, "agentCapabilities": {}});
+        let mut plain = adapter();
+        plain
+            .handle_initialize_response(Some(&other_version), None)
+            .expect("versione");
+        assert!(plain.stop && plain.exit_notice.is_some());
+        assert_eq!(plain.runtime_state(), RuntimeState::Unavailable);
+        let mut observing = observing_adapter();
+        observing
+            .handle_initialize_response(Some(&other_version), None)
+            .expect("versione");
+        assert!(!observing.stop && observing.exit_notice.is_none());
+        assert_eq!(observing.runtime_state(), RuntimeState::Degraded);
+    }
+
+    // --- Sessioni osservate dal terminale (AD-057) ---------------------------
+
+    fn names(capabilities: &[CapabilityId]) -> Vec<&str> {
+        capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn an_observed_session_declares_only_read_status() {
+        let mut adapter = adapter();
+        adapter.agent = ready(json!({"loadSession": true}));
+        // Anche con un collegamento all'agente: il processo vive nel terminale.
+        for link in [Link::None, Link::Unsupported, Link::Linked] {
+            let session = SessionEntry {
+                link,
+                ..observed(4242)
+            };
+            let (declared, unavailable) =
+                adapter.session_capabilities(&session).expect("capability");
+            assert_eq!(names(&declared), ["readStatus"], "{link:?}");
+            assert_eq!(session.mode(), SessionMode::Observed, "{link:?}");
+            let reasons: Vec<(String, UnavailableCapabilityReason)> = unavailable
+                .iter()
+                .map(|entry| (entry.capability.as_str().to_owned(), entry.reason))
+                .collect();
+            for capability in OPERATION_CAPABILITIES {
+                assert!(
+                    reasons.contains(&(
+                        capability.to_string(),
+                        UnavailableCapabilityReason::SessionNotPrepared
+                    )),
+                    "{link:?}: {capability}"
+                );
+            }
+            assert_eq!(
+                reasons.len(),
+                UNAVAILABLE_CAPABILITIES.len() + OPERATION_CAPABILITIES.len()
+            );
+            assert!(
+                unavailable
+                    .iter()
+                    .all(|entry| !declared.contains(&entry.capability)),
+                "{link:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_session_is_listed_or_observed() {
+        let mut adapter = adapter();
+        adapter
+            .sessions
+            .insert("s-listed".into(), session(Link::None));
+        assert!(declared(&adapter, "s-listed"));
+        let gone = SessionEntry {
+            listed: false,
+            ..session(Link::None)
+        };
+        assert!(!adapter.is_declared(&gone, gone.listed));
+        adapter.sessions.insert("s-seen".into(), observed(4242));
+        assert!(declared(&adapter, "s-seen"));
+        // Osservata e non elencata: dichiarata lo stesso.
+        assert!(adapter.is_declared(
+            &SessionEntry {
+                listed: false,
+                ..observed(4242)
+            },
+            false
+        ));
+
+        // L'elenco di una discovery: le sessioni dell'elenco più quelle
+        // osservate, che non dipendono dall'agente.
+        adapter.sessions.insert(
+            "s-gone".into(),
+            SessionEntry {
+                listed: false,
+                ..session(Link::None)
+            },
+        );
+        let empty = BTreeSet::new();
+        assert_eq!(
+            adapter.declared_set(Some(&empty)),
+            ["s-seen"]
+                .map(String::from)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        let all = adapter.declared_set(None);
+        assert!(all.contains("s-listed") && all.contains("s-seen") && !all.contains("s-gone"));
+    }
+
+    #[test]
+    fn prune_keeps_what_the_hub_still_tracks() {
+        let mut adapter = adapter();
+        let entry = |key: &str, attached: bool, link: Link, observed: Option<u32>| {
+            (
+                key.to_owned(),
+                SessionEntry {
+                    listed: false,
+                    attached,
+                    link,
+                    observed: observed.map(|pid| Observed { pid }),
+                    ..session(link)
+                },
+            )
+        };
+        for (key, value) in [
+            entry("s-attached", true, Link::None, None),
+            entry("s-free", false, Link::None, None),
+            entry("s-linked", false, Link::Linked, None),
+            entry("s-seen", false, Link::None, Some(4242)),
+        ] {
+            adapter.sessions.insert(key, value);
+        }
+        adapter.prune_undeclared();
+        assert_eq!(
+            adapter.sessions.keys().cloned().collect::<Vec<_>>(),
+            ["s-attached", "s-linked", "s-seen"]
+        );
+        // Una richiesta aperta tiene la sua sessione, qualunque cosa ne dica
+        // l'elenco: il dispatcher la chiude per identificativo.
+        adapter.sessions.insert(
+            "s-request".into(),
+            entry("s-request", false, Link::None, None).1,
+        );
+        adapter.interactions.insert(
+            "acp.r.1.1".into(),
+            Interaction {
+                request_id: "acp.r.1.1".into(),
+                request_id_value: RequestId::new("acp.r.1.1").expect("id"),
+                session_key: "s-request".into(),
+                session_id: SessionId::new("acp:s-request").expect("id"),
+                kind: InteractionKind::Approval,
+                description: String::new(),
+                digest: action::action_digest(&["acp", "x", "y"]),
+                reported_risk: None,
+                expires_at_unix_ms: 0,
+                deadline: Instant::now(),
+                raised: false,
+                server_id: None,
+                options: Vec::new(),
+                decided: false,
+            },
+        );
+        adapter.prune_undeclared();
+        assert!(adapter.sessions.contains_key("s-request"));
+    }
+
+    #[test]
+    fn an_attach_for_a_session_that_is_not_represented_is_remembered() {
+        let mut adapter = adapter();
+        let id = SessionId::new("acp:s-late").expect("id");
+        adapter
+            .handle_attach(Attach { session_id: id })
+            .expect("attach");
+        assert!(adapter.late_attaches.contains("acp:s-late"));
+        adapter
+            .insert_session("s-late", "/tmp/work".into(), true, None)
+            .expect("sessione");
+        let session = &adapter.sessions["s-late"];
+        assert!(session.attached, "l'hub la ritiene collegata");
+        assert!(adapter.late_attaches.is_empty());
+        // Una sessione che l'hub non ha collegato nasce scollegata.
+        adapter
+            .insert_session("s-new", "/tmp/work".into(), true, None)
+            .expect("sessione");
+        assert!(!adapter.sessions["s-new"].attached);
+    }
+
+    #[test]
+    fn losing_the_agent_keeps_the_state_of_the_observed_sessions() {
+        let mut adapter = adapter();
+        let mut seen = observed(4242);
+        seen.state = SessionState::Working;
+        seen.revision = 2;
+        adapter.sessions.insert("s-seen".into(), seen);
+        adapter
+            .sessions
+            .insert("s-listed".into(), session(Link::None));
+        adapter
+            .agent_lost("the agent process has exited")
+            .expect("perdita");
+        assert_eq!(adapter.sessions["s-seen"].state, SessionState::Working);
+        assert_eq!(adapter.sessions["s-seen"].revision, 2);
+        assert_eq!(adapter.sessions["s-listed"].state, SessionState::Unknown);
+        assert_eq!(adapter.sessions["s-listed"].revision, 1);
+    }
+
+    #[cfg(unix)]
+    fn signal(
+        event: &str,
+        session_id: &str,
+        pid: u32,
+        cwd: &str,
+        detail: Option<&str>,
+    ) -> hook::SignalFrame {
+        hook::SignalFrame::new(event, session_id, pid, cwd, detail).expect("cornice")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_signals_follow_the_table_and_skip_the_child_and_other_roots() {
+        let mut adapter = adapter();
+        adapter.agent_pid = Some(777);
+        let cwd = "/tmp/work";
+        // Il figlio dell'adapter e una sessione fuori radice non si
+        // rappresentano, nemmeno con `SessionStart`.
+        for (pid, cwd) in [(777, cwd), (4242, "/tmp/other"), (4242, "/tmp/work-evil")] {
+            adapter
+                .handle_hook_signal(signal(
+                    hook::SESSION_START,
+                    "g-1",
+                    pid,
+                    cwd,
+                    Some("startup"),
+                ))
+                .expect("segnale");
+        }
+        assert!(adapter.sessions.is_empty());
+        // `SessionStart`: dichiarata, stato non noto.
+        adapter
+            .handle_hook_signal(signal(
+                hook::SESSION_START,
+                "g-1",
+                4242,
+                cwd,
+                Some("resume"),
+            ))
+            .expect("segnale");
+        let entry = &adapter.sessions["g-1"];
+        assert!(adapter.is_declared(entry, entry.listed) && !entry.listed);
+        assert_eq!(entry.observed, Some(Observed { pid: 4242 }));
+        assert_eq!(entry.state, SessionState::Unknown);
+        assert_eq!(entry.cwd, cwd);
+        // Un evento che questa revisione non usa, o un avviso diverso da
+        // `ToolPermission`, non cambia nulla.
+        adapter
+            .handle_hook_signal(signal("PreCompress", "g-1", 4242, cwd, None))
+            .expect("segnale");
+        adapter
+            .handle_hook_signal(signal(hook::NOTIFICATION, "g-1", 4242, cwd, None))
+            .expect("segnale");
+        assert_eq!(adapter.sessions["g-1"].state, SessionState::Unknown);
+        // Il turno: lavora, chiede un'autorizzazione, torna a lavorare e
+        // infine attende l'utente.
+        for (event, detail, expected) in [
+            (hook::BEFORE_AGENT, None, SessionState::Working),
+            (hook::BEFORE_TOOL, None, SessionState::Working),
+            (
+                hook::NOTIFICATION,
+                Some(hook::TOOL_PERMISSION),
+                SessionState::Approval,
+            ),
+            (hook::AFTER_TOOL, None, SessionState::Working),
+            (hook::BEFORE_MODEL, None, SessionState::Working),
+            (hook::AFTER_AGENT, None, SessionState::Input),
+        ] {
+            adapter
+                .handle_hook_signal(signal(event, "g-1", 4242, cwd, detail))
+                .expect("segnale");
+            assert_eq!(adapter.sessions["g-1"].state, expected, "{event}");
+        }
+        // L'ultimo segnale dice di che processo è la sessione.
+        adapter
+            .handle_hook_signal(signal(hook::BEFORE_AGENT, "g-1", 5_000, cwd, None))
+            .expect("segnale");
+        assert_eq!(
+            adapter.sessions["g-1"].observed,
+            Some(Observed { pid: 5_000 })
+        );
+        // `SessionEnd`: non più dichiarata.
+        adapter
+            .handle_hook_signal(signal(hook::SESSION_END, "g-1", 5_000, cwd, Some("exit")))
+            .expect("segnale");
+        let entry = &adapter.sessions["g-1"];
+        assert!(!adapter.is_declared(entry, entry.listed));
+        assert_eq!(entry.observed, None);
+        assert_eq!(entry.state, SessionState::Unknown);
+        // Mai collegata all'hub: alla discovery successiva sparisce.
+        adapter.prune_undeclared();
+        assert!(adapter.sessions.is_empty());
+        // Una sessione elencata dall'agente, osservata dal terminale, resta
+        // dichiarata dopo `SessionEnd` con stato non noto.
+        adapter
+            .sessions
+            .insert("s-alpha".into(), session(Link::None));
+        adapter
+            .handle_hook_signal(signal(hook::BEFORE_AGENT, "s-alpha", 4242, cwd, None))
+            .expect("segnale");
+        assert!(declared(&adapter, "s-alpha"));
+        assert_eq!(adapter.sessions["s-alpha"].state, SessionState::Working);
+        adapter
+            .handle_hook_signal(signal(
+                hook::SESSION_END,
+                "s-alpha",
+                4242,
+                cwd,
+                Some("exit"),
+            ))
+            .expect("segnale");
+        let entry = &adapter.sessions["s-alpha"];
+        assert!(entry.listed && entry.observed.is_none());
+        assert_eq!(entry.state, SessionState::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_session_that_returns_stays_attached_to_the_hub() {
+        let mut adapter = adapter();
+        let cwd = "/tmp/work";
+        // L'hub ha collegato la sessione e ne ha applicato tre eventi.
+        adapter.sessions.insert("g-1".into(), observed(4242));
+        let entry = adapter.sessions.get_mut("g-1").expect("sessione");
+        entry.listed = false;
+        entry.attached = true;
+        entry.state = SessionState::Input;
+        entry.revision = 3;
+        adapter
+            .handle_hook_signal(signal(hook::SESSION_END, "g-1", 4242, cwd, Some("clear")))
+            .expect("segnale");
+        let session = &adapter.sessions["g-1"];
+        assert!(!adapter.is_declared(session, session.listed));
+        adapter.prune_undeclared();
+        assert!(
+            adapter.sessions.contains_key("g-1"),
+            "l'hub la ritiene collegata"
+        );
+        // `SessionStart` sulla stessa sessione (`clear`, `resume`): torna
+        // dichiarata con stato non noto e un evento nuovo, anche se lo stato
+        // era già `unknown`.
+        adapter
+            .handle_hook_signal(signal(
+                hook::SESSION_START,
+                "g-1",
+                5_000,
+                cwd,
+                Some("clear"),
+            ))
+            .expect("segnale");
+        let session = &adapter.sessions["g-1"];
+        assert!(adapter.is_declared(session, session.listed) && session.attached);
+        assert_eq!(session.state, SessionState::Unknown);
+        assert_eq!(session.revision, 4);
+        assert_eq!(session.observed, Some(Observed { pid: 5_000 }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_is_gone_ends_the_observation() {
+        let mut adapter = adapter();
+        // Un processo già terminato e raccolto, e uno vivo: questo. Le
+        // sessioni sono osservate e non elencate dall'agente.
+        let seen = |pid: u32| SessionEntry {
+            listed: false,
+            ..observed(pid)
+        };
+        let mut short = std::process::Command::new("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("processo breve");
+        let dead = short.id();
+        short.wait().expect("attesa");
+        adapter.sessions.insert("g-dead".into(), seen(dead));
+        adapter
+            .sessions
+            .insert("g-alive".into(), seen(std::process::id()));
+        let before = Instant::now();
+        // Fuori intervallo non si controlla.
+        adapter.check_observed(before).expect("controllo");
+        assert_eq!(
+            adapter.sessions["g-dead"].observed,
+            Some(Observed { pid: dead })
+        );
+        adapter
+            .check_observed(before + LIVENESS_INTERVAL)
+            .expect("controllo");
+        assert_eq!(adapter.sessions["g-dead"].observed, None);
+        assert!(!declared(&adapter, "g-dead"));
+        assert_eq!(
+            adapter.sessions["g-alive"].observed,
+            Some(Observed {
+                pid: std::process::id()
+            })
+        );
+        assert!(declared(&adapter, "g-alive"));
+        // Il controllo successivo non è dovuto prima di un intervallo.
+        adapter.sessions.insert("g-dead-2".into(), seen(dead));
+        adapter
+            .check_observed(before + LIVENESS_INTERVAL + Duration::from_millis(500))
+            .expect("controllo");
+        assert!(adapter.sessions["g-dead-2"].observed.is_some());
     }
 }

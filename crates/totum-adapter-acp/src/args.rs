@@ -63,6 +63,10 @@ pub struct Config {
     pub home: Option<PathBuf>,
     /// `PATH` del figlio.
     pub path: Option<OsString>,
+    /// Socket locale su cui l'eseguibile `totum-gemini-hook` inoltra lo stato
+    /// delle sessioni di Gemini CLI avviate nel terminale (AD-057); `None`
+    /// senza osservazione.
+    pub hook_socket: Option<PathBuf>,
     pub decision_timeout: Duration,
 }
 
@@ -78,6 +82,7 @@ impl Config {
         let mut observe_root = None;
         let mut home = None;
         let mut path = None;
+        let mut hook_socket = None;
         let mut decision_timeout_ms = DEFAULT_DECISION_TIMEOUT_MS;
 
         let mut iter = args.into_iter().map(Into::into);
@@ -115,6 +120,7 @@ impl Config {
                     }
                     path = Some(OsString::from(value));
                 }
+                "--hook-socket" => hook_socket = Some(absolute_path("--hook-socket", &value()?)?),
                 "--decision-timeout-ms" => {
                     let raw = value()?;
                     let parsed = raw.parse::<u64>().map_err(|_| {
@@ -142,6 +148,7 @@ impl Config {
             observe_root: require("--observe-root", observe_root)?,
             home,
             path,
+            hook_socket,
             decision_timeout: Duration::from_millis(decision_timeout_ms),
         })
     }
@@ -216,6 +223,31 @@ mod tests {
         assert_eq!(config.decision_timeout, Duration::from_secs(60));
         // Il profilo aggiunge i suoi argomenti dopo quelli dell'utente.
         assert_eq!(config.profile.agent_args, &["--acp"]);
+        assert!(config.hook_socket.is_none());
+    }
+
+    #[test]
+    fn the_hook_socket_is_optional_and_absolute() {
+        let mut args = base();
+        args.extend(["--hook-socket".into(), "/t/hooks/gemini.sock".into()]);
+        let config = Config::parse(args).unwrap();
+        assert_eq!(
+            config.hook_socket,
+            Some(PathBuf::from("/t/hooks/gemini.sock"))
+        );
+
+        let mut args = base();
+        args.extend(["--hook-socket".into(), "relative.sock".into()]);
+        assert_eq!(
+            Config::parse(args).unwrap_err().message,
+            "--hook-socket must be an absolute path"
+        );
+        let mut args = base();
+        args.push("--hook-socket".into());
+        assert_eq!(
+            Config::parse(args).unwrap_err().message,
+            "missing value for --hook-socket"
+        );
     }
 
     #[test]

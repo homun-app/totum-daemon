@@ -25,6 +25,13 @@ vivo.
 - **Mutazioni**: `approve`/`reject` sui permessi, con le sole opzioni
   `allow_once` e `reject_once` (mai `allow_always`); `reply` con un prompt di
   testo; `stop` con `session/cancel`.
+- **Sessioni del terminale** (AD-057): con `--hook-socket` l'adapter riceve
+  gli hook di Gemini CLI e dichiara anche le sessioni avviate a mano nel
+  terminale, con la sola lettura dello stato — `unknown`, `working`,
+  `approval`, `input` — e senza alcun contenuto. L'osservazione non dipende
+  dall'agente ACP: se l'agente non parte, non completa l'handshake o termina,
+  l'adapter resta attivo con il runtime `degraded`, dichiara le sole sessioni
+  osservate e le sessioni ACP non sono disponibili.
 - **Test**: prove unitarie e d'integrazione con un agente ACP finto
   (`totum-acp-fake-agent`, soltanto di prova, mai avviato dal daemon); la
   prova dal vivo contro Gemini CLI è ignorata e la esegue a mano il
@@ -48,10 +55,43 @@ vuoto.
 | `--home <percorso>` | no | `HOME` del figlio, dove l'agente ha già salvato le credenziali |
 | `--path <valore>` | no | `PATH` del figlio |
 | `--decision-timeout-ms <n>` | no | da 1 000 a 300 000, predefinito 300 000 |
+| `--hook-socket <percorso>` | no | socket locale (macOS e Linux) su cui `totum-gemini-hook` inoltra lo stato delle sessioni del terminale |
 
 Uso scorretto: uscita 2. Errori operativi: uscita 1. Se l'agente risponde a
 `initialize` con una versione di protocollo diversa da 1, il runtime è
 dichiarato `unavailable`, l'agente è chiuso in ordine e l'adapter esce con 0.
+Con `--hook-socket` è diverso: un agente che non parte, non completa
+l'handshake o termina non ferma l'adapter, che resta a osservare il terminale
+con il runtime `degraded` e il motivo nel messaggio di salute.
+
+## Hook di Gemini CLI
+
+Le sessioni di Gemini CLI avviate a mano nel terminale non passano da ACP.
+L'estensione di Totum per Gemini CLI — la cartella che `extension::compose`
+scrive e che il passo dell'installazione collega con
+`gemini extensions link` — registra un hook per ciascuno dei sette eventi che
+servono; l'hook è il binario `totum-gemini-hook`, che inoltra all'adapter sul
+socket dato con `--hook-socket` un segnale minimo — evento, `sessionId`,
+`cwd`, PID del processo `gemini` — e risponde sempre `{}` con uscita 0, entro
+1 s: un guasto di Totum non può bloccare Gemini né decidere per lui. Nessun
+contenuto attraversa il socket.
+
+| Evento | Stato della sessione |
+|---|---|
+| `SessionStart` | dichiarata, `unknown` |
+| `BeforeAgent`, `BeforeTool`, `AfterTool` | `working` |
+| `Notification` (`ToolPermission`) | `approval`, osservata: l'approvazione resta nel terminale |
+| `AfterAgent` | `input` |
+| `SessionEnd` | non più dichiarata |
+
+Le sessioni osservate hanno la sola capacità `readStatus`; non si collegano
+all'agente e non ricevono operazioni. Collegare l'estensione non basta: gli
+hook devono essere accesi, e di questo si occupa il passo dell'installazione.
+In Gemini CLI fra la v0.15 e la v0.20 girano soltanto con
+`tools.enableHooks: true` nelle impostazioni (spento per predefinito); dalla
+v0.28 l'impostazione non esiste più e vale il consenso dato al collegamento,
+quindi il controllo va ripetuto sulla versione installata.
+Specifica, limiti e prove: [docs/adapter-acp-gemini-hooks.md](../../docs/adapter-acp-gemini-hooks.md).
 
 ## Ciò che l'adapter non fa
 
@@ -72,4 +112,10 @@ dichiarato `unavailable`, l'agente è chiuso in ordine e l'adapter esce con 0.
 - Una riga dell'agente che non si legge, o che supera il limite, degrada il
   runtime fino alla discovery che lo riporta; poi torna disponibile.
 - L'adapter non riavvia l'agente: se il figlio termina, il runtime resta
-  `unavailable` finché l'hub non riavvia l'adapter.
+  `unavailable` finché l'hub non riavvia l'adapter — `degraded` con
+  `--hook-socket`, quando le sessioni osservate dal terminale restano
+  dichiarate e le sessioni ACP non sono disponibili.
+- Delle sessioni del terminale l'adapter sa soltanto lo stato, dal processo e
+  dagli hook: con più strumenti in parallelo lo stato può tornare `working`
+  mentre un'autorizzazione è ancora aperta, e un processo terminato senza
+  `SessionEnd` esce dalla discovery entro due secondi.

@@ -41,10 +41,12 @@ pub fn neutral_title(kind: Option<ToolKind>) -> &'static str {
 /// Descrizione mostrata a chi approva: il titolo neutro della categoria, poi
 /// `: ` e il `title` della chiamata dell'agente neutralizzato — i caratteri
 /// ingannevoli, di controllo e bidirezionali diventano spazi e gli spazi
-/// bianchi si comprimono in uno —, il tutto troncato a 256 caratteri, il
-/// limite di un'etichetta breve del contratto. Se `title` manca, è vuoto o
-/// resta vuoto dopo la neutralizzazione, la descrizione è il solo titolo
-/// neutro.
+/// bianchi si comprimono in uno —, il tutto entro 256 caratteri, il limite di
+/// un'etichetta breve del contratto. Oltre, restano i primi 190 caratteri,
+/// `…` e gli ultimi 65, come nell'adapter di Claude Code: la parte che conta
+/// di un comando lungo è spesso in coda e chi approva deve vederla. Se
+/// `title` manca, è vuoto o resta vuoto dopo la neutralizzazione, la
+/// descrizione è il solo titolo neutro.
 pub fn describe(kind: Option<ToolKind>, title: Option<&str>) -> String {
     let neutral = neutral_title(kind);
     let title = title.map(ids::neutralize).unwrap_or_default();
@@ -268,22 +270,29 @@ mod tests {
         assert_eq!(description.chars().count(), 256);
         assert_eq!(description, format!("{execute}{fits}"));
 
-        // Col 219 si tronca: i primi 254 caratteri, un'ellisse, l'ultimo.
+        // Col 219 si tronca: i primi 190 caratteri — la categoria intera e
+        // l'inizio del titolo —, un'ellisse e gli ultimi 65, come nell'adapter
+        // di Claude Code.
         let over = format!("{fits}y");
         let description = describe(Some(ToolKind::Execute), Some(&over));
-        let head: String = over.chars().take(254 - execute.chars().count()).collect();
-        assert_eq!(description, format!("{execute}{head}…y"));
+        let head: String = over.chars().take(190 - execute.chars().count()).collect();
+        assert_eq!(description, format!("{execute}{head}…{}", "y".repeat(65)));
         assert_shown(&description);
 
-        // Un titolo molto lungo: la categoria resta leggibile in testa e in
-        // coda restano un'ellisse e l'ultimo carattere.
-        let title = format!("Run shell command: {}", "x".repeat(600));
+        // Un titolo molto lungo, un comando di cui la parte pericolosa sta in
+        // coda: la categoria resta leggibile in testa e la coda mostra gli
+        // ultimi 65 caratteri, non uno solo.
+        let tail = "; rm -rf /tmp/build";
+        let title = format!("Run shell command: {}{tail}", "x".repeat(300));
         let description = describe(Some(ToolKind::Execute), Some(&title));
-        assert!(
-            description
-                .starts_with("Esecuzione di un comando o di codice: Run shell command: xxxx")
+        assert_eq!(
+            description,
+            format!(
+                "{execute}Run shell command: {}…{}{tail}",
+                "x".repeat(190 - execute.chars().count() - "Run shell command: ".chars().count()),
+                "x".repeat(65 - tail.chars().count()),
+            )
         );
-        assert!(description.ends_with("…x"));
         assert_shown(&description);
 
         // Un titolo lungo per soli spazi si comprime e non si tronca.
@@ -295,7 +304,14 @@ mod tests {
 
         // Si taglia fra un carattere e l'altro, mai dentro uno.
         let description = describe(Some(ToolKind::Execute), Some(&"⚡".repeat(300)));
-        assert_eq!(description.chars().count(), 256);
+        assert_eq!(
+            description,
+            format!(
+                "{execute}{}…{}",
+                "⚡".repeat(190 - execute.chars().count()),
+                "⚡".repeat(65)
+            )
+        );
         assert_shown(&description);
     }
 
