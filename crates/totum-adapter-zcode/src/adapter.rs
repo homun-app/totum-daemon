@@ -1374,7 +1374,13 @@ impl Adapter {
         let description = action::describe_tool(tool_name, input);
         let mut input_text = serde_json::to_string(input).unwrap_or_default();
         if input_text.len() > 4096 {
-            input_text.truncate(4096);
+            // Taglio su un confine di carattere: un taglio dentro un carattere
+            // multibyte farebbe cadere l'adapter.
+            let mut end = 4096;
+            while !input_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            input_text.truncate(end);
         }
         let digest = action::action_digest(&[
             "zcode",
@@ -1816,41 +1822,35 @@ fn parse_session_summary(item: &Value) -> Option<(String, String, String, String
     Some((zcode_id, workspace_path, status, kind))
 }
 
+/// Le risposte di ZCode per approvare e rifiutare. «approve» di Totum vale
+/// una volta sola: si usa soltanto l'opzione `allow_once`, mai `allow_always`
+/// né un'altra `allow*` che allarghi il permesso oltre la richiesta.
 fn permission_responses(options: Option<&Value>) -> (Value, Value) {
     let mut allow = None;
-    let mut allow_always = None;
     let mut deny = None;
     if let Some(options) = options.and_then(Value::as_array) {
         for option in options {
             let kind = option.get("kind").and_then(Value::as_str).unwrap_or("");
-            let response = option.get("response").cloned().unwrap_or_else(|| {
-                if kind.starts_with("allow") {
-                    json!({"decision": "allow", "reason": "Approved"})
-                } else {
-                    json!({"decision": "deny", "reason": "Denied"})
-                }
-            });
             match kind {
-                "allow_once" if allow.is_none() => allow = Some(response),
-                "allow_always" if allow_always.is_none() => allow_always = Some(response),
-                "deny" if deny.is_none() => deny = Some(response),
-                _ => {}
-            }
-        }
-        if allow.is_none() {
-            for option in options {
-                let kind = option.get("kind").and_then(Value::as_str).unwrap_or("");
-                if kind.starts_with("allow") {
-                    allow = option.get("response").cloned();
-                    break;
+                "allow_once" if allow.is_none() => {
+                    allow = Some(option.get("response").cloned().unwrap_or_else(
+                        || json!({"decision": "allow", "reason": "Approved once"}),
+                    ));
                 }
+                "deny" if deny.is_none() => {
+                    deny = Some(
+                        option
+                            .get("response")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"decision": "deny", "reason": "Denied"})),
+                    );
+                }
+                _ => {}
             }
         }
     }
     (
-        allow
-            .or(allow_always)
-            .unwrap_or_else(|| json!({"decision": "allow", "reason": "Approved once"})),
+        allow.unwrap_or_else(|| json!({"decision": "allow", "reason": "Approved once"})),
         deny.unwrap_or_else(|| json!({"decision": "deny", "reason": "Denied"})),
     )
 }
@@ -2104,5 +2104,35 @@ pub fn run() -> Result<(), Exit> {
             }
         }
         adapter.tick()?;
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn approve_never_becomes_allow_always() {
+        let options = json!([
+            {"kind": "allow_always", "response": {"decision": "always"}},
+            {"kind": "allow_session", "response": {"decision": "session"}},
+            {"kind": "deny", "response": {"decision": "no"}},
+        ]);
+        let (allow, deny) = permission_responses(Some(&options));
+        assert_eq!(
+            allow,
+            json!({"decision": "allow", "reason": "Approved once"})
+        );
+        assert_eq!(deny, json!({"decision": "no"}));
+    }
+
+    #[test]
+    fn approve_uses_the_single_use_option() {
+        let options = json!([
+            {"kind": "allow_always", "response": {"decision": "always"}},
+            {"kind": "allow_once", "response": {"decision": "once"}},
+        ]);
+        let (allow, _) = permission_responses(Some(&options));
+        assert_eq!(allow, json!({"decision": "once"}));
     }
 }

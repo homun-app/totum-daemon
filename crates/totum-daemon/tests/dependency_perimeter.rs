@@ -14,7 +14,9 @@ use std::process::Command;
 
 use serde::Deserialize;
 
-const WORKSPACE_PACKAGES: [&str; 4] = [
+const WORKSPACE_PACKAGES: [&str; 6] = [
+    "totum-adapter-claude-code",
+    "totum-adapter-zcode",
     "totum-cli",
     "totum-contract",
     "totum-daemon",
@@ -168,7 +170,10 @@ const APPROVED_DEPENDENCIES: [&str; 126] = [
 /// i contratti in produzione e la libreria del daemon soltanto nelle prove
 /// d'integrazione dell'host. Il nome dell'edge è il nome del crate, con il
 /// trattino trasformato in underscore.
-const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 5] = [
+const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 7] = [
+    // Adapter di prodotto nel repository pubblico (AD-053): soltanto i contratti.
+    ("totum-adapter-claude-code", "totum_contract", &["normal"]),
+    ("totum-adapter-zcode", "totum_contract", &["normal"]),
     ("totum-daemon", "totum_contract", &["normal"]),
     ("totum-cli", "totum_daemon", &["normal"]),
     // Prove della console di pairing (D12 P6): un endpoint amministrativo
@@ -180,7 +185,14 @@ const WORKSPACE_INTERNAL_EDGES: [(&str, &str, &[&str]); 5] = [
 
 /// Dipendenze esterne dirette ammesse per ogni pacchetto del workspace, con i
 /// tipi effettivamente dichiarati: normali, di sviluppo o di build.
-const WORKSPACE_EDGES: [(&str, &str, &[&str]); 24] = [
+const WORKSPACE_EDGES: [(&str, &str, &[&str]); 30] = [
+    // Adapter di Claude Code e ZCode (AD-053): crate già approvati.
+    ("totum-adapter-claude-code", "serde", &["normal"]),
+    ("totum-adapter-claude-code", "serde_json", &["normal"]),
+    ("totum-adapter-claude-code", "sha2", &["normal"]),
+    ("totum-adapter-zcode", "serde", &["normal"]),
+    ("totum-adapter-zcode", "serde_json", &["normal"]),
+    ("totum-adapter-zcode", "sha2", &["normal"]),
     // Matrice QR della console di pairing (D12 P6, AD-046).
     ("totum-cli", "qrcodegen", &["normal"]),
     ("totum-contract", "serde", &["normal"]),

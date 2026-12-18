@@ -29,6 +29,9 @@ pub(crate) fn args(session_id: &str, text: &str) -> Vec<OsString> {
     vec![
         OsString::from("--resume"),
         OsString::from(session_id),
+        // Fine delle opzioni: un testo dal telefono che comincia con `-` non
+        // diventa mai un'opzione di `claude`.
+        OsString::from("--"),
         OsString::from(text),
     ]
 }
@@ -137,8 +140,21 @@ mod tests {
             [
                 "--resume",
                 "5d2e8f14-3a6b-4c7d-8e9f-0a1b2c3d4e02",
+                "--",
                 "ciao Claude"
             ]
+        );
+    }
+
+    #[test]
+    fn a_text_that_looks_like_an_option_stays_a_prompt() {
+        let args: Vec<String> = args("s", "--dangerously-skip-permissions")
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["--resume", "s", "--", "--dangerously-skip-permissions"]
         );
     }
 

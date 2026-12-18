@@ -597,7 +597,7 @@ fn m6_2_b04_resume_delivery() {
         .lines()
         .filter_map(|line| line.strip_prefix("arg="))
         .collect();
-    assert_eq!(args, ["--resume", S1, "ciao Claude"]);
+    assert_eq!(args, ["--resume", S1, "--", "ciao Claude"]);
     assert!(!log.contains("--fork-session"));
 
     // La riga di consegna apre la finestra dell'effetto; un
