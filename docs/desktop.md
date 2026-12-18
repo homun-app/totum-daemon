@@ -102,3 +102,49 @@ JavaScript: `@fontsource-variable/geist`. Nessun'altra.
 
 1. Controlli di DA1 verdi in `apps/desktop`; nella radice `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` verdi.
 2. Prova a mano su macOS con un daemon vero: il popover mostra «Stopped» e «Start daemon»; Start lo avvia e lo stato diventa Running entro pochi secondi; `totum daemon stop` da terminale fa tornare il popover a Stopped da solo; Connections mostra canale, adapter e telefoni accoppiati; Revoke revoca davvero (`totum controllers` lo conferma); «Quit Totum» chiude l'applicazione e il daemon resta acceso (`totum status` lo conferma); «Stop daemon» chiede conferma e poi lo ferma.
+
+## DA3 — Pairing e notifiche
+
+Riferimento visivo: le schermate «Associare un telefono» e «Notifiche, revoca e daemon fermo» della bozza approvata. Come in DA2, solo dati che il daemon espone: niente indirizzo di rete nel pannello e niente conteggio dei tentativi residui.
+
+### Pairing
+
+- **Punto di partenza**: «Pair a phone» nel popover (sotto «Paired phones») e nell'intestazione di Connections. Apre la finestra `pairing` (420×560, con decorazioni, non ridimensionabile, centrata), una sola alla volta.
+- **Processo Rust**, modulo `pairing`, sui messaggi di D12 attraverso `admin::pairing_exchange`:
+  - `pairing_open` → `OpenPairing`; restituisce QR come SVG, codice breve, scadenza (`expiresAtMs`) e porta del canale ricavata dall'URI come fa la CLI. Il QR è disegnato in Rust con `qrcodegen` (la stessa versione `=1.8.0` della CLI), in un SVG senza script, con margine di 4 moduli; la webview non riceve l'URI.
+  - un thread interroga `PairingStatus` ogni 500 ms finché la finestra è aperta ed emette l'evento `pairing-status` solo sui cambi: fase, `pending` (nome, impronta, codice di verifica, `controllerId`), motivo.
+  - `pairing_confirm(pairingId, accepted)` → `PairingConfirm`; `PairingDecision` e `PairingError` tornano tipizzati.
+  - Se il canale TLS è spento (`channel` = `off` nello stato del daemon) l'apertura è preceduta da un riquadro «The phone channel is off» con il comando da usare (`totum channel enable`): l'app non lo accende da sola in DA3.
+- **Tre stati** come nella bozza:
+  1. **In ascolto**: «Scan this code with Totum», QR, «On your phone: Computers › Add › Scan.», conto alla rovescia, «Can't scan? Type this code instead» con il codice breve a gruppi di 3.
+  2. **Conferma locale** (`awaitingConfirmation`): «"<name>" wants to connect», impronta a gruppi di 4, codice di verifica a gruppi di 4, la nota sui permessi nulli (ADR-035), «Decline» e «Codes match, connect». Il pulsante di conferma non ha il focus all'apertura: Invio non conferma per sbaglio.
+  3. **Esito**: confermato («<name> is connected», «Open Connections», «Done») oppure scaduto/annullato/fallito con il motivo in parole e «New code».
+- Chiudere la finestra durante l'ascolto non la annulla sul daemon (la superficie A non ha un messaggio di annullamento): la finestra del daemon scade da sola. Durante la conferma, chiudere equivale a «Decline».
+- Dopo una conferma, Connections ricarica i controller.
+
+### Notifiche di sistema
+
+- Plugin `tauri-plugin-notification` 2. Il permesso si chiede la prima volta che serve una notifica (il primo avvio guidato arriva in DA5).
+- Solo ciò che riguarda il computer, come nella bozza; le richieste degli agenti restano sul telefono. Notifiche di DA3, decise nel processo Rust a partire dai cambi di stato già osservati, con una funzione pura testabile:
+  - **Un telefono aspetta la conferma**: «A phone wants to connect» — «"<name>" is waiting for your confirmation. Code <code>.» (se la finestra `pairing` non ha il focus);
+  - **Un agente non riparte**: «<agent> won't start» — «N failed attempts in a row. Totum keeps retrying.» al passaggio di `consecutiveFailures` da 2 a 3, una volta per serie;
+  - **Il daemon si è fermato da solo**: «The daemon stopped» — «Your phones no longer get updates.» al passaggio running → stopped non causato da «Stop daemon» o «Restart» dell'app.
+- Nessuna notifica per «sessions waiting» né per gli aggiornamenti (dati non disponibili, DA7). Ogni notifica avrà un interruttore nelle impostazioni di DA4; in DA3 sono tutte accese.
+
+### Icona nella barra
+
+- Tre aspetti, scelti dalla vista del daemon: normale (template), **attesa** (sessioni in `approval`/`input` o pairing in conferma: icona con un puntino ambra `#D97757`, non template), **fermo** (template al 40% di opacità). Su Windows e Linux le stesse tre varianti a colori.
+
+### Dipendenze nuove
+
+Rust: `tauri-plugin-notification` 2, `qrcodegen` `=1.8.0`. JavaScript: nessuna (le notifiche partono dal processo Rust).
+
+### Prove
+
+- Rust: SVG del QR (dimensione, nessun elemento attivo); traduzione di `PairingStatusReport` nella vista; funzione delle notifiche (agente alla terza caduta una sola volta, daemon fermo non segnalato dopo «Stop daemon», telefono in attesa); scelta dell'aspetto dell'icona.
+- Frontend: i tre stati della finestra di pairing e i motivi di fallimento; parità delle chiavi fra le lingue.
+
+### Accettazione
+
+1. Controlli di DA2 verdi.
+2. Prova a mano su macOS con il canale acceso e il client Flutter (o il probe di D13): QR visibile e leggibile, conferma con codici uguali, telefono in Connections; un secondo tentativo rifiutato con «Decline»; una finestra lasciata scadere mostra «The code expired». Notifica del telefono in attesa con la finestra in secondo piano; `kill -9` del daemon produce «The daemon stopped», «Stop daemon» no.
