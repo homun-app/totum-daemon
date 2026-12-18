@@ -18,6 +18,7 @@ const handlers = {
   onRestart: noop,
   onPair: noop,
   onRevoke: async () => true,
+  onNavigate: noop,
   onDismissError: noop,
 };
 
@@ -167,6 +168,21 @@ describe("Connections", () => {
     expect(html).not.toContain("open ·");
   });
 
+  it("la barra laterale ha le due pagine della finestra, con Connections in rilievo", () => {
+    const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
+
+    expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">Settings</button>");
+    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
+    expect(html).toMatch(/class="nav nav--active" aria-current="page">/);
+    expect(html).toContain('aria-label="Pages"');
+    // Lo stato del daemon sta in fondo alla barra.
+    expect(html).toContain("Hub running");
+    // La pagina delle impostazioni non è aperta: niente delle sue sezioni.
+    expect(html).not.toContain("Appearance");
+    expect(html).not.toContain("Notifications");
+  });
+
   it("mostra l'elenco non disponibile quando il daemon non lo serve", () => {
     const html = plain(
       renderToString(
@@ -202,7 +218,10 @@ describe("Connections", () => {
     expect(html).toContain("Aperte: 5 · concluse: 1");
     expect(html).toContain(">Arresta daemon</button>");
     expect(html).toContain(">Associa un telefono</button>");
+    expect(html).toContain(">Connessioni</button>");
+    expect(html).toContain(">Impostazioni</button>");
     expect(html).not.toContain("Revoke");
+    expect(html).not.toContain(">Settings</button>");
   });
 
   it("la conferma dell'arresto ha i suoi testi nell'altra lingua", async () => {

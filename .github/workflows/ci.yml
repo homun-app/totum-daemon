@@ -246,7 +246,7 @@ jobs:
           "$PWD/target/debug/totum-daemon" --ci-root
 
   desktop:
-    name: desktop (DA1)
+    name: desktop (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -288,3 +288,32 @@ jobs:
       - name: Test the Rust process
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked
+
+  desktop-windows:
+    name: desktop (Windows clippy)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Install the frontend
+        run: pnpm install --frozen-lockfile
+      - name: Build the frontend
+        run: pnpm build
+      - name: Lint the Windows code with warnings as errors
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings

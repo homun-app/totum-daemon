@@ -1,32 +1,56 @@
 //! I file di lingua della webview sono l'unica fonte di ogni testo visibile,
-//! comprese le voci del menu nativo della barra dei menu, i titoli delle finestre
-//! Connections e di pairing e le notifiche di sistema: qui vengono letti con
-//! `serde_json` allo stesso modo in cui `src/i18n/index.ts` li importa.
+//! comprese le voci del menu nativo della barra dei menu, i titoli delle
+//! finestre Connections e di pairing e le notifiche di sistema: qui vengono
+//! letti con `serde_json` allo stesso modo in cui `src/i18n/index.ts` li
+//! importa.
+//!
+//! Da DA4 la lingua è quella delle preferenze dell'applicazione: [`labels`]
+//! legge i testi nella lingua davvero in uso, così il menu, i titoli e le
+//! notifiche cambiano insieme alla webview.
 //!
 //! Le notifiche sono composte nel processo Rust: [`interpolate`] sostituisce i
 //! segnaposto `{{nome}}` di i18next e [`plural`] sceglie la forma `_one` o
 //! `_other` come fa la webview.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
-use tauri::Result;
+use tauri::{AppHandle, Manager, Result, Runtime};
+
+use crate::settings;
 
 const ENGLISH: &str = include_str!("../../src/i18n/locales/en.json");
-#[cfg(test)]
-pub(crate) const ITALIAN: &str = include_str!("../../src/i18n/locales/it.json");
+const ITALIAN: &str = include_str!("../../src/i18n/locales/it.json");
 
 /// I testi che il processo Rust mostra fuori dalla webview.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Labels {
-    /// Voce del menu che apre la finestra Connections.
-    pub open: String,
-    /// Voce del menu che chiude l'applicazione, senza toccare il daemon.
-    pub quit: String,
-    /// Titolo della finestra Connections.
-    pub connections: String,
-    /// Titolo della finestra di pairing.
-    pub pairing: String,
+    /// Le voci del menu che il clic destro apre sull'icona.
+    pub menu: MenuLabels,
+    /// I titoli delle finestre con decorazioni.
+    pub windows: WindowLabels,
     /// I testi delle notifiche di sistema.
     pub notifications: Notices,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MenuLabels {
+    /// Voce che apre la finestra Connections.
+    pub open: String,
+    /// Voce che apre la finestra sulla pagina delle impostazioni.
+    pub settings: String,
+    /// Voce che chiude l'applicazione, senza toccare il daemon.
+    pub quit: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WindowLabels {
+    /// Titolo della finestra Connections.
+    pub connections: String,
+    /// Titolo della stessa finestra sulla pagina delle impostazioni.
+    pub settings: String,
+    /// Titolo della finestra di pairing.
+    pub pairing: String,
 }
 
 /// Un testo in due parti: il titolo e il corpo.
@@ -67,31 +91,59 @@ struct Messages {
 #[derive(Deserialize)]
 struct TrayKeys {
     open: String,
+    settings: String,
     quit: String,
 }
 
 #[derive(Deserialize)]
 struct WindowKeys {
     connections: String,
+    settings: String,
     pairing: String,
 }
 
+/// Il documento di una delle lingue incluse; qualunque altra è l'inglese, che è
+/// anche la lingua di ripiego.
+fn document(language: &str) -> &'static str {
+    match language {
+        "it" => ITALIAN,
+        _ => ENGLISH,
+    }
+}
+
 impl Labels {
-    /// In DA3 la lingua è sempre l'inglese, come nella webview.
-    pub fn english() -> Result<Self> {
-        Self::parse(ENGLISH).map_err(Into::into)
+    /// I testi nella lingua data, una di quelle incluse.
+    pub fn for_language(language: &str) -> Result<Self> {
+        Self::parse(document(language)).map_err(Into::into)
     }
 
     pub(crate) fn parse(document: &str) -> std::result::Result<Self, serde_json::Error> {
         let messages: Messages = serde_json::from_str(document)?;
         Ok(Self {
-            open: messages.tray.open,
-            quit: messages.tray.quit,
-            connections: messages.windows.connections,
-            pairing: messages.windows.pairing,
+            menu: MenuLabels {
+                open: messages.tray.open,
+                settings: messages.tray.settings,
+                quit: messages.tray.quit,
+            },
+            windows: WindowLabels {
+                connections: messages.windows.connections,
+                settings: messages.windows.settings,
+                pairing: messages.windows.pairing,
+            },
             notifications: messages.notifications,
         })
     }
+}
+
+/// I testi nella lingua che l'applicazione usa davvero: quella delle preferenze,
+/// se il processo le ha già caricate, altrimenti l'inglese.
+pub fn labels<R: Runtime>(app: &AppHandle<R>) -> Result<Labels> {
+    let language = app
+        .try_state::<Arc<settings::Store>>()
+        .map_or(settings::DEFAULT_LANGUAGE.to_owned(), |store| {
+            store.view().effective_language
+        });
+    Labels::for_language(&language)
 }
 
 /// Sostituisce i segnaposto `{{nome}}` di i18next con i valori dati, in un
@@ -131,17 +183,19 @@ pub(crate) fn plural<'a>(count: u64, one: &'a str, other: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{ITALIAN, Labels, interpolate, plural};
+    use super::{ITALIAN, Labels, document, interpolate, plural};
 
     const ENGLISH: &str = include_str!("../../src/i18n/locales/en.json");
 
     #[test]
     fn english_labels_are_those_of_the_specification() {
         let labels = Labels::parse(ENGLISH).expect("en.json must contain the tray menu");
-        assert_eq!(labels.open, "Open Totum");
-        assert_eq!(labels.quit, "Quit Totum");
-        assert_eq!(labels.connections, "Connections");
-        assert_eq!(labels.pairing, "Pair a phone");
+        assert_eq!(labels.menu.open, "Open Totum");
+        assert_eq!(labels.menu.settings, "Settings…");
+        assert_eq!(labels.menu.quit, "Quit Totum");
+        assert_eq!(labels.windows.connections, "Connections");
+        assert_eq!(labels.windows.settings, "Settings");
+        assert_eq!(labels.windows.pairing, "Pair a phone");
     }
 
     #[test]
@@ -150,10 +204,12 @@ mod tests {
             let labels =
                 Labels::parse(document).expect("the language file must contain the native texts");
             for text in [
-                &labels.open,
-                &labels.quit,
-                &labels.connections,
-                &labels.pairing,
+                &labels.menu.open,
+                &labels.menu.settings,
+                &labels.menu.quit,
+                &labels.windows.connections,
+                &labels.windows.settings,
+                &labels.windows.pairing,
                 &labels.notifications.daemon_stopped.title,
                 &labels.notifications.daemon_stopped.body,
                 &labels.notifications.agent_wont_start.title,
@@ -164,9 +220,32 @@ mod tests {
             ] {
                 assert!(!text.trim().is_empty(), "{labels:?}");
             }
-            assert_ne!(labels.open, labels.quit);
-            assert_ne!(labels.connections, labels.pairing);
+            // Ogni voce del menu e ogni titolo si distinguono.
+            assert_ne!(labels.menu.open, labels.menu.quit);
+            assert_ne!(labels.menu.open, labels.menu.settings);
+            assert_ne!(labels.menu.settings, labels.menu.quit);
+            assert_ne!(labels.windows.connections, labels.windows.pairing);
+            assert_ne!(labels.windows.connections, labels.windows.settings);
+            assert_ne!(labels.windows.settings, labels.windows.pairing);
         }
+    }
+
+    #[test]
+    fn the_labels_follow_the_language_in_use() {
+        assert_eq!(document("en"), ENGLISH);
+        assert_eq!(document("it"), ITALIAN);
+        // Una lingua che non c'è ricade sull'inglese, come fa la webview.
+        assert_eq!(document("fr"), ENGLISH);
+        assert_eq!(document(""), ENGLISH);
+        let italian = Labels::for_language("it").expect("it.json ha i testi nativi");
+        assert_eq!(italian.menu.open, "Apri Totum");
+        assert_eq!(italian.menu.settings, "Impostazioni…");
+        assert_eq!(italian.windows.settings, "Impostazioni");
+        // Il nome delle lingue è lo stesso del file di lingua dell'interfaccia.
+        assert_eq!(
+            Labels::for_language("xx").expect("ripiego").menu.open,
+            "Open Totum"
+        );
     }
 
     #[test]
@@ -198,38 +277,45 @@ mod tests {
     fn a_language_file_without_the_native_texts_is_rejected() {
         // Le tre notifiche, con i soli campi che il processo Rust legge.
         const NOTICES: &str = r#""notifications":{"daemonStopped":{"title":"t","body":"b"},"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}"#;
-        let cases: [(&str, &str); 7] = [
+        let cases: [(&str, &str); 9] = [
             // Manca tutta la sezione delle notifiche.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"}}"#,
                 "notifications",
             ),
             // Manca il titolo di una finestra.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections"},NOTICES}"#,
-                "pairing",
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"},NOTICES}"#,
+                "settings",
+            ),
+            // Manca una voce del menu.
+            (
+                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                "settings",
             ),
             // Manca il menu.
             (
-                r#"{"windows":{"connections":"Connections","pairing":"Pair"},NOTICES}"#,
+                r#"{"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
                 "tray",
             ),
             // Manca una notifica.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "agentWontStart",
             ),
             // Manca la forma plurale di una notifica.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
                 "body_one",
             ),
             // Manca una notifica intera.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "daemonStopped",
             ),
             (r#"{"popover":{"title":"Totum"}}"#, "tray"),
+            // Il menu senza la voce delle impostazioni.
+            (r#"{"tray":{"open":"Open","quit":"Quit"}}"#, "settings"),
         ];
         for (document, missing) in cases {
             let document = document.replace("NOTICES", NOTICES);
@@ -258,6 +344,9 @@ mod tests {
         assert_eq!(plural(0, "one", "other"), "other");
         assert_eq!(plural(1, "one", "other"), "one");
         assert_eq!(plural(3, "one", "other"), "other");
-        assert_eq!(Labels::english().expect("inglese").pairing, "Pair a phone");
+        assert_eq!(
+            Labels::for_language("en").expect("inglese").windows.pairing,
+            "Pair a phone"
+        );
     }
 }

@@ -5,17 +5,20 @@
 //! Tre notifiche, ognuna una funzione pura del cambiamento:
 //!
 //! - **un telefono aspetta la conferma** del pairing, se la finestra `pairing`
-//!   non ha il focus ([`on_pairing_change`]);
+//!   non ha il focus ([`on_pairing_change`]): sempre accesa, perché il pairing
+//!   ha bisogno dell'utente davanti;
 //! - **un agente non riparte**: alla terza caduta di fila, una volta per serie
 //!   ([`on_daemon_change`]);
 //! - **il daemon si è fermato da solo**: al passaggio da `running` a `stopped`
 //!   che non passa da «Stop daemon» o «Restart» dell'applicazione, perché
 //!   quelli pubblicano la fase transitiva `stopping` prima.
 //!
-//! Nessuna notifica per «sessions waiting» né per gli aggiornamenti. I testi
-//! vengono dai file di lingua, come ogni testo visibile, e il permesso si chiede
-//! la prima volta che serve una notifica: su macOS è il sistema a mostrarlo
-//! alla prima consegna.
+//! Da DA4 le ultime due seguono le preferenze dell'applicazione: le funzioni
+//! pure ricevono [`NotificationPreferences`] e non producono le notifiche
+//! spente. Nessuna notifica per «sessions waiting» né per gli aggiornamenti. I
+//! testi vengono dai file di lingua, nella lingua in uso, come ogni testo
+//! visibile, e il permesso si chiede la prima volta che serve una notifica:
+//! su macOS è il sistema a mostrarlo alla prima consegna.
 
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_notification::NotificationExt;
@@ -24,6 +27,7 @@ use crate::daemon::DaemonView;
 use crate::i18n::{self, Labels};
 use crate::pairing::PairingView;
 use crate::pairing::grouped;
+use crate::settings::NotificationPreferences;
 
 /// Dai fallimenti consecutivi in poi un agente «non riparte».
 pub const STUCK_FAILURES: u64 = 3;
@@ -40,13 +44,24 @@ pub enum Notice {
     PhoneWaiting { name: String, code: String },
 }
 
-/// Le notifiche che nascono da un cambiamento della vista del daemon.
-pub fn on_daemon_change(previous: &DaemonView, next: &DaemonView) -> Vec<Notice> {
+/// Le notifiche che nascono da un cambiamento della vista del daemon, meno
+/// quelle che le preferenze tengono spente.
+pub fn on_daemon_change(
+    previous: &DaemonView,
+    next: &DaemonView,
+    preferences: &NotificationPreferences,
+) -> Vec<Notice> {
     let mut notices = Vec::new();
     // «Stop daemon» e «Restart» passano da `stopping`: un daemon che si ferma
     // da solo passa direttamente da `running` a `stopped`.
-    if matches!(previous, DaemonView::Running { .. }) && *next == DaemonView::Stopped {
+    if preferences.daemon_stopped
+        && matches!(previous, DaemonView::Running { .. })
+        && *next == DaemonView::Stopped
+    {
         notices.push(Notice::DaemonStopped);
+    }
+    if !preferences.agent_wont_start {
+        return notices;
     }
     if let (
         DaemonView::Running {
@@ -127,11 +142,11 @@ fn texts(labels: &Labels, notice: &Notice) -> (String, String) {
     }
 }
 
-/// Mostra la notifica: i testi dalla lingua dell'interfaccia, poi il plugin.
+/// Mostra la notifica: i testi nella lingua dell'interfaccia, poi il plugin.
 /// Chi non può mostrarla lo dice sullo standard error e l'applicazione tira
 /// avanti: una notifica mancata non è un errore da mostrare.
 pub fn show<R: Runtime>(app: &AppHandle<R>, notice: &Notice) {
-    let labels = match Labels::english() {
+    let labels = match i18n::labels(app) {
         Ok(labels) => labels,
         Err(error) => {
             eprintln!("totum-desktop: testi delle notifiche illeggibili: {error}");
@@ -153,7 +168,14 @@ mod tests {
     };
     use crate::i18n::Labels;
     use crate::pairing::view::{PairingView, PendingView, Poll, Tracker};
+    use crate::settings::NotificationPreferences;
     use totum_contract::surface_a::{PairingPending, PairingPhase, PairingStatusReport};
+
+    /// Le preferenze di DA3: tutto acceso.
+    const ALL: NotificationPreferences = NotificationPreferences {
+        agent_wont_start: true,
+        daemon_stopped: true,
+    };
 
     /// Una vista in esecuzione con gli adapter dichiarati e nessuna sessione.
     fn running(adapters: Vec<AdapterView>) -> DaemonView {
@@ -211,6 +233,7 @@ mod tests {
             announced.extend(stuck(on_daemon_change(
                 &running(vec![before]),
                 &running(vec![after]),
+                &ALL,
             )));
         }
         assert_eq!(
@@ -223,6 +246,7 @@ mod tests {
         let announced = on_daemon_change(
             &running(vec![adapter("codex", 2)]),
             &running(vec![adapter("codex", 4)]),
+            &ALL,
         );
         assert_eq!(stuck(announced), [("codex".to_owned(), 4)]);
         // Sotto la soglia non c'è nessun annuncio, e nemmeno quando la serie
@@ -231,9 +255,62 @@ mod tests {
             let notices = on_daemon_change(
                 &running(vec![adapter("codex", before)]),
                 &running(vec![adapter("codex", after)]),
+                &ALL,
             );
             assert!(notices.is_empty(), "{before} → {after}: {notices:?}");
         }
+    }
+
+    #[test]
+    fn the_switched_off_notifications_are_not_produced() {
+        let both_off = NotificationPreferences {
+            agent_wont_start: false,
+            daemon_stopped: false,
+        };
+        assert!(
+            on_daemon_change(
+                &running(vec![adapter("codex", 2)]),
+                &running(vec![adapter("codex", 3)]),
+                &both_off
+            )
+            .is_empty()
+        );
+        assert!(on_daemon_change(&running(vec![]), &DaemonView::Stopped, &both_off).is_empty());
+        // Ciascuna per conto suo: spenta una, l'altra resta.
+        let no_agent = NotificationPreferences {
+            agent_wont_start: false,
+            daemon_stopped: true,
+        };
+        assert_eq!(
+            on_daemon_change(&running(vec![]), &DaemonView::Stopped, &no_agent),
+            [Notice::DaemonStopped]
+        );
+        assert!(
+            on_daemon_change(
+                &running(vec![adapter("codex", 2)]),
+                &running(vec![adapter("codex", 3)]),
+                &no_agent
+            )
+            .is_empty()
+        );
+        let no_daemon = NotificationPreferences {
+            agent_wont_start: true,
+            daemon_stopped: false,
+        };
+        assert!(on_daemon_change(&running(vec![]), &DaemonView::Stopped, &no_daemon).is_empty());
+        assert_eq!(
+            stuck(on_daemon_change(
+                &running(vec![adapter("codex", 2)]),
+                &running(vec![adapter("codex", 3)]),
+                &no_daemon
+            )),
+            [("codex".to_owned(), 3)]
+        );
+        // Il telefono che aspetta non si spegne: non passa dalle preferenze.
+        assert_eq!(
+            on_pairing_change(&listening(), &awaiting(), false),
+            Some(waiting())
+        );
     }
 
     #[test]
@@ -244,37 +321,37 @@ mod tests {
             adapter("gemini", 0),
             adapter("claude-code", 3),
         ]);
-        let mut announced = stuck(on_daemon_change(&before, &after));
+        let mut announced = stuck(on_daemon_change(&before, &after, &ALL));
         announced.sort();
         assert_eq!(
             announced,
             [("claude-code".to_owned(), 3), ("codex".to_owned(), 3)]
         );
         // Senza riepilogo dell'hub non c'è nulla da leggere.
-        assert!(on_daemon_change(&DaemonView::Stopped, &after).is_empty());
+        assert!(on_daemon_change(&DaemonView::Stopped, &after, &ALL).is_empty());
         let bare = DaemonView::Running {
             hub_version: "0.1.0".to_owned(),
             identity: IdentityView::NotInitialized,
             hub: None,
             channel: None,
         };
-        assert!(on_daemon_change(&bare, &after).is_empty());
-        assert!(on_daemon_change(&after, &bare).is_empty());
+        assert!(on_daemon_change(&bare, &after, &ALL).is_empty());
+        assert!(on_daemon_change(&after, &bare, &ALL).is_empty());
     }
 
     #[test]
     fn a_daemon_that_stops_on_its_own_is_announced_and_one_that_is_stopped_is_not() {
         let running = running(vec![]);
         assert_eq!(
-            on_daemon_change(&running, &DaemonView::Stopped),
+            on_daemon_change(&running, &DaemonView::Stopped, &ALL),
             [Notice::DaemonStopped]
         );
         // «Stop daemon» e «Restart» dell'applicazione passano da `stopping`:
         // il daemon fermo che ne segue non è una notizia.
-        assert!(on_daemon_change(&DaemonView::Stopping, &DaemonView::Stopped).is_empty());
-        assert!(on_daemon_change(&running, &DaemonView::Stopping).is_empty());
-        assert!(on_daemon_change(&DaemonView::Starting, &DaemonView::Stopped).is_empty());
-        assert!(on_daemon_change(&DaemonView::Stopped, &running).is_empty());
+        assert!(on_daemon_change(&DaemonView::Stopping, &DaemonView::Stopped, &ALL).is_empty());
+        assert!(on_daemon_change(&running, &DaemonView::Stopping, &ALL).is_empty());
+        assert!(on_daemon_change(&DaemonView::Starting, &DaemonView::Stopped, &ALL).is_empty());
+        assert!(on_daemon_change(&DaemonView::Stopped, &running, &ALL).is_empty());
         // Un errore del canale non è un daemon che si è fermato.
         assert!(
             on_daemon_change(
@@ -282,7 +359,8 @@ mod tests {
                 &DaemonView::Error {
                     kind: ErrorKind::Transport,
                     message: String::new()
-                }
+                },
+                &ALL
             )
             .is_empty()
         );
@@ -304,7 +382,7 @@ mod tests {
         if let DaemonView::Running { hub: Some(hub), .. } = &mut after {
             hub.sessions = waiting;
         }
-        assert!(on_daemon_change(&running(vec![]), &after).is_empty());
+        assert!(on_daemon_change(&running(vec![]), &after, &ALL).is_empty());
     }
 
     const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -390,7 +468,7 @@ mod tests {
 
     #[test]
     fn the_texts_are_those_of_the_specification() {
-        let labels = Labels::english().expect("en.json ha i testi delle notifiche");
+        let labels = Labels::for_language("en").expect("en.json ha i testi delle notifiche");
         assert_eq!(
             texts(&labels, &Notice::DaemonStopped),
             (
@@ -437,8 +515,7 @@ mod tests {
             )
         );
         // L'altra lingua ha i suoi testi, non l'inglese.
-        let italian =
-            Labels::parse(crate::i18n::ITALIAN).expect("it.json ha i testi delle notifiche");
+        let italian = Labels::for_language("it").expect("it.json ha i testi delle notifiche");
         assert_eq!(
             texts(&italian, &Notice::DaemonStopped).0,
             "Il daemon si è fermato"

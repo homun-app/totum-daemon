@@ -15,6 +15,7 @@ describe("finestra popover", () => {
     const html = plain(renderToString(<App />));
 
     expect(html).toContain("Connections…");
+    expect(html).toContain("Settings…");
     expect(html).toContain("Quit Totum");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");
@@ -31,6 +32,10 @@ describe("finestra Connections", () => {
     expect(html).toContain("Agents");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");
+    // La barra laterale ha già le due pagine, con Connections in rilievo.
+    expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">Settings</button>");
+    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
   });
 });
 

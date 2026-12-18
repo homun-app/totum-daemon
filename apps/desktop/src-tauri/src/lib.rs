@@ -1,23 +1,29 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3): l'applicazione Tauri 2 che
-//! vive nella barra dei menu e governa il daemon dal canale amministrativo.
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4): l'applicazione Tauri 2
+//! che vive nella barra dei menu e governa il daemon dal canale amministrativo.
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
-//!   sinistro e apre un menu con il clic destro («Open Totum», «Quit Totum»);
-//!   su macOS è un'immagine template monocromatica. Ha tre aspetti — normale,
-//!   attesa con un puntino ambra quando qualcosa aspetta l'utente, fermo —
-//!   scelti dalla vista del daemon e dalla finestra di pairing.
+//!   sinistro e apre un menu con il clic destro («Open Totum», «Settings…»,
+//!   «Quit Totum»); su macOS è un'immagine template monocromatica. Ha tre
+//!   aspetti — normale, attesa con un puntino ambra quando qualcosa aspetta
+//!   l'utente, fermo — scelti dalla vista del daemon e dalla finestra di
+//!   pairing.
 //! - Il popover è 360×560, senza decorazioni, sempre in primo piano, nascosto
 //!   all'avvio e quando perde il focus, e si apre sotto l'icona: mostra lo
 //!   stato del daemon, ciò che aspetta l'utente, i telefoni e gli agenti.
 //! - La finestra Connections, con decorazioni e nascosta all'avvio, si apre
-//!   dal popover e da «Open Totum» e si nasconde alla chiusura; su macOS
-//!   l'applicazione ha l'icona nel Dock soltanto finché è visibile.
+//!   dal popover e da «Open Totum» e si nasconde alla chiusura; da DA4 ha due
+//!   pagine, Connections e le impostazioni, con la navigazione nella barra
+//!   laterale. Su macOS l'applicazione ha l'icona nel Dock soltanto finché è
+//!   visibile.
 //! - La finestra di pairing (D12), con decorazioni, si apre da «Pair a phone»:
 //!   mostra il QR disegnato nel processo Rust, chiede la conferma locale e
 //!   segue la finestra del daemon con un thread.
 //! - Le notifiche di sistema riguardano soltanto il computer: un telefono che
 //!   aspetta la conferma, un agente che non riparte, il daemon che si ferma
-//!   da solo.
+//!   da solo. Le ultime due si spengono dalle impostazioni.
+//! - Le preferenze dell'applicazione (DA4) — lingua, aspetto e notifiche —
+//!   vivono in `settings.json` e sono una verità del processo: la lingua in
+//!   uso decide i testi nativi e arriva alla webview, che applica l'aspetto.
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -39,6 +45,7 @@ mod i18n;
 mod notifications;
 pub mod pairing;
 mod popover;
+mod settings;
 mod tray;
 
 use std::sync::Arc;
@@ -47,6 +54,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 use crate::daemon::{DaemonView, Monitor};
 use crate::pairing::Watcher;
+use crate::settings::Store;
 
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
@@ -72,6 +80,13 @@ pub fn run() {
             commands::list_controllers,
             commands::revoke_controller,
             commands::open_connections,
+            commands::show_page,
+            commands::current_page,
+            commands::settings_get,
+            commands::settings_set,
+            commands::channel_config,
+            commands::set_channel,
+            commands::reset_identity,
             commands::open_pairing,
             commands::pairing_open,
             commands::pairing_status,
@@ -96,7 +111,14 @@ pub fn run() {
             eprintln!("totum-desktop: daemon {}", describe(&monitor.current()));
             app.manage(monitor);
 
-            tray::create(app, i18n::Labels::english()?)?;
+            // Le preferenze prima del menu e dei titoli: i testi nativi
+            // nascono già nella lingua in uso. Il documento è quello
+            // dell'applicazione, non del daemon: valori iniziali se manca.
+            let directory = app.path().app_config_dir()?;
+            app.manage(Arc::new(Store::load(directory.join(settings::FILE))));
+            app.manage(connections::Navigation::default());
+
+            tray::create(app, i18n::labels(app.handle())?)?;
             // L'aspetto dell'icona e la finestra di pairing seguita: dopo
             // l'icona, così la prima scelta la ridisegna davvero.
             app.manage(tray::Current::default());
@@ -166,7 +188,8 @@ pub fn run() {
 /// Una vista nuova: il passaggio da una fase all'altra è scritto sullo
 /// standard error e la vista è emessa alle finestre, che non fanno polling.
 /// Poi ciò che il processo fa da sé: l'icona riprende il suo aspetto e le
-/// notifiche che nascono dal cambiamento sono mostrate.
+/// notifiche che nascono dal cambiamento — meno quelle spente nelle
+/// preferenze — sono mostrate.
 fn announce(app: &tauri::AppHandle, previous: &DaemonView, next: &DaemonView) {
     let (from, to) = (describe(previous), describe(next));
     if from != to {
@@ -176,8 +199,34 @@ fn announce(app: &tauri::AppHandle, previous: &DaemonView, next: &DaemonView) {
         eprintln!("totum-desktop: {error}");
     }
     tray::refresh(app);
-    for notice in notifications::on_daemon_change(previous, next) {
+    let preferences = app
+        .try_state::<Arc<Store>>()
+        .map_or(Default::default(), |store| store.current().notifications);
+    for notice in notifications::on_daemon_change(previous, next, &preferences) {
         notifications::show(app, &notice);
+    }
+}
+
+/// Le preferenze sono cambiate: i testi nativi — il menu dell'icona e i titoli
+/// delle finestre — passano alla lingua in uso, poi la vista nuova è emessa a
+/// tutte le finestre, che cambiano lingua e aspetto da sole.
+fn settings_changed(app: &tauri::AppHandle, view: &settings::SettingsView) {
+    match i18n::labels(app) {
+        Ok(labels) => {
+            tray::relabel(app, &labels);
+            for retitled in [
+                connections::retitle(app, &labels),
+                pairing::window::retitle(app, &labels),
+            ] {
+                if let Err(error) = retitled {
+                    eprintln!("totum-desktop: {error}");
+                }
+            }
+        }
+        Err(error) => eprintln!("totum-desktop: {error}"),
+    }
+    if let Err(error) = app.emit(commands::SETTINGS_EVENT, view) {
+        eprintln!("totum-desktop: {error}");
     }
 }
 

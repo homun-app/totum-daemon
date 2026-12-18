@@ -1,19 +1,25 @@
 //! I comandi Tauri della webview: ciò che le finestre possono chiedere al
-//! processo Rust (DA2, DA3).
+//! processo Rust (DA2, DA3, DA4).
 //!
-//! `daemon_status` e `pairing_status` restituiscono l'ultima vista senza
-//! toccare il canale; gli altri comandi parlano con il daemon e sono
-//! bloccanti — attendono la prontezza, l'arresto o una risposta — quindi girano
-//! su un thread di lavoro e non su quello dell'interfaccia. Ogni esito negato è
-//! un [`CommandError`] tipizzato: nessun comando va in panic.
+//! `daemon_status`, `pairing_status` e `settings_get` restituiscono l'ultima
+//! vista senza toccare il canale; gli altri comandi parlano con il daemon e
+//! sono bloccanti — attendono la prontezza, l'arresto o una risposta — quindi
+//! girano su un thread di lavoro e non su quello dell'interfaccia. Ogni esito
+//! negato è un [`CommandError`] tipizzato: nessun comando va in panic.
 //!
 //! Il daemon è fermato soltanto da `daemon_stop`, che la finestra Connections
-//! chiede dietro la conferma dell'utente. «Quit Totum» — dal menu e dal
-//! popover — chiude soltanto l'applicazione e lo lascia acceso: fermarlo deve
-//! essere un comando esplicito, perché non accada per sbaglio.
+//! chiede dietro la conferma dell'utente, e dai cambiamenti che richiedono il
+//! lock della radice — l'ascolto del canale e l'azzeramento dell'identità — che
+//! lo fermano e lo riavviscono se era in esecuzione. «Quit Totum» — dal menu e
+//! dal popover — chiude soltanto l'applicazione e lo lascia acceso: fermarlo
+//! deve essere un comando esplicito, perché non accada per sbaglio.
 //!
 //! La finestra di pairing (D12) vive sugli stessi messaggi del canale: il
 //! processo Rust disegna il QR e segue la finestra, la webview ne riceve le viste.
+//!
+//! Le preferenze dell'applicazione (DA4) sono lette e scritte da `settings_get`
+//! e `settings_set`: un cambiamento è annunciato a tutte le finestre con
+//! l'evento [`SETTINGS_EVENT`] e cambia subito anche il menu e i titoli.
 
 use std::sync::Arc;
 
@@ -21,12 +27,17 @@ use tauri::{AppHandle, State};
 
 use crate::connections;
 use crate::daemon::{
-    self, CommandError, ControllerListView, ControllerRevokedView, DaemonView, Monitor,
+    self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonView,
+    Monitor, ResetView,
 };
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
+use crate::settings::{SettingsPatch, SettingsView, Store};
 
 /// Evento con la vista nuova, emesso soltanto quando la vista cambia.
 pub const STATUS_EVENT: &str = "daemon-status";
+
+/// Evento con le preferenze nuove, emesso a ogni cambiamento.
+pub const SETTINGS_EVENT: &str = "settings-changed";
 
 /// L'ultima vista del daemon: una lettura dello stato condiviso.
 #[tauri::command]
@@ -85,6 +96,91 @@ pub async fn revoke_controller(
 #[tauri::command]
 pub fn open_connections(app: AppHandle) -> Result<(), CommandError> {
     connections::show(&app).map_err(|error| CommandError::internal(error.to_string()))
+}
+
+/// Porta la finestra Connections alla pagina data (DA4), dalla barra laterale
+/// come dal popover: è lo stesso percorso della voce «Settings…» del menu,
+/// così il titolo nativo e la pagina si cambiano insieme.
+#[tauri::command]
+pub fn show_page(app: AppHandle, page: String) -> Result<(), CommandError> {
+    let page = connections::Page::parse(&page)
+        .ok_or_else(|| CommandError::internal(format!("pagina sconosciuta: {page}")))?;
+    connections::show_page(&app, page).map_err(|error| CommandError::internal(error.to_string()))
+}
+
+/// La pagina corrente della finestra Connections: la webview la chiede al
+/// proprio avvio.
+#[tauri::command]
+pub fn current_page(app: AppHandle) -> &'static str {
+    match connections::current_page(&app) {
+        connections::Page::Connections => "connections",
+        connections::Page::Settings => "settings",
+    }
+}
+
+/// Le preferenze dell'applicazione, con la lingua davvero in uso.
+#[tauri::command]
+pub fn settings_get(store: State<'_, Arc<Store>>) -> SettingsView {
+    store.view()
+}
+
+/// Sostituisce le preferenze dell'applicazione (DA4): il documento è scritto
+/// prima, e soltanto se la scrittura riesce le preferenze cambiano e sono
+/// annunciate a tutte le finestre, al menu e ai titoli.
+#[tauri::command]
+pub async fn settings_set(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+    patch: SettingsPatch,
+) -> Result<SettingsView, CommandError> {
+    let store = store.inner().clone();
+    on_worker(move || {
+        let settings = patch.into_settings();
+        settings
+            .save(store.path())
+            .map_err(|error| CommandError::internal(error.to_string()))?;
+        let view = store.replace(settings);
+        crate::settings_changed(&app, &view);
+        Ok(view)
+    })
+    .await
+}
+
+/// La configurazione dell'ascolto del canale, in sola lettura e senza lock:
+/// ciò che la pagina delle impostazioni mostra sull'interruttore, anche a
+/// daemon fermo.
+#[tauri::command]
+pub async fn channel_config() -> Result<ChannelConfigView, CommandError> {
+    on_worker(|| daemon::channel_config().map_err(CommandError::from)).await
+}
+
+/// Accende o spegne l'ascolto del canale del controller (DA4): ferma il daemon
+/// se è in esecuzione, scrive `channel.json` come `totum channel enable` e
+/// `totum channel disable`, e lo riavvia se era in esecuzione. La conferma è
+/// già stata data dall'utente nella webview.
+#[tauri::command]
+pub async fn set_channel(
+    monitor: State<'_, Arc<Monitor>>,
+    enabled: bool,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || {
+        daemon::set_channel(&monitor, daemon::daemon_binary, enabled).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Azzera l'identità di questo computer (DA4, D11): ferma il daemon se è in
+/// esecuzione, chiama la stessa funzione di `totum identity reset --confirm` e
+/// lo riavvia se era in esecuzione. La conferma scritta è già stata data
+/// dall'utente nella webview.
+#[tauri::command]
+pub async fn reset_identity(monitor: State<'_, Arc<Monitor>>) -> Result<ResetView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || {
+        daemon::reset_identity(&monitor, daemon::daemon_binary).map_err(CommandError::from)
+    })
+    .await
 }
 
 /// «Quit Totum», dal popover come dal menu dell'icona: chiude soltanto

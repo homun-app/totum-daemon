@@ -66,6 +66,26 @@ export function ConnectionsIcon() {
   );
 }
 
+/** Il glifo delle impostazioni: un ingranaggio. */
+export function SettingsIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M10 2.8h4l.6 2.7 2.2 1.3 2.6-.9 2 3.4-2 1.9v2.6l2 1.9-2 3.4-2.6-.9-2.2 1.3-.6 2.7h-4l-.6-2.7-2.2-1.3-2.6.9-2-3.4 2-1.9v-2.6l-2-1.9 2-3.4 2.6.9 2.2-1.3z" />
+    </svg>
+  );
+}
+
 /** Il glifo del pairing: i tre quadrati di un QR. */
 export function QrIcon() {
   return (

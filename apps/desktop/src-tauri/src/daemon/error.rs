@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 use totum_contract::surface_a::{ControllerErrorCode, PairingError, PairingReason};
+use totum_daemon::channel::ChannelError;
+use totum_daemon::identity::ResetError;
+use totum_daemon::platform::PlatformError;
 
 use super::channel::{self, AdminError, launch::LaunchError};
 use super::view::{ControllerRevokedView, ErrorKind};
@@ -46,6 +49,27 @@ pub enum DaemonError {
     UnexpectedReply { found: String },
     /// Un guasto dell'applicazione stessa.
     Internal(String),
+    /// La radice di stato non c'è: il daemon non è mai stato avviato su questo
+    /// account, e l'applicazione non la crea.
+    StateAbsent { path: PathBuf },
+    /// Il processo dell'applicazione gira con privilegi elevati: la modifica
+    /// dello stato è rifiutata, come dalla CLI.
+    Elevated,
+    /// Identità e registro non sono inizializzati (D11): la modifica richiede
+    /// che il daemon sia partito una volta.
+    Uninitialized(String),
+    /// La radice, il lock o una protezione sono stati rifiutati dalla
+    /// piattaforma.
+    Platform(PlatformError),
+    /// La configurazione dell'ascolto del canale non è leggibile né scrivibile.
+    Channel(ChannelError),
+    /// L'azzeramento dell'identità è stato rifiutato o è fallito.
+    Reset(ResetError),
+    /// La modifica è stata scritta, ma il daemon non è ripartito.
+    RestartFailed(String),
+    /// La modifica è stata rifiutata e il daemon non è ripartito: l'errore è
+    /// quello del rifiuto, col riavvio nel dettaglio.
+    Refused { refusal: Box<Self>, restart: String },
 }
 
 impl DaemonError {
@@ -79,6 +103,37 @@ impl DaemonError {
                 CommandError::new(ErrorKind::Internal, format!("unexpected reply: {found}"))
             }
             Self::Internal(detail) => CommandError::new(ErrorKind::Internal, detail.clone()),
+            Self::StateAbsent { path } => {
+                CommandError::new(ErrorKind::StateAbsent, path.display().to_string())
+            }
+            Self::Elevated => CommandError::new(
+                ErrorKind::Elevated,
+                PlatformError::ElevatedExecution.to_string(),
+            ),
+            Self::Uninitialized(detail) => {
+                CommandError::new(ErrorKind::NotInitialized, detail.clone())
+            }
+            Self::Platform(error) => platform_error(error),
+            Self::Channel(error) => match error {
+                ChannelError::Protection(error) => platform_error(error),
+                other => CommandError::new(ErrorKind::ChannelConfig, other.to_string()),
+            },
+            Self::Reset(error) => CommandError::new(
+                if matches!(error, ResetError::NotInitialized) {
+                    ErrorKind::NotInitialized
+                } else {
+                    ErrorKind::ResetFailed
+                },
+                error.to_string(),
+            ),
+            Self::RestartFailed(detail) => {
+                CommandError::new(ErrorKind::RestartFailed, detail.clone())
+            }
+            Self::Refused { refusal, restart } => {
+                let mut error = refusal.command_error();
+                error.message = format!("{}; {restart}", error.message);
+                error
+            }
         }
     }
 
@@ -86,6 +141,20 @@ impl DaemonError {
     pub fn internal(detail: impl Into<String>) -> Self {
         Self::Internal(detail.into())
     }
+}
+
+/// Un rifiuto della piattaforma verso la webview: il lock di un altro processo
+/// e l'esecuzione elevata hanno una categoria propria, il resto è la radice
+/// che non si può usare.
+fn platform_error(error: &PlatformError) -> CommandError {
+    use PlatformError::{AlreadyRunning, ElevatedExecution, UnsupportedPlatform};
+    let kind = match error {
+        AlreadyRunning { .. } => ErrorKind::StateLocked,
+        ElevatedExecution => ErrorKind::Elevated,
+        UnsupportedPlatform => ErrorKind::Unsupported,
+        _ => ErrorKind::Platform,
+    };
+    CommandError::new(kind, error.to_string())
 }
 
 impl From<DaemonError> for CommandError {
@@ -498,5 +567,107 @@ mod tests {
         assert!(
             matches!(error, DaemonError::UnexpectedReply { ref found } if found == "statusReport")
         );
+    }
+
+    #[test]
+    fn a_refusal_of_a_change_with_the_daemon_stopped_keeps_its_category() {
+        use totum_daemon::channel::ChannelError;
+        use totum_daemon::config::Component;
+        use totum_daemon::identity::{IdentityError, ResetError};
+        use totum_daemon::journal::JournalError;
+        use totum_daemon::platform::PlatformError;
+
+        let lock = || PlatformError::AlreadyRunning {
+            path: Path::new("/stato/state.lock").to_path_buf(),
+        };
+
+        // Senza radice di stato non c'è nulla da cambiare, e l'applicazione
+        // non la crea.
+        let absent = CommandError::from(DaemonError::StateAbsent {
+            path: Path::new("/stato").to_path_buf(),
+        });
+        assert_eq!(absent.kind, ErrorKind::StateAbsent);
+        assert_eq!(absent.message, "/stato");
+
+        // Come dalla CLI: l'esecuzione elevata è rifiutata.
+        let elevated = CommandError::from(DaemonError::Elevated);
+        assert_eq!(elevated.kind, ErrorKind::Elevated);
+        assert!(elevated.message.contains("elevata"), "{}", elevated.message);
+        assert_eq!(
+            CommandError::from(DaemonError::Platform(PlatformError::ElevatedExecution)).kind,
+            ErrorKind::Elevated
+        );
+
+        // Mai inizializzato, prima del daemon.
+        let never = CommandError::from(DaemonError::Uninitialized("componente".to_owned()));
+        assert_eq!(never.kind, ErrorKind::NotInitialized);
+        assert_eq!(never.message, "componente");
+
+        // Il lock di un altro programma ha una categoria propria; il resto è
+        // la radice che non si può usare.
+        assert_eq!(
+            CommandError::from(DaemonError::Platform(lock())).kind,
+            ErrorKind::StateLocked
+        );
+        assert_eq!(
+            CommandError::from(DaemonError::Platform(PlatformError::UnsupportedPlatform)).kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            CommandError::from(DaemonError::Platform(PlatformError::NotADirectory {
+                path: Path::new("/stato").to_path_buf()
+            }))
+            .kind,
+            ErrorKind::Platform
+        );
+
+        // La configurazione del canale: illeggibile, o con una protezione
+        // rifiutata che mantiene la sua categoria.
+        let config = CommandError::from(DaemonError::Channel(ChannelError::InvalidDocument {
+            detail: "porta".to_owned(),
+        }));
+        assert_eq!(config.kind, ErrorKind::ChannelConfig);
+        assert!(config.message.contains("porta"), "{}", config.message);
+        assert_eq!(
+            CommandError::from(DaemonError::Channel(ChannelError::Protection(lock()))).kind,
+            ErrorKind::StateLocked
+        );
+
+        // L'azzeramento: un'identità mai inizializzata è lo stesso stato di
+        // prima del daemon, ogni altro rifiuto è l'azzeramento fallito.
+        assert_eq!(
+            CommandError::from(DaemonError::Reset(ResetError::NotInitialized)).kind,
+            ErrorKind::NotInitialized
+        );
+        for failed in [
+            DaemonError::Reset(ResetError::ConfirmationRequired),
+            DaemonError::Reset(ResetError::Journal(JournalError::InvalidBatch)),
+            DaemonError::Reset(ResetError::Identity(IdentityError::IncoherentState {
+                component: Component::Identity,
+            })),
+        ] {
+            let error = CommandError::from(failed);
+            assert_eq!(error.kind, ErrorKind::ResetFailed);
+            let json = serde_json::to_value(&error).expect("serializzabile");
+            assert_eq!(json["kind"], "resetFailed");
+        }
+
+        // La modifica scritta e il daemon che non riparte.
+        let restart = CommandError::from(DaemonError::RestartFailed("exit code 1".to_owned()));
+        assert_eq!(restart.kind, ErrorKind::RestartFailed);
+        assert_eq!(restart.message, "exit code 1");
+        assert_eq!(
+            serde_json::to_value(&restart).expect("serializzabile")["kind"],
+            "restartFailed"
+        );
+
+        // La modifica rifiutata e il daemon che non riparte: vale il rifiuto,
+        // col riavvio nel dettaglio.
+        let both = CommandError::from(DaemonError::Refused {
+            refusal: Box::new(DaemonError::Uninitialized("mai avviato".to_owned())),
+            restart: "pid 7".to_owned(),
+        });
+        assert_eq!(both.kind, ErrorKind::NotInitialized);
+        assert_eq!(both.message, "mai avviato; pid 7");
     }
 }

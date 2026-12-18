@@ -64,6 +64,20 @@ pub enum ErrorKind {
     /// Il daemon ha rifiutato una richiesta della finestra di pairing: il
     /// motivo viaggia accanto all'errore.
     Pairing,
+    /// L'applicazione gira con privilegi elevati: la modifica è rifiutata,
+    /// come dalla CLI.
+    Elevated,
+    /// Identità e registro non sono mai stati inizializzati: il daemon va
+    /// avviato una volta prima di cambiare il suo stato.
+    NotInitialized,
+    /// Un altro programma detiene il lock della radice di stato.
+    StateLocked,
+    /// La configurazione dell'ascolto del canale non è leggibile né scrivibile.
+    ChannelConfig,
+    /// La modifica è stata scritta, ma il daemon non è ripartito.
+    RestartFailed,
+    /// L'azzeramento dell'identità è stato rifiutato o è fallito.
+    ResetFailed,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }

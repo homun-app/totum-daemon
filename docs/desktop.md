@@ -149,3 +149,41 @@ Rust: `tauri-plugin-notification` 2, `qrcodegen` `=1.8.0`. JavaScript: nessuna (
 
 1. Controlli di DA2 verdi.
 2. Prova a mano su macOS con il canale acceso e il client Flutter (o il probe di D13): QR visibile e leggibile, conferma con codici uguali, telefono in Connections; un secondo tentativo rifiutato con «Decline»; una finestra lasciata scadere mostra «The code expired». Notifica del telefono in attesa con la finestra in secondo piano; `kill -9` del daemon produce «The daemon stopped», «Stop daemon» no.
+
+## DA4 — Settings
+
+Riferimento visivo: la schermata «Settings window» della bozza approvata. La schermata Agents (collegare Claude Code e ZCode) è separata in **DA4b**, in attesa della decisione del proprietario su dove vivono gli adapter. Restano fuori, perché appartengono ad altri passi: «Start Totum at login» (DA5), «Uninstall Totum» e la voce Diagnostics (DA6), la sezione Updates (DA7). Non si mostrano.
+
+### Finestra
+
+- La barra laterale di Connections guadagna la voce «Settings», che apre la stessa finestra sulla sezione Settings (una sola finestra con navigazione interna, come nella bozza). Anche la voce «Settings…» nel menu dell'icona e una nel popover.
+
+### Preferenze dell'app
+
+- File `settings.json` nella cartella di configurazione dell'app (`app_config_dir` di Tauri), schema `{ "schemaVersion": 1, "language": "en"|"it"|"system", "appearance": "system"|"light"|"dark", "notifications": { "agentWontStart": bool, "daemonStopped": bool } }`, letto all'avvio, scritto in modo atomico (file temporaneo e rinomina). Valori mancanti o file illeggibile → valori iniziali (`en`, `system`, tutto acceso) senza errore bloccante. Nessuna dipendenza nuova: `serde_json`.
+- Comandi Tauri `settings_get` e `settings_set`; l'evento `settings-changed` aggiorna tutte le finestre aperte.
+
+### Sezioni
+
+- **Language**: scelta fra le lingue incluse (English, Italiano) e «Use the system language when it's installed». Il cambio è immediato in tutte le finestre e nel menu dell'icona. Niente elenco di lingue da scaricare (AD-052: lingue incluse).
+- **General → Appearance**: System, Light, Dark; applicata con un attributo `data-theme` sulla radice; System segue `prefers-color-scheme`.
+- **Notifications**: «A phone wants to connect» sempre acceso e non modificabile («Always on: pairing needs you here»); interruttori per «An agent won't start» e «The daemon stopped». Le funzioni pure di DA3 ricevono le preferenze e non producono le notifiche spente.
+- **Daemon and channel**:
+  - «Let phones connect over the network»: interruttore con la porta quando acceso. Cambiarlo richiede il daemon fermo (lock): l'app chiede conferma («The daemon restarts to apply this. Phones reconnect on their own.»), ferma il daemon, cambia `channel.json` con le funzioni della libreria `totum-daemon` usate da `totum channel enable|disable`, e lo riavvia. Errori mostrati in una riga, mai un codice grezzo.
+  - «Restart daemon» con il pulsante Restart (lo stesso percorso di Connections).
+- **Reset**: «Reset this computer's identity» — «Unpairs every phone. Can't be undone.» Il pulsante apre una conferma che chiede di scrivere `reset` prima di abilitare il pulsante rosso; poi ferma il daemon, chiama la funzione della libreria usata da `totum identity reset --confirm`, riavvia il daemon e mostra l'esito.
+
+### Note di revisione
+
+- La lingua di sistema la risolve il processo Rust (CoreFoundation su macOS, variabili d'ambiente su Linux, `GetUserDefaultLocaleName` su Windows) senza dipendenze nuove; la CI aggiunge il job `desktop (Windows clippy)` per compilare il codice Windows.
+- Con il daemon fermo la conferma del canale dice che la modifica vale al prossimo avvio; l'app non crea mai la radice di stato.
+
+### Prove
+
+- Rust: lettura e scrittura di `settings.json` (valori iniziali, campo sconosciuto ignorato, file rovinato, scrittura atomica); filtro delle notifiche con le preferenze; sequenza stop → modifica → start con un daemon vero per il canale (prova d'integrazione su radice temporanea, come in DA2).
+- Frontend: cambio di lingua e di aspetto; conferma del reset che resta disabilitata finché non si scrive `reset`; parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA3 verdi; nessuna modifica in `crates/` salvo funzioni rese pubbliche se servono (da motivare nella PR), `Cargo.lock` della radice invariato.
+2. Prova a mano su macOS: passare a Italiano cambia subito popover, Connections e menu; Dark cambia il tema; spegnere «The daemon stopped» e fare `kill` del daemon non mostra la notifica; accendere il canale riavvia il daemon e Connections mostra la porta; il reset con conferma scritta azzera i telefoni.
