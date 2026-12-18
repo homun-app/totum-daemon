@@ -289,3 +289,40 @@ Un solo interruttore, «Start Totum at login» («Keeps your phone in touch afte
 
 1. Controlli di DA4 verdi; nessuna modifica in `crates/`; prova di regressione della radice verde.
 2. Prova a mano su macOS con l'app in pacchetto: primo avvio completo, riavvio del Mac, daemon e icona presenti all'accesso; spegnere l'interruttore toglie entrambe le voci (Elementi login e `~/Library/LaunchAgents`).
+
+## DA6 — Diagnostics e disinstallazione
+
+Riferimento visivo: le schermate «Diagnostics window» e «Uninstall» della bozza approvata. Come nei passi precedenti, soltanto dati che il daemon e la sua libreria espongono già; nessun testo libero del daemon arriva all'interfaccia così com'è (i dettagli di `totum doctor` sono in italiano e contengono percorsi).
+
+### Finestra Diagnostics
+
+- Voce «Diagnostics» nella barra laterale della finestra principale, fra «What's new» (DA7) e «Settings»; si apre anche dalla riga di un agente in attesa di un nuovo tentativo (DA4b) e dal menu dell'icona.
+- **Problema in evidenza**: in cima, il problema più grave fra i controlli, con una frase che dice cosa significa e le azioni possibili. Casi di DA6: daemon fermo («Start daemon»), daemon che non parte («Try again» e «Export report…»), agente in `backoff` («Open Agents»), radice di stato con protezioni sbagliate (soltanto spiegazione: la correzione è dell'utente). Il caso «porta occupata» della bozza esiste solo se il daemon lo rende osservabile: oggi un bind fallito impedisce l'avvio, quindi ricade in «il daemon non parte».
+- **Health checks**, ciascuno con un punto di stato e una frase in inglese o italiano composta dall'app:
+  - Daemon: in esecuzione o fermo, dallo stato di DA2;
+  - Admin channel: raggiungibile dallo stesso account;
+  - State folder: dal livello del controllo `radice` e `protezioni` di `totum_daemon::doctor::diagnose` (`Owner only` se ok), senza mostrare il percorso;
+  - Phone channel: spento, oppure acceso con la porta;
+  - Agents: «N of M ready» dagli adapter dello `StatusReport`;
+  - Login: dallo stato combinato di DA5.
+  «Checked HH:MM · Run again» rilegge tutto. I controlli girano nel processo Rust, in sola lettura, senza lock.
+- **Copy summary**: copia negli appunti un riassunto in testo semplice (versioni, sistema, esito di ogni controllo, stato di ogni agente).
+- **Export report…**: salva un file `totum-report-<data>.json` nel percorso scelto con la finestra di salvataggio di sistema. Contiene: versioni dell'app e del daemon, sistema operativo e architettura, esito dei controlli, stato e cadute di fila di ogni adapter, numero di telefoni associati, stato del canale e dell'avvio al login. Il riquadro della bozza lo dice: «Included: versions, states, log codes, counts» e «Never included: prompts, transcripts, file paths, keys». Nessun percorso, nome utente, nome di telefono, impronta o identificativo di sessione entra nel file; le prove lo verificano su un report con valori sentinella.
+
+### Disinstallazione
+
+- «Uninstall Totum» — «Daemon, login item, hooks and data» in Settings, accanto al reset; anche nel menu dell'icona con il tasto Opzione premuto (macOS).
+- **Un foglio** con tutto spuntato, come nella bozza: «Stop Totum and remove it from login» (sempre incluso, non si toglie), «Remove hooks from Claude Code and ZCode» (soltanto gli agenti collegati, con il percorso di scollegamento di DA4b), «Unpair N phones» (revoca di ogni controller con il percorso di D14), «Delete this computer's identity and logs» (la funzione di `totum identity reset --confirm` e la cancellazione dei log di `diagnostics::erase`), «Keep my settings for a later reinstall» (l'unica scelta in più, spenta: tenerla lascia `settings.json`). «Nothing outside this list is touched.»
+- **Esecuzione in ordine**, ogni passo verificato e mostrato come nella bozza: scollegare gli agenti e revocare i telefoni a daemon acceso, poi fermare il daemon, togliere l'avvio al login (daemon e app), cancellare identità e log, infine le preferenze se non si tengono. Un passo fallito si ferma lì, dice quale e offre «Try again» dal passo fallito; quelli già fatti non si ripetono.
+- **Fine**: «Totum is removed» con l'elenco dei passi; su macOS «Last step: drag Totum from Applications to the Trash.» con «Show in Finder», poi l'app si chiude. Su Windows e Linux la rimozione dei file del programma è del disinstallatore del pacchetto (DA7), che chiamerà la stessa procedura.
+- La cartella di stato del daemon non si cancella per intero: si toglie soltanto ciò che le funzioni della libreria sanno togliere, perché la radice può contenere file che l'app non conosce.
+
+### Prove
+
+- Rust: composizione dei controlli da stati finti (daemon fermo, adapter in backoff, protezioni errate, canale spento) senza percorsi nel risultato; report senza valori sentinella (percorso, nome del telefono, impronta, identificativo di sessione); sequenza della disinstallazione con passi finti che falliscono a metà e ripresa dal passo fallito; preferenze tenute o cancellate.
+- Frontend: problema in evidenza per ogni caso, controlli, «Copy summary», foglio di disinstallazione (scelte, passo fallito, «Try again», fine), parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA5 verdi; prova di regressione della radice verde.
+2. Prova a mano su macOS: Diagnostics con daemon acceso e spento; report esportato e letto a occhio; disinstallazione completa su un account di prova, poi verifica che non restino Launch Agent, elemento di login, plugin di Claude Code, voci in `adapters.json`, identità e log.
