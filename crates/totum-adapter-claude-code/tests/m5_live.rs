@@ -6,6 +6,7 @@
 //! soltanto per la sessione di prova (`--plugin-dir`), impostazioni e plugin
 //! dell'utente esclusi (`--setting-sources ""`), directory temporanea dedicata,
 //! pulizia per `session_id`. L4 (gara con il terminale) è manuale.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

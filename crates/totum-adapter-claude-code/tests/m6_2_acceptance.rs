@@ -7,6 +7,7 @@
 //!
 //! Le prove del modulo PTY (b08) sono unitarie in `src/pty.rs`, perché il
 //! modulo è interno al crate.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

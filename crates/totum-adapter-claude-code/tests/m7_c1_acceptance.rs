@@ -2,6 +2,7 @@
 //! collegamento (`docs/plans/mvp-m7-c1-permission-held.md`, ADR-030).
 //! Non modificarle durante l'implementazione: se una sembra sbagliata, va
 //! segnalato nel rapporto e lo decide la revisione.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

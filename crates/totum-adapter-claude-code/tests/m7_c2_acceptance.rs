@@ -3,6 +3,7 @@
 //! pubblico): l'adapter non dichiara più `succeeded` sulla sola conferma
 //! della consegna; dichiara `outcomeUnknown` con motivo `runtimeUnobservable` e
 //! corregge in `applied` quando osserva l'effetto.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

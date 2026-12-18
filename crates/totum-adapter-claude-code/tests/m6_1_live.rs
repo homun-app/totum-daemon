@@ -15,6 +15,7 @@
 //! configurazione MCP, il segnale che dimostra la consegna e che il
 //! `--session-id` di `totum-claude` è quello degli hook (stesso PID della
 //! sessione).
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

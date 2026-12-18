@@ -10,10 +10,24 @@
 
 #![deny(unsafe_code)]
 
-use std::process;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod imp {
+    use std::process;
 
+    pub(crate) fn main() {
+        std::panic::set_hook(Box::new(|_| {}));
+        let _ = std::panic::catch_unwind(totum_adapter_claude_code::hook::run);
+        process::exit(0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
-    std::panic::set_hook(Box::new(|_| {}));
-    let _ = std::panic::catch_unwind(totum_adapter_claude_code::hook::run);
-    process::exit(0);
+    imp::main();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {
+    eprintln!("Claude Code adapter: macOS and Linux only");
+    std::process::exit(2);
 }

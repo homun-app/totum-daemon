@@ -5,6 +5,7 @@
 //! plugin soltanto per la sessione di prova (`--plugin-dir`), escludono
 //! impostazioni e plugin dell'utente (`--setting-sources ""`) e, alla fine,
 //! puliscono soltanto i file della sessione di prova per `session_id`.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

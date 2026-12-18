@@ -8,6 +8,7 @@
 //! dedicate e cancella soltanto per `session_id` e per la propria radice.
 //! Gli scenari che la versione di Claude Code non produce restano dichiarati
 //! nel resoconto, mai assunti come superati.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod m7_support;
 mod support;

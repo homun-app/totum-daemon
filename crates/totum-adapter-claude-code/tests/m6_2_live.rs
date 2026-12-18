@@ -13,6 +13,7 @@
 //! stabilisce anche che `--bg` usa il nome `totum-` e non `--session-id`, che
 //! `Stop` è il segnale di attesa, che il sender terminato non uccide la
 //! sessione e che il PID resta invariato.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

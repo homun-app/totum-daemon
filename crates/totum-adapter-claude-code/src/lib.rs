@@ -33,6 +33,7 @@
 //! dell'hook, il secondo per `forkpty` e `execve` del sender del resume, con
 //! il figlio limitato a chiamate asincrone. Il resto del crate lo vieta.
 
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 #![deny(unsafe_code)]
 
 pub mod adapter;

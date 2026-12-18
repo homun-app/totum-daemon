@@ -123,9 +123,6 @@ unsafe extern "C" {
     fn getppid() -> std::ffi::c_int;
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("l'adapter Claude Code supporta soltanto macOS e Linux");
-
 #[cfg(test)]
 mod tests {
     use super::*;

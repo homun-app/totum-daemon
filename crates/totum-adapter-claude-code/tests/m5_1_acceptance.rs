@@ -2,6 +2,7 @@
 //! (`docs/plans/mvp-m5-1-claude-code-hint.md`, AD-034 del daemon).
 //! Non modificarle durante l'implementazione: se una sembra sbagliata, va
 //! segnalato nel rapporto e lo decide la revisione.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 

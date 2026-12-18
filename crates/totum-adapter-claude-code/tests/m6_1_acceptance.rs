@@ -2,6 +2,7 @@
 //! risposta a Claude Code tramite il canale. Scritte **prima**
 //! dell'implementazione; non modificarle durante l'implementazione: se una
 //! sembra sbagliata, va segnalato nel rapporto e lo decide la revisione.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 
