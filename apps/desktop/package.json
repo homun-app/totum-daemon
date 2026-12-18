@@ -11,10 +11,12 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run && node --test \"scripts/*.test.mjs\"",
     "build": "pnpm typecheck && vite build",
     "tauri": "tauri",
-    "icons": "node scripts/make-icons.mjs"
+    "icons": "node scripts/make-icons.mjs",
+    "stage-sidecars": "node scripts/stage-sidecars.mjs",
+    "package": "node scripts/package.mjs"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",

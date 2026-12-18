@@ -387,7 +387,7 @@ Dentro:
 
 - **I sidecar**: `totum-daemon`, `totum`, `totum-adapter-claude-code`, `totum-claude-hook` e `totum-adapter-zcode` nel pacchetto come `externalBin`.
 - **`src-tauri/tauri.package.conf.json`**: la configurazione che vale soltanto per `tauri build`.
-- **Gli script `stage-sidecars.mjs`, `check-versions.mjs` e `check-package.mjs`** in `apps/desktop/scripts/`, in Node senza dipendenze, e il comando `pnpm package`.
+- **Gli script `stage-sidecars.mjs`, `package.mjs`, `check-versions.mjs` e `check-package.mjs`** in `apps/desktop/scripts/`, in Node senza dipendenze, con la logica in `scripts/lib/` e le prove in `scripts/*.test.mjs`, e il comando `pnpm package`.
 - **La CI**: i job `desktop-bundle` sui tre sistemi e il controllo delle versioni nel job `desktop`.
 - **Documentazione**: `apps/desktop/README.md` (come si costruisce il pacchetto) e il primo paragrafo di `AGENTS.md`.
 
@@ -398,8 +398,8 @@ Fuori: firma del codice e degli aggiornamenti, workflow di rilascio (DA7b), aggi
 #### Sidecar
 
 - I binari che DA2 e DA4b già cercano accanto all'eseguibile dell'applicazione entrano nel pacchetto come `externalBin`: il daemon, la CLI `totum` e i tre binari degli adapter. Non entrano `totum-reference-adapter` (sintetico, di prova), `totum-adapter-acp` (non ancora abilitato nel daemon), `totum-claude` e `totum-claude-channel` (M6.1, non collegati dall'applicazione): ciascuno entra nel passo che lo usa.
-- `pnpm stage-sidecars [--target <triple>]` (`scripts/stage-sidecars.mjs`) costruisce i cinque binari nel workspace della radice con `cargo build --release --locked` e li copia in `src-tauri/binaries/<nome>-<target>`, con `.exe` su Windows, nella forma che Tauri cerca. Con `--target universal-apple-darwin` costruisce per `aarch64-apple-darwin` e per `x86_64-apple-darwin` e unisce ogni binario con `lipo -create`. `src-tauri/binaries/` sta nel `.gitignore` dell'applicazione: i binari compilati non entrano in Git.
-- `pnpm package [-- --target <triple>] [-- --debug]` esegue lo staging e poi `tauri build --config src-tauri/tauri.package.conf.json --bundles <elenco del sistema>`.
+- `pnpm stage-sidecars [--target <triple>] [--debug]` (`scripts/stage-sidecars.mjs`) costruisce i cinque binari nel workspace della radice con `cargo build --release --locked` (o nella modalità di debug, con `--debug`) e li copia in `src-tauri/binaries/<nome>-<target>`, con `.exe` su Windows, nella forma che Tauri cerca. Con `--target universal-apple-darwin` costruisce per `aarch64-apple-darwin` e per `x86_64-apple-darwin` e unisce ogni binario con `lipo -create`. `src-tauri/binaries/` sta nel `.gitignore` dell'applicazione: i binari compilati non entrano in Git.
+- `pnpm package [-- --target <triple>] [-- --debug]` esegue lo staging e poi `tauri build --config src-tauri/tauri.package.conf.json --bundles <elenco del sistema>`. Senza `--target`, su macOS il pacchetto è universale (`universal-apple-darwin`), su Linux e su Windows è per il target della macchina.
 
 #### Configurazione di pacchetto
 
@@ -429,7 +429,7 @@ Fuori: firma del codice e degli aggiornamenti, workflow di rilascio (DA7b), aggi
 | --- | --- | --- |
 | macOS | `Totum_<v>_universal.dmg`, che contiene `Totum.app` | `Totum.app/Contents/MacOS/` |
 | Windows | `Totum_<v>_x64-setup.exe` (NSIS, per l'utente corrente) | `%LOCALAPPDATA%\Totum\` |
-| Linux, `.deb` | `totum_<v>_amd64.deb`, pacchetto `totum` | `/usr/bin/`, accanto a `totum-desktop` |
+| Linux, `.deb` | `Totum_<v>_amd64.deb`, pacchetto `totum` | `/usr/bin/`, accanto a `totum-desktop` |
 | Linux, AppImage | `Totum_<v>_amd64.AppImage` | `usr/bin/`, dentro l'immagine |
 
 - Verificato nel sorgente del bundler: sul `.deb` i sidecar vanno in `usr/bin` accanto all'eseguibile e le risorse in `usr/lib/<pacchetto>/`; da un AppImage `current_exe()` resta dentro il punto di mount. Su tutti e quattro i sistemi la ricerca «accanto all'eseguibile» di DA2 e DA4b trova i binari senza modifiche.
@@ -441,10 +441,10 @@ Fuori: firma del codice e degli aggiornamenti, workflow di rilascio (DA7b), aggi
 #### CI
 
 - Tre job costruiscono i pacchetti come farebbe il rilascio, senza segreti:
-  - `desktop-bundle (Linux)`, su `ubuntu-latest`: staging, `pnpm package`, poi `check-package.mjs` sul `.deb` (contenuto dell'archivio) e sull'AppImage (estratta con `--appimage-extract`, senza FUSE); `totum --version` e `totum-daemon --version` estratti dall'AppImage stampano la versione del workspace della radice.
-  - `desktop-bundle (Windows)`, su `windows-latest`: `pnpm package`, installazione silenziosa (`/S`, ammessa perché per l'utente corrente), controllo dei file in `%LOCALAPPDATA%\Totum\`, `totum.exe --version`, disinstallazione silenziosa. DA7f aggiunge a questo job il controllo del registro.
-  - `desktop-bundle (macOS)`, su `macos-latest` e dietro lo stesso `macos-gate` degli altri job macOS: i due target di rustup, `pnpm package -- --target universal-apple-darwin`, il DMG montato in sola lettura, i cinque binari in `Contents/MacOS/` ciascuno con entrambe le architetture per `lipo -info`, `codesign --verify --deep --strict`.
-- Gli script hanno la parte pura provata con `node --test`; il job è la prova del resto. La sostanza del job macOS si prova in locale prima del push, come per gli altri.
+  - `desktop-bundle (Linux)`, su `ubuntu-latest`: staging, `pnpm package`, poi `check-package.mjs` sul `.deb` (nome, campi di `control` e contenuto dell'archivio) e sull'AppImage (estratta con `--appimage-extract`, senza FUSE); `totum --version` e `totum-daemon --version` estratti dall'AppImage stampano la versione del workspace della radice.
+  - `desktop-bundle (Windows)`, su `windows-latest`: `pnpm package`, installazione silenziosa (`/S`, ammessa perché per l'utente corrente), controllo dei file in `%LOCALAPPDATA%\Totum\` con `check-package.mjs --installdir`, `totum.exe --version`, disinstallazione silenziosa con la scomparsa della cartella. DA7f aggiunge a questo job il controllo del registro.
+  - `desktop-bundle (macOS)`, su `macos-latest` e dietro lo stesso `macos-gate` degli altri job macOS: i due target di rustup, `pnpm package -- --target universal-apple-darwin`, il DMG montato in sola lettura, `check-package.mjs --app`, i cinque binari in `Contents/MacOS/` ciascuno con entrambe le architetture per `lipo -verify_arch`, `codesign --verify --deep --strict`.
+- Gli script hanno la parte pura provata con `node --test`, dentro `pnpm test`; il job è la prova del resto. La sostanza del job macOS si prova in locale prima del push, come per gli altri.
 - `check-versions.mjs` corre anche nel job `desktop`: una PR che cambia una delle versioni e non le altre è rossa.
 
 #### Versioni
@@ -452,13 +452,26 @@ Fuori: firma del codice e degli aggiornamenti, workflow di rilascio (DA7b), aggi
 - La versione vive in quattro posti che devono coincidere: `[workspace.package]` del `Cargo.toml` della radice (è quella che il daemon riporta come `hubVersion`), il `Cargo.toml` dell'applicazione, `version` di `tauri.conf.json` (è quella che l'updater confronta) e `package.json`. `check-versions.mjs` le confronta e, con `--tag <tag>`, verifica che il tag sia `v` seguito da quella versione.
 - I binari compilati non entrano in Git e il `Cargo.lock` della radice non cambia.
 
+#### Note di revisione
+
+Verifiche fatte implementando il passo, sul sorgente di `tauri-bundler` 2.11.1 e di `tauri-build` 2.8.1 (quelli della CLI 2.13.1 fissata dal lock) e con un pacchetto costruito in locale su macOS:
+
+- **Il target universale ha bisogno di tre file per sidecar.** Il build script di Tauri copia i sidecar a ognuna delle due compilazioni dell'applicazione e cerca `<nome>-<target>` con il target di quella compilazione, `aarch64-apple-darwin` o `x86_64-apple-darwin`; il bundler poi copia nel `.app` `<nome>-universal-apple-darwin` senza unirlo, perché `lipo` unisce soltanto l'eseguibile dell'applicazione. Lo staging produce quindi i due file per architettura e, con `lipo -create`, quello universale; `lipo -verify_arch` prende una architettura alla volta.
+- **Su macOS `pnpm package` è universale anche senza `--target`**, come dice l'Accettazione («`pnpm package` produce `Totum_<v>_universal.dmg`»): servono i due target di rustup, e lo staging lo dice prima di compilare se mancano. Il job passa comunque `--target` per esplicità.
+- **La costruzione per `x86_64-apple-darwin` del workspace della radice riesce**: nessun crate glielo impedisce, quindi DA7a esce col DMG universale e con le due compilazioni dell'applicazione che richiede.
+- **Il `.deb` si chiama `Totum_<v>_amd64.deb`**, non `totum_<v>_amd64.deb`: il bundler nomina l'archivio con il nome del prodotto così com'è, mentre il pacchetto — il campo `Package` — è `totum`. L'eseguibile dell'applicazione nel pacchetto è `totum-desktop`, il nome del crate (`totum-desktop.exe` su Windows, accanto a `uninstall.exe`): DA7f lo nominerà così al posto di `Totum.exe`.
+- **`node --test apps/desktop/scripts/` non funziona su Node 24**, che tratta la cartella come un file da eseguire e fallisce: le prove sono `scripts/*.test.mjs`, eseguite da `pnpm test` dopo quelle di Vitest.
+- **Il comando `pnpm package` è uno script suo**, `scripts/package.mjs`: deve passare `--target` e `--debug` allo staging e poi comporre gli argomenti di `tauri build` per il sistema. La logica dei tre script del Perimetro sta in `scripts/lib/`, così `package.mjs` riusa lo staging e le prove la importano.
+- **`check-package.mjs` controlla anche l'AppImage estratta, `Totum.app` e la cartella d'installazione di Windows**, con la regola dei sei eseguibili — l'applicazione e i cinque sidecar, eseguibili, e nient'altro dove Totum li mette — e, sul `.deb` e su `Totum.app`, la versione. Il `.deb` si legge in Node (archivio `ar` e tar, con la decompressione di `zlib`); `dpkg-deb` serve soltanto con `xz` e `bzip2`, che non sono la compressione predefinita.
+- **Il job di macOS chiede la firma ad hoc con `APPLE_SIGNING_IDENTITY=-`.** Senza un'identità di firma il bundler non firma affatto: l'eseguibile conserva la sola firma del linker, che non copre il pacchetto, e `codesign --verify --deep --strict` fallisce. La firma ad hoc non ha bisogno di segreti, quindi il job la chiede con la variabile d'ambiente, che prevale sulla configurazione. Il pacchetto locale di `pnpm package` resta non firmato, come il passo prevede (l'identità `-` nell'overlay arriva con DA7b): lo si apre dal DMG appena costruito, che non è in quarantena. Su Windows, senza certificato, l'installer non è firmato.
+
 ### Dipendenze nuove
 
 Nessuna crate e nessun pacchetto npm: gli script usano Node e gli strumenti di sistema, i job soltanto pacchetti di sistema e le stesse action di primo livello della CI (`actions/checkout`, `pnpm/action-setup`, `actions/setup-node`).
 
 ### Prove
 
-- Node (`node --test apps/desktop/scripts/`): `check-versions.mjs` con quattro versioni allineate, una diversa e un tag che non corrisponde; i nomi che `stage-sidecars.mjs` produce per ogni target, con e senza `.exe`, e l'elenco dei file da unire per il target universale; `check-package.mjs` su un elenco di `.deb` completo, uno a cui manca un sidecar e uno con un file estraneo.
+- Node (`pnpm test`, che dopo Vitest esegue `node --test` su `apps/desktop/scripts/*.test.mjs`): `check-versions.mjs` con quattro versioni allineate, una diversa e un tag che non corrisponde, sul repository vero compreso; i nomi che `stage-sidecars.mjs` produce per ogni target, con e senza `.exe`, l'elenco dei file da unire per il target universale, gli argomenti di `cargo` e di `tauri build` e l'overlay che elenca i cinque sidecar; `check-package.mjs` su un elenco di `.deb` completo, uno a cui manca un sidecar e uno con un file estraneo, sull'AppImage, su `Totum.app`, sulla cartella d'installazione di Windows e sul lettore del `.deb`.
 - I job `desktop-bundle` sono la prova sui pacchetti veri.
 
 ### Accettazione
