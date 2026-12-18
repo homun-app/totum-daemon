@@ -491,6 +491,7 @@ mod tests {
             kinds: vec![RequestKind::Approval, RequestKind::Input],
             fingerprint: Some("a41c9e0733d2f810".to_owned()),
             first_contact_ms: Some(1_765_800_000_000),
+            actions: Vec::new(),
         }
     }
 
@@ -613,6 +614,7 @@ mod tests {
                     kinds: vec![],
                     fingerprint: None,
                     first_contact_ms: None,
+                    actions: Vec::new(),
                 },
             ],
             truncated: false,

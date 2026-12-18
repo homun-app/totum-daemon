@@ -76,7 +76,7 @@ La specifica della finestra, del QR e dei due percorsi è in [pairing-endpoint.m
 
 Da D14 (AD-050) il canale serve anche l'amministrazione dei controller con il daemon acceso:
 
-- `listControllers` risponde `controllerList`, letto dal registro senza occupare lo slot dell'amministrazione: nome, stato, revisione, grant e impronta `SHA-256[..8]` della chiave, mai la chiave intera né la credenziale del relay;
+- `listControllers` risponde `controllerList`, letto dal registro senza occupare lo slot dell'amministrazione: nome, stato, revisione, grant — e, dal N2 (AD-059), le azioni concesse `actions`, scritte soltanto quando non sono vuote — e impronta `SHA-256[..8]` della chiave, mai la chiave intera né la credenziale del relay;
 - `revokeController` è eseguito dal thread dell'hub e risponde `controllerRevoked`; le connessioni del canale TLS rileggono il registro ogni secondo e il controller revocato riceve il solo `appError revoked`;
 - un rifiuto è `controllerError` con `unknownController`, `unsupported` (`local-test`), `unavailable`, `timeout` o `internal`;
 - lo `statusReport` porta `channel`: `off` oppure `listening` con la porta effettiva.

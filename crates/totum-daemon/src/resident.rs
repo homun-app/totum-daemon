@@ -197,6 +197,17 @@ pub fn configured_adapters(root: &VerifiedRoot) -> Result<Vec<HubAdapter>, Resid
     adapters.entries().iter().map(resident_adapter).collect()
 }
 
+/// Legge i progetti consentiti all'avvio (N2, AD-059), con la regola di
+/// [`configured_adapters`]: un file assente è un elenco vuoto; un documento
+/// presente ma inutilizzabile — malformato, incoerente, con protezioni
+/// errate — o di schema futuro è un errore che nomina il file, e il file non
+/// viene mai riparato né interpretato con valori predefiniti. In N2 la
+/// lettura è soltanto il cancello dell'avvio: l'elenco diventa dell'hub —
+/// che lo risolve in un `cwd` per `sessionStart` — in N3.
+pub fn check_projects(root: &VerifiedRoot) -> Result<administration::Projects, ResidentError> {
+    administration::load_projects(root).map_err(ResidentError::Projects)
+}
+
 fn resident_adapter(entry: &AdapterEntry) -> Result<HubAdapter, ResidentError> {
     let Some((product, surface)) = administration::declared_identity(&entry.name) else {
         return Err(ResidentError::UnsupportedAdapter {
@@ -222,6 +233,8 @@ fn resident_adapter(entry: &AdapterEntry) -> Result<HubAdapter, ResidentError> {
 pub enum ResidentError {
     /// `adapters.json` non è leggibile o non è valido.
     Adapters(administration::AdminError),
+    /// `projects.json` non è leggibile o non è valido (N2).
+    Projects(administration::AdminError),
     /// L'hub non si è aperto, oppure lo scollegamento delle sessioni di una
     /// vita precedente non è stato journalato.
     Hub(HubError),
@@ -277,6 +290,11 @@ impl fmt::Display for ResidentError {
                 "lettura di {} fallita: {error}",
                 administration::ADAPTERS_FILE
             ),
+            Self::Projects(error) => write!(
+                formatter,
+                "lettura di {} fallita: {error}",
+                administration::PROJECTS_FILE
+            ),
             Self::Hub(error) => write!(formatter, "apertura dell'hub fallita: {error}"),
             Self::Host(error) => write!(formatter, "configurazione dell'adapter: {error}"),
             Self::InvalidIdentifier(error) => {
@@ -324,6 +342,7 @@ impl std::error::Error for ResidentError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Adapters(error) => Some(error),
+            Self::Projects(error) => Some(error),
             Self::Hub(error) => Some(error),
             Self::Host(error) => Some(error),
             Self::InvalidIdentifier(error) => Some(error),
@@ -1562,7 +1581,9 @@ fn finished(what: &str, thread: thread::JoinHandle<()>, deadline: Instant) -> Re
 
 /// Avvio dell'hub residente sullo stato che [`Startup`](crate::startup::Startup)
 /// ha già aperto (M2.3), nell'ordine fissato dalla specifica: `adapters.json`
-/// viene letto una sola volta, l'hub si apre sul journal dello `Startup` — che
+/// viene letto una sola volta — e da N2 (AD-059) con lui `projects.json`, con
+/// la stessa regola: assente è un elenco vuoto, inutilizzabile ferma l'avvio
+/// —, l'hub si apre sul journal dello `Startup` — che
 /// da qui gli appartiene —, le sessioni di una vita precedente passano a
 /// `unknown` ([`Hub::mark_detached_unknown`]), il primo riepilogo è pubblicato
 /// con gli adapter ancora `starting` a generazione zero e infine parte il
@@ -1615,6 +1636,10 @@ pub fn start(
 ) -> Result<Resident, ResidentError> {
     let log = startup.log();
     let adapters = configured_adapters(startup.verified_root())?;
+    // N2: l'elenco dei progetti è letto qui, una sola volta e prima che
+    // l'hub apra — è il cancello dell'avvio; da N3 l'hub lo riceve e ne
+    // resta l'unico proprietario.
+    check_projects(startup.verified_root())?;
     let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
     let channel = match settings {
         Some(settings) if settings.enabled() => {

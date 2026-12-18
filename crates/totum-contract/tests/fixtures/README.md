@@ -70,6 +70,11 @@ Di D14 (AD-050): `admin-list-controllers.json`, `admin-controller-list.json`,
 sconosciuti: la chiave pubblica intera e la credenziale del relay non vi
 compaiono.
 
+Di N2 (AD-059) non ci sono fixture nuove: `admin-controller-list.json` resta
+com'era, perché una voce senza azioni non porta il campo `actions`, e
+`n2_wire.rs` costruisce nei test la voce che lo porta — `actions:
+["startSession"]` — insieme ai rifiuti di un'azione ripetuta o sconosciuta.
+
 Di D15 (AD-051): `admin-shutdown.json` e `admin-shutdown-accepted.json`, due
 messaggi della superficie A senza campi, verificati da `d15_acceptance.rs` e
 nell'elenco `VALID_FIXTURES` di `fixtures.rs`. `admin-shutdown.json` è la

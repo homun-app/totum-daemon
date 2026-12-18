@@ -1,5 +1,6 @@
 use super::*;
-use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass};
+use crate::streaming::Destination;
+use totum_contract::surface_b::{ActionDigest, ControllerAction, RequestKind, RiskClass};
 
 fn digest(byte: char) -> ActionDigest {
     ActionDigest::new(byte.to_string().repeat(16)).expect("impronta")
@@ -404,4 +405,84 @@ fn confirmations_and_durability_are_explicit() {
     assert!(!Confirmation::from_flag(true).is_missing());
     assert_eq!(Durability::Synced, Durability::Synced);
     assert!(next_event_id().starts_with("admin-"));
+}
+
+/// N2 (AD-059): le azioni concesse hanno il nome del filo, si scrivono
+/// soltanto quando non sono vuote e un'azione in più è un ampliamento. I grant
+/// fissi di `local-test` non cambiano.
+#[test]
+fn granted_actions_are_named_like_the_wire_and_widen_the_grants() {
+    assert_eq!(
+        parse_controller_action("startSession"),
+        Some(ControllerAction::StartSession)
+    );
+    for unknown in ["start_session", "startsession", "StartSession", "", "stop"] {
+        assert_eq!(parse_controller_action(unknown), None, "{unknown:?}");
+    }
+    assert_eq!(
+        controller_action_name(ControllerAction::StartSession),
+        "startSession"
+    );
+    let names = controller_action_names();
+    assert_eq!(names, ["startSession"]);
+    for name in names {
+        assert_eq!(
+            parse_controller_action(name).map(controller_action_name),
+            Some(name),
+            "ogni nome ammesso si legge"
+        );
+    }
+
+    let plain = ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]);
+    let mut granted = plain.clone();
+    granted.actions.insert(ControllerAction::StartSession);
+    assert!(
+        !plain.contains(&granted),
+        "concedere un'azione è un ampliamento e richiede la conferma"
+    );
+    assert!(
+        granted.contains(&plain),
+        "togliere un'azione è una riduzione"
+    );
+    assert!(
+        granted.clone().contains(&granted),
+        "grant identici non sono un ampliamento"
+    );
+
+    assert_eq!(
+        serde_json::to_value(&plain).expect("JSON"),
+        serde_json::json!({
+            "maxClass": "high",
+            "destinations": [{"kind": "hub"}],
+            "kinds": ["approval", "input"]
+        }),
+        "senza azioni il campo non si scrive"
+    );
+    assert_eq!(
+        serde_json::to_value(&granted).expect("JSON"),
+        serde_json::json!({
+            "maxClass": "high",
+            "destinations": [{"kind": "hub"}],
+            "kinds": ["approval", "input"],
+            "actions": ["startSession"]
+        })
+    );
+    let read: ControllerGrants = serde_json::from_value(serde_json::json!({
+        "maxClass": "high",
+        "destinations": [{"kind": "hub"}],
+        "kinds": ["approval", "input"]
+    }))
+    .expect("grant senza azioni");
+    assert_eq!(read, plain, "il campo assente vale insieme vuoto");
+}
+
+#[test]
+fn the_fixed_grants_of_local_test_do_not_grow() {
+    assert!(ControllerGrants::local_test().actions.is_empty());
+    assert!(ControllerGrants::none().actions.is_empty());
+    assert_eq!(
+        ControllerGrants::local_test(),
+        ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]),
+        "i grant fissi sono quelli di M3.1"
+    );
 }

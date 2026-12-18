@@ -60,6 +60,7 @@ Tutti sulla superficie A, versione di lavoro 1.0. Come per i messaggi della fine
 - `destinations` elenca al più 16 destinazioni (`hub`, `project:<id>`, `session:<id>`); `destinationCount` è il numero totale della voce.
 - `fingerprint` è `SHA-256(chiave pubblica compressa)[..8]` in 16 esadecimali minuscoli, la stessa impronta che la conferma del pairing mostra. È assente per le voci senza chiave (controller di prova locale, voci di D10).
 - Le voci rifiutano ogni campo sconosciuto: la chiave pubblica intera e la credenziale del relay non possono comparire nell'elenco, nemmeno per errore.
+- Dal N2 (AD-059) ogni voce porta `actions`, le azioni concesse che non sono decisioni su una richiesta dell'agente (oggi il solo `startSession`), distinte e soltanto quando l'insieme non è vuoto: una voce senza azioni resta byte per byte quella di D14, e l'esempio sopra — che non le ha — non cambia.
 - `revision` non supera `grantRevision`; `firstContactMs`, se presente, è maggiore di zero.
 
 `controllerRevoked` porta `controllerId`, `changed` (falso quando la voce era già revocata e nulla è stato scritto) e `grantRevision`, che è maggiore di zero quando `changed` è vero.

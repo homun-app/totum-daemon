@@ -42,7 +42,7 @@ pub(super) enum ParsedIdentity {
 pub(super) enum ParsedControllers {
     Initial,
     /// Registro valido scritto dall'amministrazione locale (schema 2 da D10,
-    /// schema 3 da D13 P2).
+    /// schema 3 da D13 P2, schema 4 da N2).
     Registered,
     NonInitial {
         detail: String,

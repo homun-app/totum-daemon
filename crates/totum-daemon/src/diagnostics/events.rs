@@ -97,7 +97,7 @@ pub enum Event {
     /// Finestra di pairing scaduta.
     PairingExpired,
     /// Modifica amministrativa applicata: abilitazione, disabilitazione,
-    /// grant, policy o canale.
+    /// grant, policy, canale o — da N2 — elenco dei progetti.
     AdminChanged(Change),
 }
 
@@ -115,6 +115,9 @@ pub enum Change {
     Policy,
     /// L'ascolto del canale del controller.
     Channel,
+    /// L'identificativo del progetto nell'elenco dei progetti consentiti, per
+    /// un'aggiunta o una rimozione (N2, AD-059). Mai il percorso.
+    Project(String),
 }
 
 impl Event {
@@ -238,6 +241,7 @@ impl Event {
             | Self::ControllerRevoked(id)
             | Self::PairingConfirmed(id)
             | Self::AdminChanged(Change::Controller(id)) => (Field::Controller, Some(id)),
+            Self::AdminChanged(Change::Project(id)) => (Field::Project, Some(id)),
             _ => (Field::Adapter, None),
         };
         if let Some(value) = value {
@@ -245,6 +249,7 @@ impl Event {
             record = match field {
                 Field::Adapter => record.with_adapter(id),
                 Field::Controller => record.with_controller(id),
+                Field::Project => record.with_project(id),
             };
         }
         Ok(record)
@@ -256,6 +261,7 @@ impl Event {
 enum Field {
     Adapter,
     Controller,
+    Project,
 }
 
 /// Come l'esecuzione precedente del daemon si è conclusa, letta dal log.
@@ -753,6 +759,54 @@ mod tests {
 
     fn patience() -> Instant {
         Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn an_administrative_change_names_its_subject_in_its_own_field() {
+        // N2 (AD-059): la modifica all'elenco dei progetti porta
+        // l'identificativo del progetto nel campo `project` — mai il percorso,
+        // che un identificativo fuori formato rende impossibile da scrivere.
+        let project = Event::AdminChanged(Change::Project("prj.5e1d9c4b7a3028f6".to_owned()));
+        let record = project.record().expect("record");
+        assert_eq!(record.level(), Level::Info);
+        assert_eq!(record.code().as_str(), Event::ADMIN_CHANGED);
+        assert_eq!(
+            record.project().map(Id::as_str),
+            Some("prj.5e1d9c4b7a3028f6")
+        );
+        assert!(
+            record.adapter().is_none()
+                && record.controller().is_none()
+                && record.session().is_none()
+                && record.request().is_none(),
+            "un solo identificativo: quello del progetto"
+        );
+        assert!(matches!(
+            Event::AdminChanged(Change::Project("/Users/x/totum-daemon".to_owned())).record(),
+            Err(DiagnosticsError::InvalidId)
+        ));
+
+        let adapter = Event::AdminChanged(Change::Adapter("reference".to_owned()))
+            .record()
+            .expect("record");
+        assert_eq!(adapter.adapter().map(Id::as_str), Some("reference"));
+        assert!(adapter.project().is_none());
+        let controller = Event::AdminChanged(Change::Controller("ctrl-1".to_owned()))
+            .record()
+            .expect("record");
+        assert_eq!(controller.controller().map(Id::as_str), Some("ctrl-1"));
+        assert!(controller.project().is_none());
+        for subject in [
+            Event::AdminChanged(Change::Policy),
+            Event::AdminChanged(Change::Channel),
+        ] {
+            let record = subject.record().expect("record");
+            assert!(
+                record.adapter().is_none()
+                    && record.controller().is_none()
+                    && record.project().is_none()
+            );
+        }
     }
 
     #[test]

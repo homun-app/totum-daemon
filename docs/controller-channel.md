@@ -149,6 +149,10 @@ Quando la sessione autenticata appartiene a una voce `active` senza
    {"schemaVersion":1,"type":"welcome","grantRevision":4,"grants":{...},"relayCredential":"…","firstDelivery":true}
    ```
 
+   `grants` sono i grant correnti della voce; dal N2 (AD-059) portano
+   `actions` soltanto per il controller che ha ricevuto un'azione, così i byte
+   di un `welcome` a un controller senza azioni restano quelli di D13 P3.
+
 3. il client risponde `{"schemaVersion":1,"type":"welcomeAck"}`; schema e tipo
    sono controllati, campi sconosciuti e tipi diversi sono rifiuti;
 4. `accept` scrive `firstContact` (istante in millisecondi, prima scrittura
@@ -428,8 +432,9 @@ la forma esatta del documento di rifiuto.
 
 La migrazione del registro è provata in `crates/totum-daemon/tests/d13_registry.rs`
 (2): un registro schema 2 con una voce senza chiave viene riscritto una sola
-volta in schema 3, con contenuti conservati e seconda chiamata identica; il
-contenitore iniziale e uno schema futuro restano invariati.
+volta nella versione corrente — lo schema 3 di D13 P2, oggi lo schema 4 di N2 —,
+con contenuti conservati e seconda chiamata identica; il contenitore iniziale e
+uno schema futuro restano invariati.
 
 Le prove di P3 in `tests.rs` (10, una sola su Unix) e in `contact.rs` (4)
 coprono: credenziale persistita prima di `welcome`; G2 — radice non scrivibile

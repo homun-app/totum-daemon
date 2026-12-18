@@ -103,6 +103,7 @@ fn grants(max_class: RiskClass, destinations: bool) -> ControllerGrants {
         } else {
             BTreeSet::new()
         },
+        actions: BTreeSet::new(),
     }
 }
 
