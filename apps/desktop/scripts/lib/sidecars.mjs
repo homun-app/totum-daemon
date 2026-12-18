@@ -38,9 +38,22 @@ export const UNIVERSAL_ARCHITECTURES = Object.freeze([
   "x86_64-apple-darwin",
 ]);
 
+// Come `lipo` chiama ciascuna di quelle architetture: il triple di cargo per
+// ogni nome che si dà a `-verify_arch`, una per chiamata.
+export const LIPO_ARCHITECTURES = Object.freeze({
+  "aarch64-apple-darwin": "arm64",
+  "x86_64-apple-darwin": "x86_64",
+});
+
 // Se un target è quello universale.
 export function isUniversalTarget(target) {
   return target === UNIVERSAL_TARGET;
+}
+
+// Le architetture, come le chiama `lipo`, che il binario universale deve
+// avere: le stesse che `lipo -create` unisce, nello stesso ordine.
+export function universalSlices() {
+  return UNIVERSAL_ARCHITECTURES.map((target) => LIPO_ARCHITECTURES[target]);
 }
 
 // I target di `cargo` da compilare per un target di Tauri: due per quello

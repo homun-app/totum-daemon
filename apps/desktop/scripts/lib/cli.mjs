@@ -15,10 +15,18 @@ export class Failure extends Error {
 // nome dell'opzione a `{ name, value, many }`: `value` dice che l'opzione
 // prende un valore, `many` che si ripete e raccoglie un elenco. Tutto ciò che
 // segue `--` va in `rest`, per esempio gli argomenti da dare a `tauri build`.
+// pnpm anteponde un `--` agli argomenti dello script (`pnpm package --
+// --target <triple>`): quando subito dopo c'è un'opzione dello script, `--`
+// oppure `--help`, quel `--` è di pnpm e non separa gli argomenti di `rest`.
 export function parseArguments(argv, spec) {
   const options = { help: false, rest: [] };
   for (const option of Object.values(spec)) {
     options[option.name] = option.many ? [] : undefined;
+  }
+  // L'argomento che segue il primo `--`, senza un eventuale `=valore`.
+  const next = argv[1]?.split("=")[0];
+  if (argv[0] === "--" && (next === "--" || next === "--help" || Object.hasOwn(spec, next))) {
+    argv = argv.slice(1);
   }
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];

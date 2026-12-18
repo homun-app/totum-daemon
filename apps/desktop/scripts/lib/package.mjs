@@ -19,6 +19,27 @@ export function defaultTarget(platform, host) {
   return platform === "darwin" ? UNIVERSAL_TARGET : host;
 }
 
+// Le opzioni della riga di comando di `pnpm package`.
+export const PACKAGE_OPTIONS = Object.freeze({
+  "--target": { name: "target", value: true },
+  "--debug": { name: "debug" },
+});
+
+// Ciò che `pnpm package` deve fare, dalle opzioni della sua riga di comando:
+// il target — quello chiesto, oppure quello del sistema —, se è stato chiesto,
+// il profilo e gli argomenti che seguono `--`, che vanno a `tauri build`.
+// `host` è il triple della macchina.
+export function packagePlan(options, { host, platform = process.platform }) {
+  const explicit = options.target !== undefined;
+  return {
+    target: options.target ?? defaultTarget(platform, host),
+    host,
+    explicit,
+    debug: options.debug,
+    rest: options.rest,
+  };
+}
+
 // Il target da passare a `tauri build`: quello chiesto, oppure uno diverso
 // da quello della macchina — l'universale di macOS —. Quando coincide con la
 // macchina la CLI lo sa da sola e i prodotti restano in `target/<profilo>/`.

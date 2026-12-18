@@ -353,7 +353,7 @@ Questo commit di registrazione tocca soltanto documentazione e, per la regola `p
 
 ## Pacchetti dell'applicazione desktop (DA7a)
 
-DA7a (AD-061) aggiunge tre job — `desktop-bundle (Linux)`, `desktop-bundle (Windows)` e `desktop-bundle (macOS)`, quest'ultimo dietro `macos-gate` — che costruiscono i pacchetti come farebbe il rilascio, senza segreti e senza pubblicare nulla, e ne controllano il contenuto con `apps/desktop/scripts/check-package.mjs`. Nel job `desktop` entrano `check-versions.mjs` e, dentro `pnpm test`, le 39 prove di Node degli script. **I tre job non hanno ancora un run**: gli esiti del primo e dei successivi si registrano qui.
+DA7a (AD-061) aggiunge tre job — `desktop-bundle (Linux)`, `desktop-bundle (Windows)` e `desktop-bundle (macOS)`, quest'ultimo dietro `macos-gate` — che costruiscono i pacchetti come farebbe il rilascio, senza segreti e senza pubblicare nulla, e ne controllano il contenuto con `apps/desktop/scripts/check-package.mjs`. Nel job `desktop` entrano `check-versions.mjs` e, dentro `pnpm test`, le 39 prove di Node degli script. Gli esiti dei run dei tre job si registrano qui.
 
 Verifiche locali del 18 e del 19 dicembre 2026, prima del push, su macOS con Apple Silicon, toolchain 1.95.0 e CLI di Tauri 2.13.1:
 
@@ -365,3 +365,32 @@ Verifiche locali del 18 e del 19 dicembre 2026, prima del push, su macOS con App
 - in `apps/desktop`: `pnpm typecheck`, `pnpm test` (Vitest e le 39 prove di Node) e `pnpm build`; in `src-tauri`: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` e `TOTUM_REQUIRE_DAEMON_FLOW=1 cargo test --locked` (130 prove di libreria e i quattro flussi col vero daemon); nella radice: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` e `cargo build --workspace --locked`, con `Cargo.lock` invariato.
 
 Non verificati in locale: il `.deb` e l'AppImage di Linux, l'installer NSIS di Windows con l'installazione e la disinstallazione silenziose, e il job di macOS su un runner ospitato — sono i tre job `desktop-bundle`. La prova a mano dell'Accettazione di DA7a (il DMG trascinato in Applicazioni, il popover con il daemon del pacchetto, il primo avvio di DA5 con l'applicazione installata) resta del proprietario.
+
+### Primo run dei tre job: rosso
+
+Il [run 50408139727](https://github.com/homun-app/totum-daemon/actions/runs/50408139727), evento `pull_request` del 18 dicembre 2026 (23:11 UTC) sul commit `30a0715` della PR [#53](https://github.com/homun-app/totum-daemon/pull/53), su `ubuntu-26.04`, `windows-latest` e `macos-latest` con Xcode 26.6, ha superato 16 job su 19 — `desktop (Linux)` e `desktop (Windows clippy)` compresi — ed è fallito nei tre `desktop-bundle`, ciascuno per una causa diversa:
+
+- **`desktop-bundle (Linux)`**: `apt-get install` esce con 100. L'elenco del job aveva insieme `libappindicator3-dev` e `libayatana-appindicator3-dev`, che sono in conflitto (`Conflicts`). `desktop (Linux)` passava perché il suo elenco, separato, aveva la sola `libappindicator3-dev`.
+- **`desktop-bundle (Windows)`**: lo staging cercava `target\x86_64-pc-windows-msvc\release\totum-daemon`, senza `.exe`, mentre cargo scrive `totum-daemon.exe`.
+- **`desktop-bundle (macOS)`**: `lipo -verify_arch arm64 <file>` mette il percorso del file dove `lipo` legge una architettura (`unknown architecture specification flag`).
+
+Eseguendo in locale la riga di comando del job di macOS sono emersi altri due errori, che il primo run non aveva raggiunto:
+
+- `lipo <file> -verify_arch arm64 x86_64` non è una forma valida: sullo strumento di Xcode 27.3 la seconda architettura diventa un altro file di ingresso (`-verify_arch requires exactly one input file`, uscita 1 anche su un binario universale vero). La forma che riesce sia su Xcode 26 sia su Xcode 27 è `lipo <file> -verify_arch <architettura>`, una chiamata per architettura;
+- `pnpm package -- --target universal-apple-darwin` dava a `tauri build` `--target` due volte (`the argument '--target <TARGET>' cannot be used multiple times`, uscita 2): pnpm anteponde `--` agli argomenti dello script e l'analisi li metteva tutti fra quelli da passare a `tauri build`.
+
+Le correzioni:
+
+- **Linux**: l'elenco dei pacchetti sta in un posto solo, `LINUX_WEBVIEW_PACKAGES` in cima al workflow, e lo installano entrambi i job, `desktop` e `desktop-bundle (Linux)`, con la sola libreria di Ayatana, quella dei [prerequisiti di Tauri 2](https://v2.tauri.app/start/prerequisites/). Il job `desktop` passa così dalla libreria classica ad Ayatana: non cambia la compilazione, perché nel `Cargo.lock` dell'applicazione `tray-icon` 0.27 usa `libappindicator-sys` 0.10, che carica la libreria a runtime — `libayatana-appindicator3.so.1` per prima, poi `libappindicator3.so.1` — e non la cerca in fase di compilazione.
+- **Windows**: dove cargo mette un binario si compone con `.exe` sui target Windows, come il nome con cui Tauri lo cerca.
+- **macOS**: `lipo` riceve il file prima dell'operazione e una architettura per chiamata, nello staging e nel job.
+- **`pnpm package -- …`**: il primo `--`, quello di pnpm, non separa gli argomenti da passare a `tauri build` quando subito dopo c'è un'opzione dello script.
+- Le prove di Node sono 47: lo staging si prova per intero con comandi finti che si comportano come quelli veri — `cargo` che scrive `.exe` sui target Windows, `lipo` con la sintassi di Xcode 26 e di Xcode 27 —, così Windows e Linux si provano anche dove non c'è la loro CI.
+
+Verifiche in locale il 19 dicembre 2026, dopo la correzione, su macOS 27.2.1 con Xcode 27.3, Apple Silicon, toolchain 1.95.0 e CLI di Tauri 2.13.1:
+
+- `node scripts/stage-sidecars.mjs --target universal-apple-darwin` con i comandi veri arriva al controllo con `lipo`: uscita 0, quindici file, `-verify_arch` per `arm64` e per `x86_64` verde sui cinque binari universali. Con la forma `lipo <file> -verify_arch arm64 x86_64` si fermava sul primo con l'uscita 1 scritta sopra;
+- `pnpm package -- --target universal-apple-darwin` con `CI=true` e `APPLE_SIGNING_IDENTITY=-`, la riga di comando esatta del job, produce `Totum_0.1.0_universal.dmg` (23,3 MiB; `Totum.app` 62,7 MiB). I tre passi successivi del job, eseguiti con il testo del workflow e un punto di montaggio che non esiste, passano: `hdiutil attach` lo crea, `check-package.mjs --app`, `lipo -info` e `lipo -verify_arch` sui sei binari, `codesign --verify --deep --strict` (firma ad hoc), `totum --version` e l'espulsione, che sul primo tentativo trova il volume ancora occupato e riesce con `-force` come il passo prevede;
+- in `apps/desktop`: `pnpm typecheck` e `pnpm test` (Vitest, 170 prove, e le 47 prove di Node); nella radice `git diff --check` e il workflow valido per `actionlint` 1.7.12.
+
+**Non c'è ancora un run con la correzione.** I tre job restano da verificare su un runner ospitato; su Linux e su Windows nessun passo dopo quelli falliti ha mai eseguito: il `.deb` e l'AppImage con i loro controlli, l'installer NSIS con l'installazione e la disinstallazione silenziose. Sul sorgente di `tauri-bundler` 2.11.1 e di `tauri-build` 2.8.1 corrispondono a ciò che i controlli si aspettano — `usr/bin` con l'applicazione e i cinque sidecar, `Package: totum`, il bit di esecuzione conservato nell'archivio, `%LOCALAPPDATA%\Totum` con `uninstall.exe` — ma è una lettura, non un run.

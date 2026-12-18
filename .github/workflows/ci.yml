@@ -22,6 +22,20 @@ concurrency:
 permissions:
   contents: read
 
+# Le librerie che Tauri 2 chiede su Linux per la webview e per l'icona nella
+# barra, in un posto solo: le installano i job `desktop` e
+# `desktop-bundle (Linux)`. Dell'indicatore va una sola libreria, perché
+# `libappindicator3-dev` e `libayatana-appindicator3-dev` sono in conflitto e
+# apt esce con 100 se stanno entrambe nell'elenco: quella di Ayatana è quella
+# dei prerequisiti di Tauri 2.
+env:
+  LINUX_WEBVIEW_PACKAGES: >-
+    libwebkit2gtk-4.1-dev
+    libayatana-appindicator3-dev
+    librsvg2-dev
+    patchelf
+    file
+
 jobs:
   macos-gate:
     name: macOS richiesti?
@@ -259,8 +273,7 @@ jobs:
       - name: Install the webview libraries
         run: >-
           sudo apt-get update
-          && sudo apt-get install -y
-          libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          && sudo apt-get install -y $LINUX_WEBVIEW_PACKAGES
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -338,9 +351,7 @@ jobs:
       - name: Install the webview libraries
         run: >-
           sudo apt-get update
-          && sudo apt-get install -y
-          libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev
-          librsvg2-dev patchelf file
+          && sudo apt-get install -y $LINUX_WEBVIEW_PACKAGES
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -485,10 +496,13 @@ jobs:
         run: |
           app="$MOUNT/Totum.app"
           node scripts/check-package.mjs --app "$app"
+          # `lipo` prende il file prima dell'operazione e una architettura per
+          # chiamata: con l'operazione per prima legge il percorso come una
+          # architettura (Xcode 26) e con due la seconda è un altro file (Xcode 27).
           for binary in totum-desktop totum-daemon totum totum-adapter-claude-code totum-claude-hook totum-adapter-zcode; do
             lipo -info "$app/Contents/MacOS/$binary"
-            lipo -verify_arch arm64 "$app/Contents/MacOS/$binary"
-            lipo -verify_arch x86_64 "$app/Contents/MacOS/$binary"
+            lipo "$app/Contents/MacOS/$binary" -verify_arch arm64
+            lipo "$app/Contents/MacOS/$binary" -verify_arch x86_64
           done
           codesign --verify --deep --strict "$app"
           test "$("$app/Contents/MacOS/totum" --version)" = "totum $VERSION"
