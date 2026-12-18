@@ -369,7 +369,12 @@ e non può parlare altro che il flusso applicativo del passo P4.
   connessioni; `accept_raw` e `Accepted::handshake` separano l'accettazione TCP
   dall'handshake, `Session::peer_spki()` espone lo SPKI compresso del peer
   autenticato e `set_read_timeout`/`set_write_timeout` governano le scadenze
-  dopo l'autenticazione.
+  dopo l'autenticazione. Dal D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15))
+  `Server::set_nonblocking` pone il listener in modalità non bloccante, così il
+  thread `totum-channel` del residente esce dal ciclo sulla richiesta di
+  arresto ordinato invece di restare dentro `accept`; le connessioni accettate
+  sono sempre riportate allo stato bloccante e con l'arresto il listener si
+  chiude.
 - `channel::access::{recognize, refuse}` confrontano lo SPKI con il registro e
   scrivono il rifiuto; `Recognition` distingue `Active`, `Revoked` e
   `Unknown`; `refusal_document(code)` produce gli stessi byte senza canale,

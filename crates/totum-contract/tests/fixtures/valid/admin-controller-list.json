@@ -1,0 +1,33 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-list",
+  "correlationId": "fixture-list-controllers",
+  "type": "controllerList",
+  "grantRevision": 4,
+  "controllers": [
+    {
+      "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988",
+      "name": "Telefono di prova",
+      "state": "active",
+      "revision": 3,
+      "maxClass": "medium",
+      "destinations": ["hub", "project:proj-a"],
+      "destinationCount": 2,
+      "kinds": ["approval", "input"],
+      "fingerprint": "0123456789abcdef",
+      "firstContactMs": 1765800000000
+    },
+    {
+      "controllerId": "local-test",
+      "name": "Prova locale",
+      "state": "revoked",
+      "revision": 4,
+      "maxClass": "high",
+      "destinations": [],
+      "destinationCount": 0,
+      "kinds": []
+    }
+  ],
+  "truncated": false
+}

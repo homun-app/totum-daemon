@@ -572,7 +572,8 @@ fn m2_3_p07_totum_status_prints_the_summary() {
     let expected_tail = "Hub: attivo\n\
          Adapter reference: pronto, generazione 1, fallimenti consecutivi 0\n\
          Sessioni: 3, concluse 0\n\
-         Sessioni input: 3\n";
+         Sessioni input: 3\n\
+         Canale del controller: spento\n";
     assert_eq!(tail, expected_tail);
     daemon.stop();
 }

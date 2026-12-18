@@ -1,4 +1,4 @@
-//! CLI locale di Totum (D1, D5.1, D10, M3.1, M3.2, M3.3).
+//! CLI locale di Totum (D1, D5.1, D10, M3.1, M3.2, M3.3, D15).
 //!
 //! `status` interroga il canale amministrativo di macOS, Linux e Windows e,
 //! quando il rapporto lo porta, stampa il riepilogo dell'hub residente (M2.3).
@@ -6,18 +6,29 @@
 //! del daemon:
 //! le letture non acquisiscono il lock e funzionano anche mentre il daemon è
 //! in esecuzione; le modifiche richiedono la radice libera e falliscono con
-//! una diagnosi esplicita se il lock è già detenuto. Le operazioni che
+//! una diagnosi esplicita se il lock è già detenuto. Da D14 `controllers
+//! [list]` e `controllers revoke` passano dal daemon quando è in esecuzione,
+//! sul canale amministrativo, e dal registro su disco quando è fermo. Le operazioni che
 //! ampliano capacità richiedono `--confirm`. `controllers local-test enable`
 //! e `disable` attivano e disattivano il controller di prova locale, con nome
 //! e grant fissi (M3.1). `watch`, `decide` e `reply` parlano con l'endpoint
 //! del controller di prova attraverso il client della libreria del daemon
 //! (M3.2; su Windows con la named pipe di M3.3): la CLI non acquisisce una
-//! dipendenza dai documenti JSON.
+//! dipendenza dai documenti JSON. Da D15 `daemon start` avvia `totum-daemon`
+//! staccato dal terminale e ne attende la prontezza, `daemon stop` ne chiede
+//! l'arresto ordinato sul canale amministrativo, e `autostart install`
+//! registra `totum-daemon` — accanto a questo eseguibile — e non più la CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use totum_daemon::administration::{
     self, Administration, Confirmation, ControllerGrants, POLICY_FILE, agents, parse_request_kind,
@@ -33,6 +44,8 @@ use totum_daemon::pairing::{self, commit as pairing_commit, flow as pairing_flow
 use totum_daemon::platform;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use totum_daemon::admin::AdminError;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::admin::{AdapterSummaryState, HubSummary, HubSummaryState, IdentityState};
 
 mod surface;
@@ -44,10 +57,12 @@ const USAGE: &str = "Uso: totum <comando> [opzioni]
 
 Comandi:
   status                        stato del daemon in esecuzione (macOS, Linux, Windows)
+  daemon start                  avvia totum-daemon staccato dal terminale e ne attende la prontezza
+  daemon stop                   arresto ordinato del daemon in esecuzione
   controllers [list]            elenca i controller registrati
   controllers rename <id> <nome>
   controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
-  controllers revoke <id>
+  controllers revoke <id>       revoca; con il daemon in esecuzione ha effetto subito
   controllers local-test enable [--confirm]
   controllers local-test disable
   watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux, Windows)
@@ -60,6 +75,7 @@ Comandi:
   agents --enable-adapter <percorso> [--confirm]
   agents enable <nome> --program <percorso> [--product <id>] [--surface <id>] [--arg <valore>]... [--confirm]
   autostart [status|install|remove]
+                                avvio automatico al login: registra totum-daemon, accanto a questa CLI
   identity [status]             identità dell'hub: impronta e archivio (sola lettura)
   identity reset --confirm      revoca le associazioni e sostituisce la chiave dell'hub
   channel [status]              canale del controller: ascolto configurato (sola lettura)
@@ -74,7 +90,10 @@ Comandi:
   doctor                        controlli locali in sola lettura
   --version
 
-Le modifiche richiedono che il daemon non sia in esecuzione.
+Le modifiche richiedono che il daemon non sia in esecuzione; fanno eccezione
+controllers list e controllers revoke, serviti dal daemon quando è attivo.
+daemon start avvia soltanto totum-daemon accanto a questo eseguibile, senza PATH
+né variabili d'ambiente; autostart install registra lo stesso binario.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
 channel enable richiede --confirm: configura l'ascolto del canale sulla rete locale.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
@@ -110,6 +129,12 @@ fn main() -> ExitCode {
     }
     if command == OsStr::new("controllers") {
         return controllers(rest);
+    }
+    if command == OsStr::new("daemon") {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        return daemon(rest);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        return unsupported("daemon");
     }
     if command == OsStr::new("watch") {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -200,10 +225,12 @@ fn usage_error(message: impl std::fmt::Display) -> ExitCode {
 ///
 /// Se il rapporto porta il riepilogo dell'hub (M2.3), dopo le righe di sempre
 /// seguono lo stato dell'hub, una riga per adapter e il conteggio delle
-/// sessioni; un rapporto senza riepilogo non stampa nulla di nuovo.
+/// sessioni; un rapporto senza riepilogo non stampa nulla di nuovo. Da D14
+/// l'ultima riga è lo stato del canale TLS del controller, quando il rapporto
+/// lo porta.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn report_status() -> ExitCode {
-    use totum_daemon::admin::{query_status, status_endpoint};
+    use totum_daemon::admin::{ChannelSummary, query_status, status_endpoint};
 
     let endpoint = match status_endpoint() {
         Ok(endpoint) => endpoint,
@@ -221,6 +248,13 @@ fn report_status() -> ExitCode {
             }
             if let Some(hub) = &report.hub {
                 print_hub_summary(hub);
+            }
+            match report.channel {
+                Some(ChannelSummary::Listening { port }) => {
+                    println!("Canale del controller: in ascolto sulla porta {port}");
+                }
+                Some(ChannelSummary::Off) => println!("Canale del controller: spento"),
+                None => {}
             }
             ExitCode::SUCCESS
         }
@@ -274,7 +308,130 @@ fn controllers(rest: &[OsString]) -> ExitCode {
     match words.as_slice() {
         [] => list_controllers(),
         [word] if word == "list" => list_controllers(),
-        [word, id] if word == "revoke" => mutate(|shared| {
+        [word, id] if word == "revoke" => revoke_controller(id),
+        _ => controllers_offline(&words),
+    }
+}
+
+/// Elenca i controller: dal daemon in esecuzione quando risponde (D14),
+/// altrimenti dal registro su disco.
+fn list_controllers() -> ExitCode {
+    match daemon_controllers() {
+        Some(code) => code,
+        None => list_controllers_offline(),
+    }
+}
+
+/// `controllers list` servito dal daemon; `None` quando il daemon non è in
+/// esecuzione e la lettura passa al registro su disco.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_controllers() -> Option<ExitCode> {
+    use totum_daemon::admin::{
+        self, AdminError, AdminMessage, ControllerViewState, ListControllers,
+    };
+
+    match admin::admin_exchange(AdminMessage::ListControllers(ListControllers {})) {
+        Ok(AdminMessage::ControllerList(list)) => {
+            if list.controllers.is_empty() {
+                println!("Nessun controller registrato.");
+            }
+            for controller in &list.controllers {
+                let kinds: Vec<&str> = controller
+                    .kinds
+                    .iter()
+                    .map(|kind| request_kind_name(*kind))
+                    .collect();
+                let mut destinations = if controller.destinations.is_empty() {
+                    "-".to_owned()
+                } else {
+                    controller.destinations.join(",")
+                };
+                let listed = u64::try_from(controller.destinations.len()).unwrap_or(u64::MAX);
+                if controller.destination_count > listed {
+                    destinations.push_str(&format!(
+                        " (+{} non elencate)",
+                        controller.destination_count - listed
+                    ));
+                }
+                let state = match controller.state {
+                    ControllerViewState::Active => "active",
+                    ControllerViewState::Revoked => "revoked",
+                };
+                let fingerprint = controller
+                    .fingerprint
+                    .as_deref()
+                    .map(|value| format!(" fingerprint={value}"))
+                    .unwrap_or_default();
+                // Come nella lettura su disco (M3.2): una voce `local-test`
+                // attiva con grant diversi da quelli fissi non abilita
+                // l'endpoint finché `enable --confirm` non la ripristina.
+                let suffix = if controller_registry::is_local_test(&controller.controller_id)
+                    && controller.state == ControllerViewState::Active
+                    && !has_fixed_local_test_grants(controller)
+                {
+                    " (grant diversi da quelli fissi: riabilita con --confirm)"
+                } else {
+                    ""
+                };
+                println!(
+                    "{} {:?} {state} rev={} maxClass={} kinds={} destinations={destinations}{fingerprint}{suffix}",
+                    controller.controller_id,
+                    controller.name,
+                    controller.revision,
+                    risk_class_name(controller.max_class),
+                    if kinds.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        kinds.join(",")
+                    },
+                );
+            }
+            if list.truncated {
+                println!("Elenco accorciato: il registro contiene altre voci.");
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ControllerError(error)) => Some(fail(format!(
+            "elenco rifiutato dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per listControllers")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+/// Vero se la voce elencata dal daemon ha i grant fissi del controller di
+/// prova locale.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn has_fixed_local_test_grants(controller: &totum_daemon::admin::ControllerView) -> bool {
+    let fixed = ControllerGrants::local_test();
+    let destinations: Vec<String> = fixed
+        .destinations
+        .iter()
+        .map(controller_registry::destination_to_str)
+        .collect();
+    let kinds: Vec<_> = fixed.kinds.iter().copied().collect();
+    controller.max_class == fixed.max_class
+        && controller.destinations == destinations
+        && controller.destination_count == u64::try_from(destinations.len()).unwrap_or(u64::MAX)
+        && controller.kinds == kinds
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_controllers() -> Option<ExitCode> {
+    None
+}
+
+/// Revoca un controller: dal daemon in esecuzione quando risponde (D14), con
+/// effetto immediato sulle connessioni del canale; altrimenti sul registro su
+/// disco, con la radice libera.
+fn revoke_controller(id: &str) -> ExitCode {
+    match daemon_revoke(id) {
+        Some(code) => code,
+        None => mutate(|shared| {
             let (mut journal, _) =
                 Journal::open(shared.clone()).map_err(|error| error.to_string())?;
             let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
@@ -284,6 +441,51 @@ fn controllers(rest: &[OsString]) -> ExitCode {
             report_registry_applied("revoca", &applied);
             Ok(())
         }),
+    }
+}
+
+/// `controllers revoke` servito dal daemon; `None` quando il daemon non è in
+/// esecuzione.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_revoke(id: &str) -> Option<ExitCode> {
+    use totum_daemon::admin::{self, AdminError, AdminMessage, RevokeController};
+
+    let request = AdminMessage::RevokeController(RevokeController {
+        controller_id: id.to_owned(),
+    });
+    match admin::admin_exchange(request) {
+        Ok(AdminMessage::ControllerRevoked(revoked)) => {
+            if revoked.changed {
+                println!(
+                    "revoca: controller {} con revisione {}.",
+                    revoked.controller_id, revoked.grant_revision
+                );
+            } else {
+                println!("revoca: nessuna modifica per {}.", revoked.controller_id);
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ControllerError(error)) => Some(fail(format!(
+            "revoca rifiutata dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per revokeController")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_revoke(_id: &str) -> Option<ExitCode> {
+    None
+}
+
+/// Le modifiche ai controller che restano sul registro su disco, con la radice
+/// libera: rinomina, grant e controller di prova locale.
+fn controllers_offline(words: &[String]) -> ExitCode {
+    match words {
         [word, id, name] if word == "rename" => mutate(|shared| {
             let (mut journal, _) =
                 Journal::open(shared.clone()).map_err(|error| error.to_string())?;
@@ -406,7 +608,7 @@ fn local_test(action: &str, rest: &[String]) -> ExitCode {
     }
 }
 
-fn list_controllers() -> ExitCode {
+fn list_controllers_offline() -> ExitCode {
     match read_registry() {
         Ok(Some(registry)) => {
             if registry.controllers().is_empty() {
@@ -705,6 +907,293 @@ fn report_adapter(change: &administration::AdapterChange) {
     }
 }
 
+/// Nome del binario del daemon accanto a questo eseguibile.
+#[cfg(windows)]
+const DAEMON_FILE_NAME: &str = "totum-daemon.exe";
+#[cfg(not(windows))]
+const DAEMON_FILE_NAME: &str = "totum-daemon";
+
+/// Quanto `totum daemon start` attende la prontezza del processo avviato e
+/// quanto `totum daemon stop` attende che l'endpoint smetta di rispondere.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const DAEMON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Intervallo fra due interrogazioni `getStatus`.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `totum daemon start|stop` (D15): avvio staccato del daemon e arresto
+/// ordinato.
+///
+/// Gli argomenti sono decisi prima di qualunque accesso allo stato. I due
+/// comandi sono gli stessi sui tre sistemi: cambia soltanto come il processo
+/// viene staccato dal terminale e, come per `totum status`, il trasporto del
+/// canale amministrativo.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon(rest: &[OsString]) -> ExitCode {
+    match strings(rest).as_slice() {
+        [word] if word == "start" => daemon_start(),
+        [word] if word == "stop" => daemon_stop(),
+        [] => usage_error("serve un'azione: start oppure stop"),
+        _ => usage_error("azione sconosciuta: usare start oppure stop"),
+    }
+}
+
+/// Percorso di `totum-daemon` nella stessa directory di questo eseguibile.
+///
+/// È la stessa regola con cui, su Windows, il client del canale amministrativo
+/// riconosce il processo server. Il percorso nasce da `current_exe()`, che il
+/// sistema fornisce assoluto: nessuna variabile d'ambiente, nessun `PATH` e
+/// nessuna directory di lavoro entra nella ricerca.
+fn daemon_binary() -> Result<PathBuf, ExitCode> {
+    let current = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(fail(format!(
+                "percorso dell'eseguibile corrente non leggibile: {error}"
+            )));
+        }
+    };
+    let Some(directory) = current.parent() else {
+        return Err(fail(format!(
+            "l'eseguibile corrente non ha una directory: {}",
+            current.display()
+        )));
+    };
+    let daemon = directory.join(DAEMON_FILE_NAME);
+    if !daemon.is_file() {
+        return Err(fail(format!(
+            "totum-daemon non trovato accanto a questo eseguibile: cercato {} (nessun PATH né variabile d'ambiente è consultato)",
+            daemon.display()
+        )));
+    }
+    Ok(daemon)
+}
+
+/// `totum daemon start` (D15).
+///
+/// Se un daemon risponde a `getStatus` è già in esecuzione e nulla viene
+/// avviato. Con radice di stato o endpoint assenti, il daemon accanto alla CLI
+/// è avviato staccato dal terminale, senza argomenti, e la prontezza è attesa
+/// interrogando `getStatus` ogni 100 millisecondi fino a 15 secondi. Un figlio
+/// che esce prima è riportato con il suo codice d'uscita; oltre la scadenza il
+/// processo avviato non viene ucciso.
+///
+/// Un endpoint che c'è ma non dà una risposta valida non è uno stato chiaro e
+/// non viene avviato nulla: in quel caso il daemon stesso rifiuterebbe l'avvio
+/// — per il lock o per l'endpoint — con la diagnosi sul suo standard error, che
+/// qui è su null. La diagnosi della domanda è riportata al suo posto.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_start() -> ExitCode {
+    use std::time::Instant;
+
+    match presence() {
+        Presence::Running(_) => {
+            println!("Il daemon è già in esecuzione.");
+            return ExitCode::SUCCESS;
+        }
+        Presence::Absent => {}
+        Presence::Failed(error) => return unavailable(error),
+    }
+    let daemon = match daemon_binary() {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let mut child = match spawn_daemon(&daemon) {
+        Ok(child) => child,
+        Err(error) => {
+            return fail(format!("avvio di {} fallito: {error}", daemon.display()));
+        }
+    };
+    let pid = child.id();
+    let deadline = Instant::now() + DAEMON_TIMEOUT;
+    // Ultima diagnosi dell'endpoint, se ha risposto senza una risposta valida.
+    let mut last: Option<AdminError>;
+    loop {
+        // Prima il figlio: il pid riportato come avviato non è mai quello di
+        // un processo già terminato.
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return fail(format!(
+                    "{} è terminato prima di diventare pronto ({}); per la diagnosi esegui `{}` in primo piano oppure `totum doctor`",
+                    daemon.display(),
+                    exit_label(status),
+                    daemon.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return fail(format!(
+                    "stato del processo avviato (pid {pid}) non leggibile: {error}"
+                ));
+            }
+        }
+        match presence() {
+            Presence::Running(_) => {
+                println!("Daemon avviato (pid {pid}).");
+                return ExitCode::SUCCESS;
+            }
+            Presence::Absent => last = None,
+            Presence::Failed(error) => last = Some(error),
+        }
+        if Instant::now() >= deadline {
+            let detail = match last {
+                Some(error) => format!("; ultima diagnosi: {error}"),
+                None => String::new(),
+            };
+            return fail(format!(
+                "totum-daemon (pid {pid}) non risponde a `getStatus` entro {} secondi ed è lasciato in esecuzione; controlla con `totum status` oppure `totum doctor`{detail}",
+                DAEMON_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(DAEMON_POLL);
+    }
+}
+
+/// `totum daemon stop` (D15).
+///
+/// Con radice di stato o endpoint assenti nessun daemon è in esecuzione.
+/// Altrimenti `shutdown` è inviato e `shutdownAccepted` attesa, poi
+/// l'endpoint è interrogato ogni 100 millisecondi finché smette di rispondere,
+/// fino a 15 secondi.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_stop() -> ExitCode {
+    use std::time::Instant;
+    use totum_daemon::admin;
+
+    let endpoint = match presence() {
+        Presence::Running(endpoint) => endpoint,
+        Presence::Absent => return not_running(),
+        Presence::Failed(error) => return unavailable(error),
+    };
+    match admin::request_shutdown(&endpoint) {
+        Ok(()) => {}
+        // Scomparso fra la domanda e la richiesta di arresto: l'esito è
+        // quello richiesto e l'attesa che segue lo verifica.
+        Err(AdminError::EndpointAbsent { .. }) => {}
+        Err(error) => return fail(format!("arresto del daemon non accettato: {error}")),
+    }
+    let deadline = Instant::now() + DAEMON_TIMEOUT;
+    loop {
+        // Non rispondere è non rispondere con un `statusReport` valido: anche
+        // un endpoint che accetta la connessione e tace ha smesso di servire.
+        if admin::query_status(&endpoint).is_err() {
+            println!("Daemon fermato.");
+            return ExitCode::SUCCESS;
+        }
+        if Instant::now() >= deadline {
+            return fail(format!(
+                "il daemon risponde ancora a `getStatus` {} secondi dopo `shutdownAccepted`",
+                DAEMON_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(DAEMON_POLL);
+    }
+}
+
+/// Cosa dice il canale amministrativo a una domanda `getStatus`.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+enum Presence {
+    /// Il daemon ha risposto; porta il percorso dell'endpoint che ha risposto.
+    Running(PathBuf),
+    /// Radice di stato o endpoint assenti: nessun daemon in ascolto, la stessa
+    /// lettura di `totum status`.
+    Absent,
+    /// L'endpoint c'è ma la risposta non è valida: lo stato non è chiaro.
+    Failed(AdminError),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn presence() -> Presence {
+    use totum_daemon::admin;
+
+    let endpoint = match admin::status_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(AdminError::StateAbsent { .. }) => return Presence::Absent,
+        Err(error) => return Presence::Failed(error),
+    };
+    match admin::query_status(&endpoint) {
+        Ok(_) => Presence::Running(endpoint),
+        Err(AdminError::EndpointAbsent { .. }) => Presence::Absent,
+        Err(error) => Presence::Failed(error),
+    }
+}
+
+/// Avvia il daemon staccato dal terminale, senza argomenti e con i tre flussi
+/// su null: la CLI esce subito dopo la prontezza e il daemon resta vivo senza
+/// condividere con lei alcun descrittore.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn spawn_daemon(daemon: &Path) -> std::io::Result<Child> {
+    let mut command = Command::new(daemon);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach(&mut command);
+    command.spawn()
+}
+
+/// Stacca il figlio dal terminale: su Unix in un nuovo gruppo di processi,
+/// così Ctrl-C nella CLI non lo raggiunge.
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
+}
+
+/// Stacca il figlio dal terminale: senza console e in un nuovo gruppo di
+/// processi.
+///
+/// I due valori sono quelli di `WinBase.h` — `DETACHED_PROCESS` 0x00000008 e
+/// `CREATE_NEW_PROCESS_GROUP` 0x00000200 —, fissi dall'ABI di Windows NT. In
+/// `windows-sys` stanno sotto la feature `Win32_System_Threading`, che questa
+/// crate non ha e che D15 non aggiunge: sono scritti qui.
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Uscita di un processo come testo: il codice, oppure il segnale che lo ha
+/// terminato (solo su Unix).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn exit_label(status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("codice {code}"),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+
+                match status.signal() {
+                    Some(signal) => format!("segnale {signal}"),
+                    None => status.to_string(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                status.to_string()
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn not_running() -> ExitCode {
+    println!("Il daemon non è in esecuzione.");
+    ExitCode::SUCCESS
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn unavailable(error: AdminError) -> ExitCode {
+    fail(format!("canale amministrativo non disponibile: {error}"))
+}
+
 fn autostart(rest: &[OsString]) -> ExitCode {
     if rest.len() != 1 {
         return usage_error("serve un'azione: status, install oppure remove");
@@ -726,13 +1215,17 @@ fn autostart(rest: &[OsString]) -> ExitCode {
             if let Err(code) = reject_elevation() {
                 return code;
             }
-            let binary = match std::env::current_exe() {
+            // D15: al login deve partire `totum-daemon`, cercato accanto a
+            // questo eseguibile come per `daemon start`. Fino al D14 la CLI
+            // registrava se stessa. Se il daemon manca, l'errore precede
+            // qualunque scrittura.
+            let daemon = match daemon_binary() {
                 Ok(path) => path,
-                Err(error) => return fail(error),
+                Err(code) => return code,
             };
-            match autostart.install(&binary) {
+            match autostart.install(&daemon) {
                 Ok(report) => {
-                    println!("Avvio automatico registrato verso {}.", binary.display());
+                    println!("Avvio automatico registrato verso {}.", daemon.display());
                     println!("Durabilità: {:?}", report.durability);
                     ExitCode::SUCCESS
                 }

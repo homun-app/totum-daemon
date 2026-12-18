@@ -270,6 +270,25 @@ impl Server {
             .unwrap_or(0)
     }
 
+    /// Modalità bloccante o non bloccante del listener (D15).
+    ///
+    /// Il processo residente lo pone non bloccante perché il suo ciclo di
+    /// accettazione possa uscire sulla richiesta di arresto ordinato invece di
+    /// restare dentro `accept`; [`Self::accept`] e [`Self::accept_raw`] restano
+    /// le forme sincrone quando il listener è bloccante, come nelle prove. Le
+    /// connessioni accettate sono sempre riportate allo stato bloccante.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
+    }
+
+    /// Indirizzo legato dal listener: `[::]:porta` con il socket dual-stack,
+    /// `0.0.0.0:porta` dopo il ripiego. Le prove ne traggono il loopback della
+    /// stessa famiglia, senza presumere quella dell'ascolto.
+    #[cfg(test)]
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
     /// Accetta una connessione e completa l'handshake.
     ///
     /// `Ok(None)` significa connessione rifiutata dai limiti o dall'handshake:
@@ -289,9 +308,14 @@ impl Server {
     /// connessione lenta non trattiene l'accettazione delle successive e la
     /// scadenza di cinque secondi resta quella dell'handshake. `Ok(None)`
     /// significa connessione rifiutata dai limiti e già chiusa: nessun byte
-    /// applicativo.
+    /// applicativo. Con un listener non bloccante ([`Self::set_nonblocking`]) la
+    /// mancanza di connessioni è l'errore `WouldBlock`.
     pub fn accept_raw(&self) -> io::Result<Option<Accepted>> {
         let (stream, address) = self.listener.accept()?;
+        // Su BSD e macOS lo stato non bloccante del listener è ereditato dal
+        // socket accettato: la connessione torna bloccante, perché le sue
+        // letture e scritture si governano con le scadenze.
+        stream.set_nonblocking(false)?;
         let Some(admission) = self.gate.admit(address.ip(), Instant::now()) else {
             drop(stream);
             return Ok(None);
@@ -378,6 +402,13 @@ impl Accepted {
 fn dual_stack_listener(port: u16) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
+    // Dopo un arresto ordinato con connessioni aperte, su Linux la porta resta
+    // in `FIN_WAIT_2` o `TIME_WAIT` per circa un minuto e un riavvio subito
+    // dopo fallirebbe con `EADDRINUSE`. Su Unix `SO_REUSEADDR` ammette il bind
+    // in quegli stati ma non accanto a un listener attivo. Su Windows lo stesso
+    // flag consentirebbe di sottrarre una porta in ascolto, quindi non si usa.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
     socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
     socket.listen(128)?;
     Ok(TcpListener::from(socket))

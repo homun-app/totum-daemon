@@ -54,6 +54,12 @@ pub const MAX_HINTED_SESSIONS: usize = 256;
 /// Numero massimo di adapter nel riepilogo dell'hub di uno `statusReport`.
 pub const MAX_SUMMARY_ADAPTERS: usize = 16;
 
+/// Voci massime di un elenco dei controller (D14).
+pub const MAX_LISTED_CONTROLLERS: usize = 64;
+
+/// Destinazioni massime elencate per controller (D14).
+pub const MAX_LISTED_DESTINATIONS: usize = 16;
+
 /// Lunghezza massima in byte del cursore opaco di uno stream (M3.1).
 pub const MAX_CURSOR_BYTES: usize = 128;
 

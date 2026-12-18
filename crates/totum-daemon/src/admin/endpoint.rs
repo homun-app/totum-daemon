@@ -45,6 +45,12 @@
 //! account che lo ignora; una sostituzione della voce da parte di un processo
 //! dello stesso account fra il controllo e la rimozione resta fuori dal
 //! perimetro, come per il resto di D5.1.
+//!
+//! Dal D15 (AD-051) la rimozione ha anche una forma esplicita,
+//! [`Bound::remove`], chiamata dall'arresto ordinato perché l'esito sia
+//! riportato: stesso criterio del `Drop` — che la riusa in silenzio —, chiude
+//! il socket in ascolto e cancella le voci soltanto se coincidono ancora con
+//! quelle create da questo processo.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
@@ -75,13 +81,18 @@ const EVIDENCE_VERSION: &str = "v1";
 /// Socket in ascolto con la voce che lo rappresenta.
 #[derive(Debug)]
 pub(crate) struct Bound {
-    listener: UnixListener,
+    /// Socket in ascolto; `None` dopo [`Self::remove`], quando non accetta più.
+    listener: Option<UnixListener>,
     claim: RootClaim,
     kind: EndpointKind,
     name: OsString,
     info: EntryInfo,
     evidence: EntryInfo,
     path: PathBuf,
+    /// Vero quando [`Self::remove`] è già stato chiamato: le voci sono state
+    /// rimosse, oppure sono rimaste al loro posto perché non erano più quelle
+    /// create da questo processo, e non si riprova.
+    released: bool,
 }
 
 impl Bound {
@@ -140,24 +151,60 @@ impl Bound {
             }
         };
         Ok(Self {
-            listener,
+            listener: Some(listener),
             claim,
             kind,
             name,
             info,
             evidence: evidence_info,
             path,
+            released: false,
         })
     }
 
-    /// Socket in ascolto.
+    /// Socket in ascolto. Esiste fino a [`Self::remove`].
     pub(crate) fn listener(&self) -> &UnixListener {
-        &self.listener
+        self.listener
+            .as_ref()
+            .expect("il socket in ascolto vive fino alla rimozione dell'endpoint")
+    }
+
+    /// Modalità bloccante o non bloccante del socket in ascolto (D15): un
+    /// listener non bloccante consente al ciclo di accettazione di uscire sulla
+    /// richiesta di arresto, invece di restare dentro `accept`. Le connessioni
+    /// accettate sono riportate allo stato bloccante da chi le serve.
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        self.listener().set_nonblocking(nonblocking)
     }
 
     /// Percorso nominale dell'endpoint.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Chiude il socket in ascolto e rimuove le voci dell'endpoint (D15).
+    ///
+    /// È la stessa rimozione del `Drop`, resa esplicita dall'arresto ordinato
+    /// perché l'esito sia riportato: da qui nessuna connessione nuova è
+    /// accettata, e il socket e la sua evidenza si cancellano soltanto se
+    /// coincidono ancora — tipo, proprietario, modalità, dispositivo e inode —
+    /// con le voci create e protette da questo processo. Una voce diversa resta
+    /// al suo posto ed è restituita come diagnosi; l'evidenza si rimuove
+    /// soltanto insieme al socket. Una seconda chiamata non fa nulla.
+    pub(crate) fn remove(&mut self) -> Result<(), AdminError> {
+        self.listener = None;
+        if self.released {
+            return Ok(());
+        }
+        self.released = true;
+        release(
+            self.claim.verified_root(),
+            self.kind,
+            &self.name,
+            OsStr::new(self.kind.evidence_file()),
+            self.info,
+            self.evidence,
+        )
     }
 }
 
@@ -167,16 +214,55 @@ impl Drop for Bound {
         // coincide ancora con quella creata e protetta, e solo allora si
         // rimuove anche l'evidenza, ricontrollando l'identità del file che
         // questa istanza ha creato. Un errore qui non è correggibile e non
-        // viene trasformato in un panico.
-        let verified = self.claim.verified_root();
-        if remove_owned(verified, &self.name, self.info) {
-            let _ = remove_evidence(
-                verified,
-                OsStr::new(self.kind.evidence_file()),
-                self.evidence,
-            );
-        }
+        // viene trasformato in un panico; l'arresto ordinato lo legge prima,
+        // con [`Bound::remove`].
+        let _ = self.remove();
     }
+}
+
+/// Rimozione delle due voci dell'endpoint con il ricontrollo dell'identità.
+///
+/// Il socket va via soltanto se il nome indica ancora la voce creata; una voce
+/// diversa è una diagnosi e non viene toccata, e con lei resta l'evidenza.
+/// Senza socket l'evidenza è orfana di questa istanza e si rimuove se è ancora
+/// il file creato da questa istanza. Il confronto e l'`unlink` restano due
+/// operazioni distinte: il codice non presume atomicità fra loro.
+fn release(
+    verified: &VerifiedRoot,
+    kind: EndpointKind,
+    name: &OsStr,
+    evidence_name: &OsStr,
+    info: EntryInfo,
+    evidence_info: EntryInfo,
+) -> Result<(), AdminError> {
+    match verified.entry_info(name).map_err(AdminError::Platform)? {
+        // La voce rivista qui è quella classificata: se il nome indica
+        // un'altra voce la rimozione non avviene, e con lei resta l'evidenza.
+        Some(actual) if actual == info => match verified.remove_entry_if(name, info) {
+            Ok(()) | Err(PlatformError::FileAbsent { .. }) => {}
+            Err(error) => return Err(AdminError::Platform(error)),
+        },
+        Some(_) => {
+            return Err(AdminError::UnexpectedEndpoint {
+                kind,
+                endpoint: verified.path().join(name),
+                detail: "la voce non coincide più con quella creata da questo processo".to_owned(),
+            });
+        }
+        // Il socket è già assente: resta l'evidenza orfana di questa istanza.
+        None => {}
+    }
+    remove_evidence(verified, evidence_name, evidence_info).map_err(|error| match error {
+        AdminError::Platform(PlatformError::EntryChanged { path }) => {
+            AdminError::UnexpectedEvidence {
+                kind,
+                path,
+                detail: "l'evidenza non coincide più con il file creato da questo processo"
+                    .to_owned(),
+            }
+        }
+        other => other,
+    })
 }
 
 /// Identità filesystem registrata nell'evidenza.

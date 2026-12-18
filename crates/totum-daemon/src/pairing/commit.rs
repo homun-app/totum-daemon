@@ -145,6 +145,7 @@ pub fn run(
 ) -> Result<Committed, CommitError> {
     let outcome = prepare(record, now_ms, session, description)?;
     let prepared = save_record(shared.verified_root(), record)?;
+    let _exclusive = crate::administration::exclusive();
     let administration = Administration::open(shared)?;
     let applied = register(&administration, record, journal)?;
     let confirmed = confirm_and_save(record, shared.verified_root())?;
@@ -174,6 +175,7 @@ pub fn reconcile(
         .ok_or_else(|| CommitError::Mismatch {
             detail: "record committing senza esito".to_owned(),
         })?;
+    let _exclusive = crate::administration::exclusive();
     let administration = Administration::open(shared)?;
     let applied = register(&administration, record, journal)?;
     let durability = confirm_and_save(record, shared.verified_root())?;

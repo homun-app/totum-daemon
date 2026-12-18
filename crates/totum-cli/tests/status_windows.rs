@@ -277,7 +277,10 @@ fn status_reports_the_real_daemon_and_leaves_state_unchanged() {
             .split_once('\n')
             .unwrap_or_else(|| panic!("impronta senza fine riga:\n{stdout}"));
         assert_eq!(fingerprint.len(), 16, "impronta: {fingerprint}");
-        assert_eq!(tail, "Hub: attivo\nSessioni: 0, concluse 0\n");
+        assert_eq!(
+            tail,
+            "Hub: attivo\nSessioni: 0, concluse 0\nCanale del controller: spento\n"
+        );
         assert!(output.stderr.is_empty(), "stderr vuoto");
     }
     assert_eq!(

@@ -68,6 +68,22 @@ pub use policy::{
     request_kind_name, risk_class_name,
 };
 
+/// Serializza nel processo le scritture del registro dei controller.
+///
+/// Lo slot [`Consumer::Administration`] esclude due amministrazioni aperte
+/// insieme, ma un secondo tentativo fallirebbe con [`AdminError::AlreadyOpen`]
+/// invece di attendere. Nel daemon residente scrivono il registro la prima
+/// consegna del canale (D13 P3), il commit del pairing (D12 P6) e la revoca dal
+/// canale amministrativo (D14): ciascuno prende questo lock prima di aprire
+/// l'amministrazione, così si attendono a vicenda. Il lock è tenuto soltanto
+/// per la durata della scrittura e mai durante un'attesa di rete.
+pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    EXCLUSIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Limite di lettura di un documento amministrato: 64 KiB.
 pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 

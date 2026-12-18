@@ -7,8 +7,8 @@ use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use totum_contract::{
-    ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, CorrelationId, DecodeError, Envelope,
-    GetStatus, Message, MessageId, MessageType, StatusReport, decode,
+    ADMIN_SURFACE_VERSION, AdminMessage, AdminShutdown, ApiSurface, Body, CorrelationId,
+    DecodeError, Envelope, GetStatus, Message, MessageId, MessageType, StatusReport, decode,
 };
 
 use super::error::AdminError;
@@ -16,6 +16,11 @@ use super::error::AdminError;
 /// Richiesta `getStatus` con un identificatore opaco e la correlazione attesa.
 pub(super) fn request() -> Result<Message, AdminError> {
     request_with(AdminMessage::GetStatus(GetStatus {}))
+}
+
+/// Richiesta `shutdown` (D15): chiede l'arresto ordinato del daemon.
+pub(super) fn shutdown_request() -> Result<Message, AdminError> {
+    request_with(AdminMessage::AdminShutdown(AdminShutdown {}))
 }
 
 /// Richiesta amministrativa con un identificatore opaco e unico per processo.
@@ -41,14 +46,33 @@ pub(super) fn request_with(body: AdminMessage) -> Result<Message, AdminError> {
     })
 }
 
-/// Decodifica la risposta e ne verifica tipo e correlazione.
-pub(super) fn interpret(document: &[u8], request: &Envelope) -> Result<StatusReport, AdminError> {
-    let response = decode(document).map_err(|error| match error {
+/// Decodifica una risposta, classificando l'errore di versione.
+fn decode_response(document: &[u8]) -> Result<Message, AdminError> {
+    decode(document).map_err(|error| match error {
         DecodeError::IncompatibleVersion { found, supported } => AdminError::IncompatibleVersion {
             detail: format!("versione {found}, intervallo supportato {supported}"),
         },
         other => AdminError::Protocol(other),
+    })
+}
+
+/// Verifica che la risposta porti la correlazione della richiesta: la stessa
+/// regola per ogni risposta della superficie A servita dal canale.
+fn check_correlation(response: &Message, request: &Envelope) -> Result<(), AdminError> {
+    let expected = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
+        AdminError::UnexpectedResponse {
+            detail: error.to_string(),
+        }
     })?;
+    if response.envelope.correlation_id.as_ref() != Some(&expected) {
+        return Err(AdminError::CorrelationMismatch);
+    }
+    Ok(())
+}
+
+/// Decodifica la risposta e ne verifica tipo e correlazione.
+pub(super) fn interpret(document: &[u8], request: &Envelope) -> Result<StatusReport, AdminError> {
+    let response = decode_response(document)?;
     if response.message_type() != MessageType::StatusReport {
         return Err(AdminError::UnexpectedResponse {
             detail: format!(
@@ -57,14 +81,7 @@ pub(super) fn interpret(document: &[u8], request: &Envelope) -> Result<StatusRep
             ),
         });
     }
-    let expected = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
-        AdminError::UnexpectedResponse {
-            detail: error.to_string(),
-        }
-    })?;
-    if response.envelope.correlation_id.as_ref() != Some(&expected) {
-        return Err(AdminError::CorrelationMismatch);
-    }
+    check_correlation(&response, request)?;
     match response.body {
         Body::Admin(AdminMessage::StatusReport(report)) => Ok(report),
         _ => Err(AdminError::UnexpectedResponse {
@@ -73,40 +90,74 @@ pub(super) fn interpret(document: &[u8], request: &Envelope) -> Result<StatusRep
     }
 }
 
-/// Decodifica una risposta della finestra di pairing e ne verifica la
-/// correlazione.
+/// Decodifica la risposta a `shutdown` e ne verifica tipo e correlazione
+/// (D15): l'unica risposta ammessa è `shutdownAccepted`.
+pub(super) fn interpret_shutdown(document: &[u8], request: &Envelope) -> Result<(), AdminError> {
+    let response = decode_response(document)?;
+    if response.message_type() != MessageType::ShutdownAccepted {
+        return Err(AdminError::UnexpectedResponse {
+            detail: format!(
+                "tipo {}, atteso shutdownAccepted",
+                response.message_type().wire_name()
+            ),
+        });
+    }
+    check_correlation(&response, request)?;
+    match response.body {
+        Body::Admin(AdminMessage::ShutdownAccepted(_)) => Ok(()),
+        _ => Err(AdminError::UnexpectedResponse {
+            detail: "corpo diverso da shutdownAccepted".to_owned(),
+        }),
+    }
+}
+
+/// Vero per le due richieste dell'amministrazione dei controller (D14): le
+/// loro risposte sono quelle sui controller.
+fn is_controller_request(request: &Envelope) -> bool {
+    matches!(
+        request.message_type,
+        MessageType::ListControllers | MessageType::RevokeController
+    )
+}
+
+/// Vero per le tre richieste della finestra di pairing: le loro risposte sono
+/// quelle della finestra.
+fn is_pairing_request(request: &Envelope) -> bool {
+    matches!(
+        request.message_type,
+        MessageType::OpenPairing | MessageType::PairingStatus | MessageType::PairingConfirm
+    )
+}
+
+/// Decodifica una risposta della finestra di pairing o dell'amministrazione
+/// dei controller (D14) e ne verifica la correlazione.
 ///
 /// Sono ammesse le quattro risposte del contratto, compreso `pairingError`:
-/// un rifiuto tipizzato è una risposta valida, non un guasto del canale.
+/// un rifiuto tipizzato è una risposta valida, non un guasto del canale. Ogni
+/// risposta appartiene alla propria famiglia di richieste.
 pub(super) fn interpret_pairing(
     document: &[u8],
     request: &Envelope,
 ) -> Result<AdminMessage, AdminError> {
-    let response = decode(document).map_err(|error| match error {
-        DecodeError::IncompatibleVersion { found, supported } => AdminError::IncompatibleVersion {
-            detail: format!("versione {found}, intervallo supportato {supported}"),
-        },
-        other => AdminError::Protocol(other),
-    })?;
-    let expected = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
-        AdminError::UnexpectedResponse {
-            detail: error.to_string(),
-        }
-    })?;
-    if response.envelope.correlation_id.as_ref() != Some(&expected) {
-        return Err(AdminError::CorrelationMismatch);
-    }
+    let response = decode_response(document)?;
+    check_correlation(&response, request)?;
     match response.body {
         Body::Admin(
             body @ (AdminMessage::PairingOpened(_)
             | AdminMessage::PairingStatusReport(_)
             | AdminMessage::PairingDecision(_)
             | AdminMessage::PairingError(_)),
-        ) => Ok(body),
+        ) if is_pairing_request(request) => Ok(body),
+        Body::Admin(
+            body @ (AdminMessage::ControllerList(_)
+            | AdminMessage::ControllerRevoked(_)
+            | AdminMessage::ControllerError(_)),
+        ) if is_controller_request(request) => Ok(body),
         _ => Err(AdminError::UnexpectedResponse {
             detail: format!(
-                "tipo {}, atteso una risposta della finestra di pairing",
-                response.message_type().wire_name()
+                "tipo {}, atteso una risposta a {}",
+                response.message_type().wire_name(),
+                request.message_type.wire_name()
             ),
         }),
     }

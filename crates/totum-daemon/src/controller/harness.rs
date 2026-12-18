@@ -553,8 +553,15 @@ fn the_connection_limit_is_the_number_of_slots_and_a_hub_that_ends_frees_them() 
     // L'hub termina: i canali in uscita si chiudono e con loro le connessioni,
     // anche quelle con una lettura in attesa e senza scadenza. Chiude il
     // thread che scrive, mentre quello che legge attende.
-    let started = Instant::now();
+    //
+    // Il tempo si misura dalla fine del thread dell'hub, non dalla richiesta
+    // che lo ferma: l'arresto dell'hub comprende la chiusura durabile del
+    // journal, un'operazione di I/O la cui latenza su un runner condiviso non
+    // è prevedibile — nel run 50051343191 l'attesa complessiva ha superato i
+    // quattro secondi — mentre la prova misura che nessuna connessione
+    // sopravviva all'hub fino alla pazienza.
     hub.halt();
+    let started = Instant::now();
     for client in held.iter_mut() {
         assert_closed(
             client,

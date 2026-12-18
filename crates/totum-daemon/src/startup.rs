@@ -29,6 +29,11 @@
 //! offre la cella del riepilogo che l'endpoint amministrativo legge e, dal
 //! M3.2, l'endpoint del controller già creato.
 //!
+//! Dal D15 (AD-051) lo [`Startup`] ha una fine esplicita: con l'arresto
+//! ordinato l'endpoint amministrativo viene fermato e rilasciato
+//! ([`Startup::close_admin`]) e lo stato — store, radice e lock — è distrutto
+//! in modo esplicito dal binario, che possiede lo [`Startup`].
+//!
 //! Non esistono qui classificatori, regole di persistenza o controlli di
 //! sicurezza propri: ogni decisione, scrittura, recupero, migrazione e rifiuto
 //! appartiene a `identity`, `config`, `journal`, `admin`, `controller` e
@@ -161,6 +166,19 @@ impl Startup {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub fn admin(&self) -> &Listener {
         &self.admin
+    }
+
+    /// Arresto ordinato (D15): l'endpoint amministrativo smette di accettare e
+    /// viene rilasciato.
+    ///
+    /// Attende che le connessioni amministrative in corso concludano — al più
+    /// entro il limite dello scambio e la scadenza complessiva `deadline` —
+    /// poi chiude il socket e rimuove le sue voci con il ricontrollo
+    /// dell'identità; su Windows la pipe sparisce con l'ultimo handle.
+    /// Restituisce quante connessioni non hanno fatto in tempo a concludere.
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    pub fn close_admin(&mut self, deadline: std::time::Instant) -> Result<usize, AdminError> {
+        self.admin.stop(deadline)
     }
 }
 

@@ -15,6 +15,11 @@
 //! scadenza e [`Pipe::shutdown`] chiude la connessione da un thread,
 //! annullando le operazioni in attesa di qualunque thread sull'handle.
 //!
+//! Dal D15 (AD-051) l'attesa di una connessione ha un'uscita:
+//! [`Pipe::connect_or_stop`] attende il completamento dell'I/O sovrapposto
+//! oppure un evento di risveglio ([`Wake`]), con cui l'arresto ordinato fa
+//! smettere alle istanze di attendere senza una connessione a vuoto.
+//!
 //! Due thread possono usare lo stesso handle contemporaneamente, una lettura
 //! e una scrittura, perché ogni operazione ha la propria struttura `OVERLAPPED`
 //! e il proprio evento: su un handle sincrono Windows serializzerebbe le
@@ -38,6 +43,7 @@ use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -57,9 +63,49 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 
 use super::AdminError;
+
+/// Evento con cui il processo chiede alle istanze di smettere di attendere
+/// connessioni (D15, AD-051).
+///
+/// È un evento manuale, senza nome e inizialmente non segnalato: una volta
+/// segnalato ([`Wake::signal`]) resta segnalato, quindi ogni istanza lo rilegge
+/// allo stesso modo, nell'attesa in corso o in una successiva. Ogni clone
+/// condivide lo stesso handle.
+#[derive(Debug, Clone)]
+pub(crate) struct Wake(Arc<OwnedHandle>);
+
+impl Wake {
+    /// Crea l'evento, non segnalato.
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: nessun nome e nessun attributo: evento manuale anonimo, non
+        // segnalato; l'handle è chiuso dal guard.
+        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if raw.is_null() {
+            return Err(last_error());
+        }
+        // SAFETY: l'handle è valido e non è usato altrove.
+        Ok(Self(Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) })))
+    }
+
+    /// Segnala l'evento: da qui ogni istanza in attesa smette di attendere.
+    pub(crate) fn signal(&self) -> io::Result<()> {
+        // SAFETY: l'handle è un evento valido e resta aperto per tutta la vita
+        // del clone; `SetEvent` non conserva l'handle dopo il ritorno.
+        if unsafe { SetEvent(self.raw()) } == 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
 
 /// Byte riservati a ciascun buffer di un'istanza, in uscita e in ingresso: un
 /// frame del limite massimo del contratto, prefisso compreso.
@@ -174,6 +220,27 @@ impl Pipe {
     /// l'istanza lo serva non è una connessione, e l'errore fa sì che il
     /// chiamante scolleghi l'istanza prima di attendere di nuovo.
     pub(crate) fn connect(&self) -> Result<(), AdminError> {
+        self.connect_or_stop(None).map(|connected| {
+            debug_assert!(connected, "senza un risveglio l'attesa è illimitata");
+        })
+    }
+
+    /// Attende una connessione sull'istanza, oppure di smettere.
+    ///
+    /// Con `wake` l'attesa è la prima fra due eventi: il completamento di
+    /// `ConnectNamedPipe` — una connessione, restituita come `Ok(true)` — e la
+    /// richiesta di risveglio dell'arresto ordinato (D15), con cui l'operazione
+    /// in sospeso è annullata e raccolta e l'istanza non serve più: `Ok(false)`.
+    /// Il risveglio è un evento a reset manuale: ogni istanza che lo rilegge,
+    /// anche dopo la prima, trova la stessa richiesta. Senza `wake` l'attesa è
+    /// illimitata come [`Self::connect`].
+    ///
+    /// L'I/O sovrapposto già usato dall'istanza è ciò che rende possibile
+    /// l'uscita: l'attesa dell'evento di completamento diventa l'attesa di due
+    /// handle, e `CancelIoEx` interrompe un'attesa di connessione che altrimenti
+    /// non avrebbe fine. Nessuna connessione a vuoto verso la propria pipe è
+    /// necessaria, e un client che si collega durante l'arresto è rifiutato.
+    pub(crate) fn connect_or_stop(&self, wake: Option<&Wake>) -> Result<bool, AdminError> {
         let event = Event::new().map_err(transport)?;
         // SAFETY: `OVERLAPPED` è una struttura di soli interi e puntori che
         // l'API inizialisce; zero è il valore richiesto prima dell'uso.
@@ -182,13 +249,13 @@ impl Pipe {
         // SAFETY: l'handle e l'OVERLAPPED sono validi per la chiamata.
         let started = unsafe { ConnectNamedPipe(self.raw(), &mut overlapped) };
         if started != 0 {
-            return Ok(());
+            return Ok(true);
         }
         let error = last_error();
         match error.raw_os_error() {
             // Un client si è collegato fra la creazione dell'istanza e questa
             // chiamata: la connessione è buona.
-            Some(code) if code == ERROR_PIPE_CONNECTED as i32 => return Ok(()),
+            Some(code) if code == ERROR_PIPE_CONNECTED as i32 => return Ok(true),
             Some(code) if code == ERROR_IO_PENDING as i32 => {}
             Some(code) if code == ERROR_NO_DATA as i32 => {
                 return Err(closed_before_served());
@@ -199,8 +266,25 @@ impl Pipe {
                 });
             }
         }
-        // SAFETY: l'evento è valido e l'attesa è illimitata per scelta.
-        let status = unsafe { WaitForSingleObject(event.raw(), INFINITE) };
+        // L'operazione è in sospeso. Con il risveglio si attende il primo fra
+        // il suo completamento e la richiesta di smettere: se entrambi si
+        // segnalano insieme vince il completamento, che ha l'indice più basso,
+        // e la connessione è servita.
+        //
+        // SAFETY: gli handle sono validi per tutta l'attesa, che è illimitata
+        // per scelta; il secondo è letto soltanto con due handle.
+        let status = match wake {
+            Some(wake) => unsafe {
+                WaitForMultipleObjects(2, [event.raw(), wake.raw()].as_ptr(), 0, INFINITE)
+            },
+            None => unsafe { WaitForSingleObject(event.raw(), INFINITE) },
+        };
+        if wake.is_some() && status == WAIT_OBJECT_0 + 1 {
+            // La richiesta di smettere è arrivata: l'operazione in sospeso è
+            // annullata e raccolta prima che la struttura esca di ambito.
+            let _ = settle(self.raw(), &overlapped);
+            return Ok(false);
+        }
         if status != WAIT_OBJECT_0 {
             // L'attesa è fallita: l'operazione va annullata e raccolta prima
             // che la struttura esca di ambito.
@@ -211,7 +295,7 @@ impl Pipe {
         }
         // L'evento segnala il completamento, non la riuscita: l'esito
         // dell'operazione si raccoglie con `GetOverlappedResult`.
-        connect_completed(outcome(self.raw(), &overlapped))
+        connect_completed(outcome(self.raw(), &overlapped)).map(|()| true)
     }
 
     /// Scollega l'istanza dal client: l'handle resta aperto e attende una

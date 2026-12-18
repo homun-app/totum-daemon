@@ -8,6 +8,9 @@
 //! dell'hub residente: stato dell'hub, adapter configurati con la loro
 //! supervisione e conteggio delle sessioni del catalogo. Sono numeri e nomi,
 //! mai contenuto di sessioni o identificativi del runtime.
+//!
+//! Dal D15 (AD-051) la superficie chiede anche l'arresto ordinato del daemon
+//! con `shutdown`/`shutdownAccepted`, due messaggi senza campi.
 
 use std::fmt;
 
@@ -46,6 +49,10 @@ pub struct StatusReport {
     /// porta sempre.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub: Option<HubSummary>,
+    /// Stato del canale TLS del controller nel daemon residente (D14).
+    /// Facoltativo come `hub`: un rapporto senza il campo resta valido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelSummary>,
 }
 
 impl StatusReport {
@@ -54,6 +61,7 @@ impl StatusReport {
             hub_version: reader.take("hubVersion")?,
             identity: reader.take("identity")?,
             hub: reader.take_optional("hub")?,
+            channel: reader.take_optional("channel")?,
         })
     }
 
@@ -62,7 +70,39 @@ impl StatusReport {
         if let Some(hub) = &self.hub {
             hub.validate()?;
         }
+        if let Some(channel) = &self.channel {
+            channel.validate()?;
+        }
         Ok(())
+    }
+}
+
+/// Stato del canale TLS del controller (D14): spento, oppure in ascolto sulla
+/// porta effettiva aperta all'avvio. Non dice nulla delle connessioni.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ChannelSummary {
+    /// `channel.json` assente o spento: nessuna porta di rete è aperta.
+    Off,
+    /// Listener TLS in ascolto sulla porta indicata.
+    Listening { port: u16 },
+}
+
+impl ChannelSummary {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Off => Ok(()),
+            Self::Listening { port } if *port >= 1024 => Ok(()),
+            Self::Listening { .. } => Err(ValidationError::invalid(
+                "channel.port",
+                "must be between 1024 and 65535",
+            )),
+        }
     }
 }
 
@@ -597,6 +637,334 @@ pub enum PairingReason {
     LinkLost,
     /// Guasto interno del servizio o del commit.
     Internal,
+}
+
+/// Richiesta dell'elenco dei controller associati (D14). Non ha campi.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ListControllers {}
+
+impl ListControllers {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Elenco dei controller del registro (D14).
+///
+/// Porta soltanto ciò che l'amministrazione locale mostra: nome, stato, grant
+/// e l'impronta della chiave. Non porta mai la chiave pubblica intera né la
+/// credenziale del relay: le voci rifiutano ogni campo sconosciuto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerList {
+    /// Revisione complessiva dei grant del registro.
+    pub grant_revision: u64,
+    /// Voci in ordine di identificativo, al più
+    /// [`limits::MAX_LISTED_CONTROLLERS`].
+    pub controllers: Vec<ControllerView>,
+    /// Vero quando il registro conteneva voci che non sono state elencate.
+    pub truncated: bool,
+}
+
+impl ControllerList {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let list = Self {
+            grant_revision: reader.take("grantRevision")?,
+            controllers: reader.take("controllers")?,
+            truncated: reader.take("truncated")?,
+        };
+        reader.ensure_empty()?;
+        Ok(list)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        const FIELD: &str = "controllers";
+        limits::check_len(
+            FIELD,
+            self.controllers.len(),
+            limits::MAX_LISTED_CONTROLLERS,
+        )?;
+        let mut previous: Option<&str> = None;
+        for controller in &self.controllers {
+            controller.validate(self.grant_revision)?;
+            if previous.is_some_and(|id| id >= controller.controller_id.as_str()) {
+                return Err(ValidationError::invalid(
+                    FIELD,
+                    "must list distinct controller identifiers in ascending order",
+                ));
+            }
+            previous = Some(controller.controller_id.as_str());
+        }
+        Ok(())
+    }
+}
+
+/// Voce di [`ControllerList`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerView {
+    pub controller_id: String,
+    /// Nome scelto localmente, da 1 a 64 caratteri senza controlli.
+    pub name: String,
+    pub state: ControllerViewState,
+    /// Revisione dei grant della voce, non superiore a `grantRevision`.
+    pub revision: u64,
+    pub max_class: crate::surface_b::RiskClass,
+    /// Destinazioni visibili (`hub`, `project:<id>`, `session:<id>`), al più
+    /// [`limits::MAX_LISTED_DESTINATIONS`].
+    pub destinations: Vec<String>,
+    /// Numero totale di destinazioni della voce: supera la lunghezza di
+    /// `destinations` quando l'elenco è stato accorciato.
+    pub destination_count: u64,
+    /// Tipi di richiesta ammessi, distinti.
+    pub kinds: Vec<crate::surface_b::RequestKind>,
+    /// Impronta della chiave pubblica fissata dal pairing, `SHA-256[..8]` in
+    /// 16 esadecimali minuscoli; assente per le voci senza chiave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Prima consegna sul canale, in millisecondi dall'epoca Unix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_contact_ms: Option<u64>,
+}
+
+impl ControllerView {
+    fn validate(&self, grant_revision: u64) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllers.controllerId", &self.controller_id)?;
+        validate_display_name("controllers.name", &self.name)?;
+        if self.revision > grant_revision {
+            return Err(ValidationError::invalid(
+                "controllers.revision",
+                "must not exceed the grant revision of the registry",
+            ));
+        }
+        limits::check_len(
+            "controllers.destinations",
+            self.destinations.len(),
+            limits::MAX_LISTED_DESTINATIONS,
+        )?;
+        let listed = u64::try_from(self.destinations.len()).unwrap_or(u64::MAX);
+        if self.destination_count < listed {
+            return Err(ValidationError::invalid(
+                "controllers.destinationCount",
+                "must count at least the listed destinations",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for destination in &self.destinations {
+            validate_destination(destination)?;
+            if !seen.insert(destination.as_str()) {
+                return Err(ValidationError::invalid(
+                    "controllers.destinations",
+                    "must not repeat a destination",
+                ));
+            }
+        }
+        let mut kinds = std::collections::BTreeSet::new();
+        for kind in &self.kinds {
+            if !kinds.insert(*kind) {
+                return Err(ValidationError::invalid(
+                    "controllers.kinds",
+                    "must not repeat a request kind",
+                ));
+            }
+        }
+        if let Some(fingerprint) = &self.fingerprint
+            && !is_lower_hex(fingerprint, 16)
+        {
+            return Err(ValidationError::invalid(
+                "controllers.fingerprint",
+                "must contain 16 lowercase hexadecimal characters",
+            ));
+        }
+        if self.first_contact_ms == Some(0) {
+            return Err(ValidationError::invalid(
+                "controllers.firstContactMs",
+                "must be later than the epoch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Stato di un controller nell'elenco.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerViewState {
+    Active,
+    Revoked,
+}
+
+/// Revoca di un controller nel daemon in esecuzione (D14).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeController {
+    pub controller_id: String,
+}
+
+impl RevokeController {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let revoke = Self {
+            controller_id: reader.take("controllerId")?,
+        };
+        reader.ensure_empty()?;
+        Ok(revoke)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)
+    }
+}
+
+/// Revoca applicata, oppure già in vigore quando `changed` è falso.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerRevoked {
+    pub controller_id: String,
+    /// Falso quando la voce era già revocata: nulla è stato scritto.
+    pub changed: bool,
+    /// Revisione complessiva dei grant dopo la richiesta.
+    pub grant_revision: u64,
+}
+
+impl ControllerRevoked {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let revoked = Self {
+            controller_id: reader.take("controllerId")?,
+            changed: reader.take("changed")?,
+            grant_revision: reader.take("grantRevision")?,
+        };
+        reader.ensure_empty()?;
+        Ok(revoked)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)?;
+        if self.changed && self.grant_revision == 0 {
+            return Err(ValidationError::invalid(
+                "grantRevision",
+                "a revocation that changed the registry advances the revision",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Rifiuto di una richiesta sui controller (D14).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerError {
+    pub code: ControllerErrorCode,
+    pub detail: String,
+}
+
+impl ControllerError {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let error = Self {
+            code: reader.take("code")?,
+            detail: reader.take("detail")?,
+        };
+        reader.ensure_empty()?;
+        Ok(error)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_detail("detail", &self.detail)
+    }
+}
+
+/// Motivo di un rifiuto sui controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerErrorCode {
+    /// Nessuna voce con quell'identificativo.
+    UnknownController,
+    /// La voce non si amministra da questo canale: il controller di prova
+    /// locale si disattiva con il daemon fermo.
+    Unsupported,
+    /// Il processo non serve l'amministrazione dei controller, oppure l'hub
+    /// si è bloccato.
+    Unavailable,
+    /// L'hub non ha risposto entro lo scambio: l'esito non è noto e va
+    /// verificato con un nuovo elenco.
+    Timeout,
+    /// Guasto interno nella lettura o nella scrittura del registro.
+    Internal,
+}
+
+/// Richiesta di arresto ordinato del daemon residente (D15, AD-051). Non ha
+/// campi, e un campo sconosciuto è rifiutato.
+///
+/// È servita a qualunque peer che superi la verifica dell'account già valida
+/// per il canale: non introduce un'autorizzazione nuova.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AdminShutdown {}
+
+impl AdminShutdown {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Risposta a [`AdminShutdown`]: l'arresto ordinato è iniziato. Non ha campi,
+/// e un campo sconosciuto è rifiutato.
+///
+/// È scritta e svuotata prima che l'arresto chiuda i listener; una seconda
+/// richiesta arrivata mentre l'arresto è in corso riceve la stessa risposta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ShutdownAccepted {}
+
+impl ShutdownAccepted {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Regola dei nomi mostrati: da 1 a 64 caratteri, nessun carattere di
+/// controllo.
+fn validate_display_name(field: &str, name: &str) -> Result<(), ValidationError> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(ValidationError::invalid(
+            field,
+            "must contain between 1 and 64 characters",
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ValidationError::invalid(
+            field,
+            "contains a control character",
+        ));
+    }
+    Ok(())
+}
+
+/// Destinazione di un grant: `hub`, `project:<id>` o `session:<id>`.
+fn validate_destination(destination: &str) -> Result<(), ValidationError> {
+    const FIELD: &str = "controllers.destinations";
+    if destination == "hub" {
+        return Ok(());
+    }
+    let id = destination
+        .strip_prefix("project:")
+        .or_else(|| destination.strip_prefix("session:"))
+        .ok_or_else(|| {
+            ValidationError::invalid(FIELD, "must be hub, project:<id> or session:<id>")
+        })?;
+    limits::validate_identifier(FIELD, id)
 }
 
 /// Vero se `value` è esadecimale minuscolo della lunghezza in caratteri data.

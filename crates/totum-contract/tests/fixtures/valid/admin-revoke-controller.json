@@ -1,0 +1,7 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-revoke-controller",
+  "type": "revokeController",
+  "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988"
+}

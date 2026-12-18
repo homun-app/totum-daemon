@@ -18,6 +18,8 @@ Limiti di prova, non default di prodotto: hello 2 s, risposta 2 s (discovery, op
 
 **Quarantena.** La bandiera `HostConfig::quarantine` è vera con `HostConfig::new`, come nelle prove di D6: dopo cinque fallimenti consecutivi, o davanti a un evento per una sessione non collegata o con revisione regressiva, la generazione entra in `Quarantined` e l'host non riparte più. Con la bandiera falsa l'host non entra mai in `Quarantined`: un avvio fallito o un contenuto incoerente terminano il processo e lasciano l'host `Stopped`. Il daemon residente la pone a falsa, perché la politica di riavvio — attesa crescente fino a 60 secondi, discovery periodica, stato `unknown` dopo la perdita — appartiene al supervisore di [`resident`](m2-hub.md) e non all'host.
 
+**Arresto di una generazione (dal D15, [AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)).** `stop` scrive il messaggio `shutdown`, poi chiude lo standard input dell'adapter e attende fino a due secondi ([`SHUTDOWN_GRACE`](../crates/totum-daemon/src/adapter_host.rs)); se il processo non è uscito lo termina con `kill` e `wait`. La chiusura dello standard input segue subito il messaggio — la cui scrittura è già confermata — così un adapter che attende il messaggio successivo vede la fine del canale invece di restare in attesa, e uno che risponde soltanto alla fine del canale esce lo stesso: è la sequenza dell'arresto ordinato del daemon residente. Per lo stesso motivo un adapter avviato dal daemon riceve la maschera dei segnali predefinita: il daemon blocca SIGTERM, SIGINT e SIGHUP in tutti i suoi thread e un figlio eredita la maschera del thread che lo avvia, perché la libreria standard non la azzera; l'host la azzera nel figlio fra `fork` ed `exec`. Nella modalità di prova `ignore-shutdown` il riferimento ignora anche la fine dello standard input, così C10 continua a provare l'arresto forzato dopo il rifiuto.
+
 ## Validazione contestuale
 
 Il parser D2 verifica forma, limiti e tipi. L'host aggiunge: prodotto e superficie attesi, negoziazione con la funzione D2, capability dichiarate e sottoinsieme di quelle riconosciute, discovery con ID coerenti e riferimenti fra runtime, progetti e sessioni, attach idempotente per la stessa generazione, eventi solo per sessioni attaccate, revisioni non regressive e risultati correlati a operazioni accettate della generazione corrente. Un successo non precede l'accettazione prevista. Se il processo muore dopo l'accettazione e prima dell'esito l'host dichiara l'esito indeterminato e non ritenta.
@@ -40,7 +42,7 @@ Tredici prove d'integrazione in `crates/totum-reference-adapter/tests/host.rs` a
 | C07 | Contenuto non rappresentabile dal contratto ignorato, nessuna decisione remota registrata |
 | C08 | Morte dopo l'accettazione: esito indeterminato, nessun reinvio |
 | C09 | Flusso continuo su stderr limitato a 64 KiB, errore prima della deadline |
-| C10 | Cinque crash prima dell'hello portano alla quarantena; shutdown ignorato termina entro la grazia |
+| C10 | Cinque crash prima dell'hello portano alla quarantena; shutdown e fine dello standard input ignorati terminano entro la grazia (dal D15) |
 | C11 | Riavvio con nuova generazione e discovery pulita |
 | C12 | Arresto durante una connessione attiva: nessun figlio residuo (verifica dei processi solo su Unix), nuovo avvio valido |
 

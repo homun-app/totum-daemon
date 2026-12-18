@@ -169,7 +169,7 @@ fn the_report_carries_the_daemon_version_the_real_identity_and_the_correlation()
     let status = Status::new(&identity::Identity::initial());
     assert_eq!(status.hub_version(), env!("CARGO_PKG_VERSION"));
     let request = request();
-    let response = status.report(&request).expect("risposta costruita");
+    let response = status.report(&request, None).expect("risposta costruita");
     assert_eq!(response.envelope.surface, ApiSurface::Admin);
     assert_eq!(response.envelope.message_type, MessageType::StatusReport);
     assert_eq!(response.envelope.version, ADMIN_SURFACE_VERSION);
@@ -254,7 +254,7 @@ fn pairing_envelope(kind: MessageType, id: &str) -> Envelope {
 
 #[test]
 fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
-    use super::{PairingHandle, respond};
+    use super::{ResidentHandle, respond};
     use crate::pairing::endpoint;
     use totum_contract::surface_a::{
         OpenPairing, PairingConfirm, PairingPhase, PairingReason, PairingStatus,
@@ -265,12 +265,12 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
     let shared = scratch.shared();
     let (jobs, _receiver) = std::sync::mpsc::channel();
     let service = std::sync::Arc::new(endpoint::Service::new(shared, jobs, None));
-    let handle = PairingHandle::default();
-    handle.attach(std::sync::Arc::clone(&service));
+    let handle = ResidentHandle::default();
+    handle.attach_pairing(std::sync::Arc::clone(&service));
     let status = Status::new(&identity::Identity::initial());
 
     // Nessuna finestra: `pairingStatus` risponde `inactive` senza servizio.
-    let empty = PairingHandle::default();
+    let empty = ResidentHandle::default();
     let response = respond(
         &status,
         &empty,
@@ -388,4 +388,60 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
         panic!("atteso uno statusReport");
     };
     assert_eq!(report.hub_version, env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn controller_requests_without_a_resident_link_are_refused_as_unavailable() {
+    use super::{ResidentHandle, respond};
+    use totum_contract::surface_a::{ControllerErrorCode, ListControllers, RevokeController};
+
+    let status = Status::new(&identity::Identity::initial());
+    let empty = ResidentHandle::default();
+    for (kind, id, body) in [
+        (
+            MessageType::ListControllers,
+            "manage.list",
+            AdminMessage::ListControllers(ListControllers {}),
+        ),
+        (
+            MessageType::RevokeController,
+            "manage.revoke",
+            AdminMessage::RevokeController(RevokeController {
+                controller_id: "aa".repeat(16),
+            }),
+        ),
+    ] {
+        let response = respond(
+            &status,
+            &empty,
+            pairing_envelope(kind, id),
+            Body::Admin(body),
+        )
+        .expect("rifiuto tipizzato");
+        assert_eq!(
+            response
+                .envelope
+                .correlation_id
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some(id)
+        );
+        let Body::Admin(AdminMessage::ControllerError(error)) = &response.body else {
+            panic!("atteso un controllerError, ricevuto {:?}", response.body);
+        };
+        assert_eq!(error.code, ControllerErrorCode::Unavailable);
+    }
+
+    // Senza collegamento lo stato non dichiara il canale.
+    let response = respond(
+        &status,
+        &empty,
+        pairing_envelope(MessageType::GetStatus, "manage.status"),
+        Body::Admin(AdminMessage::GetStatus(totum_contract::GetStatus {})),
+    )
+    .expect("rapporto");
+    let Body::Admin(AdminMessage::StatusReport(report)) = &response.body else {
+        panic!("atteso uno statusReport");
+    };
+    assert_eq!(report.channel, None);
 }

@@ -8,6 +8,7 @@
 //! copia dal lock tenuto per un istante: `getStatus` non attende mai il thread
 //! dell'hub e il lock non è mai tenuto durante un'operazione di I/O.
 
+use totum_contract::surface_a::ChannelSummary;
 use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, Fingerprint, IdentityState,
     Message, MessageType, StatusReport,
@@ -62,7 +63,11 @@ impl Status {
     /// riepilogo è copiato dalla cella prima di costruire il documento: il lock
     /// della cella è rilasciato quando la copia è fatta e non si estende alla
     /// codifica, che avviene nel chiamante.
-    pub(super) fn report(&self, request: &Envelope) -> Result<Message, AdminError> {
+    pub(super) fn report(
+        &self,
+        request: &Envelope,
+        channel: Option<ChannelSummary>,
+    ) -> Result<Message, AdminError> {
         let hub = self.summary.current();
         let correlation = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
             AdminError::UnexpectedResponse {
@@ -82,6 +87,7 @@ impl Status {
                 hub_version: self.hub_version.to_owned(),
                 identity: self.identity.clone(),
                 hub,
+                channel,
             })),
         })
     }

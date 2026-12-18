@@ -114,7 +114,8 @@ docs/decisions.md           decisioni tecniche registrate
 | `totum reply <sessione> <richiesta> <testo> [--confirm]` | risponde a una richiesta di input (M3.2, M3.3) | 0 riuscito; 1 rifiutato o negato; 2 uso errato; 3 non raggiungibile; 4 esito sconosciuto |
 | `totum policy [...]` | mostra la policy oppure ne cambia azione e minimi; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum agents [...]` | elenca gli adapter configurati oppure abilita il riferimento sintetico con `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum autostart [status\|install\|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione | 0; 1 se rifiutato; 2 per uso non valido |
+| `totum daemon [start\|stop]` | dal D15 avvia `totum-daemon` della stessa directory staccato dal terminale e ne attende la prontezza, oppure ne chiede l'arresto ordinato con `shutdown` e attende che l'endpoint sparisca | 0 se avviato, fermato o già nello stato richiesto; 1 se l'avvio o l'arresto non riesce entro 15 secondi; 2 per uso non valido |
+| `totum autostart [status\|install\|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione; dal D15 registra `totum-daemon` della stessa directory della CLI | 0; 1 se rifiutato; 2 per uso non valido |
 | `totum identity [status]` | stato dell'identità, presenza e impronta dell'archivio e protezione ridotta, in sola lettura (D11) | 0; 1 se identità o archivio sono inutilizzabili |
 | `totum identity reset --confirm` | azzera l'identità sotto il lock: registro vuoto, nuova epoca del journal, log cancellati e chiave nuova (D11) | 0 se applicato; 1 se rifiutato |
 | `totum identity reset` | senza `--confirm` è un rifiuto (D11) | 1 |

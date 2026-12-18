@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::admin::pipe::Pipe;
+use crate::admin::pipe::{Pipe, Wake};
 use crate::admin::{AdminError, EndpointKind, PipeEndpoint, authenticate_client};
 use crate::platform::SharedRoot;
 
@@ -86,11 +86,29 @@ impl Listener {
 
     /// Avvia le istanze e serve connessioni finché il processo vive.
     ///
+    /// Senza risveglio dell'arresto ordinato non esiste un'uscita: è la forma
+    /// delle prove. Il processo residente usa [`Self::start_until`].
+    #[cfg(test)]
+    pub(crate) fn start(self, hub: HubHandle) -> Result<thread::JoinHandle<()>, AdminError> {
+        self.start_until(hub, None)
+    }
+
+    /// Avvia le istanze e serve connessioni finché il processo vive, con
+    /// l'evento di risveglio dell'arresto ordinato (D15).
+    ///
     /// Le istanze mancanti sono create adesso, con la stessa DACL: un errore
     /// qui è un avvio non riuscito, prima della prontezza. Il thread restituito
     /// trattiene i thread delle istanze — e con essi il nome della pipe — e
-    /// termina soltanto quando sono terminati tutti.
-    pub(crate) fn start(self, hub: HubHandle) -> Result<thread::JoinHandle<()>, AdminError> {
+    /// termina soltanto quando sono terminati tutti. Quando il risveglio è
+    /// segnalato, ogni istanza che attende una connessione termina, quelle che
+    /// stanno servendo concludono la connessione e non ne servono altre, e il
+    /// thread restituito termina con l'ultimo di loro: il nome della pipe
+    /// sparisce con l'ultimo handle. Senza risveglio non esiste un'uscita.
+    pub(crate) fn start_until(
+        self,
+        hub: HubHandle,
+        wake: Option<Wake>,
+    ) -> Result<thread::JoinHandle<()>, AdminError> {
         let sid = self.endpoint.sid().to_owned();
         let mut workers = Vec::new();
         for pipe in self.endpoint.instances()? {
@@ -98,10 +116,11 @@ impl Listener {
             let hub = hub.clone();
             let sid = sid.clone();
             let next = Arc::clone(&self.next);
+            let wake = wake.clone();
             workers.push(
                 thread::Builder::new()
                     .name("totum-controller-io".to_owned())
-                    .spawn(move || instance(pipe, sid, hub, next))
+                    .spawn(move || instance(pipe, sid, hub, next, wake))
                     .map_err(|error| AdminError::ThreadUnavailable {
                         detail: error.to_string(),
                     })?,
@@ -121,14 +140,30 @@ impl Listener {
 }
 
 /// Ciclo di una singola istanza: attende una connessione, la serve, si
-/// scollega e torna ad attendere.
-fn instance(pipe: Arc<Pipe>, sid: String, hub: HubHandle, next: Arc<AtomicU64>) {
+/// scollega e torna ad attendere, finché la richiesta di arresto ordinato
+/// (D15) non la fa terminare.
+fn instance(
+    pipe: Arc<Pipe>,
+    sid: String,
+    hub: HubHandle,
+    next: Arc<AtomicU64>,
+    wake: Option<Wake>,
+) {
     loop {
-        if let Err(error) = pipe.connect() {
-            eprintln!("totum-daemon: attesa di connessione del controller fallita: {error}");
-            pipe.disconnect();
-            thread::sleep(CONNECT_BACKOFF);
-            continue;
+        let connected = match &wake {
+            Some(wake) => pipe.connect_or_stop(Some(wake)),
+            None => pipe.connect().map(|()| true),
+        };
+        match connected {
+            Ok(true) => {}
+            // Arresto ordinato: l'istanza si chiude con il thread.
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("totum-daemon: attesa di connessione del controller fallita: {error}");
+                pipe.disconnect();
+                thread::sleep(CONNECT_BACKOFF);
+                continue;
+            }
         }
         let conn = ConnId::new(next.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
         let link: Link = pipe.clone();

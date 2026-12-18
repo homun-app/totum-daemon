@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -465,6 +465,24 @@ fn the_client_pinning_rejects_an_altered_hub_certificate() {
     );
 }
 
+/// Collegamento non ambiguo al listener della prova, dal loopback della
+/// famiglia che il listener ha legato davvero.
+///
+/// Il server lega `[::]:porta` dual-stack, oppure `0.0.0.0:porta` dove IPv6
+/// manca. Su macOS un socket IPv4 già legato a `127.0.0.1:porta` coesiste con
+/// il dual-stack e tiene per sé le connessioni IPv4: l'allocatore delle porte
+/// dà a una prova anche la porta di un listener estraneo, che risponde in
+/// chiaro al posto del TLS. `[::1]` raggiunge sempre il dual-stack;
+/// `127.0.0.1` resta al solo listener ripiegato su IPv4.
+fn connect_to_server(bound: SocketAddr) -> TcpStream {
+    let loopback = if bound.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    TcpStream::connect((loopback, bound.port())).expect("connessione")
+}
+
 #[test]
 fn plaintext_is_closed_without_a_response() {
     let hub = Hub::new("plaintext");
@@ -472,10 +490,10 @@ fn plaintext_is_closed_without_a_response() {
     let config = tls::server_config(&hub.certificate, PinnedClientVerifier::new(controller.spki))
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || server.accept().expect("accettazione").is_some());
 
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    let mut stream = connect_to_server(bound);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
@@ -524,14 +542,14 @@ fn a_valid_client_is_served() {
     let config = tls::server_config(&hub.certificate, PinnedClientVerifier::new(controller.spki))
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = run_session(server, true);
 
     let config = Arc::new(client_config(hub.certificate.sha256(), Some(&controller)));
     let connection =
         ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
             .expect("connessione del client");
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    let stream = connect_to_server(bound);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
@@ -554,7 +572,7 @@ fn a_garbage_flood_does_not_prevent_the_valid_client() {
     let config = tls::server_config(&hub.certificate, PinnedClientVerifier::new(controller.spki))
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         for _ in 0..8 {
             if server.accept().expect("accettazione").is_some() {
@@ -571,7 +589,7 @@ fn a_garbage_flood_does_not_prevent_the_valid_client() {
     });
 
     for _ in 0..8 {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+        let mut stream = connect_to_server(bound);
         let _ = stream.write_all(b"\x16\x03\x01\x00\x00garbage");
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -580,7 +598,7 @@ fn a_garbage_flood_does_not_prevent_the_valid_client() {
     let connection =
         ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
             .expect("connessione del client");
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    let stream = connect_to_server(bound);
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
@@ -608,14 +626,14 @@ fn the_rate_bucket_refuses_the_excess_from_one_source() {
         ..Limits::unthrottled()
     };
     let server = Server::bind(0, config, limits).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         let first = server.accept().expect("prima accettazione").is_none();
         let second = server.accept().expect("seconda accettazione").is_none();
         first && second
     });
     for _ in 0..2 {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+        let mut stream = connect_to_server(bound);
         let _ = stream.write_all(b"garbage");
         let _ = stream.shutdown(std::net::Shutdown::Both);
         let _ = stream.read(&mut [0u8; 1]);
@@ -662,12 +680,12 @@ fn registry_with(state: ControllerState, spki: [u8; 33]) -> Registry {
 }
 
 /// Client TLS collegato al listener: l'handshake è completo quando ritorna.
-fn connect(port: u16, hub: &Hub, controller: &Controller) -> StreamOwned {
+fn connect(bound: SocketAddr, hub: &Hub, controller: &Controller) -> StreamOwned {
     let config = Arc::new(client_config(hub.certificate.sha256(), Some(controller)));
     let connection =
         ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
             .expect("connessione del client");
-    let stream = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    let stream = connect_to_server(bound);
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
@@ -694,7 +712,7 @@ fn a_replaced_controller_key_is_refused_without_content() {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || match server.accept().expect("accettazione") {
         Some(mut session) => match access::recognize(&registry, session.peer_spki()) {
             Recognition::Active { .. } => session.write_all(b"ok").is_ok(),
@@ -703,7 +721,7 @@ fn a_replaced_controller_key_is_refused_without_content() {
         None => false,
     });
 
-    let mut stream = connect(port, &hub, &replacement);
+    let mut stream = connect(bound, &hub, &replacement);
     stream.write_all(b"x").expect("byte applicativo");
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response);
@@ -727,7 +745,7 @@ fn a_revoked_controller_receives_only_the_revoked_error() {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || match server.accept().expect("accettazione") {
         Some(mut session) => match access::recognize(&registry, session.peer_spki()) {
             Recognition::Revoked { .. } => {
@@ -738,7 +756,7 @@ fn a_revoked_controller_receives_only_the_revoked_error() {
         None => false,
     });
 
-    let mut stream = connect(port, &hub, &controller);
+    let mut stream = connect(bound, &hub, &controller);
     let document = read_frame(&mut stream).expect("rifiuto incorniciato");
     let value: serde_json::Value = serde_json::from_slice(&document).expect("documento JSON");
     assert_eq!(value["schemaVersion"], 1);
@@ -1330,7 +1348,7 @@ fn the_delivery_over_tls_keeps_the_credential_out_of_the_recorded_bytes() {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         let mut session = server
             .accept()
@@ -1339,7 +1357,7 @@ fn the_delivery_over_tls_keeps_the_credential_out_of_the_recorded_bytes() {
         contact::run(&shared, &mut session, 11_000)
     });
 
-    let (mut stream, wire) = connect_recording(port, &hub, &controller);
+    let (mut stream, wire) = connect_recording(bound, &hub, &controller);
     let welcome = read_frame(&mut stream).expect("consegna incorniciata");
     let document = parsed_frame(&welcome);
     assert_eq!(document["type"], "welcome");
@@ -1402,7 +1420,7 @@ fn the_delivery_refuses_a_revoked_controller_without_content() {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         let mut session = server
             .accept()
@@ -1411,7 +1429,7 @@ fn the_delivery_refuses_a_revoked_controller_without_content() {
         contact::run(&shared, &mut session, 11_000)
     });
 
-    let mut stream = connect(port, &hub, &controller);
+    let mut stream = connect(bound, &hub, &controller);
     let refusal = read_frame(&mut stream).expect("rifiuto incorniciato");
     let document = parsed_frame(&refusal);
     assert_eq!(document["type"], "appError");
@@ -1459,7 +1477,7 @@ impl Write for RecordingStream {
 }
 
 fn connect_recording(
-    port: u16,
+    bound: SocketAddr,
     hub: &Hub,
     controller: &Controller,
 ) -> (
@@ -1470,7 +1488,7 @@ fn connect_recording(
     let connection =
         ClientConnection::new(config, ServerName::try_from("hub.local").expect("nome"))
             .expect("connessione del client");
-    let socket = TcpStream::connect(("127.0.0.1", port)).expect("connessione");
+    let socket = connect_to_server(bound);
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
@@ -1633,11 +1651,11 @@ fn spawn_connection(
     hub: &Hub,
     shared: SharedRoot,
     sink: Sink,
-) -> (u16, std::thread::JoinHandle<ServeResult>) {
+) -> (SocketAddr, std::thread::JoinHandle<ServeResult>) {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         let mut session = server
             .accept()
@@ -1650,7 +1668,7 @@ fn spawn_connection(
         }
         super::surface::serve_connection(&shared, &mut session, &sink)
     });
-    (port, worker)
+    (bound, worker)
 }
 
 /// Thread della connessione senza la prima consegna: parla la sola superficie B.
@@ -1658,11 +1676,11 @@ fn spawn_surface_only(
     hub: &Hub,
     shared: SharedRoot,
     sink: Sink,
-) -> (u16, std::thread::JoinHandle<ServeResult>) {
+) -> (SocketAddr, std::thread::JoinHandle<ServeResult>) {
     let config = tls::server_config(&hub.certificate, AnyP256ClientVerifier::new())
         .expect("configurazione del server");
     let server = Server::bind(0, config, Limits::unthrottled()).expect("ascolto");
-    let port = server.port();
+    let bound = server.local_addr().expect("indirizzo legato");
     let worker = std::thread::spawn(move || {
         let mut session = server
             .accept()
@@ -1670,7 +1688,7 @@ fn spawn_surface_only(
             .expect("sessione autenticata");
         super::surface::serve_connection(&shared, &mut session, &sink)
     });
-    (port, worker)
+    (bound, worker)
 }
 
 fn contact_client(stream: &mut StreamOwned) {
@@ -1882,13 +1900,13 @@ fn p4_the_snapshot_and_the_request_delivery_cross_the_channel() {
         )],
     );
     let mut broker = Broker::new();
-    let (port, worker) = spawn_connection(&hub, shared.clone(), sink);
+    let (bound, worker) = spawn_connection(&hub, shared.clone(), sink);
     let (ready_tx, ready_rx) = channel::<()>();
     let request = raised_request("req.one", None);
 
     std::thread::scope(|scope| {
         let client = scope.spawn(|| {
-            let mut stream = connect(port, &hub, &alice);
+            let mut stream = connect(bound, &hub, &alice);
             contact_client(&mut stream);
             let snapshot = open_snapshot(&mut stream, "totum.p4.open.delivery");
             assert!(
@@ -1949,14 +1967,14 @@ fn p4_tb05_two_controllers_share_one_request_and_the_first_decision_wins() {
         ],
     );
     let mut broker = Broker::new();
-    let (port_a, worker_a) = spawn_connection(&hub, shared.clone(), sink.clone());
-    let (port_b, worker_b) = spawn_connection(&hub, shared, sink);
+    let (bound_a, worker_a) = spawn_connection(&hub, shared.clone(), sink.clone());
+    let (bound_b, worker_b) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
     let request = raised_request("req.one", Some(RiskClass::Low));
 
     let (alice_result, bob_result) = std::thread::scope(|scope| {
         let alice_client = scope.spawn(|| {
-            let mut stream = connect(port_a, &hub, &alice);
+            let mut stream = connect(bound_a, &hub, &alice);
             contact_client(&mut stream);
             open_snapshot(&mut stream, "totum.p4.open.alice");
             ready_tx.send(()).expect("prontezza di Alice");
@@ -1964,7 +1982,7 @@ fn p4_tb05_two_controllers_share_one_request_and_the_first_decision_wins() {
             submit_approval(&mut stream, "cmd-alice-1", &update, true)
         });
         let bob_client = scope.spawn(|| {
-            let mut stream = connect(port_b, &hub, &bob);
+            let mut stream = connect(bound_b, &hub, &bob);
             contact_client(&mut stream);
             open_snapshot(&mut stream, "totum.p4.open.bob");
             ready_tx.send(()).expect("prontezza di Bob");
@@ -2035,13 +2053,13 @@ fn confirmation_round(
         )],
     );
     let mut broker = Broker::new();
-    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
     let request = raised_request("req.one", reported);
 
     let (risk, basis, first, second) = std::thread::scope(|scope| {
         let client = scope.spawn(|| {
-            let mut stream = connect(port, &hub, &alice);
+            let mut stream = connect(bound, &hub, &alice);
             contact_client(&mut stream);
             open_snapshot(&mut stream, "totum.p4.open.confirmation");
             ready_tx.send(()).expect("prontezza");
@@ -2124,12 +2142,12 @@ fn p4_tb24_a_grant_reduction_resyncs_without_closing_the_connection() {
         )],
     );
     let mut broker = Broker::new();
-    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
 
     std::thread::scope(|scope| {
         let client = scope.spawn(|| {
-            let mut stream = connect(port, &hub, &alice);
+            let mut stream = connect(bound, &hub, &alice);
             contact_client(&mut stream);
             let before = open_snapshot(&mut stream, "totum.p4.open.before");
             assert!(!before.is_empty(), "lo snapshot iniziale non è vuoto");
@@ -2213,12 +2231,12 @@ fn p4_a_revocation_during_the_connection_writes_only_the_error() {
         )],
     );
     let mut broker = Broker::new();
-    let (port, worker) = spawn_connection(&hub, shared, sink);
+    let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
 
     std::thread::scope(|scope| {
         let client = scope.spawn(|| {
-            let mut stream = connect(port, &hub, &alice);
+            let mut stream = connect(bound, &hub, &alice);
             contact_client(&mut stream);
             open_snapshot(&mut stream, "totum.p4.open.revocation");
             ready_tx.send(()).expect("prontezza");
@@ -2278,9 +2296,9 @@ fn p4_an_unknown_key_is_closed_without_bytes() {
     );
     let shared = shared_root(&hub);
     let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
-    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+    let (bound, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
 
-    let mut stream = connect(port, &hub, &stranger);
+    let mut stream = connect(bound, &hub, &stranger);
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response);
     assert!(
@@ -2313,9 +2331,9 @@ fn p4_a_first_frame_outside_the_conversation_closes_the_connection() {
     );
     let shared = shared_root(&hub);
     let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
-    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+    let (bound, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
 
-    let mut stream = connect(port, &hub, &alice);
+    let mut stream = connect(bound, &hub, &alice);
     let message = Message {
         envelope: Envelope::new(
             ApiSurface::Controller,
@@ -2366,10 +2384,10 @@ fn p4_a_peer_that_disappears_without_close_notify_is_closed() {
     );
     let shared = shared_root(&hub);
     let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
-    let (port, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+    let (bound, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
 
     {
-        let mut stream = connect(port, &hub, &alice);
+        let mut stream = connect(bound, &hub, &alice);
         let message = Message {
             envelope: Envelope::new(
                 ApiSurface::Controller,

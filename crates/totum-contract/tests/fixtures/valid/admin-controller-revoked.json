@@ -1,0 +1,10 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-revoked",
+  "correlationId": "fixture-revoke-controller",
+  "type": "controllerRevoked",
+  "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988",
+  "changed": true,
+  "grantRevision": 5
+}

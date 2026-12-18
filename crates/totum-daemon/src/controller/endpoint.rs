@@ -34,9 +34,23 @@ impl Endpoint {
         self.bound.path()
     }
 
+    /// Modalità bloccante o non bloccante del socket in ascolto (D15): un
+    /// listener non bloccante consente al ciclo di accettazione di uscire sulla
+    /// richiesta di arresto invece di restare dentro `accept`.
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.bound.set_nonblocking(nonblocking)
+    }
+
     /// Attende una connessione.
     pub(crate) fn accept(&self) -> io::Result<(UnixStream, SocketAddr)> {
         self.bound.listener().accept()
+    }
+
+    /// Chiude il socket in ascolto e rimuove `controller.sock` con la sua
+    /// evidenza, soltanto se coincidono ancora con le voci create da questo
+    /// processo (D15): l'arresto ordinato ne riporta l'esito.
+    pub(crate) fn remove(&mut self) -> Result<(), AdminError> {
+        self.bound.remove()
     }
 }
 

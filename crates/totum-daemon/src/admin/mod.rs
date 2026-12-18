@@ -18,11 +18,13 @@
 //!
 //! Regole:
 //!
-//! - solo `getStatus` della superficie A è servito, con la versione di lavoro
+//! - solo la superficie A è servita: `getStatus`, con la versione di lavoro
 //!   del contratto e la correlazione con l'identificatore della richiesta; dal
 //!   M2.3 il rapporto porta il riepilogo dell'hub residente (AD-030), letto da
 //!   una cella che il thread dell'hub aggiorna e che qui si copia senza mai
-//!   attendere l'hub;
+//!   attendere l'hub; dal D12 P6 i messaggi della finestra di pairing, dal D14
+//!   l'amministrazione dei controller e dal D15 `shutdown`, con cui il canale
+//!   stesso chiede l'arresto ordinato del processo (AD-051);
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
@@ -40,9 +42,15 @@
 //!   `FILE_FLAG_FIRST_PIPE_INSTANCE` e un nome già occupato è un rifiuto senza
 //!   rimozione;
 //! - lo scambio è limitato nel tempo complessivo e le connessioni servite sono
-//!   limitate; un client lento o malformato non arresta il daemon.
+//!   limitate; un client lento o malformato non arresta il daemon;
+//! - l'arresto ordinato (D15) ha un solo percorso: `shutdown` o un segnale
+//!   chiedono l'arresto, il ciclo di accettazione esce senza più accettare, le
+//!   connessioni in corso concludono entro il limite dello scambio e il
+//!   binario chiude il resto. La risposta `shutdownAccepted` è scritta prima
+//!   che i listener si chiudano.
 
 mod error;
+pub(crate) mod manage;
 mod protocol;
 mod status;
 
@@ -98,24 +106,31 @@ pub(crate) enum Lead {
 }
 
 #[cfg(unix)]
-pub use client::{pairing_exchange, query_status, status_endpoint};
+pub use client::{
+    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+};
 pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
 pub use totum_contract::surface_a::{
-    AdapterSummary, AdapterSummaryState, HubSummary, HubSummaryState, OpenPairing, PairingConfirm,
-    PairingDecision, PairingError, PairingOpened, PairingPending, PairingPhase, PairingReason,
-    PairingStatus, PairingStatusReport, SessionCounts, SessionStateCount,
+    AdapterSummary, AdapterSummaryState, ChannelSummary, ControllerError, ControllerErrorCode,
+    ControllerList, ControllerRevoked, ControllerView, ControllerViewState, HubSummary,
+    HubSummaryState, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
+    PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
+    RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted,
 };
 pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
 pub use windows::Listener;
 #[cfg(windows)]
-pub use windows::{pairing_exchange, query_status, status_endpoint};
+pub use windows::{
+    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform::Consumer;
+use crate::shutdown::{Shutdown, Source};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use totum_contract::{ADMIN_SURFACE_VERSION, Body, CorrelationId, Envelope, Message};
@@ -233,23 +248,56 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// eccesso vengono chiuse subito, senza coda applicativa illimitata.
 pub const MAX_CONNECTIONS: usize = 8;
 
-/// Finestra di pairing collegata al processo residente (D12 P6).
+/// Servizi del processo residente collegati al canale amministrativo: la
+/// finestra di pairing (D12 P6), l'amministrazione dei controller (D14) e la
+/// richiesta di arresto ordinato (D15).
 ///
-/// Il listener la crea vuota e il thread dell'hub vi collega il servizio
-/// all'avvio, prima che il canale serva connessioni. Una richiesta arrivata
-/// senza servizio riceve `unavailable`: non esiste un cambio di cornice.
+/// Il listener le crea vuote e il binario o il thread dell'hub vi collega i
+/// servizi all'avvio, prima che il canale serva connessioni. Una richiesta
+/// arrivata senza servizio riceve `unavailable`: non esiste un cambio di
+/// cornice; un `shutdown` arrivato senza richiesta di arresto collegata non
+/// riceve risposta, perché non ci sarebbe nulla da accettare.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PairingHandle(Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>);
+pub(crate) struct ResidentHandle {
+    pairing: Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>,
+    manage: Arc<Mutex<Option<manage::Link>>>,
+    shutdown: Arc<Mutex<Option<Shutdown>>>,
+}
 
-impl PairingHandle {
+impl ResidentHandle {
     /// Collega il servizio della finestra; un secondo collegamento sostituisce
     /// il primo.
-    pub(crate) fn attach(&self, service: Arc<crate::pairing::endpoint::Service>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
+    pub(crate) fn attach_pairing(&self, service: Arc<crate::pairing::endpoint::Service>) {
+        *self.pairing.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
+    }
+
+    /// Collega l'amministrazione dei controller e lo stato del canale (D14).
+    pub(crate) fn attach_manage(&self, link: manage::Link) {
+        *self.manage.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
+    }
+
+    /// Collega la richiesta di arresto ordinato del processo (D15): da qui
+    /// `shutdown` è servito.
+    pub(crate) fn attach_shutdown(&self, shutdown: Shutdown) {
+        *self.shutdown.lock().unwrap_or_else(PoisonError::into_inner) = Some(shutdown);
     }
 
     fn service(&self) -> Option<Arc<crate::pairing::endpoint::Service>> {
-        self.0
+        self.pairing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn manage(&self) -> Option<manage::Link> {
+        self.manage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn shutdown(&self) -> Option<Shutdown> {
+        self.shutdown
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -260,7 +308,7 @@ impl PairingHandle {
 /// richiesta; `None` per una richiesta che il canale non serve.
 pub(crate) fn respond(
     status: &Status,
-    pairing: &PairingHandle,
+    pairing: &ResidentHandle,
     envelope: Envelope,
     body: Body,
 ) -> Option<Message> {
@@ -271,7 +319,48 @@ pub(crate) fn respond(
         return None;
     };
     match body {
-        AdminMessage::GetStatus(_) => status.report(&envelope).ok(),
+        AdminMessage::GetStatus(_) => {
+            let channel = pairing.manage().map(|link| link.channel);
+            status.report(&envelope, channel).ok()
+        }
+        // D15: la richiesta di arresto è accettata e l'arresto ordinato parte
+        // dal thread che lo esegue. Una seconda richiesta, arrivata mentre
+        // l'arresto è in corso, riceve la stessa risposta: la prima ha già
+        // fissato la sorgente. Senza una richiesta collegata non c'è nulla da
+        // accettare e la connessione si chiude senza risposta.
+        AdminMessage::AdminShutdown(_) => pairing.shutdown().and_then(|shutdown| {
+            shutdown.request(Source::AdminChannel);
+            reply(
+                &envelope,
+                AdminMessage::ShutdownAccepted(ShutdownAccepted {}),
+            )
+        }),
+        AdminMessage::ListControllers(_) => {
+            let body = match pairing.manage() {
+                Some(link) => match manage::list(&link.shared) {
+                    Ok(list) => AdminMessage::ControllerList(list),
+                    Err(refusal) => manage::refusal_message(refusal),
+                },
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        AdminMessage::RevokeController(revoke) => {
+            let body = match pairing.manage() {
+                Some(link) => match manage::request_revoke(&link, &revoke.controller_id) {
+                    Ok(revoked) => AdminMessage::ControllerRevoked(
+                        totum_contract::surface_a::ControllerRevoked {
+                            controller_id: revoke.controller_id,
+                            changed: revoked.changed,
+                            grant_revision: revoked.grant_revision,
+                        },
+                    ),
+                    Err(refusal) => manage::refusal_message(refusal),
+                },
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
         AdminMessage::OpenPairing(_) => {
             let Some(service) = pairing.service() else {
                 return pairing_error(
@@ -331,6 +420,27 @@ pub(crate) fn respond(
         }
         _ => None,
     }
+}
+
+/// Rifiuto di un processo che non amministra i controller.
+fn unmanaged() -> manage::Refusal {
+    manage::Refusal {
+        code: totum_contract::surface_a::ControllerErrorCode::Unavailable,
+        detail: "il processo non amministra i controller".to_owned(),
+    }
+}
+
+/// Vero per l'errore con cui una rimozione dice che la voce di un endpoint o
+/// la sua evidenza non è più quella creata da questo processo (D15): la voce
+/// resta al suo posto e l'arresto ordinato lo riporta come diagnosi, non come
+/// errore d'uscita.
+pub fn is_foreign_entry(error: &AdminError) -> bool {
+    matches!(
+        error,
+        AdminError::UnexpectedEndpoint { .. }
+            | AdminError::EvidenceMismatch { .. }
+            | AdminError::UnexpectedEvidence { .. }
+    )
 }
 
 /// Risposta con la correlazione della richiesta e la versione della superficie.

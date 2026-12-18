@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -205,9 +205,9 @@ impl Running {
         let _ = self.child.wait();
     }
 
-    /// Terminazione predefinita del sistema, come farebbe `launchd` o
-    /// `systemd`: gli endpoint vengono rilasciati.
-    fn terminate(mut self) {
+    /// Arresto ordinato con SIGTERM (D15, AD-051): socket ed evidenze sono
+    /// rilasciati e il processo esce con 0.
+    fn terminate(mut self) -> ExitStatus {
         let _ = rustix::process::kill_process(
             rustix::process::Pid::from_raw(
                 i32::try_from(self.child.id()).expect("PID del figlio valido"),
@@ -215,7 +215,7 @@ impl Running {
             .expect("PID del figlio valido"),
             rustix::process::Signal::TERM,
         );
-        let _ = self.child.wait();
+        self.child.wait().expect("attesa del figlio")
     }
 }
 
@@ -444,7 +444,6 @@ fn the_controller_endpoint_is_protected_and_recovered_after_a_kill() {
     );
 
     // Arresto non ordinato: socket ed evidenze restano.
-    let first_inode = inode(&socket);
     daemon.kill();
     assert!(
         fs::symlink_metadata(&socket)
@@ -476,7 +475,16 @@ fn the_controller_endpoint_is_protected_and_recovered_after_a_kill() {
         )),
         "il recupero del residuo amministrativo è dichiarato:\n{log}"
     );
-    assert_ne!(inode(&socket), first_inode, "il socket è ricreato");
+    // Il numero di inode non prova la ricreazione: Linux può riassegnare
+    // subito l'inode appena liberato. La rimozione del residuo è dichiarata
+    // nel log qui sopra; qui basta che al suo posto ci sia un socket nuovo.
+    assert!(
+        fs::symlink_metadata(&socket)
+            .expect("socket ricreato")
+            .file_type()
+            .is_socket(),
+        "il socket è ricreato"
+    );
     assert!(
         fs::read(&evidence)
             .expect("evidenza")
@@ -485,22 +493,35 @@ fn the_controller_endpoint_is_protected_and_recovered_after_a_kill() {
     let output = scratch.run(&["watch", "--once"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 
-    // Con la terminazione predefinita del sistema il processo non esegue
-    // alcun rilascio: come `admin.sock`, anche `controller.sock` e la sua
-    // evidenza restano nel filesystem e il riavvio li recupera.
-    restarted.terminate();
+    // Con l'arresto ordinato del D15 (AD-051) il processo rilascia ciò che ha
+    // creato: `controller.sock` con la sua evidenza, come `admin.sock`, non
+    // resta nel filesystem e il riavvio non ha residui da recuperare.
+    let status = restarted.terminate();
+    assert_eq!(status.code(), Some(0), "arresto ordinato: {status}");
+    assert!(
+        fs::symlink_metadata(&socket).is_err(),
+        "l'endpoint del controller è rilasciato dall'arresto ordinato"
+    );
+    assert!(
+        !evidence.exists(),
+        "l'evidenza del controller è rilasciata con il socket"
+    );
+    let mut third = Running::spawn(&scratch);
+    let log = third.wait_ready();
+    assert!(
+        !log.contains("residuo rimosso"),
+        "nessun residuo dopo un arresto ordinato:\n{log}"
+    );
     assert!(
         fs::symlink_metadata(&socket)
-            .expect("il residuo resta")
+            .expect("socket ricreato")
             .file_type()
             .is_socket()
     );
-    assert!(evidence.is_file(), "l'evidenza resta con il socket");
-    let mut third = Running::spawn(&scratch);
-    third.wait_ready();
     let output = scratch.run(&["watch", "--once"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    third.terminate();
+    let status = third.terminate();
+    assert_eq!(status.code(), Some(0), "arresto ordinato: {status}");
 }
 
 #[test]
@@ -679,21 +700,15 @@ fn an_orphan_controller_evidence_with_foreign_content_blocks_the_startup() {
     );
     let output = scratch.run(&["watch", "--once"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    restarted.terminate();
-    // Come `admin.sock`, l'endpoint resta nel filesystem dopo la terminazione
-    // predefinita del sistema: due voci, il socket e la sua evidenza.
+    let status = restarted.terminate();
+    assert_eq!(status.code(), Some(0), "arresto ordinato: {status}");
+    // Dal D15 (AD-051) l'arresto ordinato rilascia l'endpoint del controller
+    // con la sua evidenza: dopo non resta nessuna voce `controller.sock`.
     let leftovers: Vec<String> = names(&scratch.state())
         .into_iter()
         .filter(|name| name.starts_with("controller.sock"))
         .collect();
-    assert_eq!(
-        leftovers,
-        vec![
-            controller::SOCKET_FILE.to_owned(),
-            controller::EVIDENCE_FILE.to_owned()
-        ],
-        "{leftovers:?}"
-    );
+    assert_eq!(leftovers, Vec::<String>::new(), "{leftovers:?}");
 }
 
 #[test]

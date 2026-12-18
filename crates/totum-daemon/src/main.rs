@@ -5,20 +5,38 @@ use totum_daemon::config::{BackupState, Commit as ConfigCommit, GenerationFailur
 use totum_daemon::identity::Commit as IdentityCommit;
 use totum_daemon::journal::{self, Publication};
 use totum_daemon::platform;
+use totum_daemon::shutdown::Shutdown;
 use totum_daemon::startup::{self, Startup};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::controller_registry;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::resident;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use totum_daemon::shutdown::signals;
 
 const USAGE: &str = "Uso: totum-daemon [--version]";
 
 fn main() -> ExitCode {
+    // D15 (AD-051): su macOS e Linux SIGTERM, SIGINT e SIGHUP sono bloccati
+    // all'inizio, prima di creare qualunque thread, così ogni thread li
+    // eredita bloccati e nessuna operazione viene interrotta. Li legge il
+    // thread di `sigwait`, che parte soltanto per il processo residente.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let signals_blocked = block_shutdown_signals();
+
+    let shutdown = Shutdown::new();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     if args.is_empty() {
-        return run_daemon();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            return run_daemon(shutdown, signals_blocked);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            return run_daemon(shutdown);
+        }
     }
 
     if args.len() == 1 && args[0].as_os_str() == OsStr::new("--version") {
@@ -29,8 +47,57 @@ fn main() -> ExitCode {
     reject_args(&args)
 }
 
-fn run_daemon() -> ExitCode {
-    let startup = match start() {
+/// Blocca i segnali di arresto nel thread principale.
+///
+/// Vero se la maschera è impostata. Se non lo è, i segnali restano affidati
+/// alla terminazione predefinita del sistema — come prima del D15 — e nessun
+/// thread li legge: l'arresto ordinato resta disponibile dal canale
+/// amministrativo.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn block_shutdown_signals() -> bool {
+    match signals::block() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "totum-daemon: blocco di SIGTERM, SIGINT e SIGHUP fallito: {error}; restano affidati alla terminazione predefinita del sistema e l'arresto ordinato resta disponibile dal canale amministrativo"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_daemon(shutdown: Shutdown, signals_blocked: bool) -> ExitCode {
+    // D15: il thread che legge i segnali è attivo da subito, anche prima della
+    // prontezza: un segnale ricevuto durante l'avvio porta a un'uscita ordinata
+    // con codice 0 senza dichiarare la prontezza.
+    if signals_blocked && let Err(error) = signals::watch(shutdown.clone()) {
+        eprintln!(
+            "totum-daemon: thread dei segnali di arresto non creato: {error}; l'arresto ordinato resta disponibile dal canale amministrativo"
+        );
+    }
+    start_and_serve(shutdown)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn run_daemon(shutdown: Shutdown) -> ExitCode {
+    start_and_serve(shutdown)
+}
+
+/// Avvio del processo residente e servizio, con l'arresto ordinato del D15.
+///
+/// Un segnale già consegnato prima che esista stato da chiudere porta
+/// direttamente all'uscita. Durante l'avvio i segnali restano bloccati e letti:
+/// se l'arresto è richiesto prima della prontezza, la prontezza non è
+/// dichiarata e la sequenza chiude lo stato che l'avvio ha creato; un avvio
+/// che fallisce per un suo motivo resta un avvio non riuscito, qualunque
+/// richiesta sia arrivata nel frattempo.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn start_and_serve(shutdown: Shutdown) -> ExitCode {
+    if shutdown.is_requested() {
+        return finished(&shutdown);
+    }
+    let mut startup = match start() {
         Ok(startup) => startup,
         Err(message) => {
             eprintln!("totum-daemon: avvio non riuscito: {message}");
@@ -42,29 +109,36 @@ fn run_daemon() -> ExitCode {
     // adapter elencati in adapters.json sul proprio thread (M2.3). La prontezza
     // non attende gli adapter: dipende soltanto dal fatto che l'hub si sia
     // aperto.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        let mut startup = startup;
-        let resident = match resident::start(&mut startup) {
-            Ok(resident) => resident,
-            Err(error) => {
-                eprintln!("totum-daemon: avvio non riuscito: {error}");
-                return ExitCode::from(1);
-            }
-        };
-        report(&startup);
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    let resident = match resident::start(&mut startup, &shutdown) {
+        Ok(resident) => resident,
+        Err(error) => {
+            eprintln!("totum-daemon: avvio non riuscito: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    report(&startup);
+    // D15: con una richiesta di arresto già arrivata la prontezza non è
+    // dichiarata; ciò che l'avvio ha persistito è comunque riportato.
+    if !shutdown.is_requested() {
         announce_controller(&resident);
         announce(&startup, &resident);
-        serve(startup, resident)
     }
+    serve(startup, resident, shutdown)
+}
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        report(&startup);
-        announce(&startup);
-        serve(startup)
-    }
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn start_and_serve(shutdown: Shutdown) -> ExitCode {
+    let _ = shutdown;
+    let startup = match start() {
+        Ok(startup) => startup,
+        Err(message) => {
+            eprintln!("totum-daemon: avvio non riuscito: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    report(&startup);
+    announce(&startup);
+    serve(startup)
 }
 
 /// Dichiara la prontezza soltanto dopo che configurazione, journal, hub
@@ -114,20 +188,96 @@ fn announce(startup: &Startup) {
     );
 }
 
+/// Servizio del canale amministrativo e, alla richiesta di arresto, la
+/// sequenza ordinata.
+///
+/// Lo [`Startup`] trattiene store, radice, lock ed endpoint, e l'hub residente
+/// i suoi thread, fino alla fine del servizio. Il ciclo di accettazione esce
+/// soltanto sulla richiesta di arresto; un suo errore resta un'interruzione
+/// con uscita 1, senza prontezza più valida.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn serve(startup: Startup, resident: resident::Resident) -> ExitCode {
-    // Lo Startup trattiene store, radice, lock ed endpoint per tutta la vita
-    // del processo; l'hub residente trattiene il thread che supervisiona
-    // l'hub, il journal e la cella del riepilogo. Il ciclo di accettazione non
-    // termina con successo.
-    let _resident = resident;
-    match startup.admin().serve() {
-        Ok(never) => match never {},
+fn serve(startup: Startup, resident: resident::Resident, shutdown: Shutdown) -> ExitCode {
+    match startup.admin().serve(&shutdown) {
+        Ok(()) => shutdown_sequence(startup, resident, &shutdown),
         Err(error) => {
             eprintln!("totum-daemon: servizio amministrativo interrotto: {error}");
             ExitCode::from(1)
         }
     }
+}
+
+/// Arresto ordinato del D15 (AD-051), nell'ordine della specifica.
+///
+/// 2. il canale amministrativo non accetta più: il suo ciclo è uscito;
+/// 3. il thread dell'hub esce dalla supervisione, ferma gli adapter e chiude
+///    il journal sul proprio thread (AD-029);
+/// 4. i listener dell'endpoint del controller e del canale TLS si chiudono e
+///    con loro le connessioni attive;
+/// 5. `admin.sock` e la sua evidenza sono rimossi con il ricontrollo
+///    dell'identità, dopo che le connessioni amministrative in corso hanno
+///    concluso entro il limite dello scambio;
+/// 6. lo stato è distrutto in modo esplicito;
+/// 7. riga finale e uscita con 0.
+///
+/// Un errore in un passo non salta i seguenti: è riportato e l'uscita diventa
+/// pari a 1. La scadenza complessiva è garantita dalla guardia avviata alla
+/// richiesta, che fa uscire il processo con 1 anche se un passo resta
+/// bloccato; qui, fra un passo e l'altro, la stessa azione è applicata
+/// appena un passo ritorna oltre la scadenza, ed è l'unica se il thread di
+/// guardia non è partito. L'uscita per scadenza non completa la sequenza: il
+/// sistema rilascia il lock e l'esecuzione successiva recupera il residuo come
+/// dopo un arresto non ordinato.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn shutdown_sequence(
+    mut startup: Startup,
+    resident: resident::Resident,
+    shutdown: &Shutdown,
+) -> ExitCode {
+    let deadline = shutdown
+        .deadline()
+        .expect("la sequenza segue una richiesta");
+    shutdown.enforce_deadline();
+    if let Err(detail) = resident.stop(deadline) {
+        shutdown.fail("thread dell'hub e listener", detail);
+    }
+    shutdown.enforce_deadline();
+    match startup.close_admin(deadline) {
+        Ok(0) => {}
+        Ok(left) => eprintln!(
+            "totum-daemon: arresto ordinato: {left} connessioni amministrative ancora in corso oltre il limite dello scambio"
+        ),
+        // Una voce che non è più quella creata da questo processo non è un
+        // errore del processo: resta al suo posto ed è una diagnosi.
+        Err(error) if totum_daemon::admin::is_foreign_entry(&error) => {
+            eprintln!("totum-daemon: arresto ordinato: {error}");
+        }
+        Err(error) => shutdown.fail("endpoint amministrativo", error),
+    }
+    // Lo stato — store, radice, lock ed endpoint — è rilasciato qui in modo
+    // esplicito; l'hub residente è già stato consumato dall'attesa dei thread.
+    drop(startup);
+    finished(shutdown)
+}
+
+/// Fine dell'arresto ordinato: riga finale e codice d'uscita.
+///
+/// Oltre la scadenza è la guardia a far uscire il processo con 1, oppure — se
+/// il thread non è partito — la stessa azione applicata qui, e la sequenza non
+/// risulta conclusa. Entro la scadenza l'arresto è concluso e la guardia si
+/// disarma: l'uscita dipende dagli errori dei passi.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn finished(shutdown: &Shutdown) -> ExitCode {
+    shutdown.enforce_deadline();
+    if !shutdown.complete() {
+        // La guardia ha dichiarato la scadenza e sta facendo uscire con 1.
+        return ExitCode::from(1);
+    }
+    if shutdown.failed() {
+        eprintln!("totum-daemon: arresto ordinato concluso con errori; uscita con codice 1");
+        return ExitCode::from(1);
+    }
+    eprintln!("totum-daemon: arresto ordinato completato");
+    ExitCode::SUCCESS
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -311,7 +461,7 @@ fn failure_label(failure: &GenerationFailure) -> &'static str {
 /// sistema (segnale su Unix, chiusura della console o del processo su Windows)
 /// e il sistema operativo rilascia il lock alla morte del processo. Un risveglio
 /// non richiesto riprende l'attesa. È il comportamento dei sistemi senza
-/// endpoint amministrativo.
+/// endpoint amministrativo, dove l'arresto ordinato del D15 non è raggiungibile.
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn wait_resident() -> ExitCode {
     loop {

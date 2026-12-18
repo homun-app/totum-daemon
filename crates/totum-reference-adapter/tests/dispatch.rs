@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use totum_contract::error::ErrorCode;
 use totum_contract::ids::{CommandId, ProductId, RequestId, SessionId, TechnicalSurfaceId};
@@ -17,7 +18,12 @@ use totum_daemon::adapter_host::{AdapterHost, HostConfig};
 use totum_daemon::authz::{Authorization, Authorizer, Grant, Policy, Provenance, RequestDraft};
 use totum_daemon::command_dispatch::{Commands, DispatchError, dispatch, replay};
 use totum_daemon::journal::Journal;
-use totum_daemon::platform;
+use totum_daemon::platform::{self, LockedRoot, PlatformError};
+
+/// Pazienza con cui una prova ritrova libera la radice che ha appena
+/// rilasciato, e intervallo fra due tentativi.
+const REOPEN_PATIENCE: Duration = Duration::from_secs(5);
+const REOPEN_POLL: Duration = Duration::from_millis(10);
 
 struct Scratch(PathBuf);
 
@@ -66,8 +72,39 @@ fn host(mode: &str) -> AdapterHost {
 }
 
 fn open_journal(root: &Path) -> Journal {
-    let verified = platform::prepare_root(root).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
+    opened(
+        platform::lock(platform::prepare_root(root).expect("radice verificata"))
+            .expect("lock della radice"),
+    )
+}
+
+/// Riapre il journal di una radice che questa prova ha appena rilasciato.
+///
+/// Dal D15 (AD-051) l'host avvia gli adapter con una chiusura `pre_exec` —
+/// l'azzeramento della maschera dei segnali — e `Command` passa da
+/// `posix_spawn` a `fork`+`exec`. Fra `fork` ed `exec` il figlio avviato da
+/// **un'altra prova di questo stesso processo** possiede una copia di ogni
+/// descrittore, compreso il `state.lock` di questa radice: `CLOEXEC` lo chiude
+/// soltanto all'`exec` e fino a lì il lock resta tenuto, senza che nessuno
+/// stia usando la radice. La finestra si chiude da sola con l'`exec`, quindi
+/// qui `AlreadyRunning` si ritenta entro [`REOPEN_PATIENCE`] invece di essere
+/// letto come un'istanza viva. La prima apertura di una radice non lo teme:
+/// di quel lock non esisteva alcun descrittore prima.
+fn reopen_journal(root: &Path) -> Journal {
+    let deadline = Instant::now() + REOPEN_PATIENCE;
+    loop {
+        let verified = platform::prepare_root(root).expect("radice verificata");
+        match platform::lock(verified) {
+            Ok(locked) => return opened(locked),
+            Err(PlatformError::AlreadyRunning { .. }) if Instant::now() < deadline => {
+                thread::sleep(REOPEN_POLL);
+            }
+            Err(error) => panic!("lock della radice: {error}"),
+        }
+    }
+}
+
+fn opened(locked: LockedRoot) -> Journal {
     Journal::open(locked.share())
         .expect("apertura del journal")
         .0
@@ -224,7 +261,7 @@ fn d8_a_command_is_authorized_dispatched_and_not_repeated() {
 
     let live = commands.clone();
     drop(journal);
-    let journal = open_journal(&scratch.0.join("state"));
+    let journal = reopen_journal(&scratch.0.join("state"));
     let mut rebuilt = Commands::new();
     replay(&journal, &mut rebuilt).expect("replay del journal");
     assert_eq!(rebuilt, live);
@@ -313,7 +350,7 @@ fn d8_an_accepted_command_that_never_left_the_hub_is_cancelled_at_restart() {
 
     let live = commands.clone();
     drop(journal);
-    let journal = open_journal(&scratch.0.join("state"));
+    let journal = reopen_journal(&scratch.0.join("state"));
     let mut rebuilt = Commands::new();
     replay(&journal, &mut rebuilt).expect("replay del journal");
     assert_eq!(rebuilt, live);
