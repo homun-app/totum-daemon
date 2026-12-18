@@ -70,7 +70,11 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: TrayMenu) -> tauri::Result<(
     // dell'applicazione, che resta leggibile sulle barre chiare e scure.
     #[cfg(not(target_os = "macos"))]
     let builder = {
-        let icon = app.default_window_icon().cloned().unwrap_or_else(template);
+        let icon = app
+            .default_window_icon()
+            .cloned()
+            .map(Image::to_owned)
+            .unwrap_or_else(template);
         builder.icon(icon)
     };
 
