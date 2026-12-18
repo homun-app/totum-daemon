@@ -197,16 +197,36 @@ impl Execution {
     }
 }
 
+/// Avvia il programma. Su Linux `ETXTBSY` dice che un altro processo, nato
+/// da un fork mentre il file veniva scritto, ne tiene ancora aperto il
+/// descrittore in scrittura fino al proprio exec: un attimo, quindi si
+/// riprova per poco prima di arrendersi.
+fn spawn(program: &Path, arguments: &[OsString]) -> Result<std::process::Child, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Command::new(program)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(POLL);
+            }
+            Err(error) => return Err(format!("{}: {error}", program.display())),
+        }
+    }
+}
+
 /// Esegue il programma fino alla scadenza, leggendo ciò che scrive: il
 /// processo è interrotto se non conclude.
 fn execute(program: &Path, arguments: &[OsString], timeout: Duration) -> Result<Execution, String> {
-    let mut child = Command::new(program)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{}: {error}", program.display()))?;
+    let mut child = spawn(program, arguments)?;
     let stdout = child
         .stdout
         .take()
@@ -299,6 +319,7 @@ fn text(buffer: &Buffer) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     use super::super::marketplace::{MARKETPLACE_NAME, PLUGIN_NAME};
