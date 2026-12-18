@@ -114,10 +114,10 @@ Riferimento visivo: le schermate «Associare un telefono» e «Notifiche, revoca
   - `pairing_open` → `OpenPairing`; restituisce QR come SVG, codice breve, scadenza (`expiresAtMs`) e porta del canale ricavata dall'URI come fa la CLI. Il QR è disegnato in Rust con `qrcodegen` (la stessa versione `=1.8.0` della CLI), in un SVG senza script, con margine di 4 moduli; la webview non riceve l'URI.
   - un thread interroga `PairingStatus` ogni 500 ms finché la finestra è aperta ed emette l'evento `pairing-status` solo sui cambi: fase, `pending` (nome, impronta, codice di verifica, `controllerId`), motivo.
   - `pairing_confirm(pairingId, accepted)` → `PairingConfirm`; `PairingDecision` e `PairingError` tornano tipizzati.
-  - Se il canale TLS è spento (`channel` = `off` nello stato del daemon) l'apertura è preceduta da un riquadro «The phone channel is off» con il comando da usare (`totum channel enable`): l'app non lo accende da sola in DA3.
+  - Se il canale TLS è spento (`channel` = `off` nello stato del daemon) l'apertura è preceduta da un riquadro «The phone channel is off» con il comando da usare (`totum channel enable --confirm`, a daemon fermo perché richiede il lock): l'app non lo accende da sola in DA3; il riquadro sparisce quando il canale risulta acceso.
 - **Tre stati** come nella bozza:
   1. **In ascolto**: «Scan this code with Totum», QR, «On your phone: Computers › Add › Scan.», conto alla rovescia, «Can't scan? Type this code instead» con il codice breve a gruppi di 3.
-  2. **Conferma locale** (`awaitingConfirmation`): «"<name>" wants to connect», impronta a gruppi di 4, codice di verifica a gruppi di 4, la nota sui permessi nulli (ADR-035), «Decline» e «Codes match, connect». Il pulsante di conferma non ha il focus all'apertura: Invio non conferma per sbaglio.
+  2. **Conferma locale** (`awaitingConfirmation`): «"<name>" wants to connect», impronta a gruppi di 4, codice di verifica a gruppi di 4, la nota sui permessi nulli (ADR-035: il telefono non vede sessioni né approva finché i permessi non vengono concessi da questo computer; la bozza diceva altro e va corretta), «Decline» e «Codes match, connect». Il pulsante di conferma non ha il focus all'apertura: Invio non conferma per sbaglio.
   3. **Esito**: confermato («<name> is connected», «Open Connections», «Done») oppure scaduto/annullato/fallito con il motivo in parole e «New code».
 - Chiudere la finestra durante l'ascolto non la annulla sul daemon (la superficie A non ha un messaggio di annullamento): la finestra del daemon scade da sola. Durante la conferma, chiudere equivale a «Decline».
 - Dopo una conferma, Connections ricarica i controller.
@@ -129,6 +129,7 @@ Riferimento visivo: le schermate «Associare un telefono» e «Notifiche, revoca
   - **Un telefono aspetta la conferma**: «A phone wants to connect» — «"<name>" is waiting for your confirmation. Code <code>.» (se la finestra `pairing` non ha il focus);
   - **Un agente non riparte**: «<agent> won't start» — «N failed attempts in a row. Totum keeps retrying.» al passaggio di `consecutiveFailures` da 2 a 3, una volta per serie;
   - **Il daemon si è fermato da solo**: «The daemon stopped» — «Your phones no longer get updates.» al passaggio running → stopped non causato da «Stop daemon» o «Restart» dell'app.
+- Le notifiche non hanno pulsanti (il plugin non li supporta su desktop): un clic apre la finestra di pairing se un telefono aspetta, altrimenti Connections.
 - Nessuna notifica per «sessions waiting» né per gli aggiornamenti (dati non disponibili, DA7). Ogni notifica avrà un interruttore nelle impostazioni di DA4; in DA3 sono tutte accese.
 
 ### Icona nella barra

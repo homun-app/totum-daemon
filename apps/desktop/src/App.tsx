@@ -6,6 +6,7 @@ import { Popover } from "./components/Popover";
 import { openConnections, quitApp, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
+import { showPairingWindow } from "./pairing/api";
 
 export default function App() {
   const daemon = useDaemon();
@@ -20,6 +21,10 @@ export default function App() {
       busy={daemon.busy !== null}
       error={daemon.error ?? commandError}
       onStart={() => void daemon.start()}
+      onPair={() => {
+        setCommandError(null);
+        showPairingWindow().catch((failure: unknown) => setCommandError(toCommandError(failure)));
+      }}
       onConnections={() => {
         setCommandError(null);
         openConnections().catch((failure: unknown) => setCommandError(toCommandError(failure)));

@@ -1,15 +1,23 @@
-//! Applicazione desktop di Totum (DA1, DA2): l'applicazione Tauri 2 che vive
-//! nella barra dei menu e governa il daemon dal canale amministrativo.
+//! Applicazione desktop di Totum (DA1, DA2, DA3): l'applicazione Tauri 2 che
+//! vive nella barra dei menu e governa il daemon dal canale amministrativo.
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
 //!   sinistro e apre un menu con il clic destro («Open Totum», «Quit Totum»);
-//!   su macOS è un'immagine template monocromatica.
+//!   su macOS è un'immagine template monocromatica. Ha tre aspetti — normale,
+//!   attesa con un puntino ambra quando qualcosa aspetta l'utente, fermo —
+//!   scelti dalla vista del daemon e dalla finestra di pairing.
 //! - Il popover è 360×560, senza decorazioni, sempre in primo piano, nascosto
 //!   all'avvio e quando perde il focus, e si apre sotto l'icona: mostra lo
 //!   stato del daemon, ciò che aspetta l'utente, i telefoni e gli agenti.
 //! - La finestra Connections, con decorazioni e nascosta all'avvio, si apre
 //!   dal popover e da «Open Totum» e si nasconde alla chiusura; su macOS
 //!   l'applicazione ha l'icona nel Dock soltanto finché è visibile.
+//! - La finestra di pairing (D12), con decorazioni, si apre da «Pair a phone»:
+//!   mostra il QR disegnato nel processo Rust, chiede la conferma locale e
+//!   segue la finestra del daemon con un thread.
+//! - Le notifiche di sistema riguardano soltanto il computer: un telefono che
+//!   aspetta la conferma, un agente che non riparte, il daemon che si ferma
+//!   da solo.
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -28,6 +36,8 @@ mod commands;
 mod connections;
 pub mod daemon;
 mod i18n;
+mod notifications;
+pub mod pairing;
 mod popover;
 mod tray;
 
@@ -36,6 +46,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent};
 
 use crate::daemon::{DaemonView, Monitor};
+use crate::pairing::Watcher;
 
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
@@ -50,6 +61,9 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_positioner::init())
+        // Le notifiche di sistema partono dal processo Rust: la webview non
+        // ha il permesso di mostrarne.
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::daemon_start,
@@ -58,11 +72,17 @@ pub fn run() {
             commands::list_controllers,
             commands::revoke_controller,
             commands::open_connections,
+            commands::open_pairing,
+            commands::pairing_open,
+            commands::pairing_status,
+            commands::pairing_confirm,
+            commands::close_pairing,
+            commands::pairing_window_visible,
             commands::quit_app,
         ])
         .setup(|app| {
             // L'applicazione vive nella barra dei menu: nessuna icona nel Dock
-            // finché la finestra Connections è nascosta.
+            // finché le finestre con decorazioni sono nascoste.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -77,6 +97,11 @@ pub fn run() {
             app.manage(monitor);
 
             tray::create(app, i18n::Labels::english()?)?;
+            // L'aspetto dell'icona e la finestra di pairing seguita: dopo
+            // l'icona, così la prima scelta la ridisegna davvero.
+            app.manage(tray::Current::default());
+            app.manage(Arc::new(Watcher::new(app.handle().clone())));
+            tray::refresh(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -95,6 +120,15 @@ pub fn run() {
                 api.prevent_close();
                 connections::hide(window.app_handle());
             }
+            // Chiudere la finestra di pairing, come fa il sistema, è chiuderla
+            // dai suoi pulsanti: in ascolto la finestra del daemon resta aperta
+            // fino alla scadenza, durante la conferma equivale a «Decline».
+            if window.label() == pairing::LABEL
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                pairing::window::close(window.app_handle());
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while running totum desktop application");
@@ -105,11 +139,23 @@ pub fn run() {
             if let Some(monitor) = app.try_state::<Arc<Monitor>>() {
                 monitor.halt();
             }
+            if let Some(watcher) = app.try_state::<Arc<Watcher>>() {
+                watcher.halt();
+            }
         }
-        // Clic sull'icona nel Dock: la finestra Connections torna visibile.
+        // Clic sull'icona nel Dock, o su una notifica: se un telefono aspetta
+        // la conferma torna la finestra di pairing, altrimenti Connections.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
-            if let Err(error) = connections::show(app) {
+            let confirming = app
+                .try_state::<Arc<Watcher>>()
+                .is_some_and(|watcher| watcher.confirming());
+            let shown = if confirming {
+                pairing::window::show(app)
+            } else {
+                connections::show(app)
+            };
+            if let Err(error) = shown {
                 eprintln!("totum-desktop: {error}");
             }
         }
@@ -119,6 +165,8 @@ pub fn run() {
 
 /// Una vista nuova: il passaggio da una fase all'altra è scritto sullo
 /// standard error e la vista è emessa alle finestre, che non fanno polling.
+/// Poi ciò che il processo fa da sé: l'icona riprende il suo aspetto e le
+/// notifiche che nascono dal cambiamento sono mostrate.
 fn announce(app: &tauri::AppHandle, previous: &DaemonView, next: &DaemonView) {
     let (from, to) = (describe(previous), describe(next));
     if from != to {
@@ -126,6 +174,10 @@ fn announce(app: &tauri::AppHandle, previous: &DaemonView, next: &DaemonView) {
     }
     if let Err(error) = app.emit(commands::STATUS_EVENT, next) {
         eprintln!("totum-desktop: {error}");
+    }
+    tray::refresh(app);
+    for notice in notifications::on_daemon_change(previous, next) {
+        notifications::show(app, &notice);
     }
 }
 

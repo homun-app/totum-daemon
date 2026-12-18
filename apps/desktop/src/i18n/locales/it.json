@@ -4,7 +4,8 @@
     "quit": "Esci da Totum"
   },
   "windows": {
-    "connections": "Connessioni"
+    "connections": "Connessioni",
+    "pairing": "Associa un telefono"
   },
   "connections": {
     "title": "Connessioni"
@@ -159,6 +160,109 @@
       "firstStart": "Primo avvio"
     }
   },
+  "pairing": {
+    "action": "Associa un telefono",
+    "preparing": "Preparo il codice…",
+    "daemonOff": {
+      "body": "Avvia il daemon per associare un telefono. L'associazione parte da sola appena è in esecuzione."
+    },
+    "channelOff": {
+      "title": "Il canale del telefono è spento",
+      "body": "I telefoni raggiungono questo computer attraverso il canale TLS, che è spento.",
+      "command": "Per accenderlo: ferma il daemon, esegui questo comando dal terminale e poi riavvia il daemon:",
+      "commandLine": "totum channel enable --confirm",
+      "waiting": "L'associazione parte da sola appena il canale è acceso."
+    },
+    "scan": {
+      "title": "Scansiona questo codice con Totum",
+      "hint": "Sul telefono: Computer › Aggiungi › Scansiona.",
+      "qrAlt": "Codice QR di associazione",
+      "expiresIn": "Scade fra {{time}}",
+      "manual": "Non riesci a scansionare? Digita questo codice",
+      "tlsChannel": "Canale TLS {{port}}"
+    },
+    "confirm": {
+      "title": "“{{name}}” vuole collegarsi",
+      "fingerprint": "Impronta",
+      "code": "Codice di verifica",
+      "codeHint": "Il telefono deve mostrare le stesse 8 cifre.",
+      "codeHintDecline": "Se sono diverse, rifiuta.",
+      "permissions": "Il telefono parte senza permessi: non vede le sessioni e non può approvare nulla finché non li concedi da questo computer.",
+      "decline": "Rifiuta",
+      "accept": "I codici coincidono, collega",
+      "connecting": "Collegamento…",
+      "expiresIn": "Scade fra {{time}}"
+    },
+    "outcome": {
+      "connected": {
+        "title": "{{name}} è collegato",
+        "titleNoName": "Il telefono è collegato",
+        "body": "Lo trovi in Connessioni. Non ha ancora permessi: concediglieli da questo computer."
+      },
+      "expired": {
+        "title": "Il codice è scaduto",
+        "body": "Nessun telefono si è collegato entro 2 minuti."
+      },
+      "declined": {
+        "title": "Hai rifiutato “{{name}}”",
+        "titleNoName": "Hai rifiutato il telefono",
+        "body": "Nessun telefono associato."
+      },
+      "cancelled": {
+        "title": "“{{name}}” ha annullato l'associazione",
+        "titleNoName": "Il telefono ha annullato l'associazione",
+        "body": "Ha rinunciato prima della tua conferma."
+      },
+      "attempts": {
+        "title": "Troppi codici errati",
+        "body": "Il telefono ha esaurito i tentativi con un codice errato. Nessun telefono associato."
+      },
+      "linkLost": {
+        "title": "Il telefono si è disconnesso",
+        "body": "La connessione è caduta prima di salvare l'associazione."
+      },
+      "failed": {
+        "title": "Associazione fallita",
+        "body": "L'associazione non è stata salvata. Nessun telefono associato."
+      },
+      "interrupted": {
+        "title": "Associazione interrotta",
+        "body": "Il daemon non ha più questa finestra di associazione."
+      },
+      "newCode": "Nuovo codice",
+      "close": "Chiudi",
+      "openConnections": "Apri Connessioni",
+      "done": "Fatto"
+    },
+    "reason": {
+      "alreadyOpen": "Un codice di associazione è già attivo",
+      "unavailable": "L'associazione non è disponibile su questo daemon",
+      "noWindow": "La finestra di associazione non è più aperta",
+      "wrongPhase": "Il telefono non aspetta più la tua decisione",
+      "pairingMismatch": "Questa non è più la finestra di associazione corrente",
+      "expired": "Il codice è scaduto",
+      "localConfirmation": "Hai rifiutato il telefono",
+      "controller": "Il telefono ha annullato l'associazione",
+      "attempts": "Troppi codici errati",
+      "linkLost": "Il telefono si è disconnesso",
+      "internal": "Il daemon non ha potuto completare l'associazione"
+    }
+  },
+  "notifications": {
+    "daemonStopped": {
+      "title": "Il daemon si è fermato",
+      "body": "I tuoi telefoni non ricevono più aggiornamenti."
+    },
+    "agentWontStart": {
+      "title": "{{agent}} non riparte",
+      "body_one": "{{count}} tentativo fallito di fila. Totum continua a riprovare.",
+      "body_other": "{{count}} tentativi falliti di fila. Totum continua a riprovare."
+    },
+    "phoneWaiting": {
+      "title": "Un telefono vuole collegarsi",
+      "body": "“{{name}}” aspetta la tua conferma. Codice {{code}}."
+    }
+  },
   "errors": {
     "dismiss": "Chiudi",
     "stateAbsent": "Non ancora configurato",
@@ -177,6 +281,7 @@
     "unknownController": "Telefono non trovato",
     "unsupportedController": "Questo controller non si può revocare con il daemon acceso",
     "unavailable": "Il daemon non può servire questa richiesta adesso",
+    "pairing": "Il daemon ha rifiutato la richiesta di associazione",
     "internal": "Qualcosa è andato storto"
   },
   "common": {

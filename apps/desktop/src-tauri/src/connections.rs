@@ -1,12 +1,12 @@
-//! La finestra Connections (DA2): 980×680, ridimensionabile, con decorazioni
-//! e nascosta all'avvio; è dichiarata in `tauri.conf.json` con l'etichetta
-//! [`LABEL`] e aperta dal pulsante «Connections…» del popover e dalla voce
-//! «Open Totum» del menu.
+//! Le finestre Connections (DA2) e pairing (DA3) con decorazioni: nascoste
+//! all'avvio, dichiarate in `tauri.conf.json` e aperte dal popover e dal menu.
+//! Connections è 980×680 e ridimensionabile, con l'etichetta [`LABEL`]; il
+//! pairing è in [`crate::pairing::window`].
 //!
-//! Chiuderla non distrugge nulla: la finestra si nasconde e resta pronta per
-//! la volta successiva. Su macOS l'applicazione vive senza icona nel Dock
-//! (`Accessory`): finché la finestra è visibile la politica passa a `Regular`
-//! e alla chiusura torna com'era.
+//! Chiuderle non distrugge nulla: la finestra si nasconde e resta pronta per la
+//! volta successiva. Su macOS l'applicazione vive senza icona nel Dock
+//! (`Accessory`): finché una delle due è visibile la politica passa a `Regular`
+//! e torna com'era quando entrambe sono nascoste.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::daemon::Monitor;
 use crate::i18n;
+use crate::pairing;
 
 /// Etichetta della finestra in `tauri.conf.json` e nella capability.
 pub const LABEL: &str = "connections";
@@ -43,7 +44,7 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = hidden {
         eprintln!("totum-desktop: {error}");
     }
-    if let Err(error) = activate(app, false) {
+    if let Err(error) = sync(app) {
         eprintln!("totum-desktop: {error}");
     }
 }
@@ -56,7 +57,7 @@ pub fn find<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::WebviewWindo
 
 /// Con `regular` l'applicazione ha l'icona nel Dock, altrimenti vive soltanto
 /// nella barra dei menu. Sugli altri sistemi non c'è nulla da cambiare.
-fn activate<R: Runtime>(app: &AppHandle<R>, regular: bool) -> tauri::Result<()> {
+pub(crate) fn activate<R: Runtime>(app: &AppHandle<R>, regular: bool) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
         app.set_activation_policy(if regular {
@@ -70,4 +71,15 @@ fn activate<R: Runtime>(app: &AppHandle<R>, regular: bool) -> tauri::Result<()> 
         let _ = (app, regular);
         Ok(())
     }
+}
+
+/// La politica che spetta allo stato delle finestre: `Regular` finché
+/// Connections oppure la finestra di pairing è visibile, altrimenti
+/// `Accessory`. Si chiama dopo averne nascosta una.
+pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let visible = [LABEL, pairing::LABEL].into_iter().any(|label| {
+        app.get_webview_window(label)
+            .is_some_and(|window| window.is_visible().unwrap_or(false))
+    });
+    activate(app, visible)
 }

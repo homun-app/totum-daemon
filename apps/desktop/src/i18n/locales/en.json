@@ -4,7 +4,8 @@
     "quit": "Quit Totum"
   },
   "windows": {
-    "connections": "Connections"
+    "connections": "Connections",
+    "pairing": "Pair a phone"
   },
   "connections": {
     "title": "Connections"
@@ -159,6 +160,109 @@
       "firstStart": "First start"
     }
   },
+  "pairing": {
+    "action": "Pair a phone",
+    "preparing": "Preparing the code…",
+    "daemonOff": {
+      "body": "Start the daemon to pair a phone. Pairing starts by itself as soon as it's running."
+    },
+    "channelOff": {
+      "title": "The phone channel is off",
+      "body": "Phones reach this computer through the TLS channel, which is off.",
+      "command": "To turn it on, stop the daemon, run this from the terminal, then start the daemon again:",
+      "commandLine": "totum channel enable --confirm",
+      "waiting": "Pairing starts by itself here as soon as the channel is on."
+    },
+    "scan": {
+      "title": "Scan this code with Totum",
+      "hint": "On your phone: Computers › Add › Scan.",
+      "qrAlt": "Pairing QR code",
+      "expiresIn": "Expires in {{time}}",
+      "manual": "Can't scan? Type this code instead",
+      "tlsChannel": "TLS channel {{port}}"
+    },
+    "confirm": {
+      "title": "“{{name}}” wants to connect",
+      "fingerprint": "Fingerprint",
+      "code": "Verification code",
+      "codeHint": "Your phone should show the same 8 digits.",
+      "codeHintDecline": "If they differ, decline.",
+      "permissions": "The phone starts with no permissions: it can't see sessions or approve anything until you grant them from this computer.",
+      "decline": "Decline",
+      "accept": "Codes match, connect",
+      "connecting": "Connecting…",
+      "expiresIn": "Expires in {{time}}"
+    },
+    "outcome": {
+      "connected": {
+        "title": "{{name}} is connected",
+        "titleNoName": "The phone is connected",
+        "body": "You'll find it in Connections. It has no permissions yet: grant them from this computer."
+      },
+      "expired": {
+        "title": "The code expired",
+        "body": "No phone connected within 2 minutes."
+      },
+      "declined": {
+        "title": "You declined “{{name}}”",
+        "titleNoName": "You declined the phone",
+        "body": "No phone was paired."
+      },
+      "cancelled": {
+        "title": "“{{name}}” cancelled the pairing",
+        "titleNoName": "The phone cancelled the pairing",
+        "body": "It gave up before you confirmed."
+      },
+      "attempts": {
+        "title": "Too many wrong codes",
+        "body": "The phone ran out of attempts with a wrong code. Nothing was paired."
+      },
+      "linkLost": {
+        "title": "The phone disconnected",
+        "body": "The connection dropped before the pairing was saved."
+      },
+      "failed": {
+        "title": "Pairing failed",
+        "body": "The pairing could not be saved. Nothing was paired."
+      },
+      "interrupted": {
+        "title": "Pairing interrupted",
+        "body": "The daemon no longer has this pairing window."
+      },
+      "newCode": "New code",
+      "close": "Close",
+      "openConnections": "Open Connections",
+      "done": "Done"
+    },
+    "reason": {
+      "alreadyOpen": "A pairing code is already active",
+      "unavailable": "Pairing is not available on this daemon",
+      "noWindow": "The pairing window is no longer open",
+      "wrongPhase": "The phone is no longer waiting for your decision",
+      "pairingMismatch": "This is no longer the current pairing window",
+      "expired": "The code expired",
+      "localConfirmation": "You declined the phone",
+      "controller": "The phone cancelled the pairing",
+      "attempts": "Too many wrong codes",
+      "linkLost": "The phone disconnected",
+      "internal": "The daemon could not complete the pairing"
+    }
+  },
+  "notifications": {
+    "daemonStopped": {
+      "title": "The daemon stopped",
+      "body": "Your phones no longer get updates."
+    },
+    "agentWontStart": {
+      "title": "{{agent}} won't start",
+      "body_one": "{{count}} failed attempt in a row. Totum keeps retrying.",
+      "body_other": "{{count}} failed attempts in a row. Totum keeps retrying."
+    },
+    "phoneWaiting": {
+      "title": "A phone wants to connect",
+      "body": "“{{name}}” is waiting for your confirmation. Code {{code}}."
+    }
+  },
   "errors": {
     "dismiss": "Dismiss",
     "stateAbsent": "Not set up yet",
@@ -177,6 +281,7 @@
     "unknownController": "Phone not found",
     "unsupportedController": "This controller cannot be revoked while the daemon is running",
     "unavailable": "The daemon cannot serve this request right now",
+    "pairing": "The daemon refused the pairing request",
     "internal": "Something went wrong"
   },
   "common": {

@@ -1,7 +1,8 @@
 // Il popover (360×560): intestazione con nome e stato, ciò che aspetta
 // l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti e, in
-// fondo, «Connections…» e «Quit Totum». Con il daemon fermo mostra lo stato
-// vuoto con «Start daemon». Non mostra ciò che il daemon non espone.
+// fondo, «Pair a phone», «Connections…» e «Quit Totum». Con il daemon fermo
+// mostra lo stato vuoto con «Start daemon». Non mostra ciò che il daemon non
+// espone.
 
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -16,7 +17,7 @@ import {
   waitingCount,
 } from "../daemon/format";
 import { ErrorNotice } from "./ErrorNotice";
-import { ErrorIcon, Mascot, PhoneIcon, QuestionIcon, StatusDot, WarningIcon } from "./Icons";
+import { ErrorIcon, Mascot, PhoneIcon, QrIcon, QuestionIcon, StatusDot, WarningIcon } from "./Icons";
 import { agentStatus, shortPermissions } from "./summaries";
 import { canStart, statusLabel, toneOf } from "./status";
 
@@ -27,6 +28,8 @@ export type PopoverProps = {
   busy: boolean;
   error: CommandError | null;
   onStart: () => void;
+  /** «Pair a phone»: apre la finestra di pairing. */
+  onPair: () => void;
   onConnections: () => void;
   onQuit: () => void;
   onDismissError: () => void;
@@ -51,6 +54,7 @@ export function Popover({
   busy,
   error,
   onStart,
+  onPair,
   onConnections,
   onQuit,
   onDismissError,
@@ -154,12 +158,21 @@ export function Popover({
       </div>
 
       <footer className="popover__footer">
-        <button type="button" className="button button--secondary" onClick={onConnections}>
-          {t("popover.connections")}
-        </button>
-        <button type="button" className="button button--secondary" onClick={onQuit}>
-          {t("popover.quit")}
-        </button>
+        {/* Il pairing ha bisogno del daemon in esecuzione. */}
+        {running !== null && (
+          <button type="button" className="button button--primary" onClick={onPair}>
+            <QrIcon />
+            {t("pairing.action")}
+          </button>
+        )}
+        <div className="popover__footerRow">
+          <button type="button" className="button button--secondary" onClick={onConnections}>
+            {t("popover.connections")}
+          </button>
+          <button type="button" className="button button--secondary" onClick={onQuit}>
+            {t("popover.quit")}
+          </button>
+        </div>
       </footer>
     </main>
   );

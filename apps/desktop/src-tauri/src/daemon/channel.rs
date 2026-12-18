@@ -15,7 +15,8 @@ mod supported {
     use totum_daemon::admin::launch::LaunchError;
     pub use totum_daemon::admin::launch::{self, Presence, presence};
     pub use totum_daemon::admin::{
-        AdminError, admin_exchange, query_status, request_shutdown, status_endpoint,
+        AdminError, admin_exchange, pairing_exchange, query_status, request_shutdown,
+        status_endpoint,
     };
 
     use crate::daemon::view::ErrorKind;
@@ -187,6 +188,9 @@ mod unsupported {
         Err(AdminError)
     }
     pub fn admin_exchange(_body: AdminMessage) -> Result<AdminMessage, AdminError> {
+        Err(AdminError)
+    }
+    pub fn pairing_exchange(_body: AdminMessage) -> Result<AdminMessage, AdminError> {
         Err(AdminError)
     }
     pub fn request_shutdown(_endpoint: &Path) -> Result<(), AdminError> {

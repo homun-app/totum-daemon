@@ -20,9 +20,10 @@ export default defineConfig({
   build: {
     // Il motore più vecchio supportato da Tauri su macOS, Linux e Windows.
     target: "safari13",
-    // Due pagine, una per finestra: il popover e la finestra Connections.
+    // Tre pagine, una per finestra: il popover, la finestra Connections e
+    // quella di pairing.
     rollupOptions: {
-      input: { main: "index.html", connections: "connections.html" },
+      input: { main: "index.html", connections: "connections.html", pairing: "pairing.html" },
     },
   },
   test: {

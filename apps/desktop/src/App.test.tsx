@@ -2,6 +2,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import App from "./App";
 import { ConnectionsWindow } from "./ConnectionsWindow";
+import { PairingWindow } from "./PairingWindow";
 import "./i18n";
 import { plain } from "./testutils";
 
@@ -30,5 +31,16 @@ describe("finestra Connections", () => {
     expect(html).toContain("Agents");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");
+  });
+});
+
+describe("finestra di pairing", () => {
+  it("rende la pagina prima della prima risposta del processo, senza aprire nulla", () => {
+    const html = plain(renderToString(<PairingWindow />));
+
+    expect(html).toContain("Preparing the code…");
+    expect(html).not.toContain("Scan this code");
+    expect(html).not.toContain("Codes match");
+    expect(html).not.toContain("The phone channel is off");
   });
 });

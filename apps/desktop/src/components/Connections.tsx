@@ -26,6 +26,8 @@ export type ConnectionsProps = {
   onStart: () => void;
   onStop: () => void;
   onRestart: () => void;
+  /** «Pair a phone»: apre la finestra di pairing. */
+  onPair: () => void;
   /** Vero se la revoca è stata applicata o lo era già. */
   onRevoke: (controllerId: string) => Promise<boolean>;
   onDismissError: () => void;
@@ -40,6 +42,7 @@ export function Connections({
   onStart,
   onStop,
   onRestart,
+  onPair,
   onRevoke,
   onDismissError,
 }: ConnectionsProps) {
@@ -123,6 +126,12 @@ export function Connections({
         <main className="content">
           <div className="content__head">
             <h1 className="content__title">{t("connections.title")}</h1>
+            {/* Il pairing ha bisogno del daemon in esecuzione. */}
+            {running !== null && (
+              <button type="button" className="button button--primary" onClick={onPair}>
+                {t("pairing.action")}
+              </button>
+            )}
           </div>
 
           {error !== null && <ErrorNotice error={error} onDismiss={onDismissError} />}

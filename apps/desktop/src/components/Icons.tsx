@@ -66,6 +66,37 @@ export function ConnectionsIcon() {
   );
 }
 
+/** Il glifo del pairing: i tre quadrati di un QR. */
+export function QrIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <path d="M14 14h3v3M21 14v.01M14 21h7v-4" />
+    </svg>
+  );
+}
+
+/** Il cerchio tratteggiato di ciò che non c'è: il codice scaduto, il canale spento. */
+export function DashedCircleIcon({ className = "icon" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 10 10" aria-hidden="true" focusable="false">
+      <circle cx="5" cy="5" r="3.6" fill="none" stroke="currentColor" strokeWidth="1.4" strokeDasharray="2 1.6" />
+    </svg>
+  );
+}
+
 export function CloseIcon() {
   return (
     <svg

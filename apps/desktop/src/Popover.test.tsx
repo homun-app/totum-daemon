@@ -12,6 +12,7 @@ const handlers = {
   busy: false,
   error: null,
   onStart: noop,
+  onPair: noop,
   onConnections: noop,
   onQuit: noop,
   onDismissError: noop,
@@ -35,6 +36,8 @@ describe("Popover", () => {
     expect(html).toContain(">Quit Totum</button>");
     expect(html).not.toContain("waiting for you");
     expect(html).not.toContain("Paired phones");
+    // Il pairing ha bisogno del daemon in esecuzione.
+    expect(html).not.toContain("Pair a phone");
   });
 
   it("con la radice di stato assente lo dice e offre comunque l'avvio", () => {
@@ -158,16 +161,27 @@ describe("Popover", () => {
     expect(html).toContain("In esecuzione · canale in ascolto sulla porta 7777");
     expect(html).toContain("2 sessioni aspettano te");
     expect(html).toContain("1 approvazione, 1 domanda. Rispondi dal telefono.");
+    expect(html).toContain(">Associa un telefono</button>");
     expect(html).toContain(">Connessioni…</button>");
     expect(html).toContain(">Esci da Totum</button>");
     expect(html).not.toContain("waiting for you");
+  });
+
+  it("in esecuzione offre «Pair a phone» sopra le due azioni di fondo", () => {
+    const html = plain(renderToString(<Popover view={running()} controllers={null} {...handlers} />));
+
+    expect(html.match(/>Pair a phone<\/button>/g)).toHaveLength(1);
+    // Viene prima di «Connections…» e «Quit Totum», in fondo al popover.
+    expect(html.indexOf(">Pair a phone</button>")).toBeGreaterThan(html.indexOf("Agents"));
+    expect(html.indexOf(">Pair a phone</button>")).toBeLessThan(html.indexOf(">Connections…</button>"));
+    expect(html.indexOf(">Connections…</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
   });
 
   it("non mostra ciò che il daemon non espone", () => {
     const html = plain(renderToString(<Popover view={running(waitingSessions)} controllers={[activePhone]} {...handlers} />));
 
     // Né indirizzi di rete, né tempi di attività, né aggiornamenti.
-    for (const absent of ["192.168", "Connected now", "Seen", "Update", "Restart to update", "Pair a phone"]) {
+    for (const absent of ["192.168", "Connected now", "Seen", "Update", "Restart to update"]) {
       expect(html).not.toContain(absent);
     }
   });

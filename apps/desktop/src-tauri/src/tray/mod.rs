@@ -1,23 +1,29 @@
 //! L'icona nella barra dei menu: il clic sinistro mostra o nasconde il popover,
-//! il clic destro apre il menu «Open Totum» / «Quit Totum».
+//! il clic destro apre il menu «Open Totum» / «Quit Totum». Ha tre aspetti —
+//! normale, attesa e fermo — scelti dalla vista del daemon ([`aspect`]) e
+//! ridisegnati soltanto quando cambiano ([`refresh`]).
 //!
 //! Da DA2 «Open Totum» apre la finestra Connections. «Quit Totum» chiude
 //! soltanto l'applicazione, come in DA1: il daemon non viene toccato e
 //! continua a funzionare.
 
-use std::sync::Arc;
+mod aspect;
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use tauri::Emitter;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId};
-
 use tauri::{App, AppHandle, Manager, PhysicalPosition, Rect, Runtime, WebviewWindow};
 use tauri_plugin_positioner::{Position, WindowExt, on_tray_event};
 
 use crate::connections;
 use crate::daemon::Monitor;
 use crate::i18n::Labels;
+use crate::pairing::Watcher;
 use crate::popover::{self, Toggle};
+use aspect::Aspect;
 
 const ID: &str = "main";
 
@@ -29,12 +35,18 @@ const MENU_QUIT: &str = "quit";
 ///
 /// È RGBA grezzo, come lo scrive `scripts/make-icons.mjs`: tauri legge i PNG
 /// soltanto con la feature `image-png`, che l'applicazione non accende.
-const TEMPLATE: &[u8] = include_bytes!("../icons/tray-template.rgba");
+const TEMPLATE: &[u8] = include_bytes!("../../icons/tray-template.rgba");
 const TEMPLATE_SIZE: u32 = 44;
 
 fn template() -> Image<'static> {
     Image::new_owned(TEMPLATE.to_vec(), TEMPLATE_SIZE, TEMPLATE_SIZE)
 }
+
+/// L'aspetto mostrato ora: `None` finché l'icona non è stata scelta almeno
+/// una volta. È lo stato che evita di ridisegnare la stessa icona a ogni
+/// cambiamento della vista.
+#[derive(Default)]
+pub struct Current(Mutex<Option<Aspect>>);
 
 /// Crea l'icona nella barra dei menu con il suo menu.
 pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()> {
@@ -92,6 +104,87 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
 
     builder.build(app)?;
     Ok(())
+}
+
+/// Sceglie l'aspetto dall'ultima vista del daemon e dalla finestra di pairing
+/// e, se è cambiato, ridisegna l'icona. Si chiama a ogni cambiamento dell'una
+/// o dell'altra: un aspetto che non cambia non ridisegna niente.
+pub fn refresh<R: Runtime>(app: &AppHandle<R>) {
+    let Some(view) = app
+        .try_state::<Arc<Monitor>>()
+        .map(|monitor| monitor.current())
+    else {
+        return;
+    };
+    let confirming = app
+        .try_state::<Arc<Watcher>>()
+        .is_some_and(|watcher| watcher.confirming());
+    let next = aspect::of(&view, confirming);
+    let Some(current) = app.try_state::<Current>() else {
+        return;
+    };
+    {
+        let mut shown = locked(&current.0);
+        if *shown == Some(next) {
+            return;
+        }
+        *shown = Some(next);
+    }
+    if let Err(error) = paint(app, next) {
+        eprintln!("totum-desktop: {error}");
+    }
+}
+
+/// Ridisegna l'icona con l'aspetto dato.
+fn paint<R: Runtime>(app: &AppHandle<R>, next: Aspect) -> tauri::Result<()> {
+    let Some(tray) = app.tray_by_id(ID) else {
+        return Ok(());
+    };
+    // Su macOS l'icona è il template, che il sistema ricolora; in attesa
+    // diventa un adesivo a colori e smette di essere un template.
+    #[cfg(target_os = "macos")]
+    let drawn = {
+        let icon = Image::new_owned(
+            match next {
+                Aspect::Normal => TEMPLATE.to_vec(),
+                Aspect::Stopped => aspect::with_opacity(TEMPLATE, aspect::STOPPED_OPACITY),
+                Aspect::Attention => aspect::with_badge(
+                    &aspect::sticker(TEMPLATE, TEMPLATE_SIZE, TEMPLATE_SIZE),
+                    TEMPLATE_SIZE,
+                    TEMPLATE_SIZE,
+                ),
+            },
+            TEMPLATE_SIZE,
+            TEMPLATE_SIZE,
+        );
+        if matches!(next, Aspect::Attention) {
+            tray.set_icon(Some(icon))
+        } else {
+            tray.set_icon_templated(Some(icon))
+        }
+    };
+    // Windows e Linux non hanno le immagini template: mostrano l'icona
+    // dell'applicazione a colori, nelle stesse tre varianti.
+    #[cfg(not(target_os = "macos"))]
+    let drawn = {
+        let Some(base) = app.default_window_icon() else {
+            return Ok(());
+        };
+        let (width, height) = (base.width(), base.height());
+        let rgba = match next {
+            Aspect::Normal => base.rgba().to_vec(),
+            Aspect::Stopped => aspect::with_opacity(base.rgba(), aspect::STOPPED_OPACITY),
+            Aspect::Attention => aspect::with_badge(base.rgba(), width, height),
+        };
+        tray.set_icon(Some(Image::new_owned(rgba, width, height)))
+    };
+    drawn
+}
+
+// Le callback dell'interfaccia non hanno un chiamante a cui restituire un
+// errore: un lock avvelenato da un altro thread si usa lo stesso.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Mostra il popover sotto l'icona: è ciò che fa un secondo avvio

@@ -3,15 +3,17 @@
 //! Ogni esito negato di un comando passa da qui: [`DaemonError`] dice da dove
 //! viene l'errore e [`CommandError`] è ciò che la webview riceve — una
 //! [`ErrorKind`] che l'interfaccia traduce in un'etichetta della propria lingua
-//! e un messaggio tecnico che resta un dettaglio. Nessun comando va in panic:
-//! un errore è sempre un valore.
+//! e un messaggio tecnico che resta un dettaglio. Il rifiuto di una richiesta
+//! della finestra di pairing porta anche il suo [`PairingReason`], che è la
+//! categoria del rifiuto. Nessun comando va in panic: un errore è sempre un
+//! valore.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
-use totum_contract::surface_a::ControllerErrorCode;
+use totum_contract::surface_a::{ControllerErrorCode, PairingError, PairingReason};
 
 use super::channel::{self, AdminError, launch::LaunchError};
 use super::view::{ControllerRevokedView, ErrorKind};
@@ -35,6 +37,11 @@ pub enum DaemonError {
         code: ControllerErrorCode,
         detail: String,
     },
+    /// Il daemon ha rifiutato una richiesta della finestra di pairing (D12).
+    Pairing {
+        reason: PairingReason,
+        detail: String,
+    },
     /// Una risposta valida del canale ma di un tipo che non era atteso.
     UnexpectedReply { found: String },
     /// Un guasto dell'applicazione stessa.
@@ -42,21 +49,36 @@ pub enum DaemonError {
 }
 
 impl DaemonError {
-    /// La categoria e il messaggio con cui l'errore arriva alla webview.
-    fn parts(&self) -> (ErrorKind, String) {
+    /// L'errore con cui l'esito arriva alla webview.
+    fn command_error(&self) -> CommandError {
         match self {
-            Self::Unsupported => (ErrorKind::Unsupported, String::new()),
-            Self::BinaryMissing { path } => (ErrorKind::BinaryMissing, path.display().to_string()),
-            Self::Admin(error) => channel::describe_command(error),
-            Self::Launch(error) => channel::describe_launch(error),
+            Self::Unsupported => CommandError::new(ErrorKind::Unsupported, String::new()),
+            Self::BinaryMissing { path } => {
+                CommandError::new(ErrorKind::BinaryMissing, path.display().to_string())
+            }
+            Self::Admin(error) => {
+                let (kind, message) = channel::describe_command(error);
+                CommandError::new(kind, message)
+            }
+            Self::Launch(error) => {
+                let (kind, message) = channel::describe_launch(error);
+                CommandError::new(kind, message)
+            }
             Self::StillRunning { timeout } => {
-                (ErrorKind::StillRunning, format!("{} s", timeout.as_secs()))
+                CommandError::new(ErrorKind::StillRunning, format!("{} s", timeout.as_secs()))
             }
-            Self::Controller { code, detail } => (controller_kind(*code), detail.clone()),
+            Self::Controller { code, detail } => {
+                CommandError::new(controller_kind(*code), detail.clone())
+            }
+            Self::Pairing { reason, detail } => CommandError {
+                kind: ErrorKind::Pairing,
+                message: detail.clone(),
+                reason: Some(*reason),
+            },
             Self::UnexpectedReply { found } => {
-                (ErrorKind::Internal, format!("unexpected reply: {found}"))
+                CommandError::new(ErrorKind::Internal, format!("unexpected reply: {found}"))
             }
-            Self::Internal(detail) => (ErrorKind::Internal, detail.clone()),
+            Self::Internal(detail) => CommandError::new(ErrorKind::Internal, detail.clone()),
         }
     }
 
@@ -68,15 +90,14 @@ impl DaemonError {
 
 impl From<DaemonError> for CommandError {
     fn from(error: DaemonError) -> Self {
-        let (kind, message) = error.parts();
-        Self { kind, message }
+        error.command_error()
     }
 }
 
 /// Per lo standard error dell'applicazione: il messaggio tecnico.
 impl fmt::Display for DaemonError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.parts().1)
+        formatter.write_str(&self.command_error().message)
     }
 }
 
@@ -86,15 +107,24 @@ impl fmt::Display for DaemonError {
 pub struct CommandError {
     pub kind: ErrorKind,
     pub message: String,
+    /// Il motivo di un rifiuto della finestra di pairing, soltanto con
+    /// [`ErrorKind::Pairing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PairingReason>,
 }
 
 impl CommandError {
+    pub fn new(kind: ErrorKind, message: String) -> Self {
+        Self {
+            kind,
+            message,
+            reason: None,
+        }
+    }
+
     /// Un errore interno dell'applicazione.
     pub fn internal(detail: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Internal,
-            message: detail.into(),
-        }
+        Self::new(ErrorKind::Internal, detail.into())
     }
 }
 
@@ -108,6 +138,17 @@ fn controller_kind(code: ControllerErrorCode) -> ErrorKind {
         ControllerErrorCode::Timeout => ErrorKind::Timeout,
         ControllerErrorCode::Internal => ErrorKind::Internal,
     }
+}
+
+/// Legge una risposta del canale che non è il rifiuto atteso: quella che
+/// `take` riconosce, altrimenti un errore interno — una risposta valida ma di
+/// un tipo che non era quello della richiesta.
+fn unexpected<T>(
+    reply: totum_contract::AdminMessage,
+    take: impl FnOnce(totum_contract::AdminMessage) -> Option<T>,
+) -> Result<T, DaemonError> {
+    let found = reply.message_type().wire_name().to_owned();
+    take(reply).ok_or(DaemonError::UnexpectedReply { found })
 }
 
 /// Legge la risposta a una richiesta sui controller: il rifiuto tipizzato del
@@ -124,10 +165,25 @@ pub(crate) fn controller_reply<T>(
             code: error.code,
             detail: error.detail,
         }),
-        other => {
-            let found = other.message_type().wire_name().to_owned();
-            take(other).ok_or(DaemonError::UnexpectedReply { found })
-        }
+        other => unexpected(other, take),
+    }
+}
+
+/// Legge la risposta a una richiesta della finestra di pairing (D12): un
+/// `pairingError` è un rifiuto tipizzato — il motivo arriva alla webview — e
+/// la risposta attesa è quella che `take` riconosce.
+pub(crate) fn pairing_reply<T>(
+    reply: totum_contract::AdminMessage,
+    take: impl FnOnce(totum_contract::AdminMessage) -> Option<T>,
+) -> Result<T, DaemonError> {
+    use totum_contract::AdminMessage;
+
+    match reply {
+        AdminMessage::PairingError(PairingError { code, detail }) => Err(DaemonError::Pairing {
+            reason: code,
+            detail,
+        }),
+        other => unexpected(other, take),
     }
 }
 
@@ -154,10 +210,15 @@ mod tests {
     use std::time::Duration;
 
     use totum_contract::AdminMessage;
-    use totum_contract::surface_a::{ControllerError, ControllerErrorCode, ControllerRevoked};
+    use totum_contract::surface_a::{
+        ControllerError, ControllerErrorCode, ControllerRevoked, PairingDecision, PairingError,
+        PairingReason,
+    };
     use totum_daemon::admin::AdminError;
 
-    use super::{CommandError, DaemonError, ErrorKind, controller_reply, revoked_view};
+    use super::{
+        CommandError, DaemonError, ErrorKind, controller_reply, pairing_reply, revoked_view,
+    };
 
     fn absent(endpoint: &str) -> AdminError {
         AdminError::EndpointAbsent {
@@ -365,6 +426,77 @@ mod tests {
             })
             .expect("elenco accettato"),
             0
+        );
+    }
+
+    #[test]
+    fn a_pairing_refusal_keeps_its_reason_beside_the_error() {
+        let reply = AdminMessage::PairingError(PairingError {
+            code: PairingReason::AlreadyOpen,
+            detail: "una finestra di pairing è già viva".to_owned(),
+        });
+        let error = pairing_reply(reply, |reply| match reply {
+            AdminMessage::PairingOpened(opened) => Some(opened.pairing_id),
+            _ => None,
+        })
+        .expect_err("un rifiuto è un errore");
+        assert!(
+            matches!(
+                &error,
+                DaemonError::Pairing {
+                    reason: PairingReason::AlreadyOpen,
+                    detail
+                } if detail == "una finestra di pairing è già viva"
+            ),
+            "{error:?}"
+        );
+
+        // Il rifiuto viaggia verso la webview con la sua categoria: `pairing`,
+        // con il motivo accanto, e il dettaglio tecnico del daemon.
+        let error = CommandError::from(error);
+        assert_eq!(error.kind, ErrorKind::Pairing);
+        assert_eq!(error.reason, Some(PairingReason::AlreadyOpen));
+        assert_eq!(error.message, "una finestra di pairing è già viva");
+        let json = serde_json::to_value(&error).expect("serializzabile");
+        assert_eq!(json["kind"], "pairing");
+        assert_eq!(json["reason"], "alreadyOpen");
+        assert_eq!(json["message"], "una finestra di pairing è già viva");
+
+        // Senza un motivo il campo manca: gli altri errori non cambiano forma.
+        let internal = CommandError::internal("boom");
+        let json = serde_json::to_value(&internal).expect("serializzabile");
+        assert!(json.get("reason").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_pairing_decision_is_returned_and_other_replies_are_unexpected() {
+        let decision = AdminMessage::PairingDecision(PairingDecision {
+            accepted: false,
+            reason: Some(PairingReason::LocalConfirmation),
+        });
+        let (accepted, reason) = pairing_reply(decision, |reply| match reply {
+            AdminMessage::PairingDecision(decision) => Some((decision.accepted, decision.reason)),
+            _ => None,
+        })
+        .expect("esito della decisione");
+        assert!(!accepted);
+        assert_eq!(reason, Some(PairingReason::LocalConfirmation));
+
+        let error = pairing_reply(
+            AdminMessage::StatusReport(totum_contract::StatusReport {
+                hub_version: "0.1.0".to_owned(),
+                identity: totum_contract::IdentityState::NotInitialized,
+                hub: None,
+                channel: None,
+            }),
+            |reply| match reply {
+                AdminMessage::PairingDecision(_) => Some(()),
+                _ => None,
+            },
+        )
+        .expect_err("uno statusReport non è una decisione");
+        assert!(
+            matches!(error, DaemonError::UnexpectedReply { ref found } if found == "statusReport")
         );
     }
 }

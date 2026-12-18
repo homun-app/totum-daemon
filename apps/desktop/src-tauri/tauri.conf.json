@@ -34,6 +34,17 @@
         "center": true,
         "resizable": true,
         "visible": false
+      },
+      {
+        "label": "pairing",
+        "title": "Totum",
+        "url": "pairing.html",
+        "width": 420,
+        "height": 560,
+        "center": true,
+        "decorations": true,
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {
