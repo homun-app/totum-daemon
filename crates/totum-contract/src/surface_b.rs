@@ -23,6 +23,10 @@
 //! - messaggi che controllano lo stream (M3.1): apertura, snapshot a parti,
 //!   ripresa, richiesta di risincronizzazione, consegna e battito. Il
 //!   contratto ne fissa il formato; l'hub li produce dall'endpoint di M3.2.
+//! - avvio di una sessione dal controller (N1, AD-059): un comando senza una
+//!   sessione che all'avvio non esiste ancora, la richiesta dell'elenco dei
+//!   progetti con la sua risposta, l'identificatore della sessione nata nella
+//!   ricevuta e l'azione concessa che l'autorizzazione richiede.
 
 use std::fmt;
 use std::str::FromStr;
@@ -228,6 +232,32 @@ impl StructuredAction {
 pub enum RequestKind {
     Approval,
     Input,
+}
+
+/// Azione concessa a un controller che non è una decisione su una richiesta
+/// dell'agente (N1, AD-059). Oggi il solo valore è `startSession`.
+///
+/// Un'azione vive nell'insieme `actions` dei grant, distinto dai `kinds` delle
+/// richieste: un avvio non è una richiesta `approval` o `input` e non passa
+/// dall'ammissione di una richiesta. Un insieme vuoto non consente nulla, ed
+/// è quello con cui nasce un controller appena associato. Il contratto ne
+/// fissa il nome; la concessione, l'ampiezione con conferma esplicita e la
+/// registrazione nel registro appartengono all'amministrazione locale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerAction {
+    /// Avviare una nuova sessione di un agente in un progetto dell'elenco
+    /// locale. È sempre di classe `high`: richiede la conferma esplicita.
+    StartSession,
+}
+
+impl ControllerAction {
+    /// Nome con cui l'azione viaggia sul filo.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::StartSession => "startSession",
+        }
+    }
 }
 
 /// Stato di una richiesta nel ciclo di vita dell'hub.
@@ -523,6 +553,13 @@ pub struct CommandReceipt {
     /// Motivo del rifiuto o della scadenza.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ProtocolError>,
+    /// Identificatore **Totum** della sessione nata da un avvio (N1,
+    /// AD-059). Si scrive soltanto negli stati finali `succeeded`, `failed` e
+    /// `outcomeUnknown`, quando l'adapter ha dichiarato la sessione: in ogni
+    /// altro stato è un errore sul campo. Le ricevute di una decisione non lo
+    /// portano.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
 }
 
 impl CommandReceipt {
@@ -532,6 +569,7 @@ impl CommandReceipt {
             state: reader.take("state")?,
             outcome: reader.take_optional("outcome")?,
             error: reader.take_optional("error")?,
+            session_id: reader.take_optional("sessionId")?,
         })
     }
 
@@ -550,6 +588,12 @@ impl CommandReceipt {
         if resolved != self.outcome.is_some() {
             return Err(ValidationError::invalid(
                 "outcome",
+                "is present only for a resolved command",
+            ));
+        }
+        if self.session_id.is_some() && !resolved {
+            return Err(ValidationError::invalid(
+                "sessionId",
                 "is present only for a resolved command",
             ));
         }
@@ -636,6 +680,156 @@ impl CommandLookupResult {
                     "does not match the looked-up command",
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+// --- Avvio di una sessione dal controller (N1) --------------------------------
+
+/// Avvio di una nuova sessione, controller → hub (N1, AD-059).
+///
+/// È un comando a tutti gli effetti — condivide con `commandSubmit` lo spazio
+/// degli identificativi, le ricevute, la consultazione e l'idempotenza — ma
+/// non nomina una sessione, perché all'avvio non esiste ancora: nomina
+/// l'agente, un progetto dell'elenco locale e il primo prompt. Il telefono non
+/// sceglie mai un percorso: `projectId` è un identificativo opaco che l'hub
+/// risolve da sé, e un campo `path` o simile viene ignorato. `confirmed` è la
+/// conferma esplicita che un avvio, sempre di classe `high`, richiede: `false`
+/// è un documento valido, e il rifiuto è una decisione dell'hub. Un campo
+/// sconosciuto si ignora e non si riscrive, come nel resto della superficie.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSession {
+    pub command_id: CommandId,
+    /// L'agente da avviare: lo stesso `productId` delle viste di sessione.
+    pub product_id: ProductId,
+    /// Un identificativo dell'elenco locale, mai un percorso.
+    pub project_id: ProjectId,
+    /// Il primo prompt: la stessa regola del testo di `reply` — non vuoto, al
+    /// più 4096 caratteri, senza caratteri di controllo salvo a capo, ritorno
+    /// e tabulazione.
+    pub prompt: String,
+    pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+impl StartSession {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            command_id: reader.take("commandId")?,
+            product_id: reader.take("productId")?,
+            project_id: reader.take("projectId")?,
+            prompt: reader.take("prompt")?,
+            confirmed: reader.take("confirmed")?,
+            expires_at_unix_ms: reader.take_optional("expiresAtUnixMs")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_reply_text("prompt", &self.prompt)?;
+        if let Some(expires_at) = self.expires_at_unix_ms
+            && expires_at == 0
+        {
+            return Err(ValidationError::invalid(
+                "expiresAtUnixMs",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Richiesta dell'elenco dei progetti in cui il controller può avviare una
+/// sessione (N1, AD-059). Non ha campi; un campo sconosciuto si ignora.
+///
+/// La risposta è [`ProjectList`], con la correlazione.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ListProjects {}
+
+impl ListProjects {
+    pub(crate) fn from_payload(_reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Voce di [`ProjectList`]: un progetto in cui il controller può avviare una
+/// sessione.
+///
+/// `agents` elenca gli agenti che da quel progetto possono partire, in ordine
+/// e distinti, anche nessuno. `label` è facoltativa: un'etichetta da mostrare
+/// al posto dell'identificativo. Nessun percorso sale mai verso il
+/// controller: qui stanno soltanto identificativi ed etichette.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectView {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub agents: Vec<ProductId>,
+}
+
+impl ProjectView {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(label) = &self.label {
+            limits::validate_short_text("projects.label", label)?;
+        }
+        const AGENTS: &str = "projects.agents";
+        limits::check_len(AGENTS, self.agents.len(), limits::MAX_PROJECT_AGENTS)?;
+        let mut previous: Option<&str> = None;
+        for agent in &self.agents {
+            if previous.is_some_and(|id| id >= agent.as_str()) {
+                return Err(ValidationError::invalid(
+                    AGENTS,
+                    "must list distinct agents in ascending order",
+                ));
+            }
+            previous = Some(agent.as_str());
+        }
+        Ok(())
+    }
+}
+
+/// Risposta a [`ListProjects`] (N1, AD-059): dove il controller può avviare
+/// una sessione.
+///
+/// Le voci sono al più [`limits::MAX_LISTED_PROJECTS`], in ordine di
+/// `projectId` e distinte; `truncated` è dichiarato dall'hub e dice che
+/// qualcuna resta fuori. Un elenco vuoto è la risposta a chi non ha
+/// l'azione. Nulla si journala e nessun percorso viaggia in questo messaggio.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectList {
+    pub projects: Vec<ProjectView>,
+    pub truncated: bool,
+}
+
+impl ProjectList {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            projects: reader.take("projects")?,
+            truncated: reader.take("truncated")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        const FIELD: &str = "projects";
+        limits::check_len(FIELD, self.projects.len(), limits::MAX_LISTED_PROJECTS)?;
+        let mut previous: Option<&str> = None;
+        for project in &self.projects {
+            project.validate()?;
+            if previous.is_some_and(|id| id >= project.project_id.as_str()) {
+                return Err(ValidationError::invalid(
+                    FIELD,
+                    "must list distinct project identifiers in ascending order",
+                ));
+            }
+            previous = Some(project.project_id.as_str());
         }
         Ok(())
     }
@@ -910,7 +1104,7 @@ fn validate_stream_document(field: &str, message: &Message) -> Result<(), Valida
 
 #[cfg(test)]
 mod wire_name_tests {
-    use super::{CommandState, RequestState, ResyncReason};
+    use super::{CommandState, ControllerAction, RequestState, ResyncReason};
 
     #[test]
     fn the_wire_names_are_the_serialized_ones() {
@@ -930,6 +1124,14 @@ mod wire_name_tests {
                 "{state:?}"
             );
         }
+        // Il nome dell'azione concessa coincide con quello della decisione
+        // che l'hub stampa senza serializzare.
+        let action = ControllerAction::StartSession;
+        assert_eq!(
+            serde_json::to_value(action).expect("azione serializzabile"),
+            serde_json::json!(action.wire_name()),
+            "{action:?}"
+        );
         for state in [
             CommandState::Submitted,
             CommandState::Accepted,

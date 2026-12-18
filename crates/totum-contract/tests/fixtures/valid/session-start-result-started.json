@@ -1,0 +1,30 @@
+{
+  "surface": "adapter",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-start-result",
+  "type": "sessionStartResult",
+  "operationId": "totum.op.cmd-1765800123456-4242-3",
+  "outcome": { "outcome": "started" },
+  "session": {
+    "sessionId": "totum.session.7",
+    "projectId": "prj.5e1d9c4b7a3028f6",
+    "runtimeId": "runtime-1",
+    "mode": "managed",
+    "state": "working",
+    "conversation": { "conversationId": "conversation-7" },
+    "execution": { "executionId": "execution-7" },
+    "declaredCapabilities": [
+      "readStatus",
+      "receiveApproval",
+      "decideApproval",
+      "receiveInput",
+      "reply",
+      "stop"
+    ],
+    "unavailableCapabilities": [
+      { "capability": "pause", "reason": "notImplemented" },
+      { "capability": "resume", "reason": "notImplemented" },
+      { "capability": "retry", "reason": "notImplemented" }
+    ]
+  }
+}

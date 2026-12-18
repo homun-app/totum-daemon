@@ -1,0 +1,9 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-command-receipt-session-id-early",
+  "type": "commandReceipt",
+  "commandId": "cmd-1765800123456-4242-3",
+  "state": "dispatched",
+  "sessionId": "totum.session.7"
+}

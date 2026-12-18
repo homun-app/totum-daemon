@@ -1,0 +1,19 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-project-list",
+  "correlationId": "fixture-list-projects",
+  "type": "projectList",
+  "projects": [
+    {
+      "projectId": "prj.0f3e8a2c5b7d9146",
+      "label": "example-project",
+      "agents": ["example-product", "second-product"]
+    },
+    {
+      "projectId": "prj.5e1d9c4b7a3028f6",
+      "agents": ["example-product"]
+    }
+  ],
+  "truncated": false
+}

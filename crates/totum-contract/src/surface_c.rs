@@ -25,7 +25,11 @@
 //! - avviso di discovery (`discoveryHint`, M5.1), con cui l'adapter dichiara
 //!   che le capability o l'elenco di alcune sessioni sono cambiati: chiede
 //!   all'hub una discovery presto e non concede nulla, perché le capability
-//!   restano quelle che la successiva discovery dichiara.
+//!   restano quelle che la successiva discovery dichiara;
+//! - avvio di una nuova sessione (`sessionStart`, N1, AD-059): un'operazione
+//!   senza una sessione, perché la crea, che porta il solo percorso della
+//!   superficie — `cwd`, dall'hub all'adapter — e il suo esito successivo
+//!   (`sessionStartResult`), con il descrittore completo della sessione nata.
 
 use std::collections::HashSet;
 
@@ -425,6 +429,21 @@ pub struct SessionDescriptor {
     pub unavailable_capabilities: Vec<UnavailableCapability>,
 }
 
+impl SessionDescriptor {
+    /// Regole del descrittore che non dipendono dagli altri elenchi della
+    /// discovery: le capability dichiarate e quelle assenti seguono la regola
+    /// unica di AD-027. Vale anche per la sessione dichiarata da un
+    /// `sessionStartResult` (N1), dove non esiste una discovery da cui
+    /// verificare progetto e runtime: quell'accordo lo verifica l'hub.
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        validate_capabilities("declaredCapabilities", &self.declared_capabilities)?;
+        validate_unavailable_capabilities(
+            &self.declared_capabilities,
+            &self.unavailable_capabilities,
+        )
+    }
+}
+
 /// Risultato della discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -507,11 +526,7 @@ impl DiscoveryResult {
                     "a session references an unknown runtime",
                 ));
             }
-            validate_capabilities("declaredCapabilities", &session.declared_capabilities)?;
-            validate_unavailable_capabilities(
-                &session.declared_capabilities,
-                &session.unavailable_capabilities,
-            )?;
+            session.validate()?;
         }
         Ok(())
     }
@@ -959,6 +974,125 @@ impl OperationResult {
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         self.outcome.validate()
+    }
+}
+
+/// Avvio di una nuova sessione, hub → adapter (N1, AD-059).
+///
+/// Porta sempre l'identificativo di un'operazione, perché all'avvio non
+/// esiste ancora una sessione da nominare: l'adapter la crea e la dichiara
+/// con il [`SessionStartResult`]. `operationId` è `totum.op.<commandId>`,
+/// come per le decisioni. `projectId` è quello dell'elenco locale che il
+/// controller ha scelto: l'adapter lo conserva nella sessione e lo riporta
+/// nel descrittore. `cwd` è **il solo percorso della superficie C** e viaggia
+/// soltanto dall'hub all'adapter — mai nel journal, nei log o verso il
+/// controller —: lo risolve l'hub dall'elenco locale e l'adapter verifica che
+/// stia sotto la propria radice osservata prima di darlo all'agente. Il
+/// prompt ha la regola della superficie B; la scadenza, facoltativa, fa
+/// rifiutare dall'adapter senza creare nulla quando è già passata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStart {
+    pub operation_id: OperationId,
+    pub project_id: ProjectId,
+    pub cwd: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+impl SessionStart {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            operation_id: reader.take("operationId")?,
+            project_id: reader.take("projectId")?,
+            cwd: reader.take("cwd")?,
+            prompt: reader.take("prompt")?,
+            expires_at_unix_ms: reader.take_optional("expiresAtUnixMs")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_cwd("cwd", &self.cwd)?;
+        limits::validate_reply_text("prompt", &self.prompt)?;
+        if let Some(expires_at) = self.expires_at_unix_ms
+            && expires_at == 0
+        {
+            return Err(ValidationError::invalid(
+                "expiresAtUnixMs",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Esito di un avvio (N1, AD-059). `started` dice che la sessione è nata e il
+/// primo prompt è stato preso in carico; un fallimento certo è distinto da un
+/// esito incerto, con i motivi di sempre.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SessionStartOutcome {
+    Started,
+    Failed { error: ProtocolError },
+    OutcomeUnknown { reason: UnknownOutcomeReason },
+}
+
+impl SessionStartOutcome {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Started => Ok(()),
+            Self::Failed { error } => error.validate(),
+            Self::OutcomeUnknown { .. } => Ok(()),
+        }
+    }
+}
+
+/// Esito dell'avvio comunicato dall'adapter (N1, AD-059), più tardi e senza
+/// che l'hub lo attenda.
+///
+/// `session` è un [`SessionDescriptor`] completo della sessione nata:
+/// obbligatorio con `started` e facoltativo con gli altri esiti — presente,
+/// dice che l'agente ha creato la sessione anche se il primo prompt non è
+/// andato bene. Il descrittore è dietro un puntatore, perché un messaggio
+/// contiene un corpo e il descrittore è il più grande fra i corpi dell'adapter:
+/// senza, ogni messaggio dell'adapter crescerebbe di altrettanto. Il
+/// messaggio non porta il percorso né il prompt dell'operazione, e un campo
+/// sconosciuto si ignora e non si riscrive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartResult {
+    pub operation_id: OperationId,
+    pub outcome: SessionStartOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Box<SessionDescriptor>>,
+}
+
+impl SessionStartResult {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        Ok(Self {
+            operation_id: reader.take("operationId")?,
+            outcome: reader.take("outcome")?,
+            session: reader.take_optional("session")?,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        self.outcome.validate()?;
+        if let Some(session) = &self.session {
+            session.validate()?;
+        }
+        if matches!(self.outcome, SessionStartOutcome::Started) && self.session.is_none() {
+            return Err(ValidationError::invalid(
+                "session",
+                "is required when the session has started",
+            ));
+        }
+        Ok(())
     }
 }
 

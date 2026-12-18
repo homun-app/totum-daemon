@@ -1,0 +1,18 @@
+{
+  "surface": "adapter",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-start-uncertain",
+  "type": "sessionStartResult",
+  "operationId": "totum.op.cmd-1765800123456-4242-5",
+  "outcome": { "outcome": "outcomeUnknown", "reason": "runtimeUnobservable" },
+  "session": {
+    "sessionId": "totum.session.8",
+    "projectId": "prj.5e1d9c4b7a3028f6",
+    "runtimeId": "runtime-1",
+    "mode": "managed",
+    "state": "unknown",
+    "conversation": { "conversationId": "conversation-8" },
+    "execution": { "executionId": "execution-8" },
+    "declaredCapabilities": ["readStatus"]
+  }
+}

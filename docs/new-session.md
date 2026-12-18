@@ -1,0 +1,291 @@
+# Avvio di una sessione dal controller
+
+**Specifica del 18 dicembre 2026, autorizzata dal proprietario il 18 dicembre 2026, in attuazione.** Decisione: [AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller). Stato del piano: N1 — Contratto è attuato ([esito](#esito-dellimplementazione)), da N2 in avanti restano da attuare. Riferimenti: AD-019 (classe effettiva e conferma esplicita), AD-027 (stato `unknown` e capability assenti), AD-029 (hub a proprietario unico), AD-031 (grant gerarchici), AD-044 (superficie B sul canale), D8 P4 (idempotenza dei comandi), AD-053, AD-056 e AD-057 (adapter).
+
+## Scopo
+
+Dal telefono un controller associato avvia una **nuova sessione** di un agente collegato a Totum, in una cartella dichiarata localmente e con un primo prompt; poi ne vede soltanto lo stato — lavora, chiede un'autorizzazione, aspetta una risposta, ha finito — come per ogni altra sessione. Oggi la superficie C non ha l'operazione (`startTask` è riconosciuta ma dichiarata assente da tutti gli adapter) e la superficie B non ha il comando.
+
+Tre regole reggono il passo:
+
+- **Il telefono non sceglie mai un percorso.** Sceglie un identificativo opaco di progetto fra quelli dell'elenco locale.
+- **Un avvio è sempre di classe `high`.** Richiede la conferma esplicita e un'azione concessa al controller.
+- **L'esito del comando e lo stato della sessione sono due cose.** Il comando dice se la sessione è nata e che fine ha fatto il primo prompt; ciò che l'agente fa da lì in avanti arriva con `sessionUpdate`, senza contenuti.
+
+## Fuori perimetro
+
+- Un percorso inviato dal telefono, la creazione di cartelle, un progetto che l'amministrazione locale non ha dichiarato.
+- Il prompt successivo a una sessione esistente (è già `reply`), `pause`, `resume`, `retry`; `stop` resta senza percorso di autorizzazione com'è oggi.
+- La scelta di modello, modalità, permessi, server MCP o system prompt dell'agente: valgono i valori predefiniti e l'adapter non passa alcuna opzione che allenti i permessi.
+- I contenuti: transcript, risposta dell'agente, titolo della sessione.
+- L'avvio su un altro computer o tramite relay; più avvii in corso per lo stesso controller.
+- Claude Code in questo incremento (sezione «Adapter») e ZCode fino alla verifica dal vivo.
+- La gestione dell'elenco con il daemon acceso e un comando CLI per avviare: sono le domande 2 e 3.
+- L'applicazione mobile, privata: qui sta il contratto che parlerà.
+
+## Contratto
+
+Le versioni restano `1.0` sulle tre superfici, per la ragione di AD-027. Sulla superficie B, inoltre, ogni tipo nuovo viaggia soltanto se il client lo ha chiesto: un telefono con una versione precedente non lo riceve mai.
+
+### Superficie B: `startSession`
+
+Controller → hub, soltanto sulla superficie `controller`, senza `correlationId`, ammesso soltanto a stream aperto come `commandSubmit`. Condivide con i comandi lo spazio degli identificatori: un `commandId` già usato da un `commandSubmit` è un conflitto.
+
+```json
+{
+  "type": "startSession",
+  "commandId": "cmd-1765800123456-4242-3",
+  "productId": "gemini-cli",
+  "projectId": "prj.5e1d9c4b7a3028f6",
+  "prompt": "Spiega cosa cambia in questa branch.",
+  "confirmed": true
+}
+```
+
+| Campo | Regola |
+| --- | --- |
+| `commandId` | obbligatorio, stessa regola di `commandSubmit` |
+| `productId` | obbligatorio: l'agente da avviare, lo stesso `productId` delle viste di sessione |
+| `projectId` | obbligatorio: un identificativo dell'elenco locale (sezione «Autorizzazione»), mai un percorso |
+| `prompt` | obbligatorio: non vuoto, al più 4096 caratteri, con la regola del testo di `reply` |
+| `confirmed` | obbligatorio: la conferma esplicita |
+| `expiresAtUnixMs` | facoltativo, maggiore di zero |
+
+Un campo `path` o simile, se un client lo mandasse, viene ignorato: l'hub legge soltanto i campi della tabella.
+
+Le risposte sono quelle dei comandi: `commandReceipt` e, dopo una disconnessione fra invio e ricevuta, `commandLookup`/`commandLookupResult`, che risponde soltanto al controller che ha registrato il comando. `commandReceipt` guadagna il campo facoltativo `sessionId`, l'identificatore **Totum** della sessione nata dal comando: si scrive soltanto negli stati `succeeded`, `failed` e `outcomeUnknown` di un avvio, quando l'adapter ha dichiarato la sessione; in ogni altro stato è un errore sul campo.
+
+| Ricevuta | Quando | Registrato |
+| --- | --- | --- |
+| `rejected`, `permissionDenied` con dettaglio `projectNotGranted` | il grant non copre il progetto; è la prima verifica, quindi per chi non ha `hub` un progetto sconosciuto e uno non concesso hanno la stessa risposta | no |
+| `rejected`, `permissionDenied` con `actionNotGranted` | `actions` non contiene `startSession` | no |
+| `rejected`, `permissionDenied` con `classAboveGrant` o `suspended` | classe massima sotto `high`, oppure decisioni remote dell'adapter sospese (AD-019) | no |
+| `rejected`, `confirmationRequired`, riprovabile | `confirmed` falso: lo stesso comando con `confirmed` vero passa | no |
+| `rejected`, `invalidPayload` | progetto fuori dall'elenco, oppure prodotto servito da più di un adapter pronto | no |
+| `rejected`, `targetUnavailable`, riprovabile | nessun adapter pronto dichiara quel prodotto | no |
+| `rejected`, `unsupportedCapability`, riprovabile | il runtime dell'adapter non ha `startTask` efficace | no |
+| `rejected`, `rateLimited`, riprovabile | un altro avvio dello stesso controller è ancora in corso | no |
+| `rejected`, con l'errore dell'adapter | `operationRejected`: per esempio una cartella fuori dalla radice osservata | sì |
+| `expired`, con `requestExpired` | scaduto all'arrivo, senza operazione | sì |
+| `dispatched` | `operationAccepted`; non porta `sessionId` | sì |
+| `succeeded`, con `sessionId` | `started` | sì |
+| `failed`, con `sessionId` se l'agente aveva creato la sessione | `failed` | sì |
+| `outcomeUnknown`, con `sessionId` se dichiarata | `outcomeUnknown`, oppure adapter perso o riavvio con l'avvio in corso | sì |
+| `cancelled` | al riavvio, un comando `accepted` mai consegnato | sì |
+
+**Idempotenza, come in D8 P4.** Lo stesso `commandId` con lo stesso payload dallo stesso controller restituisce la ricevuta corrente, senza una seconda `sessionStart`; un payload diverso o un altro controller è un conflitto e chiude la connessione, come già oggi per `commandSubmit`. Il payload confrontato è `productId`, `projectId`, `expiresAtUnixMs` e il digest SHA-256 del prompt.
+
+### Superficie B: `listProjects` e `projectList`
+
+`listProjects` (controller → hub, nessun campo, a stream aperto) chiede dove il controller può avviare una sessione; `projectList` risponde con `correlationId` uguale all'`id` della richiesta.
+
+```json
+{
+  "type": "projectList",
+  "projects": [
+    { "projectId": "prj.5e1d9c4b7a3028f6", "label": "totum-daemon", "agents": ["gemini-cli"] }
+  ],
+  "truncated": false
+}
+```
+
+- Una voce per progetto consentito per cui l'authorizzatore ammetterebbe un avvio confermato: grant che copre il progetto (`hub` o `project:<id>`), azione `startSession` e classe massima `high`. `agents` elenca gli agenti che da lì possono partire: gli adapter `ready` con `startTask` efficace. Un controller senza l'azione riceve un elenco vuoto.
+- Voci in ordine di `projectId` e al più 64, con `truncated` a vero quando qualcuna resta fuori; `agents` in ordine, distinti e al più 16; `label` facoltativa, al più 256 caratteri.
+- Nessun percorso, e nulla si journala: l'elenco è calcolato dal thread dell'hub dall'elenco locale e dal catalogo.
+
+### Superficie C: `sessionStart` e `sessionStartResult`
+
+Un'operazione `operation` porta sempre il `sessionId` di una sessione che all'avvio non esiste ancora. Due tipi nuovi, soltanto sulla superficie `adapter`, senza `correlationId`.
+
+`sessionStart`, hub → adapter:
+
+```json
+{
+  "type": "sessionStart",
+  "operationId": "totum.op.cmd-1765800123456-4242-3",
+  "projectId": "prj.5e1d9c4b7a3028f6",
+  "cwd": "/Users/x/totum-daemon",
+  "prompt": "Spiega cosa cambia in questa branch.",
+  "expiresAtUnixMs": 1765800780000
+}
+```
+
+| Campo | Regola |
+| --- | --- |
+| `operationId` | obbligatorio: `totum.op.<commandId>`, come per le decisioni |
+| `projectId` | obbligatorio: lo stesso della superficie B, che l'adapter riporterà nella sessione |
+| `cwd` | obbligatorio: assoluto, al più 4096 byte, senza NUL; lo risolve l'hub dall'elenco locale |
+| `prompt` | obbligatorio, con la regola della superficie B |
+| `expiresAtUnixMs` | facoltativo: l'adapter rifiuta senza creare nulla se è già passato |
+
+`cwd` è il solo percorso della superficie C e viaggia soltanto dall'hub all'adapter: mai nel journal, nei log o verso il controller.
+
+L'adapter risponde in due tempi:
+
+1. **Entro i due secondi che l'host concede a ogni operazione**, `operationRejected` (nulla è stato creato) oppure `operationAccepted`: ha verificato `cwd` sotto la propria radice osservata, il prompt nei limiti e l'agente pronto, e non ha ancora creato nulla.
+2. **Più tardi, senza che l'hub attenda**, `sessionStartResult { operationId, outcome, session? }`. `outcome` è `started`, `failed { error }` oppure `outcomeUnknown { reason }`, con i motivi di sempre; `session` è un `SessionDescriptor` completo, obbligatorio con `started` e facoltativo con gli altri esiti: presente, dice che l'agente ha creato la sessione anche se il primo prompt non è andato bene.
+
+### Da assente a presente: `startTask`
+
+- **Contratto.** `startTask` è già fra le capability riconosciute e non cambia.
+- **Adapter.** Chi implementa l'operazione la aggiunge a `declaredCapabilities` dell'`adapterHello`; l'host rifiuta di mandare un `sessionStart` a un adapter che non l'ha dichiarata.
+- **Runtime.** È una capacità del runtime, non della sessione. Il runtime la dichiara soltanto quando l'agente è pronto a creare sessioni; altrimenti resta assente e il motivo sta in `health.detail`, come oggi per `session/list`. Le capacità efficaci restano l'intersezione dei livelli dichiarati (D7).
+- **Sessione.** Una sessione nuova non dichiara `startTask`: dichiara `readStatus`, `receiveApproval`, `decideApproval`, `receiveInput`, `reply` e `stop`, e non li elenca più come assenti. `pause`, `resume`, `retry` e le letture restano assenti con `notImplemented`.
+- **Chi non implementa non cambia.** ZCode e Claude Code continuano a dichiararla assente da ogni sessione con `notImplemented`.
+- **Hub.** Un adapter può avviare un prodotto se è `ready` e almeno uno dei suoi runtime ha `startTask` efficace; `listProjects` e `startSession` usano la stessa regola.
+
+## Autorizzazione
+
+### Azione e classe
+
+- **Azione concessa.** I grant di un controller guadagnano `actions`, l'insieme delle azioni che non sono decisioni su una richiesta dell'agente: oggi il solo valore `startSession`. Un insieme vuoto non consente nulla. `kinds` resta quello di sempre: un avvio non è una richiesta `approval` o `input` e non passa da `authz::admit`. `AuthzError` guadagna `ProjectNotGranted` e `ActionNotGranted`.
+- **Classe.** Un avvio è `high` per costruzione: nessuna classe riportata, nessuna policy che la abbassi. `policy.json` non cambia e la conferma esplicita è obbligatoria. Un controller con `maxClass` sotto `high` può ricevere l'azione, ma ogni avvio è respinto con `classAboveGrant`.
+- **Copertura.** Valgono i grant gerarchici di AD-031: coprono l'avvio `hub` oppure `project:<projectId>`; `session:<id>` non può coprire una sessione che non esiste. Le verifiche sul grant del controller precedono ogni informazione sul progetto e sull'adapter.
+- **Sospensione.** Un adapter con le decisioni remote sospese (AD-019) non riceve avvii: `suspended`.
+- **Registro.** `controllers.json` passa allo schema 4: `grants.actions` facoltativo e vuoto nei documenti schema 3, che restano leggibili e vengono riscritti in schema 4 alla prima modifica e all'avvio sotto lock, come AD-042 per lo schema 3. `totum controllers grants <id> --actions <lista>` aggiunge l'azione: è un ampliamento e richiede `--confirm`. `controllerList` e il frame `welcome` portano `actions` soltanto quando non è vuoto.
+- **`local-test`.** I suoi grant fissi non cambiano: aggiungere l'azione renderebbe «alterata» ogni voce già abilitata, spegnendo l'endpoint, e amplierebbe senza una nuova conferma.
+- **Limiti.** Un controller ha al più un avvio in corso. Un telefono appena associato nasce con `ControllerGrants::none()`, dunque senza l'azione.
+
+### Progetti consentiti
+
+`projects.json`, schema 1, nella radice di stato, è l'elenco delle cartelle in cui un telefono può avviare un agente. Lo scrive soltanto l'amministrazione locale; lo legge il thread dell'hub all'avvio, e ne è l'unico proprietario.
+
+```json
+{"schemaVersion":1,"revision":3,"projects":[{"projectId":"prj.5e1d9c4b7a3028f6","path":"/Users/x/totum-daemon","label":"totum-daemon"}]}
+```
+
+- `path` è assoluto, canonizzato alla registrazione, e deve essere una cartella esistente: al più 4096 byte, senza NUL e senza duplicati.
+- `projectId` è `prj.` più 16 esadecimali, i primi 8 byte di `SHA-256` dei byte del percorso canonico. È deterministico: aggiungere due volte la stessa cartella non cambia nulla, e una cartella rimossa e riaggiunta riprende lo stesso identificativo, con i grant `project:<id>` ancora validi.
+- `label` è facoltativa, al più 256 caratteri; senza, vale il nome dell'ultima cartella.
+- Al più 64 progetti; file assente significa nessun progetto. Un documento presente ma inutilizzabile, o di schema futuro, ferma l'avvio con codice 1 e un messaggio che nomina `projects.json`, come `adapters.json`: non viene mai riparato né interpretato con valori predefiniti.
+- **Scritture a daemon fermo**, sotto lock, con la regola di D10: `totum projects [list]`, `totum projects add <percorso> [--label <testo>]` e `totum projects remove <projectId>`. Aggiungere è un ampliamento — da lì un telefono può avviare un agente — e richiede `--confirm`; togliere no. Ogni modifica pubblica l'evento redatto `projectChanged` (`project`, `change`) e scrive `admin.changed` nel log. Una modifica vale dal riavvio, come per gli adapter.
+- **Il percorso non sale mai.** Sulla superficie B ci sono soltanto `projectId` ed etichetta; nel journal e nei log soltanto l'identificativo.
+
+**Come si sceglie la cartella.** Tre passi, e ognuno da solo può fermare l'avvio:
+
+1. il telefono sceglie un `projectId` fra quelli di `listProjects`;
+2. l'hub lo risolve in un percorso dell'elenco e manda all'adapter `sessionStart` con `projectId` e `cwd`; un identificativo fuori dall'elenco è `invalidPayload`;
+3. l'adapter verifica che `cwd` stia sotto la propria radice osservata e rifiuta altrimenti (`operationRejected`, `invalidPayload`), poi lo dà all'agente come directory di lavoro.
+
+### Identità di progetto
+
+La sessione nata da un avvio porta il `projectId` dell'elenco: è quello che il telefono ha scelto, non dipende dall'agente — la stessa cartella ha lo stesso identificativo con Gemini, con ZCode o con chi verrà — e i grant `project:<id>` coprono allo stesso modo l'avvio e la sessione. L'adapter lo riceve nell'operazione, lo conserva nella sessione e lo riporta nel descrittore e nelle discovery successive.
+
+Le sessioni osservate nel terminale restano con l'identificativo che ciascun adapter ricava dal percorso (`acp.p.…`, `cc.p.…`, `zc.p.…`): è il limite che AD-031 ha registrato. La stessa cartella ha così due identificativi, uno per le sessioni nate da Totum e uno per quelle del terminale, finché l'identità di progetto non diventa di Totum per tutte le sessioni (domanda 1).
+
+## Hub e journal
+
+Tutto accade sul thread dell'hub (AD-029). `Hub::start_session(controller, start)` procede in quest'ordine:
+
+1. controller sconosciuto: `UnknownController`;
+2. grant: copertura del progetto, poi l'azione e la classe massima; un rifiuto è `Denied(…)` e diventa la ricevuta `rejected` della tabella;
+3. comando già registrato: ricevuta corrente oppure conflitto;
+4. progetto nell'elenco, prodotto risolto a un solo adapter `ready` con `startTask` efficace e non sospeso; sono i rifiuti non registrati della tabella e non si journalano;
+5. conferma: `confirmationRequired`;
+6. scaduto all'arrivo: `expired`, registrato; avvio già in corso: `rateLimited`;
+7. `accepted` journalato, poi `sessionStart` all'adapter. L'host attende al più i due secondi di sempre `operationAccepted` o `operationRejected` — `dispatched` oppure `rejected`, journalati — e **non attende l'esito**.
+
+Il risultato arriva come un messaggio qualunque dell'adapter, letto da `pump` (`AdapterEvent::SessionStartResult`): un agente lento non ferma mai il thread dell'hub.
+
+- **Provenienza.** Prima di applicare un `sessionStartResult` l'hub verifica che l'operazione sia in corso su quell'adapter e che il descrittore nomini il progetto dell'operazione, un runtime di quell'adapter e una sessione che non conosce già. Una violazione sospende le decisioni remote dell'adapter (AD-019) e chiude il comando come `outcomeUnknown` con `noAcknowledgement`. Un risultato per un'operazione che non è in corso fa perdere l'adapter, come un evento per una sessione non collegata.
+- **Catalogo.** Il descrittore si applica come una discovery ristretta a quella sola sessione: un nuovo `RegistryEvent::SessionDeclared` crea la sessione — e con lei progetto e runtime, se mancano — senza toccare le altre. Se una discovery l'ha già dichiarata (l'adapter manda un `discoveryHint` appena la sessione esiste), non cambia nulla e non si scrive, come per una discovery identica. Subito dopo l'hub collega la sessione (`attach`).
+- **Comando.** Un nuovo `CommandEvent::StartResolved { commandId, sessionId, outcome }` porta `dispatched` a `succeeded`, `failed` o `outcomeUnknown` e conserva l'identificatore Totum della sessione, che ricevuta e consultazione riportano. I due eventi, del catalogo e del comando, vanno in un solo `append`: o entrambi o nessuno.
+- **Pubblicazione.** La sessione nuova produce un `sessionUpdate` a revisione 0, con destinazione la sessione e il suo progetto, visibile a chi ha `hub` o `project:<id>`; da lì in avanti vive come ogni altra. Le ricevute, come oggi, non entrano nello stream.
+- **Perdita e riavvio.** Un adapter che si perde con un avvio `dispatched` chiude subito quel comando come `outcomeUnknown` con `connectionLost`; l'hub tiene in memoria gli avvii in corso per adapter. All'avvio valgono le regole di D8 P4: `accepted` diventa `cancelled`, `dispatched` diventa `outcomeUnknown`. Una sessione nata e non più ridichiarata non si inventa.
+- **Replay.** `SCHEMA_VERSION` invariato in entrambi i domini, come per `AdapterLost`: un journal con i nuovi eventi non si rilegge con un daemon precedente e non esiste downgrade.
+- **Log (D16).** `session.started` (info), `session.start_failed` e `session.start_uncertain` (warn), con controller, adapter, progetto e sessione: mai il percorso né il prompt.
+- **Conversazione.** L'endpoint locale e il canale TLS accettano `startSession` e `listProjects` soltanto a stream aperto, con le regole di M3; una ricevuta di rifiuto dell'autorizzazione non chiude la connessione.
+
+## Adapter
+
+### Adapter di riferimento
+
+Una modalità nuova, `start`: l'hello e il runtime dichiarano `startTask` e la discovery è quella di `normal`. Il comportamento dipende dal progetto dell'operazione. `proj.alpha` riesce: accetta, poi conclude `started` con una sessione nuova in `working`, che poco dopo chiede un'approvazione. `proj.refuse` risponde `operationRejected`; `proj.fail` conclude `failed` senza sessione; `proj.stray` conclude `started` nominando un altro progetto; `proj.slow` accetta e non conclude mai. Le altre modalità non cambiano.
+
+### ACP: Gemini CLI e gli altri profili
+
+In questo programma è l'adapter che implementa l'operazione, per `gemini` e per i profili successivi. `session/new` e `session/prompt` non hanno una capability da annunciare: fanno parte del protocollo base, diversamente da `session/load`, `session/resume` e `session/list`.
+
+- **Capacità.** `startTask` entra in `ADAPTER_CAPABILITIES` ed esce da `UNAVAILABLE_CAPABILITIES`. Il runtime la dichiara soltanto con l'agente pronto — `initialize` risposto, figlio vivo, nessuna autenticazione richiesta — altrimenti resta assente e `health.detail` lo dice.
+- **Accettazione.** L'adapter risponde entro i due secondi senza creare nulla. Rifiuta con `targetUnavailable` se l'agente non c'è, con `invalidPayload` se `cwd` non sta sotto la radice osservata o il prompt è fuori limite, con `requestExpired` se l'operazione è scaduta.
+- **Creazione.** `session/new` con il `cwd` ricevuto e `mcpServers: []`, entro dieci secondi. Una risposta d'errore — per esempio `auth_required` — è `failed` senza sessione, e un agente che chiede l'autenticazione rende il runtime `degraded`. Nessuna risposta, o il figlio perso, è `outcomeUnknown` con `noAcknowledgement` oppure `connectionLost`, sempre senza sessione.
+- **Sessione.** La voce nasce già collegata all'agente, in modalità `managed` — una sessione creata per conto di un controller; è il primo uso di quel valore — con il `projectId` dell'operazione al posto di quello ricavato dal percorso, in stato `unknown`. Un `discoveryHint` la rende visibile subito.
+- **Primo prompt ed esito.** `session/prompt` con un solo blocco di testo. Una scrittura fallita è `failed`, con la sessione dichiarata in `error`. Poi l'adapter attende al più dieci secondi: il primo `session/update` del turno, o la risposta del prompt, è `started`; un errore JSON-RPC al prompt è `failed`, con la sessione in `error`; nessun segno è `outcomeUnknown` con `runtimeUnobservable`, perché ACP non ha una ricevuta d'accettazione di un prompt, con la sessione dichiarata in `unknown`.
+- **Prima dell'`attach`.** L'adapter non invia `sessionEvent` né `requestRaised` per la sessione nuova finché l'hub non l'ha collegata: fino a quel momento ne aggiorna lo stato al proprio interno e tiene in sospeso le richieste dell'agente, senza far correre la scadenza delle decisioni. Dopo l'`attach` la sessione è come le altre: approvazioni, input, `reply` e `stop` valgono senza cambiamenti.
+- **Discovery e perdita.** L'adapter dichiara la sessione in ogni discovery successiva, finché vive, anche quando l'agente non annuncia `session/list`, come Gemini CLI oggi. Alla perdita del figlio passa `unknown` e, non più dichiarata, `offline`: dopo un riavvio l'adapter non ne conosce l'identificatore e non la ricarica.
+
+### ZCode
+
+Il crate parla con `app-server` soltanto `session/list`, `session/resume`, `session/subscribe`, `session/send` e `session/stop`: non ha un metodo che crea sessioni, e nessuna prova ne esercita uno. Il bundle installato, verificato il 18 dicembre 2026 sui soli nomi dei metodi, espone nella tabella di `app-server` anche `session/create`, che accetta un `sessionId` proposto dal client. La forma completa dei parametri — cartella, prompt, tipo di sessione, e se `session/list` poi la elenca — non è documentata nel repository. L'incremento si apre dopo una prova dal vivo del proprietario che la fissa; fino ad allora `startTask` resta assente con `notImplemented`.
+
+### Claude Code: fuori perimetro in questo incremento
+
+Non esiste oggi un percorso verificato e sicuro per avviare `claude` per conto di un telefono.
+
+- L'adapter non parla con Claude Code: lo osserva con gli hook. L'unico avvio di un processo è il `--resume` di M6.2, che consegna un prompt a una sessione **già in corso** e vive al più dieci secondi sotto PTY, poi chiude il figlio. Una sessione nuova esigerebbe un PTY di lunga vita tenuto dall'adapter, con l'uscita drenata e scartata.
+- In una cartella non ancora fidata Claude Code apre il dialogo di fiducia nel terminale. Andare avanti significherebbe rispondere al posto dell'utente oppure saltare i permessi, e Totum non fa né l'uno né l'altro.
+- La vita di quel processo — un figlio orfano alla caduta dell'adapter o del daemon, il segnale alla chiusura del PTY — non è provata, e le parti con PTY esistono soltanto su macOS e Linux.
+
+`startTask` resta assente con `notImplemented`. Un incremento separato, con una verifica dal vivo del proprietario, potrà riproporlo a condizioni esplicite: cartella già fidata dall'utente, nessuna opzione sui permessi, PTY di lunga vita con uscita scartata e figlio arrestato insieme all'adapter.
+
+## Applicazione desktop
+
+Descrizione soltanto: l'implementazione è un passo a parte di [desktop.md](desktop.md), dopo DA6.
+
+- **Dove.** Una sezione «Projects» nella finestra delle impostazioni di DA4, raggiungibile anche dalla barra laterale di Connections: «Folders phones can start agents in». L'elenco mostra etichetta e percorso — che sul computer dell'utente si può vedere — con «Add…», che apre il selettore di cartelle del sistema, e «Remove».
+- **Come scrive.** Con lo schema di DA4 per il canale: ferma il daemon, modifica `projects.json` con le funzioni della libreria usate da `totum projects`, lo riavvia. L'app non riscrive mai il file e non crea la radice di stato; la conferma dice che il daemon riparte.
+- **Avvisi.** L'app conosce la radice osservata che ha scritto in `adapters.json` per ciascun agente (DA4b): per una cartella fuori da quella radice avverte che da lì quell'agente non potrà essere avviato. Sulla pagina Agents la riga di un agente il cui runtime dichiara `startTask` può dire «Can start sessions».
+- **Mai sul telefono.** Il percorso resta nell'applicazione: al telefono arrivano soltanto identificativo ed etichetta.
+
+## Piano a incrementi
+
+Ogni incremento è una PR che si apre dopo il merge della precedente; N4, N5 e N6 dipendono da N3 ma non l'uno dall'altro. Nessuna dipendenza nuova, `Cargo.lock` invariato, test del perimetro invariato. Le prove di accettazione si scrivono prima dell'implementazione e non si toccano.
+
+| Incremento | Contenuto | Prove |
+| --- | --- | --- |
+| **N1 — Contratto** | I tipi delle superfici B e C, `sessionId` nella ricevuta, `ControllerAction`, fixture | `crates/totum-contract/tests/n1_acceptance.rs`, `n1_wire.rs` |
+| **N2 — Amministrazione** | `projects.json` in `administration`, registro schema 4 con `actions`, `--actions`, `controllerList`, comandi `totum projects` | unitarie in `administration`; `crates/totum-daemon/tests/n2_projects.rs`; `crates/totum-cli/tests/n2_commands.rs` |
+| **N3 — Hub e daemon** | `Hub::start_session` e l'elenco dei progetti, `authz`, eventi del journal, risultato asincrono nell'host, endpoint e canale, modalità `start` dell'adapter di riferimento | `crates/totum-reference-adapter/tests/n3_hub.rs`; `src/channel/tests.rs`; `crates/totum-daemon/tests/n3_resident.rs` |
+| **N4 — Adapter ACP** | L'operazione in `totum-adapter-acp` e l'ammissione dell'adapter nella tabella chiusa di `adapters.json` (`gemini-cli`/`acp`), che AD-056 lasciava a un passo successivo | `crates/totum-adapter-acp/tests/acp_flow.rs`; `tests/live.rs`, ignorata in CI |
+| **N5 — Altri adapter** | ZCode dopo la verifica dal vivo; Claude Code soltanto con una decisione separata | prova dal vivo ignorata in CI per ZCode |
+| **N6 — App** | La sezione Projects | `apps/desktop/src-tauri/tests/projects.rs` e prove del frontend |
+| **N7 — A daemon acceso** (facoltativa, domanda 2) | `listProjects`, `addProject`, `removeProject` sulla superficie A, eseguiti dal thread dell'hub come la revoca di D14; `totum projects` passa dal daemon | `admin/tests.rs`, `d14_admin_live.rs` |
+
+### Le prove di ciascuno
+
+- **N1.** Andata e ritorno dei cinque tipi sulla superficie giusta e tipo sconosciuto sulle altre; `correlationId` obbligatorio in `projectList` e vietato altrove; prompt vuoto, oltre 4096 caratteri o con caratteri di controllo; `cwd` relativo, vuoto, oltre 4096 byte o con NUL; più di 64 progetti o 16 agenti, voci e agenti ripetuti o fuori ordine; `session` obbligatoria con `started`; `sessionId` in una ricevuta di uno stato non finale; `ControllerAction` e il suo nome wire; versione che resta `1.0`; nessun panico su documenti troncati o alterati.
+- **N2.** Percorso canonico e identificativo deterministico; la stessa cartella due volte non cambia nulla; un identificativo già presente per un altro percorso è rifiutato; `add` senza `--confirm` esce con 1 senza scrivere e con `--confirm` scrive e pubblica `projectChanged`; `remove`; modifica rifiutata con il lock detenuto; file illeggibile che ferma il residente con codice 1 nominando il file; registro schema 3 letto con `actions` vuoto e riscritto in schema 4; `--actions` che richiede `--confirm`; grant fissi di `local-test` invariati; `welcome` senza `actions` quando è vuoto.
+- **N3.** Con l'adapter di riferimento in modalità `start`: da `accepted` a `dispatched` a `succeeded`, ricevuta con `sessionId`, `sessionUpdate` della sessione nuova con il `projectId` dell'operazione e modalità `managed`, sessione nel catalogo; `confirmationRequired` senza conferma e nulla di journalato; azione, progetto e classe non concessi, con la stessa ricevuta per un progetto sconosciuto e per uno non concesso quando il controller non ha `hub`; `invalidPayload`, `targetUnavailable` e `unsupportedCapability` non registrati; `rateLimited` al secondo avvio; idempotenza con lo stesso payload, conflitto con un payload diverso o un altro controller; rifiuto, `failed` e `outcomeUnknown` dell'adapter; descrittore di un altro progetto che sospende l'adapter; adapter perso con l'avvio in corso; riapertura con `accepted` che diventa `cancelled` e `dispatched` che diventa `outcomeUnknown`; replay che ricostruisce le stesse ricevute; `listProjects` filtrato, ordinato e troncato; un `startSession` con un campo `path` sentinella ignorato e il `cwd` inviato uguale a quello dell'elenco; percorso e prompt sentinella assenti dal journal, dai log e dai messaggi dell'hub verso il controller; nel journal resta il solo digest del prompt. Sul canale, con TLS reale e un controller con l'azione: avvio dal percorso del telefono, vista dal vivo, consultazione dopo una riconnessione; un controller senza l'azione riceve `permissionDenied` e un elenco vuoto. Con il binario residente, un avvio dal canale fino alla ricevuta finale.
+- **N4.** Con l'agente finto: `startTask` dichiarato con l'agente pronto e assente senza; `session/new` con il `cwd` ricevuto e `mcpServers: []`, poi `session/prompt` con un solo blocco di testo e `started` con il `projectId` dell'operazione; `cwd` fuori dalla radice, agente assente e operazione scaduta rifiutati; `auth_required` che rende il runtime `degraded`; `session/new` senza risposta; scrittura del prompt fallita; nessun segno entro la scadenza; prompt respinto; nessun `sessionEvent` né `requestRaised` prima dell'`attach`; approvazione, input, `reply` e `stop` sulla sessione nuova; sessione presente nelle discovery successive; figlio perso e poi `offline`; prompt e titolo sentinella che non raggiungono mai l'hub. Dal vivo, ignorata: Gemini CLI reale in una radice temporanea, avvio dal canale.
+- **N6.** Aggiunta, elenco e rimozione con la libreria vera su una radice temporanea; sequenza ferma → modifica → avvia con un daemon vero; avviso per una cartella fuori dalla radice osservata; elenco, foglio e rimozione nel frontend.
+
+**Accettazione del programma.** `fmt --check`, `clippy` con warning come errori, `test --locked` e `build --locked` verdi e CI verde a ogni incremento; `git diff --check`. Prova a mano del proprietario, alla fine: `totum projects add`, grant con `--actions startSession --confirm`, avvio di una sessione Gemini dal telefono, stato che cambia, un'approvazione decisa dal telefono, e un log senza percorso né prompt.
+
+## Domande aperte
+
+1. **Identità di progetto.** Le sessioni nate da Totum portano l'identificativo dell'elenco, quelle osservate nel terminale quello dell'adapter: due identificativi per la stessa cartella. Si unifica ora, con una funzione unica del contratto che ricavi l'identificativo dal percorso per tutti gli adapter, o dopo? **Raccomandazione: dopo**, in un incremento dedicato: tocca i tre adapter e la regola per cui una sessione non cambia progetto nel catalogo.
+2. **Elenco dei progetti a daemon acceso.** Qui vale «ferma, modifica, riavvia», come DA4. Serve anche la gestione dal vivo sulla superficie A, come la revoca di D14? **Raccomandazione: sì, ma come N7, un incremento separato**: il percorso a freddo è più piccolo e coerente con D10, e riavviare il daemon interrompe le sessioni avviate dal telefono.
+3. **`local-test` e CLI.** I grant fissi di `local-test` restano senza `startSession`, quindi dalla CLI locale non si avvia nulla. Serve un `totum start`? **Raccomandazione: no** in questo programma: le prove passano dall'hub in libreria e dal canale TLS, e la verifica che conta è quella col telefono.
+4. **Il primo prompt nel journal.** Per l'idempotenza va il digest SHA-256, non il testo. Oggi il testo di `reply` sta invece nel journal in chiaro: si uniforma anche `reply`? **Raccomandazione: sì, in un incremento separato**, soltanto in avanti e senza migrazione.
+5. **Un solo avvio in corso per controller.** Il secondo, prima che il primo sia concluso, riceve `rateLimited`. Va bene, o si preferisce consentirne diversi? **Raccomandazione: uno**, perché ogni avvio mette al lavoro un agente e il telefono segue una cosa alla volta.
+6. **L'elenco dei progetti sul telefono.** Arriva con una richiesta (`listProjects`), non come documento dello stream. **Raccomandazione: la richiesta**, perché un documento stream nuovo raggiungerebbe anche i telefoni con una versione precedente, che lo rifiutano.
+7. **`welcome` e il client Flutter.** `grants.actions` entra nel frame `welcome` per i controller che hanno l'azione: l'app privata deve tollerare il campo. **Raccomandazione: verificarlo con l'app prima di N6**; il campo si scrive soltanto quando non è vuoto.
+8. **ZCode.** `session/create` esiste nel bundle installato, ma i parametri non sono documentati nel repository. **Raccomandazione: prova dal vivo del proprietario** — creare una sessione in una cartella data con un prompt e ritrovarla in `session/list` — prima di aprire N5.
+9. **Claude Code.** Resta fuori perimetro in questo incremento. **Raccomandazione: confermarlo**, e non aprire l'incremento separato finché non esiste un modo di superare il dialogo di fiducia che non risponda al posto dell'utente.
+
+## Esito dell'implementazione
+
+### N1 — 18 dicembre 2026
+
+Il contratto è nel crate `totum-contract`. Le prove sono state scritte prima dell'implementazione: 11 di accettazione in `crates/totum-contract/tests/n1_acceptance.rs`, mai più toccate, e 12 di complemento in `n1_wire.rs`, ritoccate dopo l'implementazione soltanto nella forma — import rimossi, il puntatore del descrittore nel costruttore tipizzato, un deref segnalato da `clippy` — senza cambiare alcuna asserzione; più nove fixture nuove (otto valide in `valid/`, una rifiutata in `invalid/`). Nessuna dipendenza nuova, `Cargo.lock` e test del perimetro invariati; `KNOWN_CAPABILITIES` e le versioni non cambiano. Degli altri crate si adeguano soltanto i cinque letterali di `CommandReceipt` del daemon, che ora hanno il campo `sessionId`, sempre `None` fino a N3.
+
+Scelte che la specifica lasciava aperte, tutte invisibili sul filo:
+
+- **`cwd` «assoluto».** La regola è la stessa su ogni piattaforma e non usa `Path::is_absolute`, che dipende dal sistema ospite: valgono la radice `/` di Unix, un disco di Windows (`C:\` oppure `C:/`) e un percorso UNC; sono rifiutati un percorso senza radice, uno relativo a un disco (`C:relative`) e uno ancorato al disco corrente (`\radice`). È la regola già usata per il percorso del binario nell'avvio automatico di D3 P9, e fa sì che le fixture valgano sui tre sistemi; la verifica che conta resta quella dell'adapter, che `cwd` lo vuole sotto la propria radice osservata.
+- **Il descrittore dietro un puntatore.** `session` in `sessionStartResult` è `Option<Box<SessionDescriptor>>`: un messaggio dell'adapter contiene un corpo, e il descrittore è il più grande fra i corpi, quindi senza il puntatore crescerebbero tutti i messaggi dell'adapter. Sul filo non cambia nulla.
+- **Il rifiuto nomina il campo.** I limiti e i vincoli di una voce di `projectList` sono riportati su `projects` (ordine, ripetizioni, identificativi), `projects.label` e `projects.agents`, con la convenzione già usata dai record del log di D16; `cwd` e `prompt` sul proprio campo; `sessionId` della ricevuta su `sessionId`.
+- **I campi sconosciuti si ignorano.** Come nel resto delle superfici B e C, e come dice la specifica per il `path` di `startSession`: `listProjects` non ha campi, ma un campo sconosciuto non è rifiutato, soltanto ignorato e non riscritto.
+
+Una nota per N3, che il contratto non risolve: un `projectList` con 64 voci può superare da solo il limite di 64 KiB di un messaggio — nel caso peggiore di identificativi di 128 byte, etichette di 256 caratteri e 16 agenti per voce arriva a oltre 200 KiB, e con valori usuali resta di pochi KiB. L'hub che compone l'elenco dovrà accorciarlo finché sta in un messaggio e dichiarare `truncated`, come fa `logRecords` con i record; nessun limite in byte è stato aggiunto al contratto.
+
+Nessun adapter e nessuna parte dell'hub cambiano: un `sessionStart` che oggi raggiungesse un adapter seguirebbe il percorso dei messaggi inattesi dell'hub proprio di ciascuno, ed è la regola di N3 — l'host non lo manda a un adapter che non ha dichiarato `startTask` — a garantire che nessuno lo riceva prima di allora.

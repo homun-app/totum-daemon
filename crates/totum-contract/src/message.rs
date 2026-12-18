@@ -12,13 +12,14 @@ use crate::surface_a::{
     RevokeController, ShutdownAccepted, StatusReport,
 };
 use crate::surface_b::{
-    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
-    ResyncRequired, SessionUpdate, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot,
+    CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, ListProjects,
+    ProjectList, RequestUpdate, ResyncRequired, SessionUpdate, StartSession, StreamDelivery,
+    StreamOpen, StreamResumed, StreamSnapshot,
 };
 use crate::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryHint, DiscoveryResult, ErrorMessage, Health,
     HubHello, Operation, OperationAccepted, OperationRejected, OperationResult, Ping, Pong,
-    RequestRaised, RequestResolved, SessionEvent, Shutdown,
+    RequestRaised, RequestResolved, SessionEvent, SessionStart, SessionStartResult, Shutdown,
 };
 use crate::wire::PayloadReader;
 
@@ -215,6 +216,10 @@ pub enum AdapterMessage {
     OperationAccepted(OperationAccepted),
     OperationRejected(OperationRejected),
     OperationResult(OperationResult),
+    /// Avvio di una nuova sessione, hub → adapter, e l'esito comunicato più
+    /// tardi dall'adapter (N1, AD-059).
+    SessionStart(SessionStart),
+    SessionStartResult(SessionStartResult),
     Health(Health),
     Ping(Ping),
     Pong(Pong),
@@ -240,6 +245,8 @@ impl AdapterMessage {
             Self::OperationAccepted(_) => MessageType::OperationAccepted,
             Self::OperationRejected(_) => MessageType::OperationRejected,
             Self::OperationResult(_) => MessageType::OperationResult,
+            Self::SessionStart(_) => MessageType::SessionStart,
+            Self::SessionStartResult(_) => MessageType::SessionStartResult,
             Self::Health(_) => MessageType::Health,
             Self::Ping(_) => MessageType::Ping,
             Self::Pong(_) => MessageType::Pong,
@@ -285,6 +292,12 @@ impl AdapterMessage {
             MessageType::OperationResult => Ok(Self::OperationResult(
                 OperationResult::from_payload(reader)?,
             )),
+            MessageType::SessionStart => {
+                Ok(Self::SessionStart(SessionStart::from_payload(reader)?))
+            }
+            MessageType::SessionStartResult => Ok(Self::SessionStartResult(
+                SessionStartResult::from_payload(reader)?,
+            )),
             MessageType::Health => Ok(Self::Health(Health::from_payload(reader)?)),
             MessageType::Ping => Ok(Self::Ping(Ping::from_payload(reader)?)),
             MessageType::Pong => Ok(Self::Pong(Pong::from_payload(reader)?)),
@@ -314,6 +327,8 @@ impl AdapterMessage {
             Self::OperationAccepted(body) => body.validate(),
             Self::OperationRejected(body) => body.validate(),
             Self::OperationResult(body) => body.validate(),
+            Self::SessionStart(body) => body.validate(),
+            Self::SessionStartResult(body) => body.validate(),
             Self::Health(body) => body.validate(),
             Self::Ping(body) => body.validate(),
             Self::Pong(body) => body.validate(),
@@ -338,6 +353,8 @@ impl AdapterMessage {
             Self::OperationAccepted(body) => to_value(body),
             Self::OperationRejected(body) => to_value(body),
             Self::OperationResult(body) => to_value(body),
+            Self::SessionStart(body) => to_value(body),
+            Self::SessionStartResult(body) => to_value(body),
             Self::Health(body) => to_value(body),
             Self::Ping(body) => to_value(body),
             Self::Pong(body) => to_value(body),
@@ -362,6 +379,11 @@ pub enum ControllerMessage {
     ResyncRequired(ResyncRequired),
     StreamDelivery(StreamDelivery),
     Heartbeat(Heartbeat),
+    /// Avvio di una nuova sessione e consultazione dell'elenco dei progetti
+    /// (N1, AD-059).
+    StartSession(StartSession),
+    ListProjects(ListProjects),
+    ProjectList(ProjectList),
 }
 
 impl ControllerMessage {
@@ -380,6 +402,9 @@ impl ControllerMessage {
             Self::ResyncRequired(_) => MessageType::ResyncRequired,
             Self::StreamDelivery(_) => MessageType::StreamDelivery,
             Self::Heartbeat(_) => MessageType::Heartbeat,
+            Self::StartSession(_) => MessageType::StartSession,
+            Self::ListProjects(_) => MessageType::ListProjects,
+            Self::ProjectList(_) => MessageType::ProjectList,
         }
     }
 
@@ -420,6 +445,13 @@ impl ControllerMessage {
                 Ok(Self::StreamDelivery(StreamDelivery::from_payload(reader)?))
             }
             MessageType::Heartbeat => Ok(Self::Heartbeat(Heartbeat::from_payload(reader)?)),
+            MessageType::StartSession => {
+                Ok(Self::StartSession(StartSession::from_payload(reader)?))
+            }
+            MessageType::ListProjects => {
+                Ok(Self::ListProjects(ListProjects::from_payload(reader)?))
+            }
+            MessageType::ProjectList => Ok(Self::ProjectList(ProjectList::from_payload(reader)?)),
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Controller,
                 message_type: other.wire_name().to_string(),
@@ -442,6 +474,9 @@ impl ControllerMessage {
             Self::ResyncRequired(body) => body.validate(),
             Self::StreamDelivery(body) => body.validate(),
             Self::Heartbeat(body) => body.validate(),
+            Self::StartSession(body) => body.validate(),
+            Self::ListProjects(body) => body.validate(),
+            Self::ProjectList(body) => body.validate(),
         }
     }
 
@@ -459,6 +494,9 @@ impl ControllerMessage {
             Self::ResyncRequired(body) => to_value(body),
             Self::StreamDelivery(body) => to_value(body),
             Self::Heartbeat(body) => to_value(body),
+            Self::StartSession(body) => to_value(body),
+            Self::ListProjects(body) => to_value(body),
+            Self::ProjectList(body) => to_value(body),
         }
     }
 }

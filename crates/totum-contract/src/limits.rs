@@ -77,6 +77,16 @@ pub const MAX_CURSOR_BYTES: usize = 128;
 /// Numero massimo di documenti in una parte di `streamSnapshot` (M3.1).
 pub const MAX_SNAPSHOT_EVENTS: usize = 32;
 
+/// Lunghezza massima in byte della directory di lavoro di un `sessionStart`
+/// (N1, AD-059): il solo percorso della superficie C.
+pub const MAX_CWD_BYTES: usize = 4096;
+
+/// Progetti massimi in un `projectList` (N1, AD-059).
+pub const MAX_LISTED_PROJECTS: usize = 64;
+
+/// Agenti massimi elencati per progetto in un `projectList` (N1, AD-059).
+pub const MAX_PROJECT_AGENTS: usize = 16;
+
 /// Valore massimo di una componente di versione.
 pub const MAX_VERSION_COMPONENT: u16 = 999;
 
@@ -189,6 +199,45 @@ pub(crate) fn validate_reply_text(field: &str, value: &str) -> Result<(), Valida
         return Err(ValidationError::invalid(field, "must not be empty"));
     }
     validate_chars(field, value, MAX_REPLY_TEXT_CHARS, true)
+}
+
+/// Regola di lavoro della directory di lavoro di un `sessionStart` (N1,
+/// AD-059): assoluta, al più [`MAX_CWD_BYTES`] byte e senza NUL. Il limite è
+/// in byte, come quello degli identificatori. È un controllo di forma: che
+/// `cwd` stia sotto la propria radice osservata lo verifica l'adapter.
+///
+/// «Assoluto» segue la forma di Unix oppure quella di Windows — la radice
+/// `/`, un disco `C:\` oppure `C:/`, un percorso UNC `\\server\share` — ed è
+/// la stessa regola su ogni piattaforma, come quella del percorso del
+/// binario nell'avvio automatico di D3 P9: non usa `Path::is_absolute`, che
+/// dipende dal sistema ospite. Un percorso senza radice, relativo a un disco
+/// (`C:relative`) oppure ancorato al disco corrente (`\radice`) è rifiutato.
+pub(crate) fn validate_cwd(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() {
+        return Err(ValidationError::invalid(field, "must not be empty"));
+    }
+    check_len(field, value.len(), MAX_CWD_BYTES)?;
+    if value.bytes().any(|byte| byte == 0) {
+        return Err(ValidationError::invalid(field, "contains a NUL byte"));
+    }
+    if !is_absolute_path(value) {
+        return Err(ValidationError::invalid(field, "must be absolute"));
+    }
+    Ok(())
+}
+
+/// Vero se il percorso è assoluto nella forma di Unix oppure di Windows.
+fn is_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        return true;
+    }
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = matches!(bytes, [b'\\', b'\\', third, ..] if !matches!(third, b'\\' | b'/'));
+    drive || unc
 }
 
 pub(crate) fn validate_detail(field: &str, value: &str) -> Result<(), ValidationError> {
