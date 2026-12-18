@@ -20,7 +20,7 @@
 | DA4 | Settings (lingua, avvio al login, notifiche) e Agents (hook di Claude Code e ZCode) |
 | DA5 | Primo avvio e avvio al login |
 | DA6 | Diagnostics (log, esportazione, errori chiari) e disinstallazione |
-| DA7 | Aggiornamenti Stable/Beta, What's new, pacchetti .dmg, .msi e .deb |
+| DA7 | Pacchetti, rilascio, What's new, aggiornamenti Stable/Beta, daemon come agente di avvio su macOS, disinstallatori (DA7a–DA7f) |
 
 Ogni passo è una PR separata. I passi oltre DA1 si dettagliano qui prima di essere implementati.
 
@@ -351,3 +351,472 @@ Rust: `tauri-plugin-dialog` 2 e `tauri-plugin-clipboard-manager` 2, i plugin uff
 
 1. Controlli di DA5 verdi; prova di regressione della radice verde.
 2. Prova a mano su macOS: Diagnostics con daemon acceso e spento; `kill -9` del daemon, nuovo avvio e «Last unexpected stop» nel riquadro; tabella del log con i tre filtri; report esportato e letto a occhio; riassunto copiato e incollato; disinstallazione completa su un account di prova, poi verifica che non restino Launch Agent, elemento di login, plugin di Claude Code, voci in `adapters.json`, identità e log.
+
+## DA7 — Pacchetti, rilascio, What's new, aggiornamenti e disinstallatori
+
+Riferimenti visivi: la sezione Updates di «Settings window», la schermata «What's new window» e, della bozza approvata, il banner «Update ready» del popover e la notifica omonima di «Notifiche». Presuppone DA6 integrato in `main`. Le affermazioni su Tauri sono verificate il 18 dicembre 2026 sulla documentazione di v2.tauri.app, sul sorgente di `tauri-bundler`, `tauri-action` e `tauri-plugin-updater` 2.14.1 e sull'intestazione `SMAppService.h` dell'SDK di macOS.
+
+DA7 è troppo per una sola PR: tocca la configurazione di pacchetto, la CI, due workflow, l'updater, una pagina nuova, l'avvio al login di macOS e i disinstallatori. Si divide in sei passi, ciascuno con la sua PR e la sua decisione, da integrare nell'ordine della tabella. What's new precede l'updater perché al riavvio dopo un aggiornamento l'applicazione apre proprio quella pagina.
+
+| Passo | Contenuto | Decisione |
+| --- | --- | --- |
+| DA7a | Pacchetti: sidecar, configurazione di build, CI che li costruisce | AD-061 |
+| DA7b | Rilascio: chiavi e segreti, workflow del tag, release in bozza, manifest dei canali | AD-062 |
+| DA7c | What's new: pagina, note per lingua nel pacchetto, avviso dopo un aggiornamento | AD-063 |
+| DA7d | Aggiornamenti: canali Stable e Beta, controlli, download, installazione e riavvio del daemon | AD-064 |
+| DA7e | macOS in pacchetto: daemon come agente di `SMAppService`, permesso delle notifiche | AD-065 |
+| DA7f | Disinstallazione da riga di comando e disinstallatori di Windows e Linux | AD-066 |
+
+AD-061 è il primo numero libero: AD-057 è riservato agli hook di Gemini CLI, come nota AD-059, AD-058 è D16 e nessun ramo locale o remoto usa numeri oltre AD-059. Ogni PR aggiorna il primo paragrafo di `AGENTS.md` e, quando tocca la CI o aggiunge un workflow, `docs/ci-verification.md`.
+
+Cinque scelte si discostano da come DA7 era stato riassunto finora, ciascuna col perché:
+
+- **Windows: l'installer è NSIS (`-setup.exe`), non `.msi`.** NSIS è l'installer che Tauri installa per l'utente corrente senza privilegi di amministratore (`installMode` `currentUser`, in `%LOCALAPPDATA%`): coerente con un daemon che rifiuta l'esecuzione elevata e con le registrazioni per account di DA5. L'`.msi` di WiX installa per macchina in Program Files e chiede l'amministrazione, si costruisce soltanto su Windows, non ha un punto ufficiale per fare qualcosa prima di togliere i file (occorrerebbe un'azione personalizzata in una sequenza senza interfaccia) e il suo aggiornamento passa da `msiexec` con gli stessi privilegi dell'installazione; `/UPDATE` di NSIS, invece, conserva le registrazioni e riavvia l'applicazione. Se un giorno servirà a una distribuzione aziendale, entra con una decisione propria.
+- **macOS: un solo DMG universale.** Vale per Apple Silicon e per Intel, così chi scarica a mano non deve scegliere; l'updater prende l'uno o l'altro binario secondo l'architettura su cui gira. Costa due compilazioni del workspace della radice e `lipo`, non un secondo job.
+- **Gli artefatti su GitHub Releases, i manifest dei canali su un ramo a parte.** GitHub offre un indirizzo fisso soltanto per la release segnata come più recente: con due canali nella stessa repository il secondo non ce l'ha. Inoltre gli asset di una release in bozza non si scaricano: un manifest pubblicato prima della release annuncerebbe un aggiornamento che nessuno può prendere. I manifest escono quindi quando il proprietario pubblica, su un ramo orfano con due file.
+- **Linux: il disinstallatore del `.deb` non basta.** Gli script del manutentore girano come root, senza la sessione dell'utente, e il daemon rifiuta l'account elevato. La disinstallazione resta quella di DA6, con una forma da riga di comando; `prerm` la chiama soltanto quando riesce a identificare con certezza l'utente che ha chiesto la rimozione.
+- **Gli stessi cinque sidecar su ogni sistema.** Su Windows nessuno dei due adapter è supportato e su Linux ZCode non lo è (DA4b): i loro binari restano compilati ma mai avviati. Si spediscono uguali per avere una sola configurazione, un solo elenco nel disinstallatore di Windows e nessun caso per piattaforma.
+
+## DA7a — Pacchetti
+
+Le scelte di questo passo sono da registrare come **AD-061**.
+
+### Perimetro
+
+Dentro:
+
+- **I sidecar**: `totum-daemon`, `totum`, `totum-adapter-claude-code`, `totum-claude-hook` e `totum-adapter-zcode` nel pacchetto come `externalBin`.
+- **`src-tauri/tauri.package.conf.json`**: la configurazione che vale soltanto per `tauri build`.
+- **Gli script `stage-sidecars.mjs`, `check-versions.mjs` e `check-package.mjs`** in `apps/desktop/scripts/`, in Node senza dipendenze, e il comando `pnpm package`.
+- **La CI**: i job `desktop-bundle` sui tre sistemi e il controllo delle versioni nel job `desktop`.
+- **Documentazione**: `apps/desktop/README.md` (come si costruisce il pacchetto) e il primo paragrafo di `AGENTS.md`.
+
+Fuori: firma del codice e degli aggiornamenti, workflow di rilascio (DA7b), aggiornamenti nell'applicazione (DA7d), l'uso del plist dell'agente (DA7e), gli script del pacchetto che disinstallano (DA7f); `.msi`, `.rpm`, `pacman`, Flatpak, Windows ARM64 e 32 bit.
+
+### Comportamento
+
+#### Sidecar
+
+- I binari che DA2 e DA4b già cercano accanto all'eseguibile dell'applicazione entrano nel pacchetto come `externalBin`: il daemon, la CLI `totum` e i tre binari degli adapter. Non entrano `totum-reference-adapter` (sintetico, di prova), `totum-adapter-acp` (non ancora abilitato nel daemon), `totum-claude` e `totum-claude-channel` (M6.1, non collegati dall'applicazione): ciascuno entra nel passo che lo usa.
+- `pnpm stage-sidecars [--target <triple>]` (`scripts/stage-sidecars.mjs`) costruisce i cinque binari nel workspace della radice con `cargo build --release --locked` e li copia in `src-tauri/binaries/<nome>-<target>`, con `.exe` su Windows, nella forma che Tauri cerca. Con `--target universal-apple-darwin` costruisce per `aarch64-apple-darwin` e per `x86_64-apple-darwin` e unisce ogni binario con `lipo -create`. `src-tauri/binaries/` sta nel `.gitignore` dell'applicazione: i binari compilati non entrano in Git.
+- `pnpm package [-- --target <triple>] [-- --debug]` esegue lo staging e poi `tauri build --config src-tauri/tauri.package.conf.json --bundles <elenco del sistema>`.
+
+#### Configurazione di pacchetto
+
+- Ciò che vale soltanto per `tauri build` sta in `src-tauri/tauri.package.conf.json`, che `pnpm package` fonde con `--config`: la configurazione di base non lo vede. È una necessità, non ordine: il build script di Tauri (`tauri-codegen`, chiamato da `tauri-build`) copia i sidecar accanto all'eseguibile a ogni compilazione, anche per `tauri dev` e `cargo test`, e fallisce se un file dell'elenco manca. Con `externalBin` in `tauri.conf.json` servirebbero i binari compilati persino per `cargo clippy` e `cargo test` del job `desktop`.
+
+```json
+{
+  "bundle": {
+    "targets": ["app", "dmg", "deb", "appimage", "nsis"],
+    "externalBin": [
+      "binaries/totum-daemon",
+      "binaries/totum",
+      "binaries/totum-adapter-claude-code",
+      "binaries/totum-claude-hook",
+      "binaries/totum-adapter-zcode"
+    ]
+  }
+}
+```
+
+- I percorsi sono relativi a `src-tauri`. DA7b aggiunge `createUpdaterArtifacts` e `macOS.signingIdentity`, DA7e `macOS.files`, DA7f lo script del `.deb` e gli hook di NSIS.
+- `targets` toglie dall'`"all"` di oggi `rpm` e `pacman`: su ogni sistema si costruiscono soltanto i pacchetti qui sotto.
+
+#### Pacchetti
+
+| Sistema | Pacchetto | Dove stanno i sidecar |
+| --- | --- | --- |
+| macOS | `Totum_<v>_universal.dmg`, che contiene `Totum.app` | `Totum.app/Contents/MacOS/` |
+| Windows | `Totum_<v>_x64-setup.exe` (NSIS, per l'utente corrente) | `%LOCALAPPDATA%\Totum\` |
+| Linux, `.deb` | `totum_<v>_amd64.deb`, pacchetto `totum` | `/usr/bin/`, accanto a `totum-desktop` |
+| Linux, AppImage | `Totum_<v>_amd64.AppImage` | `usr/bin/`, dentro l'immagine |
+
+- Verificato nel sorgente del bundler: sul `.deb` i sidecar vanno in `usr/bin` accanto all'eseguibile e le risorse in `usr/lib/<pacchetto>/`; da un AppImage `current_exe()` resta dentro il punto di mount. Su tutti e quattro i sistemi la ricerca «accanto all'eseguibile» di DA2 e DA4b trova i binari senza modifiche.
+- Su Windows il pacchetto è per l'utente corrente, come le registrazioni di DA5: nessuna elevazione, e il daemon continua a rifiutare l'esecuzione elevata.
+- **DMG universale.** La costruzione per `x86_64-apple-darwin` va provata per prima, perché il workspace della radice è stato compilato finora soltanto per la macchina che lo esegue: se un crate con codice nativo non compila per Intel, DA7a esce con il solo `aarch64` e il DMG universale entra dopo.
+- `totum` finisce nel `PATH` soltanto con il `.deb`. Su macOS e Windows sta accanto all'applicazione e il `README` ne dà il percorso.
+- In DA7a nessun segreto di firma: la firma ad hoc di macOS e quella del codice di Windows arrivano con DA7b.
+
+#### CI
+
+- Tre job costruiscono i pacchetti come farebbe il rilascio, senza segreti:
+  - `desktop-bundle (Linux)`, su `ubuntu-latest`: staging, `pnpm package`, poi `check-package.mjs` sul `.deb` (contenuto dell'archivio) e sull'AppImage (estratta con `--appimage-extract`, senza FUSE); `totum --version` e `totum-daemon --version` estratti dall'AppImage stampano la versione del workspace della radice.
+  - `desktop-bundle (Windows)`, su `windows-latest`: `pnpm package`, installazione silenziosa (`/S`, ammessa perché per l'utente corrente), controllo dei file in `%LOCALAPPDATA%\Totum\`, `totum.exe --version`, disinstallazione silenziosa. DA7f aggiunge a questo job il controllo del registro.
+  - `desktop-bundle (macOS)`, su `macos-latest` e dietro lo stesso `macos-gate` degli altri job macOS: i due target di rustup, `pnpm package -- --target universal-apple-darwin`, il DMG montato in sola lettura, i cinque binari in `Contents/MacOS/` ciascuno con entrambe le architetture per `lipo -info`, `codesign --verify --deep --strict`.
+- Gli script hanno la parte pura provata con `node --test`; il job è la prova del resto. La sostanza del job macOS si prova in locale prima del push, come per gli altri.
+- `check-versions.mjs` corre anche nel job `desktop`: una PR che cambia una delle versioni e non le altre è rossa.
+
+#### Versioni
+
+- La versione vive in quattro posti che devono coincidere: `[workspace.package]` del `Cargo.toml` della radice (è quella che il daemon riporta come `hubVersion`), il `Cargo.toml` dell'applicazione, `version` di `tauri.conf.json` (è quella che l'updater confronta) e `package.json`. `check-versions.mjs` le confronta e, con `--tag <tag>`, verifica che il tag sia `v` seguito da quella versione.
+- I binari compilati non entrano in Git e il `Cargo.lock` della radice non cambia.
+
+### Dipendenze nuove
+
+Nessuna crate e nessun pacchetto npm: gli script usano Node e gli strumenti di sistema, i job soltanto pacchetti di sistema e le stesse action di primo livello della CI (`actions/checkout`, `pnpm/action-setup`, `actions/setup-node`).
+
+### Prove
+
+- Node (`node --test apps/desktop/scripts/`): `check-versions.mjs` con quattro versioni allineate, una diversa e un tag che non corrisponde; i nomi che `stage-sidecars.mjs` produce per ogni target, con e senza `.exe`, e l'elenco dei file da unire per il target universale; `check-package.mjs` su un elenco di `.deb` completo, uno a cui manca un sidecar e uno con un file estraneo.
+- I job `desktop-bundle` sono la prova sui pacchetti veri.
+
+### Accettazione
+
+1. Controlli di DA6 verdi in `apps/desktop`; nella radice `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` verdi e `Cargo.lock` invariato.
+2. I tre job `desktop-bundle` verdi (il macOS su `main`), con gli esiti in `docs/ci-verification.md`.
+3. Prova a mano su macOS: `pnpm package` produce `Totum_<v>_universal.dmg`; trascinato in Applicazioni, il pacchetto si apre, il popover mostra il daemon del pacchetto senza `TOTUM_DAEMON_BIN` e `/Applications/Totum.app/Contents/MacOS/totum --version` stampa la versione. La prova a mano di DA5 con l'app in pacchetto è finalmente eseguibile.
+
+## DA7b — Rilascio
+
+Le scelte di questo passo sono da registrare come **AD-062**.
+
+### Perimetro
+
+Dentro:
+
+- **Chiavi e segreti**: come il proprietario li crea, i nomi dei segreti di GitHub Actions e dove va la chiave pubblica.
+- **`.github/workflows/release.yml`**: da un tag alla release in bozza, con gli artefatti firmati.
+- **`.github/workflows/release-manifest.yml`** e **`scripts/release-manifest.mjs`**: dalla pubblicazione della release ai manifest dei canali.
+- **Configurazione**: `plugins.updater` in `tauri.conf.json`; `createUpdaterArtifacts` e `macOS.signingIdentity` nell'overlay di DA7a; il ramo `update-manifests`.
+- **Documentazione**: `docs/release.md`, la procedura di rilascio, senza valori segreti.
+
+Fuori: ogni pubblicazione automatica; `.msi`; GitHub Pages; la rotazione della chiave degli aggiornamenti (solo documentata); l'esecuzione dei workflow su richieste di pull.
+
+### Comportamento
+
+#### Chiavi e segreti, in mano al proprietario
+
+I segreti di GitHub Actions (Impostazioni del repository › Secrets and variables › Actions):
+
+| Segreto | Contenuto | Quando serve |
+| --- | --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | Il contenuto del file della chiave privata degli aggiornamenti | Sempre |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | La password scelta generando la chiave | Se la chiave ne ha una |
+| `APPLE_CERTIFICATE` | Il `.p12` di un certificato «Developer ID Application», in base64: `openssl base64 -A -in cert.p12 -out cert.txt` | Per firmare su macOS |
+| `APPLE_CERTIFICATE_PASSWORD` | La password d'esportazione del `.p12` | Con il certificato |
+| `APPLE_TEAM_ID` | Il team dell'account Apple Developer | Per notarizzare |
+| `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_PATH` | Una chiave API di App Store Connect: issuer, ID della chiave e percorso del file `.p8`, scritto in un passo del workflow | Per notarizzare; in alternativa ad Apple ID e password |
+| `APPLE_ID`, `APPLE_PASSWORD` | Un Apple ID con una password specifica per le app | L'alternativa alla chiave API |
+| `WINDOWS_CERTIFICATE` | Il `.pfx` del certificato di firma del codice, in base64: `certutil -encode certificate.pfx base64cert.txt` | Per firmare su Windows |
+| `WINDOWS_CERTIFICATE_PASSWORD` | La password d'esportazione del `.pfx` | Con il certificato |
+
+1. **La chiave degli aggiornamenti.** Sul proprio computer, dalla cartella dell'applicazione: `pnpm tauri signer generate --ci -p <password> -w ~/.tauri/totum-updater.key`. `totum-updater.key` è la chiave privata: non entra mai nel repository, in un log né in una release, e va conservata in un luogo sicuro, perché chi la perde non può più aggiornare nessuna installazione esistente. Il contenuto di `totum-updater.key.pub` è la chiave pubblica e va in `plugins.updater.pubkey` di `apps/desktop/src-tauri/tauri.conf.json`: starà in ogni pacchetto e serve soltanto a verificare.
+2. **Firmare su macOS** richiede un account Apple Developer a pagamento: il certificato si crea nella pagina Certificates, IDs & Profiles e si esporta dal Portachiavi con una password. Senza questi segreti il pacchetto è firmato ad hoc: gira, ma Gatekeeper lo presenta come non verificato finché l'utente non sceglie «Open Anyway» in Privacy & Security, e non è notarizzato. Il primo rilascio pubblico esige quindi i segreti di macOS; una bozza di prova no.
+3. **Firmare su Windows.** Senza i due segreti l'installer e i binari non sono firmati: SmartScreen avvisa e, su Windows 11 con Smart App Control acceso, un eseguibile sconosciuto viene bloccato. La firma usa il `signtool` del runner con l'impronta letta dal certificato appena importato e passata a `tauri build` con `--config`, insieme a `digestAlgorithm` `sha256` e al `timestampUrl` del certificato: nel repository non c'è nessuno dei tre valori.
+4. Facoltativo: un environment GitHub `release` con un revisore obbligatorio, così i segreti arrivano al workflow soltanto dopo un'approvazione.
+
+I segreti dell'aggiornamento sono obbligatori: senza `TAURI_SIGNING_PRIVATE_KEY` il workflow si ferma prima di costruire, perché una release senza firme non aggiornerebbe nessuno. Quelli della firma del codice sono facoltativi: quando mancano, il workflow firma ad hoc su macOS (`signingIdentity` `-` nell'overlay) e non firma su Windows. Quando ci sono, il passo che importa il certificato ne ricava l'identità con `security find-identity -v -p codesigning` e la passa come `APPLE_SIGNING_IDENTITY`, che prevale sul `-`: `APPLE_CERTIFICATE` da sola non basterebbe, perché Tauri la usa per inferire l'identità soltanto quando né la variabile né la configurazione ne hanno una. Nessun passo stampa l'ambiente e la release contiene soltanto gli artefatti dell'elenco: mai una chiave.
+
+#### `release.yml`: dal tag alla bozza
+
+- Si avvia al push di un tag `v*` e soltanto lì: mai da una richiesta di pull, così i segreti non raggiungono un contributore esterno. `permissions: contents: write` ai soli job che scrivono la release, `concurrency` per tag.
+- **`check`**, senza segreti: il commit del tag sta su `main`; `check-versions.mjs --tag` verifica che il tag sia `v` più la versione e le quattro versioni uguali; il canale viene dal tag (`vX.Y.Z-beta.N` o `-rc.N` è Beta, altrimenti Stable); `plugins.updater.pubkey` è una chiave pubblica minisign valida; `TAURI_SIGNING_PRIVATE_KEY` c'è. Un controllo che fallisce ferma tutto prima di costruire.
+- **`prepare`**: crea la release in bozza con `gh release create <tag> --draft`, titolo «Totum <v>» e `--prerelease` per il canale Beta; da DA7c in poi il corpo è la sezione inglese delle note della versione. Espone l'identificatore della release ai job seguenti.
+- **`build`**, matrice `macos-latest` (`--target universal-apple-darwin`), `ubuntu-latest` e `windows-latest`: toolchain con `rustup show` (e i due target su macOS), pnpm, Node 24, le librerie della webview su Linux, staging dei sidecar, poi `tauri-apps/tauri-action@v1` con l'identificatore della bozza, `tauriScript` `pnpm tauri`, `--config` dell'overlay e `uploadUpdaterJson: false`. L'action costruisce e carica nella bozza i pacchetti e i file `.sig`; un passo del job calcola e carica una `SHA256SUMS` per sistema.
+- **Artefatti dell'updater.** `createUpdaterArtifacts` nell'overlay fa produrre a Tauri `Totum_<v>_universal.app.tar.gz`, l'archivio dell'AppImage e le rispettive firme, e firma l'installer NSIS così com'è. Il bundler su Linux firma il solo AppImage: un passo esplicito firma il pacchetto Debian con `pnpm tauri signer sign --app-version <v> totum_<v>_amd64.deb` e carica il `.deb` con la sua `.sig`. `--app-version` lega la firma alla versione annunciata, come fa `tauri build`.
+- I segreti entrano nell'ambiente soltanto quando esistono: un passo con `if: env.<nome> != ''` li scrive in `$GITHUB_ENV`, così a Tauri non arrivano mai valori vuoti. Su Windows un passo importa il `.pfx` nel certificato dell'utente del runner e ne legge l'impronta.
+- **La release resta in bozza.** Nessun workflow la pubblica.
+
+#### `release-manifest.yml`: dalla pubblicazione ai canali
+
+- Si avvia sull'evento `release` di tipo `published` e `released`, cioè quando il proprietario pubblica la bozza, e con `workflow_dispatch` più il tag, per ripetere la pubblicazione dei manifest dopo una correzione.
+- Scarica i file `.sig` della release pubblicata, chiama `scripts/release-manifest.mjs` e pubblica i due manifest sul ramo orfano `update-manifests`, ricreato ogni volta: due file, nessuna cronologia da conservare.
+- **Perché due workflow.** Gli asset di una release in bozza non sono scaricabili: GitHub risponde 404 a chi non ha accesso in scrittura al repository. Un manifest pubblicato prima della release annuncerebbe a tutti un aggiornamento che non si può prendere. Il manifest esce soltanto a release pubblica, e pubblicare resta un atto del proprietario.
+
+#### Il manifest di un canale
+
+- Un file per canale, con due indirizzi fissi:
+
+  - `https://raw.githubusercontent.com/homun-app/totum-daemon/update-manifests/stable.json`
+  - `https://raw.githubusercontent.com/homun-app/totum-daemon/update-manifests/beta.json`
+
+- `stable.json` descrive la release pubblicata più recente il cui tag non è né `-beta.N` né `-rc.N`; `beta.json` la più recente in assoluto, Beta o Stable. Chi sta su una Beta riceve anche la Stable che la supera (nel semver `1.0.0` viene dopo `1.0.0-beta.3`); chi sta su Stable non riceve mai una Beta. L'ordine di pubblicazione non conta: i canali si ricalcolano ogni volta sull'elenco delle release pubblicate.
+- Le chiavi di `platforms` nominano anche il formato, così un'installazione da `.deb` non riceve mai l'AppImage:
+
+```json
+{
+  "version": "X.Y.Z",
+  "notes": "",
+  "pub_date": "<data della release, RFC 3339>",
+  "platforms": {
+    "darwin-aarch64-app": { "signature": "<contenuto del .sig>", "url": "<indirizzo del file>" },
+    "darwin-x86_64-app": { "signature": "<lo stesso>", "url": "<lo stesso>" },
+    "windows-x86_64-nsis": { "signature": "…", "url": "…" },
+    "linux-x86_64-appimage": { "signature": "…", "url": "…" },
+    "linux-x86_64-deb": { "signature": "…", "url": "…" }
+  }
+}
+```
+
+- Gli indirizzi sono quelli pubblici delle release, `https://github.com/homun-app/totum-daemon/releases/download/<tag>/<file>`, leggibili da chiunque.
+- `release-manifest.mjs` ricava le chiavi dai nomi dei file firmati: `_universal.app.tar.gz` dà le due chiavi `darwin`, `_x64-setup.exe` `windows-x86_64-nsis`, `_amd64.deb` `linux-x86_64-deb`, `_amd64.AppImage` con o senza `.tar.gz` `linux-x86_64-appimage`. Se una delle cinque manca, o un `.sig` non ha il suo file nella stessa release, lo script esce con errore e i canali restano com'erano: meglio un canale fermo che un aggiornamento rotto.
+- Il ramo nasce in DA7b con i due manifesti vuoti (`"version": "0.0.0"`, nessuna piattaforma), così gli indirizzi rispondono fin dal primo pacchetto.
+
+#### Note di revisione
+
+- Il `latest.json` che `tauri-action` può generare non si usa: assume un solo canale, fonde i risultati dei job scaricando di volta in volta l'asset già caricato e scrive gli indirizzi dell'API di GitHub. Il manifest nasce invece da uno script con le sue prove, una volta sola, dopo la pubblicazione.
+- `raw.githubusercontent.com` è un indirizzo statico con una cache di circa cinque minuti: per un file di poche centinaia di byte è lo stesso servizio che distribuisce le release. Se servirà un dominio proprio o GitHub Pages, cambiano due costanti di DA7d e la destinazione del secondo workflow.
+
+### Dipendenze nuove
+
+Nessuna crate e nessun pacchetto npm. Entra il primo action di terze parti del repository: `tauri-apps/tauri-action` v1 (MIT), l'action ufficiale di Tauri per costruire e caricare gli artefatti in una release. I job della CI di `main` continuano a usare soltanto action di GitHub e di pnpm.
+
+### Prove
+
+- Node (`node --test`): `release-manifest.mjs` su un elenco di file firmati completo; con una firma senza file, un file senza firma e una piattaforma mancante (errori); la scelta dei canali su un elenco di release con Beta e Stable pubblicate in disordine; un AppImage con e senza `.tar.gz`.
+- `check-versions.mjs --tag` è quello di DA7a.
+- I due workflow si provano con la prima esecuzione vera: l'Accettazione.
+
+### Accettazione
+
+1. Controlli di DA7a verdi; nessuna modifica in `crates/`; `Cargo.lock` della radice invariato.
+2. Un tag `vX.Y.Z-beta.1` su `main` produce una bozza con i pacchetti dei tre sistemi, i file `.sig` e le `SHA256SUMS`. Senza i segreti della firma del codice il DMG è firmato ad hoc e l'installer di Windows non è firmato; senza `TAURI_SIGNING_PRIVATE_KEY` il workflow si ferma in `check`.
+3. Con i segreti di macOS e di Windows: `codesign --verify --deep --strict` e `spctl --assess` accettano `Totum.app` dal DMG e `signtool verify` accetta l'installer.
+4. Pubblicando la bozza, il ramo `update-manifests` riceve `beta.json` con quella versione; un'installazione della beta precedente la trova entro un controllo (Accettazione di DA7d).
+5. Il proprietario installa la bozza sui tre sistemi e la pubblica soltanto dopo; `docs/release.md` descrive la procedura appena eseguita.
+
+## DA7c — What's new
+
+Riferimento visivo: la schermata «What's new window» della bozza approvata. Le scelte di questo passo sono da registrare come **AD-063**.
+
+### Perimetro
+
+Dentro:
+
+- **La pagina «What's new»** nella barra laterale della finestra Connections, dove la mette la bozza: fra «Agents» e «Diagnostics» (DA6 la nominava senza mostrarla).
+- **Le note di rilascio** in `src-tauri/resources/release-notes/en.json` e `it.json`, incluse nel pacchetto.
+- **L'avviso dopo un aggiornamento**: il puntino sulla voce della barra laterale, una notifica e, dopo un aggiornamento installato dall'applicazione, la pagina aperta al riavvio.
+
+Fuori: gli aggiornamenti (DA7d); gli interruttori sulle schede delle funzioni e «Tell me about new integrations» della bozza; il download delle note; integrazioni senza adapter.
+
+### Comportamento
+
+#### Note di rilascio
+
+- Un file per lingua, con lo stesso contenuto: `releases` in ordine di versione decrescente, ciascuna con `version`, `date`, `summary` e `items`; ogni voce ha `kind` fra `integration`, `feature` e `fix`, un `title` e un `text`. Soltanto le integrazioni possono avere `agent`, l'identificatore della tabella chiusa degli adapter (`claude-code`, `zcode`). Le due lingue hanno lo stesso insieme di versioni.
+- Le note della versione si scrivono nella PR che prepara il rilascio. DA7c aggiunge a `release.yml` (DA7b) il controllo che le abbia in entrambe le lingue prima di costruire e, come corpo della bozza, la sezione inglese.
+- Sono risorse del pacchetto (`bundle.resources` di `tauri.conf.json`, nella forma a mappa, per finire in `release-notes/` di `$RESOURCES`) e le legge il processo Rust con `resource_dir()`: la webview riceve una vista tipizzata, mai il file.
+
+#### La pagina
+
+- Titolo «What's new» e, sotto, il riassunto della bozza — «2 new integrations and 2 new features since your last update» — contato sulle versioni successive a quella vista la volta prima. Alla prima esecuzione, o senza una versione precedente nota, compare il `summary` della versione installata.
+- Colonna di sinistra: «New integrations», una scheda per voce, e «New features», una per funzione. La scheda di un'integrazione porta la pillola secondo a ciò che l'applicazione sa: «Found on this computer» con «Connect…» (il percorso di DA4b, foglio di conferma compreso) se l'agente è rilevato e non collegato; «Connected» se lo è; «Supported» e «It isn't installed on this computer.» altrimenti. Una voce con un `agent` che non ha un adapter è una scheda senza stato né pulsante.
+- Colonna di destra: «Release notes», la scheda della versione installata (versione, «installed <data locale>», una riga per voce col suo `title`) e «All release notes», che scopre le versioni precedenti; sotto, la nota dal bordo tratteggiato della bozza: «Nothing turns on by itself. New integrations and features wait here until you choose.»
+- Niente scheda per una versione senza note: la pagina lo dice («Release notes for this version aren't included.»).
+- Comandi Tauri `whats_new_view` e `whats_new_seen`; la pagina non ha altri permessi.
+
+#### L'avviso dopo un aggiornamento
+
+- A ogni avvio il processo confronta la versione in esecuzione con `knownVersion` di `settings.json` (schema 1, lettura tollerante): la prima esecuzione in assoluto la scrive soltanto; se è diversa, l'applicazione è stata aggiornata (o riportata indietro) e la pagina non è ancora stata vista. Allora la voce «What's new» della barra laterale porta il puntino ambra della bozza, che sparisce quando la pagina si apre (`whatsNewSeen`), e compare una notifica di sistema «Totum <v> is installed» — «See what's new», che al clic apre la pagina.
+- `knownVersionSince` è l'istante in cui la versione corrente è stata vista la prima volta: è la data mostrata come «installed».
+- Dopo un aggiornamento installato dall'applicazione (DA7d) il riavvio è la prima esecuzione della versione nuova: l'applicazione apre Connections direttamente su «What's new».
+
+#### Note di revisione
+
+- «Tell me about new integrations» della bozza non si mostra: non esiste oggi un canale in cui annunciare le integrazioni oltre a questa pagina, quindi l'interruttore non spegnerebbe nulla.
+- «2 new» nel banner del popover della bozza richiede le note della versione nuova, che non stanno nel pacchetto installato: il banner di DA7d nomina la versione.
+- Le schede della bozza portano un interruttore per accendere la funzione: nessuna funzione di DA7 ne ha, quindi non si mostra.
+
+### Dipendenze nuove
+
+Nessuna.
+
+### Prove
+
+- Rust: lettura delle note (file valido, assente, schema futuro, `agent` sconosciuto, versione senza voci); vista della versione installata e delle precedenti; conteggio delle novità fra due versioni, anche senza la precedente.
+- Frontend: la pagina con le note (schede nei tre stati, versione installata e precedenti), senza note, la voce con e senza puntino; parità delle chiavi fra le lingue e parità delle versioni fra `en.json` e `it.json` delle note.
+- Il contenuto: la prima voce di `release-notes` è quella della versione con cui DA7 esce.
+
+### Accettazione
+
+1. Controlli di DA7a verdi; nessuna modifica in `crates/`.
+2. Prova a mano su macOS con l'app in pacchetto: la pagina mostra le note della versione installata in inglese e in italiano; «Connect…» su un'integrazione trovata apre il foglio di DA4b.
+3. Installato a mano un pacchetto con una versione maggiore, al primo avvio compaiono la notifica e il puntino; aperta la pagina, il puntino sparisce e non torna più.
+
+## DA7d — Aggiornamenti
+
+Riferimento visivo: la sezione Updates di «Settings window», con il banner «Update ready» del popover e la notifica omonima della bozza. Le scelte di questo passo sono da registrare come **AD-064**.
+
+### Perimetro
+
+Dentro:
+
+- **`tauri-plugin-updater` 2**, usato dal processo Rust: canali Stable e Beta, controllo all'avvio e ogni 24 ore, «Check now», download e verifica, installazione con riavvio chiesto all'utente.
+- **Il riavvio del daemon** in modo ordinato: fermo prima dell'installazione, acceso dopo il riavvio dell'applicazione.
+- **Settings → Updates**, il banner nel popover e due notifiche.
+
+Fuori: downgrade e cambio di canale forzato; aggiornamenti differenziali; rotazione della chiave; qualunque aggiornamento fuori da un pacchetto.
+
+### Comportamento
+
+#### Canali e controlli
+
+- **Canali.** `stable` e `beta`, scelti in Settings → Updates e conservati in `settings.json` (`updates.channel`; accanto `updates.autoDownload`, acceso). Il processo costruisce l'`Updater` con l'indirizzo del canale (`updater_builder().endpoints(…)`); `plugins.updater` di `tauri.conf.json` porta la chiave pubblica e, come ripiego, l'indirizzo di Stable. Il confronto delle versioni è quello del plugin, senza override: si installa soltanto una versione maggiore. Chi sta su una Beta e passa a Stable vede la riga «You're on a Beta. You'll move to Stable with the next Stable release.» e non viene riportato indietro.
+- **Quando controllare.** Trenta secondi dopo l'avvio, se l'ultimo controllo risale a più di 24 ore o non c'è mai stato, poi ogni 24 ore; «Check now» in qualunque momento. L'istante dell'ultimo controllo (`lastUpdateCheck`) sta in `settings.json`, così riaprire l'applicazione dieci volte al giorno non fa dieci controlli. Un controllo automatico che fallisce non mostra nulla: resta la riga «Installed X.Y.Z · checked …». Se l'ultimo controllo aveva trovato un aggiornamento non installato, al lancio l'applicazione lo scarica di nuovo subito.
+- **Dove si aggiorna.** Soltanto da un pacchetto in una posizione stabile: su macOS `/Applications` o `~/Applications`, non dal disco immagine né dalla posizione provvisoria in cui il sistema esegue un'app appena scaricata (App Translocation), perché il plugin sostituisce il pacchetto al suo posto. Fuori da un pacchetto, come in sviluppo, la sezione dice «Updates are available in the installed app.»; da una posizione instabile «Move Totum to the Applications folder to enable updates.»; in entrambi i casi non controlla. Classificare la posizione dell'eseguibile (fuori da un pacchetto, dentro, dal disco immagine, translocato) è una funzione pura, condivisa con DA7e.
+- **Settings → Updates**, come nella bozza: il riquadro «Version X.Y.Z is ready» — «Downloaded and verified. The daemon restarts too; phones reconnect on their own.» con «Restart to update» quando c'è un pacchetto pronto; «Download updates automatically»; «Channel», con Stable e Beta; «Installed X.Y.Z · checked 10 minutes ago» con «Check now». Durante il download: «Downloading version X.Y.Z…» con la percentuale. Se il daemon in esecuzione riporta una versione diversa da quella dell'applicazione, una riga lo dice: «Daemon version X.Y.Z doesn't match. Restart Totum to update it.».
+
+#### Dal download al riavvio
+
+- **Download.** Con «Download updates automatically» acceso, un controllo che trova un aggiornamento lo scarica e lo verifica subito: la firma minisign con la chiave pubblica del pacchetto è obbligatoria nel plugin e non si disattiva. Spento, la sezione mostra «Version X.Y.Z is available» con «Download». I byte restano in memoria al processo (qualche decina di megabyte) e vanno persi alla chiusura: è il motivo della regola sul lancio.
+- **Stato.** Un'unica vista `UpdateView` — `idle`, `checking`, `available`, `downloading`, `ready`, `installing` oppure `error { kind, message }` — emessa con l'evento `update-state` soltanto sui cambi; i comandi `update_status`, `update_check`, `update_download` e `update_install` girano su un thread di lavoro.
+- **Avvisi.** A pacchetto pronto: il banner nel popover «Update ready · X.Y.Z» con «Restart to update», come nella bozza, e una notifica di sistema «Update ready» — «Totum X.Y.Z installs when you restart. No session is lost.», una volta per versione; un clic apre Settings → Updates. DA3 non prevedeva notifiche per gli aggiornamenti perché i dati non c'erano: ora ci sono.
+- **«Restart to update»**, sul thread di lavoro:
+  1. Se il daemon è in esecuzione lo ferma con il percorso di «Stop daemon» (D15: `shutdown` sul canale amministrativo e attesa che l'endpoint smetta di rispondere) e ricorda che era acceso. Se non si ferma entro la scadenza, l'aggiornamento si arresta con un errore e il daemon resta com'è.
+  2. Scrive `update-pending.json` nella cartella di configurazione dell'applicazione: `schemaVersion` 1, la `version` che si va a installare e `restartDaemon`.
+  3. Chiama `install` del plugin. Su Windows il plugin avvia l'installer e termina il processo; l'installer NSIS, in modalità passiva, installa e riavvia l'applicazione. Su macOS e Linux `install` sostituisce il pacchetto e ritorna: l'applicazione chiama subito `restart()`.
+  4. Se `install` fallisce, su macOS e Linux: toglie il segnaposto, riporta acceso il daemon se lo era e mostra «The update couldn't be installed. Totum keeps running this version.».
+- **Al riavvio**, prima di creare le finestre, il processo consuma `update-pending.json`. Con `restartDaemon` vero riporta il daemon acceso, con l'avvio di DA2 o, su macOS, con la ri-registrazione dell'agente (DA7e). Se la `version` del segnaposto è quella in esecuzione l'aggiornamento è riuscito: apre «What's new» (DA7c) e rinfresca la copia dell'hook di Claude Code (sotto). Un segnaposto di un'altra versione — su Windows l'installer non ha concluso — viene soltanto cancellato, dopo aver riportato acceso il daemon se lo era.
+- **La copia dell'hook.** DA4b copia `totum-claude-hook` nel marketplace locale e Claude Code lo copia ancora nella propria cache dei plugin: l'aggiornamento del pacchetto non le tocca. Dopo un aggiornamento riuscito, se `claude-code` è abilitato in `adapters.json`, l'applicazione ricompone il marketplace dal pacchetto nuovo e reinstalla il plugin con i comandi di «Connect». Da verificare su Claude Code 2.1.332, come fece DA4b, se `claude plugin install` aggiorna un plugin già installato o serva prima `uninstall`. Un fallimento non blocca il riavvio: la riga di Agents dice «Hook from version X.Y.Z. Reconnect to update it.».
+
+#### Per piattaforma
+
+- **Windows.** L'installer parte in modalità `passive` (la predefinita: una finestra con l'avanzamento, senza domande) con `/UPDATE`, che conserva le registrazioni di avvio e i dati dell'applicazione, e riavvia l'applicazione alla fine. Fermare il daemon prima è necessità, non solo ordine: Windows non lascia sovrascrivere un eseguibile in esecuzione e il controllo dell'installer copre il solo eseguibile dell'applicazione, non i sidecar. Dentro `install` il processo termina con `std::process::exit(0)`: nessun evento di uscita, nessuna pulizia in corso; per questo il segnaposto è scritto prima.
+- **macOS.** Il plugin sostituisce `Totum.app` con delle rinomine; se la cartella non è scrivibile dall'utente, chiede la password di amministrazione con una finestra di sistema.
+- **Linux.** Da AppImage il file viene sostituito sul posto, senza privilegi. Dal `.deb` il plugin installa il pacchetto nuovo con `pkexec` (o la finestra di zenity o kdialog, o `sudo` da terminale): chiede l'autenticazione come un `apt upgrade`, è atteso, e annullare lascia tutto com'era.
+
+#### Errori
+
+- Ogni fallimento è tipizzato e ha una frase: rete o server («Can't reach the update server. Check your connection and try again.»), firma che non verifica («The update couldn't be verified, so nothing was installed.»), daemon che non si ferma («The daemon didn't stop. Nothing was installed.»), installazione fallita, autenticazione annullata su Linux («The update needs your password to install.»), sistema senza aggiornamenti. Mai un codice grezzo.
+
+#### Sicurezza
+
+- La verifica usa la chiave pubblica incorporata nel pacchetto: il manifest può al più annunciare un pacchetto, mai farne installare uno che non è firmato con la chiave privata di DA7b. Gli indirizzi sono HTTPS e `dangerousInsecureTransportProtocol` resta spento. `notes` del manifest non si mostra: l'interfaccia porta soltanto versione e data. Il processo Rust è l'unico a parlare col plugin: nessun pacchetto JavaScript e la capability resta `core:default`.
+
+#### Note di revisione
+
+- `on_before_exit` del plugin non si usa: il daemon viene fermato prima di `install` su tutti i sistemi, con lo stesso percorso, invece che in un gancio che esiste soltanto per Windows.
+- Il plugin esige Rust 1.94; la toolchain del repository è 1.95.0.
+
+### Dipendenze nuove
+
+Rust: `tauri-plugin-updater` 2 (2.14.1) con le feature predefinite (`zip`, `rustls-tls`, `system-proxy`). Porta nel `Cargo.lock` dell'applicazione `reqwest` con rustls e `minisign-verify`; `Cargo.lock` della radice invariato. JavaScript: nessuno.
+
+### Prove
+
+- Rust, con un'astrazione dell'updater (controllo, download, installazione) che le prove sostituiscono con una finta: la macchina degli stati, con l'errore da ognuno; la decisione sul controllo (mai fatto, recente, più di 24 ore, aggiornamento trovato e non installato); la sequenza di installazione con il daemon acceso e fermo, con un daemon che non si ferma (nulla viene scritto né installato) e con `install` che fallisce (segnaposto rimosso, daemon riportato acceso); le regole di consumo del segnaposto (stessa versione, versione diversa, `restartDaemon` vero e falso); la classificazione della posizione; la mappatura degli errori.
+- Il backend vero non ha opzioni: nessuna variabile per cambiare gli indirizzi. Il collaudo end-to-end è il primo rilascio sul canale Beta.
+- Frontend: la sezione in ogni stato, il banner del popover, la riga del canale su una Beta, gli errori; parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA7c verdi; `cargo clippy` e `cargo test` dell'applicazione verdi con il plugin registrato.
+2. Collaudo del proprietario sul canale Beta, con due release consecutive firmate con la chiave di DA7b: l'applicazione con la prima trova la seconda entro un controllo (o con «Check now»), la scarica e mostra «Version … is ready»; «Restart to update» ferma il daemon (il log mostra `daemon.stopped`), installa e, al riavvio, il daemon è acceso con la versione nuova, la pagina «What's new» è aperta e i telefoni si sono ricollegati. Su macOS, su Windows e su Linux con l'AppImage e con il `.deb` (qui con la richiesta di autenticazione).
+3. In sviluppo, con `pnpm tauri dev`, la sezione dice che gli aggiornamenti sono nell'app installata e non controlla.
+
+## DA7e — macOS in pacchetto: agente di avvio e permesso delle notifiche
+
+AD-055 lasciava qui due questioni aperte: il daemon registrato con `SMAppService.agent` e il permesso delle notifiche letto davvero. Le scelte di questo passo sono da registrare come **AD-065**.
+
+### Perimetro
+
+Dentro (soltanto macOS, soltanto con l'applicazione in pacchetto):
+
+- **Il daemon come agente di `SMAppService`**, con il plist dentro `Totum.app`, e la migrazione dal Launch Agent di DA5.
+- **La ri-registrazione dopo un aggiornamento.**
+- **Il permesso delle notifiche con `UNUserNotificationCenter`**: stato vero e richiesta vera.
+
+Fuori: qualunque modifica in `crates/`; `launchctl`; Linux e Windows, che restano come in DA5.
+
+### Comportamento
+
+#### Il plist dell'agente
+
+- `src-tauri/macos/com.homun.totum.daemon.plist`, che il bundler copia in `Contents/Library/LaunchAgents/` con `bundle.macOS.files` dell'overlay di DA7a: `Label` `com.homun.totum.daemon`, `BundleProgram` `Contents/MacOS/totum-daemon` (relativo al pacchetto: vale in `/Applications` come in `~/Applications`), `AssociatedBundleIdentifiers` con `com.homun.totum`, `RunAtLoad` vero e nessun `KeepAlive`, come l'agente di oggi. L'etichetta è nuova di proposito: `app.homun.totum.daemon` resta del Launch Agent della libreria, così nella sessione della migrazione i due job non si contendono la stessa etichetta.
+- Dentro un pacchetto, su macOS 13 o successivi: `SMAppService.agent(plistName: "com.homun.totum.daemon.plist")` con `objc2-service-management`, quello di DA5. Fuori da un pacchetto, come con `pnpm tauri dev`, resta il Launch Agent della libreria, come oggi.
+
+#### Stati e conseguenze
+
+- `status` dell'agente diventa lo stato della parte «daemon» dell'interruttore: `enabled` è registrato, `notRegistered` assente, `requiresApproval` spento in Impostazioni di Sistema; `notFound` (il plist non è nel pacchetto) è un errore che dice di installare Totum di nuovo. `register` che risponde `kSMErrorAlreadyRegistered` e `unregister` che risponde `kSMErrorJobNotFound` sono successi; `kSMErrorLaunchDeniedByUser` è «Turned off in System Settings › Login Items»; `kSMErrorInvalidSignature` dice che la firma di Totum non è valida.
+- Due comportamenti cambiano rispetto a DA5, perché sono dell'SDK:
+  1. **Accendere l'interruttore avvia il daemon.** L'intestazione: «If the service corresponds to a LaunchAgent, the LaunchAgent is immediately bootstrapped and may begin running». Registrare lo fa partire subito, non al prossimo accesso; DA5 diceva che registrare non attiva mai la sessione corrente.
+  2. **Spegnere l'interruttore ferma il daemon.** L'intestazione: «If the service corresponds to a LoginItem, LaunchAgent, or LaunchDaemon and the service is currently running it will be killed». Su macOS, in pacchetto, l'applicazione ferma prima il daemon in modo ordinato — il percorso di «Stop daemon», con il SIGTERM che il daemon gestisce come arresto ordinato di D15 — poi lo deregistra; su Linux e Windows nulla cambia. La didascalia dell'interruttore su macOS: «Turning it off also stops the daemon on this Mac.».
+- La notifica «Background Items Added» di DA5 riguarda gli oggetti installati fuori da `SMAppService`: per l'agente registrato è atteso che non compaia, e il collaudo lo verifica.
+
+#### Migrazione dal Launch Agent
+
+- A ogni avvio, se `~/Library/LaunchAgents/app.homun.totum.daemon.plist` c'è ed è di Totum (`totum_daemon::autostart::status`, senza lock): se il daemon risponde, l'applicazione lo ferma in modo ordinato (D15); registra l'agente, che lo riavvia; rimuove il Launch Agent con `totum_daemon::autostart::remove`. Il job vecchio resta caricato nella sessione corrente ma, senza `KeepAlive`, non riparte: dal prossimo accesso c'è il solo agente. Se la registrazione non riesce, il Launch Agent resta e l'interruttore mostra l'errore.
+- `totum autostart install|status|remove` continuano a governare il solo Launch Agent: su macOS, con l'applicazione in pacchetto, lo stato vero è quello di Settings e di Impostazioni di Sistema. Un Launch Agent creato dalla CLI dopo la migrazione viene migrato allo stesso modo al primo avvio dell'applicazione.
+
+#### Dopo un aggiornamento
+
+- L'intestazione dell'SDK: «If an app updates either the plist or the executable for a LaunchAgent or LaunchDaemon, the SMAppService must be re-registered or it may not launch. It is recommended to also call unregister before re-registering if the executable has been changed.». Consumando il segnaposto di DA7d, con l'agente `enabled`, l'applicazione chiama `unregister()` e subito `register()`, che fa ripartire il daemon; poi lo riporta allo stato di prima dell'aggiornamento, fermandolo in modo ordinato se era spento. Le chiamate sincrone bastano perché il daemon è fermo da prima dell'installazione: non c'è nessuna istanza da terminare. Con `requiresApproval` o `notRegistered` non si tocca nulla: il segnaposto decide un avvio normale e, se la registrazione è andata perduta, l'interruttore mostra «Only partly set up» con «Repair», come oggi.
+- Con la firma ad hoc la registrazione può non sopravvivere a un aggiornamento; con Developer ID dovrebbe restare. In entrambi i casi l'applicazione si comporta allo stesso modo, quindi i pacchetti di prova sono coperti quanto quelli firmati.
+
+#### Il permesso delle notifiche
+
+- `notification_permission` legge le impostazioni di `UNUserNotificationCenter` e risponde `notDetermined`, `denied` oppure `authorized` (`Provisional` vale come autorizzato); fuori da un pacchetto `unavailable`, che l'interfaccia mostra come «Available in the installed app».
+- `notification_request` chiama `requestAuthorizationWithOptions` con `alert` e `sound`: è la vera domanda di sistema, una volta sola, e restituisce lo stato nuovo.
+- La riga «Allow notifications», nel primo avvio e in Settings → Notifications: «Allow…» con `notDetermined`; «Allowed» con `authorized`; «Turned off in System Settings» con `denied`, con «Open System Settings» che apre il pannello delle notifiche con `open`, come «Show in Finder» apre Finder.
+- `tauri-plugin-notification` resta a mostrare le notifiche; con il permesso negato è il sistema a scartarle, e ora l'applicazione lo sa e lo dice.
+
+### Dipendenze nuove
+
+- `objc2-user-notifications` 0.3 (0.3.2), solo su macOS, con le sole feature `UNUserNotificationCenter`, `UNNotificationSettings`, `block2` e `std`: i valori predefiniti attiverebbero ogni file del framework e `objc2-core-location`. La crate è già nel `Cargo.lock` dell'applicazione come dipendenza possibile di `objc2-ui-kit`; `block2` 0.6.2 è già nel grafo, usato da `tao` e `wry`.
+- `objc2-service-management` 0.3 è quello di DA5. I codici di errore si leggono dall'`NSError`, con la feature `SMErrors` della stessa crate se serve: nessuna dipendenza nuova.
+
+### Prove
+
+- Rust: la mappatura degli stati dell'agente; le decisioni della migrazione (Launch Agent presente o assente, daemon che risponde o no, registrazione riuscita o no) come funzioni pure, senza mai chiamare `SMAppService`, come in DA5; le regole del dopo-aggiornamento; gli stati del permesso verso la riga; il plist del repository, letto con `include_str!`, ha le chiavi attese, nessun `KeepAlive` e un `BundleProgram` che nomina il daemon.
+- Frontend: la riga dell'avvio al login con la didascalia di macOS, la riga delle notifiche nei quattro stati; parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA7d verdi; su Linux e Windows `cargo clippy` verde senza le parti macOS; nessuna modifica in `crates/`.
+2. Prova a mano su macOS con `Totum.app` in Applicazioni, su un account che ha il Launch Agent di DA5: al primo avvio `~/Library/LaunchAgents/app.homun.totum.daemon.plist` sparisce, il daemon è in esecuzione dal pacchetto, in Impostazioni di Sistema › Elementi login Totum compare una volta sola e «Background Items Added» non compare.
+3. Spegnere l'interruttore ferma il daemon (il log mostra `daemon.stopped`); riaccenderlo lo avvia subito; dopo il riavvio del Mac, daemon e icona sono presenti all'accesso.
+4. Dopo un aggiornamento da DA7d l'agente è ancora registrato e il daemon parte all'accesso successivo.
+5. Al primo avvio il sistema chiede il permesso delle notifiche una volta sola; negato in Impostazioni di Sistema, la riga lo dice, nessuna notifica compare e «Open System Settings» apre il pannello giusto.
+
+## DA7f — Disinstallazione da riga di comando e disinstallatori
+
+DA6 lasciava qui la rimozione dei file del programma su Windows e Linux. Le scelte di questo passo sono da registrare come **AD-066**.
+
+### Perimetro
+
+Dentro:
+
+- **La forma da riga di comando della disinstallazione di DA6**: `<eseguibile dell'applicazione> --uninstall`.
+- **Il disinstallatore di Windows** (NSIS), che la chiama prima di togliere i file.
+- **Gli script del pacchetto `.deb`** (`prerm`) e i testi di fine della schermata di DA6 per ciascun sistema.
+
+Fuori: macOS, dove il pacchetto si trascina nel Cestino e vale il foglio di DA6; l'AppImage, che non ha disinstallatore; la cartella di stato del daemon, che il disinstallatore non conosce; una forma interattiva da terminale.
+
+### Comportamento
+
+#### La forma da riga di comando
+
+- `--uninstall` si legge in `main` prima di avviare Tauri: nessuna finestra, nessuna istanza singola, nessuna icona nella barra, e gira anche mentre l'applicazione è aperta. Esegue la stessa sequenza di DA6 (`uninstall::run`, con lo stesso `Removal`) con le scelte predefinite del foglio: telefoni, daemon, agenti, avvio al login, identità e log, preferenze. Stessi limiti: niente fuori dall'elenco, un passo che manca è fatto e uno che c'è già non si rifà.
+- Su standard error una riga per passo, `uninstall: <passo>: <esito>`, con il nome del passo come lo serializza `UninstallStep` (`phones`, `stop`, `hooks`, `login`, `identity`, `settings`) e, se fallisce, l'errore tecnico senza percorsi. Uscita 0 se ogni passo è concluso, 1 se uno è fallito (ci si ferma lì, come nel foglio), 2 per argomenti non validi. I comandi esterni, come `claude`, hanno la stessa scadenza di DA6.
+- Non esiste una variante interattiva: le scelte si fanno nel foglio dell'applicazione.
+
+#### Windows
+
+- `src-tauri/windows/hooks.nsh`, collegato con `bundle.windows.nsis.installerHooks` nell'overlay: `NSIS_HOOK_PREUNINSTALL` corre prima che il modello di NSIS tolga un file e prima che chiuda l'applicazione. L'hook chiude l'istanza in esecuzione — con le utilità che il modello stesso include — e poi esegue `ExecWait '"$INSTDIR\Totum.exe" --uninstall'`, annotando il codice d'uscita con `DetailPrint`: il disinstallatore non si ferma mai per un passo di Totum fallito, perché i file del programma devono andar via comunque.
+- L'hook non corre quando l'installer aggiorna (`/UPDATE`): lì non c'è nessuna disinstallazione, e l'aggiornamento di DA7d ha già fermato il daemon.
+- La casella «Delete app data» del disinstallatore di Tauri resta e toglie le cartelle dell'applicazione (`%APPDATA%\com.homun.totum` e `%LOCALAPPDATA%\com.homun.totum`: i dati della webview e le preferenze). La radice di stato del daemon non è fra quelle: la tolgono soltanto la procedura, per identità e log, e l'utente a mano.
+- Il modello di NSIS toglie da `HKCU\…\Run` il valore `Totum` quando non aggiorna: è quello scritto da DA5.
+
+#### Linux
+
+- **Il `.deb` da solo non basta.** Gli script del manutentore girano come root, senza la sessione dell'utente, e il daemon rifiuta l'account elevato: `prerm` non può disinstallare per l'utente del desktop come farebbe un disinstallatore. La via ordinaria resta il foglio di DA6, prima di rimuovere il pacchetto; la forma da riga di comando serve a chi preferisce il terminale.
+- `prerm`, con azione `remove` o `purge` (mai `upgrade`): se `SUDO_UID` nomina un utente con una sessione grafica attiva (`/run/user/<uid>` presente), esegue la forma da riga di comando per quell'utente, cambiando utente con `runuser` e dandogli `HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` e `PATH` della sua sessione, entro `timeout 120`. Altrimenti, e se l'esecuzione fallisce, scrive sullo standard output, che apt mostra: «Totum keeps this account's data (phones, identity, hooks in Claude Code). Use Totum › Settings › Uninstall Totum before removing the package.». Un fallimento non ferma mai `dpkg`. Il caso da collaudare è `sudo apt remove totum` da terminale; con PackageKit o GNOME Software manca `SUDO_UID` e resta l'avviso.
+- L'AppImage non ha disinstallatore: vale il foglio, e la schermata finale dice «Last step: delete the AppImage file.».
+- I testi di fine di DA6: su Windows «Last step: remove Totum from Apps › Installed apps.»; con il `.deb` «Last step: remove the package: `sudo apt remove totum`.».
+
+### Dipendenze nuove
+
+Nessuna: `hooks.nsh` e `prerm` sono testo.
+
+### Prove
+
+- Rust: gli argomenti (`--uninstall` da solo è valido, qualsiasi altro è uso scorretto); le righe e i codici d'uscita con passi finti (tutti riusciti, un passo fallito, `claude` che non risponde); un test d'integrazione chiama la stessa funzione con il vero `totum-daemon` su una `HOME` temporanea, come `tests/uninstall_flow.rs`.
+- `sh -n` sullo script del `.deb` nel job `desktop-bundle (Linux)`; `hooks.nsh` lo compila il vero build di NSIS nel job `desktop-bundle (Windows)`.
+- Quel job, dopo la disinstallazione silenziosa, verifica che i valori `Totum` e `app.homun.totum.daemon` di `HKCU\…\Run` non ci siano e che `%LOCALAPPDATA%\Totum` sia sparita: è l'hook eseguito per davvero.
+
+### Accettazione
+
+1. Controlli di DA7a e DA7e verdi; nessuna modifica in `crates/`.
+2. Prova a mano su Windows, installato da `Totum_<v>_x64-setup.exe`, con un telefono associato, l'avvio al login acceso e Claude Code collegato: «Uninstall» da Apps › Installed apps toglie ciò che toglie il foglio di DA6 — il valore di `HKCU\…\Run`, le preferenze e il plugin di Claude Code — e poi i file del programma.
+3. Prova a mano su Ubuntu: `sudo apt remove totum` da terminale, dopo un uso reale, lascia l'account come lo lascia il foglio (nessuna unità systemd, voce di avvio, plugin di Claude Code, identità né log); con GNOME Software resta l'avviso e i dati dell'account.
