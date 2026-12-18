@@ -36,3 +36,27 @@ totum-contract = { path = "../../../crates/totum-contract" }
 # stessa versione di `qrcodegen` della CLI: la webview riceve un SVG, mai l'URI.
 tauri-plugin-notification = "2"
 qrcodegen = "=1.8.0"
+
+# DA5: l'avvio al login dell'applicazione (AD-055). Su macOS l'icona nella
+# barra si registra con `SMAppService`, il meccanismo attuale di Apple, dalla
+# famiglia `objc2` che Tauri già usa: `objc2` e `objc2-foundation` sono già nel
+# grafo. Senza i valori predefiniti, che attiverebbero anche `objc2-security`,
+# `objc2-core-foundation` e `block2`: `SMAppService` non li usa e non si
+# compilano. Su Linux nessuna dipendenza: il file `autostart/totum.desktop` è
+# testo.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-service-management = { version = "0.3", default-features = false, features = [
+    "SMAppService",
+    "objc2",
+    "objc2-foundation",
+    "std",
+] }
+
+# DA5: su Windows il valore `Totum` della chiave `Run` dell'utente si scrive
+# con `windows-sys`, alla stessa versione del daemon e con le sole parti che
+# servono: gli errori di sistema e il registro.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }

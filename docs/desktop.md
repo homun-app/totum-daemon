@@ -235,3 +235,57 @@ Come nella bozza: cosa cambia (per Claude Code: «The Totum plugin, installed in
 
 1. Controlli di DA4 verdi; in `crates/` soltanto le due modifiche di AD-054 con le loro prove; prova di regressione della radice verde.
 2. Prova a mano su macOS: Connect di Claude Code installa il plugin (`claude plugin list` lo mostra), il daemon riparte, una sessione nuova di Claude Code compare sul telefono e un'approvazione arriva; Disconnect lo toglie del tutto. Connect di ZCode mostra le sessioni di ZCode.
+
+## DA5 — Primo avvio e avvio al login
+
+Riferimento visivo: la schermata «First launch» della bozza approvata (tre passi: benvenuto con la lingua, preparazione del computer, telefono). Le scelte di questo passo sono da registrare come **AD-055**.
+
+### Avvio al login
+
+Un solo interruttore, «Start Totum at login» («Keeps your phone in touch after a restart»), nel primo avvio e in Settings → General. Acceso vuol dire due registrazioni, entrambe per account e senza privilegi:
+
+1. **Il daemon**: con le primitive di `totum_daemon::autostart` già usate da `totum autostart install|remove|status` (Launch Agent su macOS, unità systemd utente su Linux, valore in `HKCU\…\Run` su Windows), sul binario `totum-daemon` trovato come in DA2 (`TOTUM_DAEMON_BIN` in sviluppo, altrimenti accanto all'app). Nessuna modifica in `crates/`.
+2. **L'app** (l'icona nella barra all'accesso):
+   - macOS 13 e successivi: `SMAppService.mainApp` (register, unregister, status) tramite `objc2-service-management`, della stessa famiglia `objc2` che Tauri già usa. È il meccanismo attuale di Apple: l'app compare col proprio nome in Impostazioni di Sistema → Elementi login. Lo stato `requiresApproval` (l'utente l'ha spento lì) mostra «Turned off in System Settings › Login Items» con il pulsante «Open Login Items» (`openSystemSettingsLoginItems`). Fuori da un pacchetto `.app` (sviluppo) la registrazione non si tenta: «Available in the installed app».
+   - Linux: file XDG `~/.config/autostart/totum.desktop` (`$XDG_CONFIG_HOME` se impostata) con `Exec=` sul percorso dell'eseguibile dell'app, scritto in modo atomico; rimosso spegnendo. Un file con lo stesso nome non scritto dall'app (manca la riga `X-Totum-Owned=true`) non si sovrascrive né si rimuove.
+   - Windows: valore `Totum` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` con il percorso dell'eseguibile fra virgolette, via `windows-sys` (feature del registro), distinto dal valore del daemon.
+- Lo stato mostrato è letto a ogni apertura: acceso se entrambe le registrazioni ci sono; se ne manca una, l'interruttore è acceso con la riga «Only partly set up» e «Repair», che rifà quella mancante. Un errore resta in una riga, mai un codice grezzo.
+- Spegnere toglie entrambe. Spegnere non ferma il daemon in esecuzione.
+- Su macOS il Launch Agent del daemon fa comparire la notifica di sistema «Background Items Added»: è atteso. Il passaggio a `SMAppService.agent` con il plist dentro il pacchetto firmato è di DA7.
+
+### Primo avvio
+
+- `settings.json` (schema 1, lettura tollerante come in DA4) guadagna `"onboarding": "pending" | "done"`; mancante vale `pending`.
+- All'avvio con `pending` l'app apre la finestra `welcome` (420×600, con decorazioni, non ridimensionabile, centrata, titolo «Welcome to Totum»). Chiuderla a metà lascia `pending`: riapparirà al prossimo avvio. L'icona nella barra e il popover funzionano come sempre durante il primo avvio.
+- **Passo 1, benvenuto**: logo, «All your agents. One place.», la frase della bozza, «Get started», scelta della lingua (stesse lingue di Settings, cambio immediato) e i tre puntini del passo.
+- **Passo 2, «Set up this computer»** — «Three things, then your phone.»:
+  - «Allow notifications» — «So you know when a phone wants to connect»: «Allow…» chiede il permesso con `tauri-plugin-notification`; poi la riga dice «Allowed» o «Turned off in System Settings».
+  - «Start Totum at login»: l'interruttore descritto sopra, acceso di default; l'effetto avviene su «Continue».
+  - «Start the daemon» — «Running on this computer»: all'ingresso nel passo l'app avvia il daemon se è fermo (stesso percorso di DA2) e mostra «Starting…», «Done» oppure l'errore con «Try again».
+  - «Connect agents»: soltanto se il rilevamento di DA4b trova almeno un agente collegabile; il testo nomina quelli trovati («Found Claude Code and ZCode. Totum adds its hooks; you can remove them anytime.»), con «Show the exact changes» che apre lo stesso dettaglio del foglio di DA4b. Interruttore acceso di default; su «Continue» collega ciascuno con il percorso di DA4b, uno dopo l'altro, mostrando l'avanzamento nella riga. Un passo fallito non blocca il primo avvio: la riga dice quale e rimanda ad Agents.
+  - «Continue» applica le scelte e passa al passo 3 quando sono finite.
+- **Passo 3, «Pair your phone»**: il pairing di DA3 dentro la finestra (QR, codice breve, conto alla rovescia, conferma locale, esito). Se il canale è spento, prima del QR il riquadro «Let phones connect over the network» con il pulsante che usa il percorso di Settings (conferma, daemon fermato, canale acceso, riavvio). Niente collegamenti agli store finché le app non sono pubblicate. «Skip for now» e il pairing riuscito («Done») segnano `done` e chiudono la finestra.
+- Settings → General guadagna «Show the welcome again», che rimette `pending` e apre la finestra.
+
+### Dipendenze nuove (AD-055)
+
+- `objc2-service-management` 0.3 (solo macOS), feature `SMAppService`, con `objc2` e `objc2-foundation` già nel grafo.
+- `windows-sys` (solo Windows) con la feature del registro, alla versione già usata dal daemon.
+- Linux: nessuna, il file `.desktop` è testo.
+
+### Note di revisione
+
+- `tauri-plugin-notification`, sui sistemi desktop, non ha un permesso da chiedere: `request_permission` e `permission_state` rispondono sempre `granted`, come dice la sua documentazione. «Allow…» interpella il plugin e la riga dice «Allowed»; su macOS è il sistema a chiedere alla prima notifica, come già in DA3, e «Turned off in System Settings» resta previsto ma non è prodotto dal plugin. Una domanda e una lettura vere su macOS richiedono `UNUserNotificationCenter` e una decisione del proprietario (AD-055).
+- Una registrazione che c'è ma non funziona — un oggetto estraneo al posto suo, o una registrazione systemd di Totum rimasta incompleta — conta come mancante: l'interruttore è acceso con «Only partly set up», la diagnosi resta in una riga e «Repair» rifà ciò che si può rifare.
+- Nel terzo passo il pairing non ha «Close»: la finestra ha già «Skip for now».
+- Un avvio al login rifiutato lascia il benvenuto sul secondo passo, con l'errore: la scelta è dell'utente, che può cambiarla o riprovare. Un agente che non si collega, invece, non blocca: la riga lo dice e «Continue» va avanti.
+
+### Prove
+
+- Rust: composizione e proprietà del file `.desktop` su cartella temporanea (scritto, riconosciuto, file estraneo intatto); stato combinato daemon + app (acceso, parziale, spento) con le primitive di `autostart` su un `Layout` temporaneo, mai il profilo reale; `onboarding` letto e scritto, valore mancante → `pending`; macOS fuori da un pacchetto → «not in a bundle» senza chiamare `SMAppService`.
+- Frontend: i tre passi, l'avanzamento delle righe del passo 2 (riuscito, fallito, nessun agente trovato), il riquadro del canale spento nel passo 3, «Skip for now», «Show the welcome again», parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA4 verdi; nessuna modifica in `crates/`; prova di regressione della radice verde.
+2. Prova a mano su macOS con l'app in pacchetto: primo avvio completo, riavvio del Mac, daemon e icona presenti all'accesso; spegnere l'interruttore toglie entrambe le voci (Elementi login e `~/Library/LaunchAgents`).

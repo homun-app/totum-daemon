@@ -19,7 +19,15 @@
 //! testi vengono dai file di lingua, nella lingua in uso, come ogni testo
 //! visibile, e il permesso si chiede la prima volta che serve una notifica:
 //! su macOS è il sistema a mostrarlo alla prima consegna.
+//!
+//! Da DA5 il primo avvio ha una riga per il permesso, con «Allow…» che lo
+//! chiede al plugin ([`permission`], [`request_permission`]): il plugin lo
+//! riporta come [`Permission`]. Sui sistemi desktop la sua risposta è
+//! «concesso» — un'applicazione desktop non ha un permesso da chiedere, dice
+//! la sua documentazione — e su macOS è il sistema a chiederlo alla prima
+//! consegna.
 
+use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
@@ -31,6 +39,46 @@ use crate::settings::NotificationPreferences;
 
 /// Dai fallimenti consecutivi in poi un agente «non riparte».
 pub const STUCK_FAILURES: u64 = 3;
+
+/// Il permesso delle notifiche come lo riporta il plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Permission {
+    /// Concesso: le notifiche si possono mostrare.
+    Granted,
+    /// Negato: l'utente le ha spente nelle impostazioni di sistema.
+    Denied,
+    /// Da chiedere.
+    Prompt,
+}
+
+impl From<tauri::plugin::PermissionState> for Permission {
+    fn from(state: tauri::plugin::PermissionState) -> Self {
+        match state {
+            tauri::plugin::PermissionState::Granted => Self::Granted,
+            tauri::plugin::PermissionState::Denied => Self::Denied,
+            // «PromptWithRationale» è di Android: qui è una richiesta da fare.
+            tauri::plugin::PermissionState::Prompt
+            | tauri::plugin::PermissionState::PromptWithRationale => Self::Prompt,
+        }
+    }
+}
+
+/// Il permesso delle notifiche, come lo riporta il plugin.
+pub fn permission<R: Runtime>(app: &AppHandle<R>) -> Result<Permission, String> {
+    app.notification()
+        .permission_state()
+        .map(Permission::from)
+        .map_err(|error| error.to_string())
+}
+
+/// Chiede il permesso delle notifiche al plugin e riporta la risposta.
+pub fn request_permission<R: Runtime>(app: &AppHandle<R>) -> Result<Permission, String> {
+    app.notification()
+        .request_permission()
+        .map(Permission::from)
+        .map_err(|error| error.to_string())
+}
 
 /// Una notifica di DA3: i dati, senza testo.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +209,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, notice: &Notice) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notice, STUCK_FAILURES, on_daemon_change, on_pairing_change, texts};
+    use super::{Notice, Permission, STUCK_FAILURES, on_daemon_change, on_pairing_change, texts};
     use crate::daemon::{
         AdapterState, AdapterView, ChannelView, DaemonView, ErrorKind, HubState, HubView,
         IdentityView, SessionCountsView, SessionStateCountView,
@@ -219,6 +267,21 @@ mod tests {
                 Notice::DaemonStopped | Notice::PhoneWaiting { .. } => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn the_permission_of_the_plugin_is_reported_in_camel_case() {
+        use tauri::plugin::PermissionState::*;
+        for (state, name) in [
+            (Granted, "granted"),
+            (Denied, "denied"),
+            (Prompt, "prompt"),
+            // È di Android: qui è una richiesta da fare.
+            (PromptWithRationale, "prompt"),
+        ] {
+            let json = serde_json::to_value(Permission::from(state)).expect("serializzabile");
+            assert_eq!(json, name);
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@
     "connections": "Connections",
     "agents": "Agents",
     "settings": "Settings",
-    "pairing": "Pair a phone"
+    "pairing": "Pair a phone",
+    "welcome": "Welcome to Totum"
   },
   "connections": {
     "title": "Connections"
@@ -366,6 +367,10 @@
         "dark": "Dark"
       }
     },
+    "welcome": {
+      "label": "Welcome",
+      "show": "Show the welcome again"
+    },
     "notifications": {
       "label": "Notifications",
       "phoneWaiting": "A phone wants to connect",
@@ -440,11 +445,61 @@
     "adaptersConfig": "The adapter settings can't be used",
     "marketplace": "The local plugin folder couldn't be prepared",
     "pluginCommand": "Claude Code didn't complete the command",
+    "autostart": "Start at login couldn't be set up",
+    "autostartForeign": "Something else already uses Totum's login item",
     "internal": "Something went wrong"
   },
   "common": {
     "empty": "—",
     "cancel": "Cancel",
-    "pages": "Pages"
+    "pages": "Pages",
+    "and": "and"
+  },
+  "autostart": {
+    "label": "Start Totum at login",
+    "note": "Keeps your phone in touch after a restart",
+    "partial": "Only partly set up",
+    "repair": "Repair",
+    "notInBundle": "Available in the installed app",
+    "requiresApproval": "Turned off in System Settings › Login Items",
+    "openLoginItems": "Open Login Items",
+    "incompatible": "Not recognized as set up by Totum"
+  },
+  "welcome": {
+    "intro": "Totum lives in your menu bar and lets your phone follow your coding agents and answer them when they need you.",
+    "getStarted": "Get started",
+    "steps": "Step {{step}} of {{total}}",
+    "setup": {
+      "title": "Set up this computer",
+      "intro": "Three things, then your phone.",
+      "notifications": {
+        "label": "Allow notifications",
+        "note": "So you know when a phone wants to connect",
+        "allow": "Allow…",
+        "allowed": "Allowed",
+        "denied": "Turned off in System Settings"
+      },
+      "daemon": {
+        "label": "Start the daemon",
+        "note": "Running on this computer"
+      },
+      "agents": {
+        "label": "Connect agents",
+        "found_one": "Found {{names}}. Totum adds its hooks; you can remove them anytime.",
+        "found_other": "Found {{names}}. Totum adds its hooks; you can remove them anytime.",
+        "connecting": "Connecting {{name}}…",
+        "done_one": "Connected {{names}}.",
+        "done_other": "Connected {{names}}.",
+        "failed_one": "{{names}} didn't connect. Finish it from the Agents page.",
+        "failed_other": "{{names}} didn't connect. Finish them from the Agents page.",
+        "openAgents": "Open Agents"
+      },
+      "continue": "Continue"
+    },
+    "pairing": {
+      "title": "Pair your phone",
+      "intro": "Open Totum on your phone and scan this code.",
+      "skip": "Skip for now"
+    }
   }
 }

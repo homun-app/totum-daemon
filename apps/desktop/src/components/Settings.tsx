@@ -4,6 +4,9 @@
 // quello letto da `channel.json`, anche a daemon fermo. Le modifiche che
 // toccano il daemon o i telefoni passano da una conferma: accendere l'ascolto
 // lo espone sulla rete, l'azzeramento scollega ogni telefono e non si annulla.
+//
+// Da DA5, in Generali, l'avvio al login — un interruttore sullo stato letto
+// dal sistema, con le righe che lo spiegano — e «Show the welcome again».
 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -20,6 +23,9 @@ import type {
   ResetOutcome,
   SettingsView,
 } from "../settings/types";
+import { notes } from "../autostart/format";
+import type { AutostartView } from "../autostart/types";
+import { AutostartNotes } from "./AutostartNotes";
 import { ChannelDialog } from "./ChannelDialog";
 import { CloseIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
@@ -49,6 +55,15 @@ export type SettingsProps = {
   onLanguage: (language: Language) => void;
   onAppearance: (appearance: Appearance) => void;
   onNotifications: (preferences: NotificationPreferences) => void;
+  /** L'avvio al login (DA5), letto dal sistema a ogni apertura; `null` finché
+   * non è letto. */
+  autostart: AutostartView | null;
+  autostartBusy: boolean;
+  /** L'utente ha cambiato l'interruttore dell'avvio al login. */
+  onAutostart: (enabled: boolean) => void;
+  /** «Open Login Items» e «Show the welcome again» (DA5). */
+  onOpenLoginItems: () => void;
+  onShowWelcome: () => void;
   /** L'utente ha confermato: accende o spegne l'ascolto. */
   onChannel: (enabled: boolean) => void;
   onRestart: () => void;
@@ -70,6 +85,11 @@ export function Settings({
   onLanguage,
   onAppearance,
   onNotifications,
+  autostart,
+  autostartBusy,
+  onAutostart,
+  onOpenLoginItems,
+  onShowWelcome,
   onChannel,
   onRestart,
   onReset,
@@ -205,6 +225,35 @@ export function Settings({
                   ))}
                 </div>
               </Row>
+              <Row
+                label={t("autostart.label")}
+                htmlFor="autostart-login"
+                note={
+                  <>
+                    {t("autostart.note")}
+                    {autostart !== null && (
+                      <AutostartNotes
+                        notes={notes(autostart)}
+                        busy={autostartBusy}
+                        onRepair={() => onAutostart(true)}
+                        onOpenLoginItems={onOpenLoginItems}
+                      />
+                    )}
+                  </>
+                }
+              >
+                <Switch
+                  id="autostart-login"
+                  checked={autostart?.enabled ?? false}
+                  disabled={autostartBusy || autostart === null}
+                  onChange={onAutostart}
+                />
+              </Row>
+              <Row label={t("settings.welcome.label")}>
+                <button type="button" className="button button--small" onClick={onShowWelcome}>
+                  {t("settings.welcome.show")}
+                </button>
+              </Row>
             </Section>
 
             <Section id="settings-reset" title={t("settings.reset.label")} danger>
@@ -309,7 +358,8 @@ function Section({
   );
 }
 
-/** Una riga: il testo a sinistra — con la sua nota — e il controllo a destra. */
+/** Una riga: il testo a sinistra — con la sua nota, e ciò che lo stato
+ * aggiunge sotto — e il controllo a destra. */
 function Row({
   label,
   note,
@@ -317,7 +367,7 @@ function Row({
   children,
 }: {
   label: string;
-  note?: string;
+  note?: ReactNode;
   htmlFor?: string;
   children: ReactNode;
 }) {

@@ -19,6 +19,7 @@ export const INITIAL_SETTINGS: SettingsView = {
   notifications: { agentWontStart: true, daemonStopped: true },
   effectiveLanguage: "en",
   systemLanguages: [],
+  onboarding: "pending",
 };
 
 let current: SettingsView = INITIAL_SETTINGS;

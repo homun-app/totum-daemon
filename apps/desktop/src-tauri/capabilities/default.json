@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permessi delle finestre popover, connections e pairing: solo le API di base. Il posizionamento, l'apertura e la chiusura delle finestre, ogni chiamata al daemon e le notifiche avvengono nel processo Rust.",
+  "description": "Permessi delle finestre popover, connections, pairing e welcome: solo le API di base. Il posizionamento, l'apertura e la chiusura delle finestre, ogni chiamata al daemon, l'avvio al login, il permesso delle notifiche e le notifiche avvengono nel processo Rust.",
   "windows": [
     "popover",
     "connections",
-    "pairing"
+    "pairing",
+    "welcome"
   ],
   "permissions": [
     "core:default"

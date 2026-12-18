@@ -92,6 +92,11 @@ pub enum ErrorKind {
     Marketplace,
     /// Un comando `claude plugin` non ha dato l'esito atteso (DA4b).
     PluginCommand,
+    /// L'avvio al login (DA5) non è stato letto o cambiato.
+    Autostart,
+    /// Qualcos'altro occupa il posto della registrazione di avvio di Totum
+    /// (DA5): non viene sovrascritto né rimosso.
+    AutostartForeign,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }

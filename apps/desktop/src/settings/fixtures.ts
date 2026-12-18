@@ -10,6 +10,7 @@ export const initial: SettingsView = {
   notifications: { agentWontStart: true, daemonStopped: true },
   effectiveLanguage: "en",
   systemLanguages: ["en"],
+  onboarding: "pending",
 };
 
 /** L'italiano scelto, col tema scuro e una notifica spenta. */
@@ -19,6 +20,7 @@ export const italian: SettingsView = {
   notifications: { agentWontStart: false, daemonStopped: true },
   effectiveLanguage: "it",
   systemLanguages: ["it"],
+  onboarding: "done",
 };
 
 /** La lingua di sistema, inclusa: è quella in uso. */

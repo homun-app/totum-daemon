@@ -1,5 +1,6 @@
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
+import { failed, foreign, off, on, partial, requiresApproval, development } from "../autostart/fixtures";
 import { running, stopped } from "../daemon/fixtures";
 import i18n from "../i18n";
 import { initial, italian, systemEnglish, systemItalian } from "../settings/fixtures";
@@ -14,6 +15,8 @@ const noop = () => {};
 const handlers = {
   view: running(),
   channel: { enabled: true, port: 7777 },
+  autostart: on,
+  autostartBusy: false,
   busy: null,
   daemonBusy: false,
   error: null,
@@ -22,6 +25,9 @@ const handlers = {
   onLanguage: noop,
   onAppearance: noop,
   onNotifications: noop,
+  onAutostart: noop,
+  onOpenLoginItems: noop,
+  onShowWelcome: noop,
   onChannel: noop,
   onRestart: noop,
   onReset: noop,
@@ -77,10 +83,13 @@ describe("pagina delle impostazioni", () => {
     ]) {
       expect(html, text).toContain(text);
     }
-    // Niente avvio al login, disinstallazione, diagnostica, aggiornamenti né
-    // lingue da scaricare: appartengono ad altri passi.
+    // Da DA5 General ha l'avvio al login e «Show the welcome again».
+    for (const text of ["Start Totum at login", "Keeps your phone in touch after a restart", ">Show the welcome again</button>"]) {
+      expect(html, text).toContain(text);
+    }
+    // Niente disinstallazione, diagnostica, aggiornamenti né lingue da
+    // scaricare: appartengono ad altri passi.
     for (const absent of [
-      "Start Totum at login",
       "Uninstall",
       "Diagnostics",
       "Updates",
@@ -250,7 +259,7 @@ describe("pagina delle impostazioni", () => {
 
   it("renderizza i testi dell'altra lingua inclusa", async () => {
     await i18n.changeLanguage("it");
-    const html = page(italian);
+    const html = page(italian, { autostart: requiresApproval });
     for (const text of [
       ">Impostazioni</h1>",
       ">Connessioni</button>",
@@ -275,10 +284,85 @@ describe("pagina delle impostazioni", () => {
       "Azzera l'identità di questo computer",
       "Scollega ogni telefono. Non si può annullare.",
       ">Azzera…</button>",
+      "Avvia Totum all'accesso",
+      "Mantiene il telefono in contatto dopo un riavvio",
+      "Disattivato in Impostazioni di Sistema › Elementi login",
+      ">Apri Elementi login</button>",
+      "Benvenuto",
+      ">Mostra di nuovo il benvenuto</button>",
     ]) {
       expect(html, text).toContain(text);
     }
     expect(html).not.toContain("Settings");
     expect(html).not.toContain("Reset");
+    expect(html).not.toContain("Start Totum at login");
+    expect(html).not.toContain(">Repair</button>");
+  });
+});
+
+describe("avvio al login nelle impostazioni (DA5)", () => {
+  it("l'interruttore è sullo stato letto dal sistema, con la sua nota", () => {
+    const html = page(initial, { autostart: on });
+    expect(switchState(html, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(html).not.toContain("Only partly set up");
+    expect(html).not.toContain(">Repair</button>");
+    expect(html).not.toContain("System Settings");
+    expect(switchState(page(initial, { autostart: off }), "autostart-login")).toEqual({
+      checked: false,
+      disabled: false,
+    });
+    // Non ancora letto: spento e inattivo, senza inventare uno stato.
+    expect(switchState(page(initial, { autostart: null }), "autostart-login")).toEqual({
+      checked: false,
+      disabled: true,
+    });
+    const notRead = page(initial, { autostart: null });
+    expect(notRead).not.toContain("Only partly set up");
+    expect(notRead).not.toContain("Available in the installed app");
+    // Un'azione in corso spegne l'interruttore.
+    expect(switchState(page(initial, { autostartBusy: true }), "autostart-login").disabled).toBe(true);
+  });
+
+  it("un'impostazione parziale lo dice e offre «Repair»", () => {
+    const html = page(initial, { autostart: partial });
+    expect(switchState(html, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(html).toContain("Only partly set up");
+    expect(html).toContain(">Repair</button>");
+    // Anche con un'azione in corso la riga resta, e il pulsante attende.
+    const busy = page(initial, { autostart: partial, autostartBusy: true });
+    expect(busy).toContain("Only partly set up");
+    expect(busy).toContain('class="linkbutton" disabled="">Repair</button>');
+    expect(busy).not.toContain('class="linkbutton">Repair</button>');
+  });
+
+  it("fuori dal pacchetto installato lo dice, senza nulla da riparare", () => {
+    const html = page(initial, { autostart: development });
+    expect(switchState(html, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(html).toContain("Available in the installed app");
+    expect(html).not.toContain("Only partly set up");
+    expect(html).not.toContain(">Repair</button>");
+    expect(html).not.toContain("System Settings");
+  });
+
+  it("spento nelle impostazioni di sistema lo dice e apre gli elementi di accesso", () => {
+    const html = page(initial, { autostart: requiresApproval });
+    expect(switchState(html, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(html).toContain("Turned off in System Settings › Login Items");
+    expect(html).toContain(">Open Login Items</button>");
+    expect(html).not.toContain(">Repair</button>");
+  });
+
+  it("un oggetto non riconosciuto o una lettura fallita restano in una riga, mai un codice", () => {
+    const foreignHtml = page(initial, { autostart: foreign });
+    expect(foreignHtml).toContain("Only partly set up");
+    expect(foreignHtml).toContain(">Repair</button>");
+    expect(foreignHtml).toContain("Not recognized as set up by Totum");
+    expect(foreignHtml).toContain("manca la riga X-Totum-Owned=true");
+
+    const failedHtml = page(initial, { autostart: failed });
+    expect(switchState(failedHtml, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(failedHtml).toContain("The state folder cannot be used");
+    expect(failedHtml).toContain("protezione non verificabile: xattr");
+    expect(failedHtml).not.toContain(">Repair</button>");
   });
 });

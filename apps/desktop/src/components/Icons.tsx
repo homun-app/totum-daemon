@@ -153,6 +153,79 @@ export function CloseIcon() {
   );
 }
 
+/** Il segno di ciò che è fatto. */
+export function CheckIcon() {
+  return (
+    <svg className="icon icon--small" viewBox="0 0 10 10" aria-hidden="true" focusable="false">
+      <path
+        d="M1.5 5.2l2.3 2.3L8.6 2.6"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+/** Il glifo delle notifiche: una campana. */
+export function BellIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+      <path d="M10.3 21a1.9 1.9 0 0 0 3.4 0" />
+    </svg>
+  );
+}
+
+/** Il glifo dell'avvio: l'interruttore di accensione. */
+export function PowerIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.8 0" />
+    </svg>
+  );
+}
+
+/** Il glifo del daemon: il battito di ciò che è in esecuzione. */
+export function PulseIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M3 12h4l3-7 4 14 3-7h4" />
+    </svg>
+  );
+}
+
 /** Il punto di uno stato: colore e animazione vengono dal modificatore. */
 export function StatusDot({ tone }: { tone: "running" | "stopped" | "pending" | "error" | "off" }) {
   return <span className={`dot dot--${tone}`} aria-hidden="true" />;

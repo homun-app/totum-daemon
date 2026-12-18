@@ -53,6 +53,8 @@ pub struct WindowLabels {
     pub settings: String,
     /// Titolo della finestra di pairing.
     pub pairing: String,
+    /// Titolo della finestra di benvenuto (DA5).
+    pub welcome: String,
 }
 
 /// Un testo in due parti: il titolo e il corpo.
@@ -103,6 +105,7 @@ struct WindowKeys {
     agents: String,
     settings: String,
     pairing: String,
+    welcome: String,
 }
 
 /// Il documento di una delle lingue incluse; qualunque altra è l'inglese, che è
@@ -133,6 +136,7 @@ impl Labels {
                 agents: messages.windows.agents,
                 settings: messages.windows.settings,
                 pairing: messages.windows.pairing,
+                welcome: messages.windows.welcome,
             },
             notifications: messages.notifications,
         })
@@ -201,6 +205,7 @@ mod tests {
         assert_eq!(labels.windows.agents, "Agents");
         assert_eq!(labels.windows.settings, "Settings");
         assert_eq!(labels.windows.pairing, "Pair a phone");
+        assert_eq!(labels.windows.welcome, "Welcome to Totum");
     }
 
     #[test]
@@ -216,6 +221,7 @@ mod tests {
                 &labels.windows.agents,
                 &labels.windows.settings,
                 &labels.windows.pairing,
+                &labels.windows.welcome,
                 &labels.notifications.daemon_stopped.title,
                 &labels.notifications.daemon_stopped.body,
                 &labels.notifications.agent_wont_start.title,
@@ -236,6 +242,8 @@ mod tests {
             assert_ne!(labels.windows.agents, labels.windows.settings);
             assert_ne!(labels.windows.agents, labels.windows.pairing);
             assert_ne!(labels.windows.settings, labels.windows.pairing);
+            assert_ne!(labels.windows.welcome, labels.windows.pairing);
+            assert_ne!(labels.windows.welcome, labels.windows.connections);
         }
     }
 
@@ -251,6 +259,7 @@ mod tests {
         assert_eq!(italian.menu.settings, "Impostazioni…");
         assert_eq!(italian.windows.agents, "Agenti");
         assert_eq!(italian.windows.settings, "Impostazioni");
+        assert_eq!(italian.windows.welcome, "Benvenuto in Totum");
         // Il nome delle lingue è lo stesso del file di lingua dell'interfaccia.
         assert_eq!(
             Labels::for_language("xx").expect("ripiego").menu.open,
@@ -288,46 +297,46 @@ mod tests {
         // Le tre notifiche, con i soli campi che il processo Rust legge, e i
         // titoli delle finestre con quello degli agenti.
         const NOTICES: &str = r#""notifications":{"daemonStopped":{"title":"t","body":"b"},"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}"#;
-        const TRAY: &str = r#""tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"}"#;
-        let cases: [(&str, &str); 11] = [
+        const TRAY: &str = r#""tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"}"#;
+        let cases: [(&str, &str); 12] = [
             // Manca tutta la sezione delle notifiche.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"}}"#,
                 "notifications",
             ),
             // Manca il titolo di una finestra.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","pairing":"Pair"},NOTICES}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
                 "settings",
             ),
             // Manca il titolo della pagina degli agenti.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
                 "agents",
             ),
             // Manca una voce del menu.
             (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
                 "settings",
             ),
             // Manca il menu.
             (
-                r#"{"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                r#"{"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
                 "tray",
             ),
             // Manca una notifica.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "agentWontStart",
             ),
             // Manca la forma plurale di una notifica.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
                 "body_one",
             ),
             // Manca una notifica intera.
             (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
                 "daemonStopped",
             ),
             (r#"{"popover":{"title":"Totum"}}"#, "tray"),
@@ -337,6 +346,11 @@ mod tests {
             (
                 r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"}}"#,
                 "windows",
+            ),
+            // Manca il titolo del benvenuto (DA5).
+            (
+                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
+                "welcome",
             ),
         ];
         for (document, missing) in cases {

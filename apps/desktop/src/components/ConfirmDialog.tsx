@@ -3,6 +3,9 @@
 // raggiunge; qui il focus entra sull'azione sicura e `Escape` annulla. Il
 // contenuto extra va fra il corpo e le azioni: la conferma scritta
 // dell'azzeramento, per esempio.
+//
+// Un dialogo che mostra soltanto — le modifiche esatte di DA5 — non ha
+// un'azione sicura: con `cancel` falso resta il solo pulsante, che chiude.
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -24,6 +27,9 @@ export type ConfirmDialogProps = {
   /** Dove il focus entra: sull'azione sicura, oppure lo decide chi mostra il
    * dialogo con un proprio controllo. */
   initialFocus?: "cancel" | "none";
+  /** Mostra anche l'azione sicura, «Cancel»: il posto dove il focus entra per
+   * primo. Un dialogo che non chiede una scelta lo omette. */
+  cancel?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children?: ReactNode;
@@ -38,19 +44,21 @@ export function ConfirmDialog({
   busy = false,
   disabled = false,
   initialFocus = "cancel",
+  cancel = true,
   onConfirm,
   onCancel,
   children,
 }: ConfirmDialogProps) {
   const { t } = useTranslation();
-  const cancel = useRef<HTMLButtonElement>(null);
+  const safe = useRef<HTMLButtonElement>(null);
+  const other = useRef<HTMLButtonElement>(null);
   const id = useId();
 
   useEffect(() => {
     if (initialFocus === "cancel") {
-      cancel.current?.focus();
+      (cancel ? safe.current : other.current)?.focus();
     }
-  }, [initialFocus]);
+  }, [initialFocus, cancel]);
 
   return (
     <div className="overlay">
@@ -75,11 +83,14 @@ export function ConfirmDialog({
           {children}
         </div>
         <div className="dialog__actions">
-          <button type="button" className="button" ref={cancel} disabled={busy} onClick={onCancel}>
-            {t("common.cancel")}
-          </button>
+          {cancel && (
+            <button type="button" className="button" ref={safe} disabled={busy} onClick={onCancel}>
+              {t("common.cancel")}
+            </button>
+          )}
           <button
             type="button"
+            ref={other}
             className={`button${danger ? " button--danger" : " button--primary"}`}
             disabled={busy || disabled}
             onClick={onConfirm}
