@@ -187,3 +187,51 @@ Riferimento visivo: la schermata «Settings window» della bozza approvata. La s
 
 1. Controlli di DA3 verdi; nessuna modifica in `crates/` salvo funzioni rese pubbliche se servono (da motivare nella PR), `Cargo.lock` della radice invariato.
 2. Prova a mano su macOS: passare a Italiano cambia subito popover, Connections e menu; Dark cambia il tema; spegnere «The daemon stopped» e fare `kill` del daemon non mostra la notifica; accendere il canale riavvia il daemon e Connections mostra la porta; il reset con conferma scritta azzera i telefoni.
+
+## DA4b — Agents
+
+Riferimento visivo: la schermata «Agents window» della bozza approvata, con il foglio «Connect ZCode». Gli adapter vivono in questo repository da AD-053. Righe soltanto per gli agenti che Totum sa collegare: Claude Code e ZCode. Codex e Gemini CLI della bozza non si mostrano finché non esiste un adapter; resta la riga «Looking for another tool? New integrations appear in What's new.» e il pulsante «Rescan».
+
+### Binari
+
+L'app trova `totum-adapter-claude-code`, `totum-claude-hook` e `totum-adapter-zcode` come il daemon in DA2: variabile `TOTUM_ADAPTERS_DIR` in sviluppo, altrimenti accanto all'eseguibile dell'app (i pacchetti di DA7 li metteranno lì). Un binario mancante dà lo stato «Not available in this build», mai un errore grezzo.
+
+### Rilevamento
+
+- **Claude Code** (macOS e Linux): il primo eseguibile `claude` fra `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, poi le cartelle del `PATH` dell'app. Su Windows la riga dice «Not supported on Windows yet» (l'adapter è soltanto macOS e Linux).
+- **ZCode** (macOS): `/Applications/ZCode.app` o `~/Applications/ZCode.app`, con `Contents/Resources/glm/zcode.cjs`. Su Linux e Windows: «Not supported on this system yet».
+- Gli stati della riga: Not found · Installed, not connected · Connected (adapter `ready`) · Waiting to retry (adapter in `backoff`, con le cadute di fila e il collegamento a Diagnostics che arriverà con DA6) · Not available in this build. Lo stato dell'adapter viene dal `StatusReport` già osservato da DA2.
+
+### Collegare Claude Code
+
+Usa il sistema ufficiale dei plugin di Claude Code, non la modifica a mano di `settings.json`, verificato dal vivo su Claude Code 2.1.332 con una `CLAUDE_CONFIG_DIR` temporanea:
+
+1. L'app compone un marketplace locale in `<app_data_dir>/claude-marketplace/`: `.claude-plugin/marketplace.json` (nome `totum-local`, un plugin `totum` con sorgente `./totum`), e in `totum/` il `plugin.json` e lo `hooks.json` di `crates/totum-adapter-claude-code/plugin` (incorporati nel binario dell'app con `include_str!`), `bin/totum-claude-hook` copiato ed eseguibile, e il file `totum-hook.socket` con il percorso del socket degli hook. L'installazione copia la cartella nella cache dei plugin, file del socket compreso: l'hook lo trova accanto alla radice del plugin.
+2. `claude plugin marketplace add <cartella>` e `claude plugin install totum@totum-local --scope user`, con `--json` dove esiste, ambiente dell'utente.
+3. Socket degli hook: `<radice di stato>/claude-hook.sock`; se il percorso supera 100 byte l'app rifiuta con un messaggio chiaro (limite di `sockaddr_un` su macOS).
+4. Abilitazione dell'adapter in `adapters.json` con lo stesso schema di DA4 (daemon fermato, modifica sotto lock, riavvio): `claude-code` con programma `totum-adapter-claude-code` e argomenti `--claude <claude> --observe-root <home> --hook-socket <socket>`.
+
+Scollegare fa il contrario: `claude plugin uninstall totum@totum-local`, `claude plugin marketplace remove totum-local`, rimozione della voce da `adapters.json`. Un passo fallito lascia gli altri come sono e la riga dice quale non è riuscito, con «Try again».
+
+### Collegare ZCode
+
+ZCode non usa hook: il daemon avvia l'adapter, che parla `app-server --stdio`. «Connect…» abilita `zcode` in `adapters.json` (stesso schema stop/lock/riavvio) con `--node <ZCode.app>/Contents/MacOS/ZCode --node-is-electron --zcode <ZCode.app>/Contents/Resources/glm/zcode.cjs --observe-root <home>`. Il runtime è quello di ZCode stesso (Electron con `ELECTRON_RUN_AS_NODE=1`, verificato: Node 24), così non serve un Node di sistema che le app grafiche non vedono. Scollegare toglie la voce.
+
+### Modifiche alla libreria e agli adapter (da registrare come AD-054)
+
+- `Adapters::disable(name)` in `crates/totum-daemon/src/administration/adapters.rs`: toglie la voce, avanza la revisione del documento come `enable`, è idempotente; prove unitarie. La CLI guadagna `totum agents disable <nome>` con lo stesso effetto.
+- `totum-adapter-zcode` guadagna l'opzione `--node-is-electron`: aggiunge `ELECTRON_RUN_AS_NODE=1` all'ambiente pulito del processo figlio; prova sugli argomenti e sull'ambiente.
+
+### Foglio di conferma
+
+Come nella bozza: cosa cambia (per Claude Code: «The Totum plugin, installed in Claude Code with its hooks», «The Claude Code adapter, enabled in Totum», «The daemon restarts; phones reconnect on their own»; per ZCode le stesse righe senza plugin), «Show the exact changes» che mostra i comandi e i percorsi esatti, e «Sessions already open show up after they restart.». Scollegare chiede conferma con le righe inverse.
+
+### Prove
+
+- Rust: rilevamento con cartelle finte; composizione del marketplace (file, permessi, contenuto del file del socket) su radice temporanea; sequenza dei comandi `claude` contro un finto `claude` che registra gli argomenti; voce di `adapters.json` per entrambi gli agenti; percorso del socket troppo lungo.
+- Frontend: stati delle righe, foglio di conferma con le modifiche esatte, errore di un passo con «Try again», parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA4 verdi; in `crates/` soltanto le due modifiche di AD-054 con le loro prove; prova di regressione della radice verde.
+2. Prova a mano su macOS: Connect di Claude Code installa il plugin (`claude plugin list` lo mostra), il daemon riparte, una sessione nuova di Claude Code compare sul telefono e un'approvazione arriva; Disconnect lo toglie del tutto. Connect di ZCode mostra le sessioni di ZCode.
