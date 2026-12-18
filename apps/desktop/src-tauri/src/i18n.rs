@@ -37,8 +37,13 @@ pub struct Labels {
 pub struct MenuLabels {
     /// Voce che apre la finestra Connections.
     pub open: String,
+    /// Voce che apre la finestra sulla pagina della diagnostica (DA6).
+    pub diagnostics: String,
     /// Voce che apre la finestra sulla pagina delle impostazioni.
     pub settings: String,
+    /// Voce che apre il foglio della disinstallazione (DA6): su macOS sta nel
+    /// menu soltanto con il tasto Opzione premuto.
+    pub uninstall: String,
     /// Voce che chiude l'applicazione, senza toccare il daemon.
     pub quit: String,
 }
@@ -49,6 +54,8 @@ pub struct WindowLabels {
     pub connections: String,
     /// Titolo della stessa finestra sulla pagina degli agenti (DA4b).
     pub agents: String,
+    /// Titolo della stessa finestra sulla pagina della diagnostica (DA6).
+    pub diagnostics: String,
     /// Titolo della stessa finestra sulla pagina delle impostazioni.
     pub settings: String,
     /// Titolo della finestra di pairing.
@@ -95,7 +102,9 @@ struct Messages {
 #[derive(Deserialize)]
 struct TrayKeys {
     open: String,
+    diagnostics: String,
     settings: String,
+    uninstall: String,
     quit: String,
 }
 
@@ -103,6 +112,7 @@ struct TrayKeys {
 struct WindowKeys {
     connections: String,
     agents: String,
+    diagnostics: String,
     settings: String,
     pairing: String,
     welcome: String,
@@ -128,12 +138,15 @@ impl Labels {
         Ok(Self {
             menu: MenuLabels {
                 open: messages.tray.open,
+                diagnostics: messages.tray.diagnostics,
                 settings: messages.tray.settings,
+                uninstall: messages.tray.uninstall,
                 quit: messages.tray.quit,
             },
             windows: WindowLabels {
                 connections: messages.windows.connections,
                 agents: messages.windows.agents,
+                diagnostics: messages.windows.diagnostics,
                 settings: messages.windows.settings,
                 pairing: messages.windows.pairing,
                 welcome: messages.windows.welcome,
@@ -199,10 +212,13 @@ mod tests {
     fn english_labels_are_those_of_the_specification() {
         let labels = Labels::parse(ENGLISH).expect("en.json must contain the tray menu");
         assert_eq!(labels.menu.open, "Open Totum");
+        assert_eq!(labels.menu.diagnostics, "Diagnostics…");
         assert_eq!(labels.menu.settings, "Settings…");
+        assert_eq!(labels.menu.uninstall, "Uninstall Totum…");
         assert_eq!(labels.menu.quit, "Quit Totum");
         assert_eq!(labels.windows.connections, "Connections");
         assert_eq!(labels.windows.agents, "Agents");
+        assert_eq!(labels.windows.diagnostics, "Diagnostics");
         assert_eq!(labels.windows.settings, "Settings");
         assert_eq!(labels.windows.pairing, "Pair a phone");
         assert_eq!(labels.windows.welcome, "Welcome to Totum");
@@ -215,10 +231,13 @@ mod tests {
                 Labels::parse(document).expect("the language file must contain the native texts");
             for text in [
                 &labels.menu.open,
+                &labels.menu.diagnostics,
                 &labels.menu.settings,
+                &labels.menu.uninstall,
                 &labels.menu.quit,
                 &labels.windows.connections,
                 &labels.windows.agents,
+                &labels.windows.diagnostics,
                 &labels.windows.settings,
                 &labels.windows.pairing,
                 &labels.windows.welcome,
@@ -233,17 +252,31 @@ mod tests {
                 assert!(!text.trim().is_empty(), "{labels:?}");
             }
             // Ogni voce del menu e ogni titolo si distinguono.
-            assert_ne!(labels.menu.open, labels.menu.quit);
-            assert_ne!(labels.menu.open, labels.menu.settings);
-            assert_ne!(labels.menu.settings, labels.menu.quit);
-            assert_ne!(labels.windows.connections, labels.windows.pairing);
-            assert_ne!(labels.windows.connections, labels.windows.agents);
-            assert_ne!(labels.windows.connections, labels.windows.settings);
-            assert_ne!(labels.windows.agents, labels.windows.settings);
-            assert_ne!(labels.windows.agents, labels.windows.pairing);
-            assert_ne!(labels.windows.settings, labels.windows.pairing);
-            assert_ne!(labels.windows.welcome, labels.windows.pairing);
-            assert_ne!(labels.windows.welcome, labels.windows.connections);
+            let menu = [
+                &labels.menu.open,
+                &labels.menu.diagnostics,
+                &labels.menu.settings,
+                &labels.menu.uninstall,
+                &labels.menu.quit,
+            ];
+            for (index, one) in menu.iter().enumerate() {
+                for other in &menu[index + 1..] {
+                    assert_ne!(one, other, "{menu:?}");
+                }
+            }
+            let titles = [
+                &labels.windows.connections,
+                &labels.windows.agents,
+                &labels.windows.diagnostics,
+                &labels.windows.settings,
+                &labels.windows.pairing,
+                &labels.windows.welcome,
+            ];
+            for (index, one) in titles.iter().enumerate() {
+                for other in &titles[index + 1..] {
+                    assert_ne!(one, other, "{titles:?}");
+                }
+            }
         }
     }
 
@@ -256,8 +289,11 @@ mod tests {
         assert_eq!(document(""), ENGLISH);
         let italian = Labels::for_language("it").expect("it.json ha i testi nativi");
         assert_eq!(italian.menu.open, "Apri Totum");
+        assert_eq!(italian.menu.diagnostics, "Diagnostica…");
         assert_eq!(italian.menu.settings, "Impostazioni…");
+        assert_eq!(italian.menu.uninstall, "Disinstalla Totum…");
         assert_eq!(italian.windows.agents, "Agenti");
+        assert_eq!(italian.windows.diagnostics, "Diagnostica");
         assert_eq!(italian.windows.settings, "Impostazioni");
         assert_eq!(italian.windows.welcome, "Benvenuto in Totum");
         // Il nome delle lingue è lo stesso del file di lingua dell'interfaccia.
@@ -292,75 +328,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_language_file_without_the_native_texts_is_rejected() {
-        // Le tre notifiche, con i soli campi che il processo Rust legge, e i
-        // titoli delle finestre con quello degli agenti.
-        const NOTICES: &str = r#""notifications":{"daemonStopped":{"title":"t","body":"b"},"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}"#;
-        const TRAY: &str = r#""tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"}"#;
-        let cases: [(&str, &str); 12] = [
-            // Manca tutta la sezione delle notifiche.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"}}"#,
-                "notifications",
-            ),
-            // Manca il titolo di una finestra.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
-                "settings",
-            ),
-            // Manca il titolo della pagina degli agenti.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
-                "agents",
-            ),
-            // Manca una voce del menu.
-            (
-                r#"{"tray":{"open":"Open","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
-                "settings",
-            ),
-            // Manca il menu.
-            (
-                r#"{"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},NOTICES}"#,
-                "tray",
-            ),
-            // Manca una notifica.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"daemonStopped":{"title":"t","body":"b"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
-                "agentWontStart",
-            ),
-            // Manca la forma plurale di una notifica.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"agentWontStart":{"title":"t","body_other":"y"}}}"#,
-                "body_one",
-            ),
-            // Manca una notifica intera.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair","welcome":"Welcome"},"notifications":{"agentWontStart":{"title":"t","body_one":"x","body_other":"y"},"phoneWaiting":{"title":"t","body":"b"}}}"#,
-                "daemonStopped",
-            ),
-            (r#"{"popover":{"title":"Totum"}}"#, "tray"),
-            // Il menu senza la voce delle impostazioni.
-            (r#"{"tray":{"open":"Open","quit":"Quit"}}"#, "settings"),
-            // La finestra senza i titoli.
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"}}"#,
-                "windows",
-            ),
-            // Manca il titolo del benvenuto (DA5).
-            (
-                r#"{"tray":{"open":"Open","settings":"Settings","quit":"Quit"},"windows":{"connections":"Connections","agents":"Agents","settings":"Settings","pairing":"Pair"},NOTICES}"#,
-                "welcome",
-            ),
-        ];
-        for (document, missing) in cases {
-            let document = document.replace("NOTICES", NOTICES).replace("TRAY", TRAY);
-            let error =
-                Labels::parse(&document).expect_err("a file without the keys must not be accepted");
-            assert!(error.to_string().contains(missing), "{error}");
+    /// Le foglie delle sezioni che il processo Rust legge: `percorso` e
+    /// `valore` di ciascuna.
+    fn native_leaves(value: &serde_json::Value, prefix: &str) -> Vec<(String, serde_json::Value)> {
+        value
+            .as_object()
+            .expect("un oggetto")
+            .iter()
+            .flat_map(|(key, value)| {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if value.is_object() {
+                    native_leaves(value, &path)
+                } else {
+                    vec![(path, value.clone())]
+                }
+            })
+            .collect()
+    }
+
+    /// Il documento senza la chiave al percorso dato, se è una delle sezioni
+    /// che il processo legge.
+    fn without(document: &str, path: &str) -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(document).expect("JSON");
+        let mut at = &mut value;
+        let mut parent = None;
+        for (index, key) in path.split('.').enumerate() {
+            let last = index + 1 == path.split('.').count();
+            if last {
+                parent = Some((at, key.to_owned()));
+                break;
+            }
+            at = at.get_mut(key)?;
         }
-        // Con tutto al suo posto, anche scritto con le costanti, si accetta.
-        Labels::parse(&format!("{{{TRAY},{NOTICES}}}")).expect("il documento completo è accettato");
+        let (parent, key) = parent?;
+        parent.as_object_mut()?.remove(&key);
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn a_language_file_without_a_native_text_is_rejected_and_names_it() {
+        for document in [ENGLISH, ITALIAN] {
+            // Con tutto al suo posto si accetta.
+            Labels::parse(document).expect("il documento completo è accettato");
+            let value: serde_json::Value = serde_json::from_str(document).expect("JSON");
+            // Ogni testo nativo mancante è un rifiuto che nomina la chiave:
+            // una voce del menu, un titolo, una notifica, una forma plurale,
+            // una sezione intera.
+            let mut missing = Vec::new();
+            for section in ["tray", "windows", "notifications"] {
+                let mut leaves = native_leaves(&value[section], section);
+                leaves.push((section.to_owned(), serde_json::Value::Null));
+                missing.extend(leaves);
+            }
+            for (path, _) in &missing {
+                let Some(without) = without(document, path) else {
+                    panic!("{path}: percorso inesistente")
+                };
+                let error = Labels::parse(&without)
+                    .expect_err("un file senza un testo nativo non si accetta");
+                let key = path.rsplit('.').next().expect("la chiave");
+                assert!(error.to_string().contains(key), "{path}: {error}");
+            }
+            // Un valore che non è un testo — un numero al posto di una voce —
+            // è un rifiuto anche lui.
+            let mut numbered: serde_json::Value = serde_json::from_str(document).expect("JSON");
+            numbered["tray"]["open"] = serde_json::json!(1);
+            assert!(Labels::parse(&numbered.to_string()).is_err());
+            // Un documento con tutt'altri contenuti non si accetta.
+            assert!(Labels::parse(r#"{"popover":{"title":"Totum"}}"#).is_err());
+        }
     }
 
     #[test]

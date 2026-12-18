@@ -19,6 +19,7 @@
 //! fuori dal thread dell'interfaccia, come le altre sui comandi.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
 use totum_daemon::administration::{self, Administration, Confirmation};
@@ -45,7 +46,7 @@ pub struct ChannelConfigView {
 
 /// Lo stato dell'ascolto in sola lettura, senza lock e senza creare nulla.
 pub fn channel_config() -> Result<ChannelConfigView, DaemonError> {
-    let Some(root) = root()? else {
+    let Some(root) = open_state_root()? else {
         return Ok(ChannelConfigView {
             enabled: false,
             port: None,
@@ -106,7 +107,7 @@ pub fn reset_identity(
 /// Gli adapter abilitati in `adapters.json`, letti senza lock e senza creare
 /// nulla: una radice assente è un insieme vuoto.
 pub fn adapters_config() -> Result<administration::Adapters, DaemonError> {
-    let Some(root) = root()? else {
+    let Some(root) = open_state_root()? else {
         return Ok(administration::Adapters::empty());
     };
     administration::load_adapters(&root).map_err(DaemonError::Adapters)
@@ -175,12 +176,59 @@ fn write_adapter(
 /// prima di scrivere la sua voce. L'applicazione non la crea: è il daemon, al
 /// primo avvio.
 pub fn require_root() -> Result<(), DaemonError> {
-    if root()?.is_none() {
+    if open_state_root()?.is_none() {
         return Err(DaemonError::StateAbsent {
-            path: platform::state_root().map_err(DaemonError::Platform)?,
+            path: state_root()?,
         });
     }
     Ok(())
+}
+
+/// I telefoni associati, letti dal registro su disco senza lock e senza
+/// creare nulla (DA6): le voci attive che non sono il controller di prova
+/// locale. Senza radice di stato non c'è nessuno. È ciò che la disinstallazione
+/// conta nel foglio e revoca, e ciò che Diagnostics conta nel report.
+pub fn paired_phones() -> Result<Vec<String>, DaemonError> {
+    let Some(root) = open_state_root()? else {
+        return Ok(Vec::new());
+    };
+    let registry = administration::load_registry(&root).map_err(DaemonError::Registry)?;
+    Ok(registry
+        .controllers()
+        .iter()
+        .filter(|controller| {
+            controller.state == totum_daemon::controller_registry::ControllerState::Active
+                && !totum_daemon::controller_registry::is_local_test(&controller.id)
+        })
+        .map(|controller| controller.id.clone())
+        .collect())
+}
+
+/// Revoca un controller a daemon fermo, come `totum controllers revoke` (DA6):
+/// la radice bloccata in esclusiva, journal e amministrazione aperti come per
+/// le altre modifiche, e — dal D16 — l'evento `controller.revoked` nel log
+/// quando la revoca ha cambiato qualcosa, come la revoca che il residente
+/// applica dal canale. Vero quando la voce era attiva.
+pub fn revoke_stopped(controller_id: &str) -> Result<bool, DaemonError> {
+    let shared = lock_root(true)?;
+    let (mut journal, _) = Journal::open(shared.clone())
+        .map_err(|error| DaemonError::Registry(administration::AdminError::Journal(error)))?;
+    let admin = Administration::open(&shared).map_err(DaemonError::Registry)?;
+    let applied = admin
+        .revoke(controller_id, &mut journal)
+        .map_err(DaemonError::Registry)?;
+    if applied.change.changed {
+        totum_daemon::diagnostics::events::note_here(
+            &shared,
+            &totum_daemon::diagnostics::events::Event::ControllerRevoked(controller_id.to_owned()),
+        );
+    }
+    if applied.durability == Some(administration::Durability::Unknown) {
+        eprintln!(
+            "totum-desktop: controllers.json: durabilità della voce di directory non confermata"
+        );
+    }
+    Ok(applied.change.changed)
 }
 
 /// Ferma il daemon se risponde, esegue la modifica sotto lock e, se era in
@@ -217,13 +265,13 @@ fn paused<T>(
 /// dalla CLI, l'esecuzione elevata è rifiutata e, con `initialized`, identità e
 /// registro devono essere già inizializzati: la configurazione del canale non
 /// si scrive su uno stato mai avviato.
-fn lock_root(initialized: bool) -> Result<SharedRoot, DaemonError> {
+pub(crate) fn lock_root(initialized: bool) -> Result<SharedRoot, DaemonError> {
     if platform::is_elevated().map_err(DaemonError::Platform)? {
         return Err(DaemonError::Elevated);
     }
-    let Some(root) = root()? else {
+    let Some(root) = open_state_root()? else {
         return Err(DaemonError::StateAbsent {
-            path: platform::state_root().map_err(DaemonError::Platform)?,
+            path: state_root()?,
         });
     };
     if initialized {
@@ -238,7 +286,7 @@ fn lock_root(initialized: bool) -> Result<SharedRoot, DaemonError> {
 /// Quanto aspettare il lock lasciato da un daemon appena fermato: l'arresto
 /// ordinato (D15) chiude il canale amministrativo prima di aver chiuso log e
 /// journal e rilasciato il lock, ed ha al più 10 secondi per farlo.
-const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LOCK_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Prende il lock esclusivo, riprovando finché un daemon che si sta fermando
 /// lo tiene ancora. Un daemon che resta acceso oltre la pazienza dà
@@ -253,7 +301,7 @@ fn lock_with_patience(root: VerifiedRoot) -> Result<platform::LockedRoot, Daemon
                 if std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                root = self::root()?.ok_or_else(|| DaemonError::StateAbsent {
+                root = open_state_root()?.ok_or_else(|| DaemonError::StateAbsent {
                     path: platform::state_root().unwrap_or_default(),
                 })?;
             }
@@ -262,9 +310,17 @@ fn lock_with_patience(root: VerifiedRoot) -> Result<platform::LockedRoot, Daemon
     }
 }
 
-/// La radice di stato, se c'è.
-fn root() -> Result<Option<VerifiedRoot>, DaemonError> {
-    let nominal = platform::state_root().map_err(DaemonError::Platform)?;
+/// Il percorso nominale della radice di stato dell'account, risolto come fa il
+/// daemon.
+pub fn state_root() -> Result<PathBuf, DaemonError> {
+    platform::state_root().map_err(DaemonError::Platform)
+}
+
+/// La radice di stato, se c'è: verificata e ancorata, in sola lettura, senza
+/// crearla. Un errore della piattaforma — una protezione che non si verifica,
+/// il percorso oltre il limite — è rifiutato.
+pub fn open_state_root() -> Result<Option<VerifiedRoot>, DaemonError> {
+    let nominal = state_root()?;
     platform::open_root_readonly(&nominal).map_err(DaemonError::Platform)
 }
 

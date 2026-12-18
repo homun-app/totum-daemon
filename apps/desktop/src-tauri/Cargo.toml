@@ -37,6 +37,14 @@ totum-contract = { path = "../../../crates/totum-contract" }
 tauri-plugin-notification = "2"
 qrcodegen = "=1.8.0"
 
+# DA6 (AD-060): la finestra di salvataggio di sistema del report e gli appunti
+# del riassunto. Non c'era nel codice dell'applicazione un modo di farli, e
+# sono i plugin ufficiali di Tauri, della stessa serie 2 degli altri. Li usa il
+# processo Rust dai comandi `export_report` e `copy_text`: la webview non ha il
+# permesso di nessuno dei due, quindi la capability resta `core:default`.
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+
 # DA5: l'avvio al login dell'applicazione (AD-055). Su macOS l'icona nella
 # barra si registra con `SMAppService`, il meccanismo attuale di Apple, dalla
 # famiglia `objc2` che Tauri già usa: `objc2` e `objc2-foundation` sono già nel

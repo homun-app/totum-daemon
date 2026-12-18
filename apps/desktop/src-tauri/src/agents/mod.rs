@@ -373,6 +373,16 @@ fn entry(
     })
 }
 
+/// Toglie la cartella locale del marketplace dall'area dati
+/// dell'applicazione: è la disinstallazione (DA6). Senza area dati non c'è
+/// nulla da togliere; ciò che l'applicazione non ha composto resta.
+pub fn remove_marketplace(data: Option<&Path>) -> Result<(), String> {
+    let Some(data) = data else {
+        return Ok(());
+    };
+    marketplace::remove(&marketplace::directory(Some(data))).map_err(|error| error.to_string())
+}
+
 /// Tutto ciò che serve a collegare un agente, verificato prima di toccare
 /// qualsiasi cosa.
 #[derive(Debug)]

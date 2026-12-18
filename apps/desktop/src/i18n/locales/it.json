@@ -1,12 +1,15 @@
 {
   "tray": {
     "open": "Apri Totum",
+    "diagnostics": "Diagnostica…",
     "settings": "Impostazioni…",
+    "uninstall": "Disinstalla Totum…",
     "quit": "Esci da Totum"
   },
   "windows": {
     "connections": "Connessioni",
     "agents": "Agenti",
+    "diagnostics": "Diagnostica",
     "settings": "Impostazioni",
     "pairing": "Associa un telefono",
     "welcome": "Benvenuto in Totum"
@@ -201,6 +204,7 @@
     "tryAgain": "Riprova",
     "lookingFor": "Cerchi un altro strumento? Le nuove integrazioni compaiono in Novità.",
     "rescan": "Cerca di nuovo",
+    "openDiagnostics": "Diagnostica",
     "scanning": "Cerco gli agenti su questo computer…",
     "unavailableNow": "Gli agenti su questo computer non sono disponibili adesso.",
     "sheet": {
@@ -240,6 +244,121 @@
       "plugin": "il plugin di Claude Code",
       "adapter": "l'adapter in Totum",
       "restart": "il riavvio del daemon"
+    }
+  },
+  "diagnosticsPage": {
+    "title": "Diagnostica",
+    "copySummary": "Copia il riassunto",
+    "export": "Esporta il report…",
+    "copied": {
+      "title": "Riassunto copiato",
+      "body": "Incollalo dove segnali il problema."
+    },
+    "reportSaved": {
+      "title": "Report salvato",
+      "body": "È dove hai scelto di salvarlo."
+    },
+    "checks": {
+      "title": "Controlli",
+      "daemon": "Daemon",
+      "adminChannel": "Canale amministrativo",
+      "stateFolder": "Cartella di stato",
+      "phoneChannel": "Canale del telefono",
+      "agents": "Agenti",
+      "login": "Avvio all'accesso",
+      "checked": "Controllato alle {{time}}",
+      "runAgain": "Ricontrolla",
+      "checking": "Eseguo i controlli…",
+      "running": "In esecuzione",
+      "starting": "Avvio in corso…",
+      "stopping": "Arresto in corso…",
+      "stopped": "Fermato",
+      "notSetUp": "Non ancora configurato",
+      "wontStart": "Non è partito · {{reason}}",
+      "unreadable": "Non verificabile · {{reason}}",
+      "reachable": "Stesso account verificato",
+      "notChecked": "Non verificato: il daemon è spento",
+      "foreignAccount": "Qui risponde il daemon di un altro account",
+      "unsupported": "Non supportato su questo sistema",
+      "ownerOnly": "Solo il proprietario",
+      "wrongProtections": "I permessi non sono quelli che Totum richiede",
+      "listening": "In ascolto sulla porta {{port}}",
+      "off": "Spento",
+      "configured": "Acceso al prossimo avvio · porta {{port}}",
+      "notReported": "Non dichiarato",
+      "ready": "{{ready}} di {{total}} pronti",
+      "waiting_one": "· {{count}} in attesa di un nuovo tentativo",
+      "waiting_other": "· {{count}} in attesa di un nuovo tentativo",
+      "noAgents": "Nessun agente",
+      "on": "Acceso",
+      "partial": "Impostato solo in parte",
+      "requiresApproval": "Disattivato in Impostazioni di Sistema › Elementi login",
+      "notAvailable": "Non disponibile qui"
+    },
+    "headline": {
+      "daemonStopped": {
+        "title": "Il daemon non è in esecuzione",
+        "body": "I telefoni non raggiungono questo computer finché non è in esecuzione."
+      },
+      "daemonWontStart": {
+        "title": "Il daemon non è partito",
+        "body": "L'ultimo tentativo è fallito: {{reason}}. Riprova, oppure esporta un report da allegare al problema."
+      },
+      "daemonError": {
+        "title": "Totum non riesce a leggere lo stato del daemon",
+        "body": "{{reason}}. Se continua, esporta un report da allegare al problema."
+      },
+      "agentBackoff": {
+        "title": "Un agente continua a non partire",
+        "body_one": "{{count}} agente aspetta di riprovare. Totum riprova da solo: guarda quale è e cosa gli serve.",
+        "body_other": "{{count}} agenti aspettano di riprovare. Totum riprova da solo: guarda quali sono e cosa gli serve."
+      },
+      "stateProtections": {
+        "title": "I permessi della cartella di stato sono sbagliati",
+        "body": "Totum richiede che la sua cartella di stato sia leggibile solo dal tuo account. Verifica con totum doctor dal terminale: Totum non cambia i permessi al posto tuo."
+      }
+    },
+    "report": {
+      "title": "Esporta un report",
+      "intro": "Un file da allegare a una segnalazione: versioni, i controlli qui sopra, gli ultimi codici del log e lo stato di ogni agente.",
+      "included": "Inclusi: versioni, stati, codici del log, conteggi",
+      "neverIncluded": "Mai inclusi: prompt, trascritti, percorsi di file, chiavi",
+      "lastStop": "Ultimo arresto inatteso",
+      "noStop": "Nessuno nel log conservato.",
+      "details": "Dettagli",
+      "cause": {
+        "fatal": "Un errore interno ha fermato il daemon.",
+        "journal": "Il journal non si è potuto scrivere (per esempio col disco pieno). Totum ha fermato gli agenti in sicurezza.",
+        "channelBind": "La porta del canale del telefono era occupata e il daemon non è partito.",
+        "unknown": "Il daemon si è fermato senza lasciare un motivo: una caduta, una chiusura forzata o la mancanza di corrente."
+      }
+    },
+    "log": {
+      "title": "Log",
+      "level": "Livello",
+      "all": "Tutti",
+      "warnings": "Avvisi",
+      "errors": "Errori",
+      "column": {
+        "time": "Ora",
+        "level": "Livello",
+        "code": "Codice",
+        "detail": "Dettaglio"
+      },
+      "empty": "Ancora nessun record nel log.",
+      "unavailable": "Il log non si può leggere adesso.",
+      "truncated": "Mostra gli ultimi {{count}} record; il log ne contiene altri."
+    },
+    "summary": {
+      "title": "Diagnostica di Totum",
+      "versions": "Totum desktop {{app}} · daemon {{daemon}} · {{os}} {{arch}}",
+      "notRunning": "non in esecuzione",
+      "adapters": "Agenti: {{list}}",
+      "noAdapters": "Agenti: nessuno",
+      "failures_one": "{{state}} ({{count}} fallimento di fila)",
+      "failures_other": "{{state}} ({{count}} fallimenti di fila)",
+      "lastStop": "Ultimo arresto inatteso: {{when}} · {{cause}}",
+      "noStop": "Ultimo arresto inatteso: nessuno nel log conservato"
     }
   },
   "pairing": {
@@ -447,6 +566,9 @@
     "pluginCommand": "Claude Code non ha completato il comando",
     "autostart": "Impossibile impostare l'avvio all'accesso",
     "autostartForeign": "Qualcos'altro usa già la voce di avvio di Totum",
+    "logUnavailable": "Il log del daemon non si può leggere",
+    "registry": "Il registro dei telefoni non è utilizzabile",
+    "uninstall": "Un file non si è potuto rimuovere",
     "internal": "Qualcosa è andato storto"
   },
   "common": {
@@ -464,6 +586,76 @@
     "requiresApproval": "Disattivato in Impostazioni di Sistema › Elementi login",
     "openLoginItems": "Apri Elementi login",
     "incompatible": "Non riconosciuto come impostato da Totum"
+  },
+  "uninstall": {
+    "label": "Disinstalla Totum",
+    "note": "Daemon, voce di avvio, hook e dati",
+    "action": "Disinstalla…",
+    "sheet": {
+      "title": "Disinstallare Totum?",
+      "intro": "Scegli cosa togliere. Niente fuori da questo elenco viene toccato.",
+      "running": "Disinstallazione di Totum…",
+      "alwaysIncluded": "Sempre incluso",
+      "stop": "Ferma Totum e toglilo dall'accesso",
+      "hooks": "Rimuovi gli hook da {{agents}}",
+      "hooksNote": "Ripristina le impostazioni originali di ogni agente",
+      "phones_one": "Scollega {{count}} telefono",
+      "phones_other": "Scollega {{count}} telefoni",
+      "phonesEvery": "Scollega ogni telefono",
+      "phonesNote": "Vedranno questo computer come rimosso",
+      "identity": "Elimina l'identità e i log di questo computer",
+      "identityNote": "Una nuova installazione riparte come un computer nuovo",
+      "keepSettings": "Tieni le mie impostazioni per una reinstallazione",
+      "keepSettingsNote": "Lingua, notifiche, aspetto",
+      "confirm": "Disinstalla",
+      "stopped": {
+        "title": "La disinstallazione si è fermata",
+        "body": "Il passo «{{step}}» non è riuscito. Niente dopo di lui è stato fatto; ciò che era già fatto resta fatto.",
+        "tryAgain": "Riprova",
+        "close": "Chiudi"
+      },
+      "done": {
+        "title": "Totum è stato rimosso",
+        "trash": "Ultimo passo: trascina Totum da Applicazioni al Cestino.",
+        "uninstaller": "Ultimo passo: rimuovi Totum dall'elenco delle app installate del sistema.",
+        "showInFinder": "Mostra nel Finder",
+        "quit": "Esci da Totum"
+      }
+    },
+    "step": {
+      "phones": {
+        "name": "Scollegare i telefoni",
+        "running": "Scollego i telefoni…",
+        "done": "Telefoni scollegati",
+        "done_one": "{{count}} telefono scollegato",
+        "done_other": "{{count}} telefoni scollegati"
+      },
+      "stop": {
+        "name": "Fermare il daemon",
+        "running": "Fermo il daemon…",
+        "done": "Daemon fermato"
+      },
+      "hooks": {
+        "name": "Rimuovere gli hook",
+        "running": "Rimuovo gli hook…",
+        "done": "Hook rimossi, impostazioni ripristinate"
+      },
+      "login": {
+        "name": "Togliere Totum dall'accesso",
+        "running": "Tolgo Totum dall'accesso…",
+        "done": "Voce di avvio rimossa"
+      },
+      "identity": {
+        "name": "Eliminare identità e log",
+        "running": "Elimino identità e log…",
+        "done": "Identità, chiavi e log eliminati"
+      },
+      "settings": {
+        "name": "Rimuovere le impostazioni",
+        "running": "Rimuovo le impostazioni…",
+        "done": "Impostazioni rimosse"
+      }
+    }
   },
   "welcome": {
     "intro": "Totum vive nella barra dei menu e fa sì che il tuo telefono segua i tuoi agenti di programmazione e risponda quando hanno bisogno di te.",

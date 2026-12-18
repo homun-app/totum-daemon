@@ -54,6 +54,9 @@ export type AgentsProps = {
   onStart: () => void;
   onRescan: () => void;
   onNavigate: (page: Page) => void;
+  /** La riga di un agente in attesa di un nuovo tentativo rimanda alla
+   * diagnostica (DA6). */
+  onDiagnostics: () => void;
   onDismissError: () => void;
 };
 
@@ -72,6 +75,7 @@ export function Agents({
   onStart,
   onRescan,
   onNavigate,
+  onDiagnostics,
   onDismissError,
 }: AgentsProps) {
   const { t } = useTranslation();
@@ -150,6 +154,7 @@ export function Agents({
                 onConnect={() => ask(row.id, "connect")}
                 onDisconnect={() => ask(row.id, "disconnect")}
                 onRetry={onRetry}
+                onDiagnostics={onDiagnostics}
                 onDismissFailure={onDismissFailure}
               />
             ))
@@ -183,6 +188,7 @@ type AgentRowViewProps = {
   onConnect: () => void;
   onDisconnect: () => void;
   onRetry: () => void;
+  onDiagnostics: () => void;
   onDismissFailure: () => void;
 };
 
@@ -196,6 +202,7 @@ function AgentRowView({
   onConnect,
   onDisconnect,
   onRetry,
+  onDiagnostics,
   onDismissFailure,
 }: AgentRowViewProps) {
   const { t } = useTranslation();
@@ -226,7 +233,17 @@ function AgentRowView({
             {working ?? t(`agentsPage.state.${key}`)}
           </span>
         </div>
-        <div className="agentRow__detail">{agentDetailText(detail, t)}</div>
+        <div className="agentRow__detail">
+          {agentDetailText(detail, t)}
+          {state === "waiting" && (
+            <>
+              {" · "}
+              <button type="button" className="linkbutton" disabled={busy} onClick={onDiagnostics}>
+                {t("agentsPage.openDiagnostics")}
+              </button>
+            </>
+          )}
+        </div>
         {state === "installed" && row.found !== null && <div className="agentRow__path">{row.found}</div>}
         {failedStep !== null && failure !== null && (
           <div className="agentRow__failure" role="alert">

@@ -32,6 +32,7 @@ const handlers = {
   onStart: noop,
   onRescan: noop,
   onNavigate: noop,
+  onDiagnostics: noop,
   onDismissError: noop,
 };
 
@@ -59,7 +60,7 @@ afterEach(async () => {
 });
 
 describe("pagina Agents", () => {
-  it("prima della lettura non mostra né righe né stati, e la barra laterale ha tre pagine", () => {
+  it("prima della lettura non mostra né righe né stati, e la barra laterale ha quattro pagine", () => {
     const html = page(null);
     expect(html).toContain(">Agents</h1>");
     expect(html).toContain(
@@ -74,14 +75,14 @@ describe("pagina Agents", () => {
     // sa collegarli.
     expect(html).not.toContain("Codex");
     expect(html).not.toContain("Gemini");
-    // Diagnostics e What's new appartengono ad altri passi: il primo non c'è,
-    // il secondo è soltanto nominato.
-    expect(html).not.toContain(">Diagnostics</button>");
+    // What's new appartiene a DA7: non c'è, è soltanto nominato.
     expect(html).not.toContain(">What's new</button>");
 
-    // La barra laterale: Connections, Agents e Settings, con Agents in rilievo.
+    // La barra laterale: Connections, Agents, Diagnostics e Settings, con
+    // Agents in rilievo.
     expect(html.indexOf(">Connections</button>")).toBeLessThan(html.indexOf(">Agents</button>"));
-    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">Settings</button>"));
+    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">Diagnostics</button>"));
+    expect(html.indexOf(">Diagnostics</button>")).toBeLessThan(html.indexOf(">Settings</button>"));
     expect(html).toMatch(/class="nav nav--active" aria-current="page">/);
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html.indexOf('aria-current="page"')).toBeLessThan(html.indexOf(">Agents</button>"));
@@ -168,6 +169,28 @@ describe("pagina Agents", () => {
     expect(lost).toContain("Waiting to retry");
     expect(lost).toContain("It tries again on its own.");
     expect(lost).not.toContain("failures in a row");
+  });
+
+  it("la riga in attesa di un nuovo tentativo rimanda alla diagnostica (DA6), e solo lei", () => {
+    const waiting = page([connectedClaudeCode, connectedZCode], {
+      view: runningWith({ claudeCode: "ready", zcode: ["backoff", 3] }),
+    });
+    expect(waiting).toContain("3 failures in a row · ");
+    // Due: la voce della barra laterale e il collegamento della riga.
+    expect(waiting.match(/>Diagnostics<\/button>/g)).toHaveLength(2);
+    expect(waiting.indexOf("Waiting to retry")).toBeLessThan(waiting.lastIndexOf(">Diagnostics</button>"));
+    // La riga collegata non ha il collegamento, e «Try again» è un'altra cosa.
+    expect(waiting.match(/>Try again<\/button>/g)).toBeNull();
+    const ready = page([connectedClaudeCode, connectedZCode], {
+      view: runningWith({ claudeCode: "ready", zcode: "ready" }),
+    });
+    expect(count(ready, ">Diagnostics</button>")).toBe(1);
+    // Con un'azione lunga in corso anche il collegamento attende.
+    const busy = page([connectedZCode], {
+      view: runningWith({ zcode: ["backoff", 0] }),
+      busy: { agent: "zcode", action: "disconnect" },
+    });
+    expect(busy).toContain('class="linkbutton" disabled="">Diagnostics</button>');
   });
 
   it("un passo che non è riuscito sta sulla riga dell'agente, con «Try again»", () => {

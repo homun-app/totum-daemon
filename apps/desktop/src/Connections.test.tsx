@@ -168,11 +168,12 @@ describe("Connections", () => {
     expect(html).not.toContain("open ·");
   });
 
-  it("la barra laterale ha le tre pagine della finestra, con Connections in rilievo", () => {
+  it("la barra laterale ha le quattro pagine della finestra, con Connections in rilievo", () => {
     const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
 
     expect(html).toContain(">Connections</button>");
     expect(html).toContain(">Agents</button>");
+    expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html).toMatch(/class="nav nav--active" aria-current="page">/);

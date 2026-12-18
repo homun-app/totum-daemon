@@ -130,6 +130,33 @@ pub fn compose(directory: &Path, hook_socket: &Path, hook_source: &Path) -> Resu
     Ok(())
 }
 
+/// Toglie la cartella del marketplace, com'è stata composta ([`compose`]):
+/// è la disinstallazione (DA6). Escono i cinque file dell'applicazione e poi,
+/// se restano vuote, le cartelle che li contenevano fino alla cartella del
+/// marketplace; ciò che Totum non ha composto resta, e con lui la cartella che
+/// lo contiene. Una cartella che manca già non è un errore.
+pub fn remove(directory: &Path) -> std::io::Result<()> {
+    for file in files(directory) {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for part in [
+        "totum/.claude-plugin",
+        "totum/hooks",
+        "totum/bin",
+        "totum",
+        ".claude-plugin",
+    ] {
+        // Una cartella assente, o che contiene altro, resta com'è.
+        let _ = std::fs::remove_dir(directory.join(part));
+    }
+    let _ = std::fs::remove_dir(directory);
+    Ok(())
+}
+
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|error| detail(path, "write", &error))
 }
@@ -284,6 +311,28 @@ mod tests {
         );
         // L'hook non si accumula: la cartella ha sempre gli stessi cinque file.
         assert_eq!(files_under(&directory).len(), 5);
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    #[test]
+    fn removing_takes_what_compose_wrote_and_leaves_what_it_did_not() {
+        let scratch = scratch("marketplace-remove");
+        let directory = scratch.join(DIRECTORY);
+        // Assente: non è un errore.
+        remove(&directory).expect("assente");
+        let source = file(&scratch.join(HOOK_BINARY), true);
+        compose(&directory, &scratch.join("s.sock"), &source).expect("composizione");
+        // Ciò che non è di Totum resta, e con lui la cartella che lo contiene.
+        let notes = directory.join(PLUGIN_NAME).join("notes.txt");
+        std::fs::write(&notes, b"non di Totum").expect("file estraneo");
+        remove(&directory).expect("rimozione");
+        assert!(notes.is_file());
+        assert!(directory.join(PLUGIN_NAME).is_dir());
+        assert_eq!(files_under(&directory), [notes.display().to_string()]);
+        // Tolti i cinque file, le cartelle vuote vanno via fino alla radice.
+        std::fs::remove_file(&notes).expect("via");
+        remove(&directory).expect("seconda rimozione");
+        assert!(!directory.exists());
         std::fs::remove_dir_all(&scratch).ok();
     }
 

@@ -1,6 +1,6 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5): l'applicazione
-//! Tauri 2 che vive nella barra dei menu e governa il daemon dal canale
-//! amministrativo.
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5, DA6):
+//! l'applicazione Tauri 2 che vive nella barra dei menu e governa il daemon
+//! dal canale amministrativo.
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
 //!   sinistro e apre un menu con il clic destro («Open Totum», «Settings…»,
@@ -14,7 +14,9 @@
 //! - La finestra Connections, con decorazioni e nascosta all'avvio, si apre
 //!   dal popover e da «Open Totum» e si nasconde alla chiusura; da DA4 ha due
 //!   pagine, Connections e le impostazioni, con la navigazione nella barra
-//!   laterale, e da DA4b una terza, Agents, che collega Claude Code e ZCode.
+//!   laterale, da DA4b una terza, Agents, che collega Claude Code e ZCode, e
+//!   da DA6 una quarta, Diagnostics, con i controlli, il log del daemon e il
+//!   report da esportare.
 //!   Su macOS l'applicazione ha l'icona nel Dock soltanto finché è
 //!   visibile.
 //! - La finestra di pairing (D12), con decorazioni, si apre da «Pair a phone»:
@@ -38,6 +40,17 @@
 //!   «Show the welcome again» torna. L'avvio al login è un interruttore solo,
 //!   che registra il daemon con le primitive della libreria e l'applicazione
 //!   con il meccanismo del sistema ([`autostart`]).
+//! - La diagnostica e la disinstallazione (DA6) sono [`diagnostics`] e
+//!   [`uninstall`]: i controlli sono composti nel processo da letture
+//!   tipizzate — del `totum doctor` entrano i livelli, mai i dettagli con i
+//!   percorsi —, il log si legge dal canale a daemon acceso e dalla radice
+//!   sotto lock a daemon fermo, il report e il riassunto non contengono mai
+//!   percorsi, nomi, impronte né identificativi; la disinstallazione è una
+//!   sequenza di passi annunciati alla finestra, che si ferma al primo fallito
+//!   e riprende da lì con «Try again». La finestra di salvataggio e gli
+//!   appunti sono i plugin ufficiali di Tauri, usati dal processo (AD-060);
+//!   nel menu dell'icona «Uninstall Totum…» compare su macOS con il tasto
+//!   Opzione premuto.
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -59,12 +72,14 @@ pub mod autostart;
 mod commands;
 mod connections;
 pub mod daemon;
+pub mod diagnostics;
 mod i18n;
 mod notifications;
 pub mod pairing;
 mod popover;
 mod settings;
 mod tray;
+pub mod uninstall;
 mod welcome;
 
 use std::sync::Arc;
@@ -77,6 +92,17 @@ use crate::settings::{Onboarding, Store};
 
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
+
+/// Un errore di I/O verso l'utente o il registro: il dettaglio tecnico senza
+/// il percorso, che l'errore non porta e l'applicazione non gli aggiunge.
+pub(crate) fn io_detail(error: &std::io::Error) -> String {
+    let kind = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        std::io::ErrorKind::NotFound => "the folder no longer exists",
+        _ => return error.to_string(),
+    };
+    kind.to_owned()
+}
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -91,6 +117,10 @@ pub fn run() {
         // Le notifiche di sistema partono dal processo Rust: la webview non
         // ha il permesso di mostrarne.
         .plugin(tauri_plugin_notification::init())
+        // DA6 (AD-060): la finestra di salvataggio del report e gli appunti
+        // del riassunto, dal processo Rust; la webview non ne ha il permesso.
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::daemon_start,
@@ -122,6 +152,13 @@ pub fn run() {
             commands::pairing_confirm,
             commands::close_pairing,
             commands::pairing_window_visible,
+            commands::diagnostics_view,
+            commands::diagnostics_log,
+            commands::copy_text,
+            commands::export_report,
+            commands::uninstall_plan,
+            commands::uninstall_run,
+            commands::reveal_in_finder,
             commands::quit_app,
         ])
         .setup(|app| {
@@ -151,6 +188,9 @@ pub fn run() {
             // L'aspetto dell'icona e la finestra di pairing seguita: dopo
             // l'icona, così la prima scelta la ridisegna davvero.
             app.manage(tray::Current::default());
+            // DA6: la voce facoltativa del menu e il tasto Opzione seguito.
+            app.manage(tray::Optional::default());
+            app.manage(tray::Hovering::default());
             app.manage(Arc::new(Watcher::new(app.handle().clone())));
             tray::refresh(app.handle());
 

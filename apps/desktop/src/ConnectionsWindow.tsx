@@ -1,6 +1,7 @@
-// La finestra Connections: il contenitore che collega le tre pagine —
-// Connections, gli agenti (DA4b) e le impostazioni (DA4) — allo stato del
-// daemon, alle preferenze dell'applicazione e ai comandi del processo Rust.
+// La finestra Connections: il contenitore che collega le quattro pagine —
+// Connections, gli agenti (DA4b), la diagnostica (DA6) e le impostazioni (DA4)
+// — allo stato del daemon, alle preferenze dell'applicazione e ai comandi del
+// processo Rust.
 //
 // La pagina corrente è decisa dal processo, che ne fa il titolo nativo: la
 // barra laterale la chiede a lui e la webview la rilegge a ogni apertura. Le
@@ -9,9 +10,12 @@
 // adapter sono lette e cambiate dalle funzioni che fermano e riavviano il
 // daemon. Da DA5 anche l'avvio al login si legge dal sistema a ogni apertura —
 // e lo si cambia dal suo interruttore — e «Show the welcome again» riapre il
-// benvenuto.
+// benvenuto. Da DA6 la diagnostica si rilegge all'apertura della sua pagina e
+// con «Run again», e la disinstallazione — aperta dalle impostazioni o dal
+// menu dell'icona — segue i passi che il processo annuncia.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { connectAgent, disconnectAgent, scanAgents } from "./agents/api";
 import type { AgentId, AgentRow } from "./agents/types";
@@ -19,10 +23,15 @@ import { changeAutostart, fetchAutostart, openLoginItems } from "./autostart/api
 import type { AutostartView } from "./autostart/types";
 import { Agents, type AgentFailure, type AgentsBusy } from "./components/Agents";
 import { Connections } from "./components/Connections";
+import { Diagnostics, type DiagnosticsNotice } from "./components/Diagnostics";
 import { Settings, type SettingsBusy } from "./components/Settings";
-import { onWindowShown, toCommandError } from "./daemon/api";
+import { UninstallDialog, type UninstallPhase } from "./components/UninstallDialog";
+import { onWindowShown, quitApp, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
+import { fetchDiagnostics, fetchLog, copyText, exportReport } from "./diagnostics/api";
+import { reportFileName, summaryText } from "./diagnostics/format";
+import type { DiagnosticsView, LogFilter, LogView } from "./diagnostics/types";
 import { fetchPage, showPage, type Page } from "./navigation";
 import { showPairingWindow } from "./pairing/api";
 import {
@@ -40,8 +49,39 @@ import type {
   SettingsPatch,
 } from "./settings/types";
 import { updateSettings, useSettings } from "./settings/useSettings";
+import {
+  fetchUninstallPlan,
+  onUninstallProgress,
+  onUninstallRequested,
+  revealInFinder,
+  runUninstall,
+} from "./uninstall/api";
+import {
+  DEFAULT_CHOICES,
+  mergeProgress,
+  planned,
+  resumeFrom,
+  withStep,
+} from "./uninstall/format";
+import type {
+  StepProgress,
+  UninstallChoices,
+  UninstallPlan,
+  UninstallProgress,
+  UninstallStep,
+} from "./uninstall/types";
+
+/** Il foglio della disinstallazione: in quale momento è, con che piano, che
+ * scelte e che avanzamento. */
+type Uninstall = {
+  phase: UninstallPhase;
+  plan: UninstallPlan;
+  choices: UninstallChoices;
+  progress: UninstallProgress | null;
+};
 
 export function ConnectionsWindow() {
+  const { t, i18n } = useTranslation();
   const daemon = useDaemon();
   const settings = useSettings();
   const [page, setPage] = useState<Page>("connections");
@@ -59,6 +99,14 @@ export function ConnectionsWindow() {
   const [agentBusy, setAgentBusy] = useState<AgentsBusy>(null);
   // Il passo di un collegamento che non è riuscito: sta sulla riga dell'agente.
   const [agentFailure, setAgentFailure] = useState<AgentFailure | null>(null);
+  // La diagnostica (DA6): letta all'apertura della pagina e con «Run again».
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsView | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [log, setLog] = useState<LogView | null>(null);
+  const [readingLog, setReadingLog] = useState(false);
+  const [logFilter, setLogFilter] = useState<LogFilter>("all");
+  const [diagnosticsNotice, setDiagnosticsNotice] = useState<DiagnosticsNotice | null>(null);
+  const [uninstall, setUninstall] = useState<Uninstall | null>(null);
 
   const failed = useCallback((failure: unknown) => console.error(failure), []);
 
@@ -98,6 +146,53 @@ export function ConnectionsWindow() {
     }
   }, []);
 
+  // Una risposta del log vale soltanto se nel frattempo non è cambiato il
+  // filtro: quella di un filtro vecchio si lascia perdere.
+  const filter = useRef<LogFilter>("all");
+  const logTicket = useRef(0);
+
+  const readLog = useCallback(async (at: LogFilter) => {
+    const request = ++logTicket.current;
+    setReadingLog(true);
+    try {
+      const table = await fetchLog(at);
+      if (request === logTicket.current) {
+        setLog(table);
+      }
+    } catch (failure: unknown) {
+      // Il comando risponde sempre con una tabella; un rifiuto è del canale
+      // verso il processo, e la tabella dice che il log non si è potuto leggere.
+      if (request === logTicket.current) {
+        setLog({ available: false, records: [], truncated: false, fromDaemon: false });
+        console.error(failure);
+      }
+    } finally {
+      if (request === logTicket.current) {
+        setReadingLog(false);
+      }
+    }
+  }, []);
+
+  const readDiagnostics = useCallback(async () => {
+    setChecking(true);
+    try {
+      setDiagnostics(await fetchDiagnostics());
+    } catch (failure: unknown) {
+      // Una lettura che non riesce è un errore della pagina: i controlli non
+      // si inventano.
+      setDiagnostics(null);
+      setPageError(toCommandError(failure));
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  // I controlli e la tabella del log, letti insieme, come all'apertura e con
+  // «Run again». Il log, a daemon fermo, si legge sotto lock: mai in polling.
+  const refreshDiagnostics = useCallback(async () => {
+    await Promise.all([readDiagnostics(), readLog(filter.current)]);
+  }, [readDiagnostics, readLog]);
+
   // La pagina, l'ascolto e l'avvio al login si rileggono a ogni apertura: una
   // finestra mostrata prima del suo caricamento avrebbe perso l'evento, la
   // pagina può essere cambiata dal menu dell'icona o dal popover, e le
@@ -114,7 +209,12 @@ export function ConnectionsWindow() {
     };
     const shown = () => {
       fetchPage()
-        .then(setPage)
+        .then((next) => {
+          setPage(next);
+          if (next === "diagnostics") {
+            void refreshDiagnostics();
+          }
+        })
         .catch(failed);
       void readChannel();
       void readAgents();
@@ -128,13 +228,17 @@ export function ConnectionsWindow() {
         unlisten();
       }
     };
-  }, [failed, readChannel, readAgents, readAutostart]);
+  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics]);
 
   // La barra laterale mostra la pagina subito e lo dice al processo, che ne
   // cambia il titolo nativo; la rilettura all'apertura conferma.
   const navigate = (next: Page) => {
     setPage(next);
     showPage(next).catch((failure: unknown) => setPageError(toCommandError(failure)));
+    if (next === "diagnostics") {
+      setDiagnosticsNotice(null);
+      void refreshDiagnostics();
+    }
   };
 
   // Collegare o scollegare un agente: la conferma è già stata data nel
@@ -225,6 +329,127 @@ export function ConnectionsWindow() {
     }
   };
 
+  // Il filtro della tabella: cambiarlo rilegge il log, dal daemon o dalla
+  // radice, col livello minimo nuovo.
+  const changeFilter = (next: LogFilter) => {
+    filter.current = next;
+    setLogFilter(next);
+    void readLog(next);
+  };
+
+  // «Copy summary»: il riassunto è composto qui, nella lingua dell'interfaccia,
+  // dai dati tipizzati della pagina; il processo lo porta negli appunti.
+  const copySummary = async () => {
+    if (diagnostics === null) {
+      return;
+    }
+    setPageError(null);
+    setDiagnosticsNotice(null);
+    try {
+      await copyText(summaryText(diagnostics, t, i18n.language));
+      setDiagnosticsNotice("copied");
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    }
+  };
+
+  // «Export report…»: il processo rilegge tutto e chiede dove salvare. Una
+  // finestra chiusa non è un errore e non dice nulla.
+  const exportDiagnosticReport = async () => {
+    setPageError(null);
+    setDiagnosticsNotice(null);
+    try {
+      if (await exportReport(reportFileName())) {
+        setDiagnosticsNotice("reportSaved");
+      }
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    }
+  };
+
+  // La disinstallazione (DA6): il foglio si apre dalle impostazioni o dal
+  // menu dell'icona, con il piano letto dal processo; i passi poi arrivano
+  // dall'evento, uno stato alla volta, e l'esito dal comando.
+  // Le righe degli agenti dicono chi è collegato: la lettura che le ha
+  // rifiutate si rifà aprendo il foglio, così nomina gli agenti giusti.
+  const agentsRead = useRef<AgentRow[] | null>(null);
+  useEffect(() => {
+    agentsRead.current = agentRows;
+  }, [agentRows]);
+
+  const openUninstall = useCallback(async () => {
+    if (agentsRead.current === null) {
+      void readAgents();
+    }
+    let plan: UninstallPlan;
+    try {
+      plan = await fetchUninstallPlan();
+    } catch (failure: unknown) {
+      plan = { phones: null, programRemoval: "uninstaller" };
+      console.error(failure);
+    }
+    setUninstall({ phase: "choosing", plan, choices: DEFAULT_CHOICES, progress: null });
+  }, [readAgents]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlistens: UnlistenFn[] = [];
+    const keep = (unlisten: UnlistenFn) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistens.push(unlisten);
+      }
+    };
+    const requested = () => void openUninstall();
+    const progressed = (step: StepProgress) =>
+      setUninstall((current) =>
+        current === null || current.progress === null
+          ? current
+          : { ...current, progress: withStep(current.progress, step) },
+      );
+    onUninstallRequested(requested).then(keep, failed);
+    onUninstallProgress(progressed).then(keep, failed);
+    return () => {
+      disposed = true;
+      for (const unlisten of unlistens) {
+        unlisten();
+      }
+    };
+  }, [failed, openUninstall]);
+
+  // `from` è il passo da cui riprendere dopo un fallimento; `null` per
+  // cominciare, con i passi selezionati già in attesa sotto gli occhi.
+  const startUninstall = async (from: UninstallStep | null) => {
+    const current = uninstall;
+    if (current === null) {
+      return;
+    }
+    setPageError(null);
+    setDiagnosticsNotice(null);
+    const base = from === null ? planned(current.choices) : (current.progress ?? planned(current.choices));
+    setUninstall({ ...current, phase: "running", progress: base });
+    try {
+      const progress = await runUninstall(current.choices, from);
+      setUninstall((latest) =>
+        latest === null
+          ? latest
+          : {
+              ...latest,
+              progress: mergeProgress(latest.progress, progress),
+              phase: progress.finished ? "done" : "stopped",
+            },
+      );
+    } catch (failure: unknown) {
+      // Il processo non ha eseguito: lo si dice sulla pagina, senza passi.
+      setUninstall(null);
+      setPageError(toCommandError(failure));
+    }
+  };
+
+  const quit = () => void quitApp().catch(failed);
+  const showInFinder = () => void revealInFinder().catch(failed).then(quit);
+
   const dismiss = () => {
     setPageError(null);
     setAgentsError(null);
@@ -252,7 +477,31 @@ export function ConnectionsWindow() {
         onStart={() => void daemon.start()}
         onRescan={() => void readAgents()}
         onNavigate={navigate}
+        onDiagnostics={() => navigate("diagnostics")}
         onDismissError={dismiss}
+      />
+    );
+  }
+
+  if (page === "diagnostics") {
+    return (
+      <Diagnostics
+        daemon={daemon.view}
+        diagnostics={diagnostics}
+        checking={checking}
+        log={log}
+        filter={logFilter}
+        readingLog={readingLog}
+        notice={diagnosticsNotice}
+        error={pageError ?? daemon.error}
+        onNavigate={navigate}
+        onRunAgain={() => void refreshDiagnostics()}
+        onFilter={changeFilter}
+        onCopy={() => void copySummary()}
+        onExport={() => void exportDiagnosticReport()}
+        onStart={() => void daemon.start()}
+        onDismissError={dismiss}
+        onDismissNotice={() => setDiagnosticsNotice(null)}
       />
     );
   }
@@ -279,6 +528,27 @@ export function ConnectionsWindow() {
         onChannel={(enabled) => void applyChannel(enabled)}
         onRestart={() => void daemon.restart()}
         onReset={() => void reset()}
+        onUninstall={() => void openUninstall()}
+        uninstall={
+          uninstall === null ? null : (
+            <UninstallDialog
+              phase={uninstall.phase}
+              plan={uninstall.plan}
+              agents={(agentRows ?? []).filter((row) => row.configured).map((row) => row.id)}
+              choices={uninstall.choices}
+              progress={uninstall.progress}
+              onChoices={(choices) =>
+                setUninstall((current) => (current === null ? current : { ...current, choices }))
+              }
+              onConfirm={() => void startUninstall(null)}
+              onCancel={() => setUninstall(null)}
+              onRetry={() => void startUninstall(resumeFrom(uninstall.progress ?? planned(uninstall.choices)))}
+              onClose={() => setUninstall(null)}
+              onShowInFinder={showInFinder}
+              onQuit={quit}
+            />
+          )
+        }
         onDismissError={dismiss}
         onDismissOutcome={() => setOutcome(null)}
       />
