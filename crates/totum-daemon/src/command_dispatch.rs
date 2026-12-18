@@ -351,6 +351,9 @@ impl CommandRecord {
             state: self.state,
             outcome: self.outcome.clone(),
             error: self.error.clone(),
+            // La sessione nata da un avvio (N1) arriva con N3: fino ad allora
+            // nessun comando dell'hub ne dichiara una.
+            session_id: None,
         }
     }
 }

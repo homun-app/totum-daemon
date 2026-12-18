@@ -53,6 +53,13 @@ stato appena scoperto dalla discovery), capability insieme efficace e assente
 (`session-update-also-declared.json`) e prodotto mancante dalla vista
 (`session-update-missing-product.json`).
 
+Di N1 (AD-059): `command-receipt-session-id-early.json`, una ricevuta
+`dispatched` che nomina la sessione nata, perché `sessionId` si scrive
+soltanto con `succeeded`, `failed` e `outcomeUnknown`. Gli altri rifiuti di
+N1 — prompt vuoto o con caratteri di controllo, `cwd` relativo, vuoto o con
+NUL, elenco dei progetti fuori ordine, ripetuto o oltre i limiti — sono
+costruiti nelle prove.
+
 I casi fuori limite (65 capability, testo oltre 4096 caratteri, messaggio oltre
 64 KiB) sono costruiti nei test per restare leggibili.
 
@@ -82,6 +89,23 @@ record — tempo, livello, codice e identificativi opachi — con `truncated`, e
 ha un campo dove stare; `logError` porta il solo codice `logUnavailable` con
 un dettaglio breve; lo `statusReport` porta lo stato del log, `available`
 oppure `unavailable`.
+
+Di N1 (AD-059, `docs/new-session.md`), verificate da `n1_acceptance.rs` e
+`n1_wire.rs` e nell'elenco `VALID_FIXTURES` di `fixtures.rs`:
+`start-session.json`, l'avvio di una sessione richiesta dal controller con
+tutti i campi, `list-projects.json`, la richiesta senza campi dell'elenco dei
+progetti, e `project-list.json`, la risposta con la correlazione uguale
+all'`id` della richiesta — voci in ordine di identificativo, la prima con
+`label` e due agenti, la seconda senza etichetta e con un agente —; sulla
+superficie dell'adapter `session-start.json`, con il solo percorso del
+contratto in `cwd`, e i tre esiti in `session-start-result-started.json` —
+`started` con il descrittore completo della sessione nata, che non dichiara
+`startTask` e dichiara assenti `pause`, `resume` e `retry` —,
+`session-start-result-failed.json`, senza sessione, e
+`session-start-result-outcome-unknown.json`, con la sessione in stato
+`unknown`. `command-receipt-start-session.json` è la ricevuta `succeeded` di
+un avvio, con il `sessionId` della sessione nata. I percorsi sono inventati e
+valgono come assoluti sui tre sistemi.
 
 ## `incompatible/`
 

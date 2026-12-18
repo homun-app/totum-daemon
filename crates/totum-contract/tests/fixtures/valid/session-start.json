@@ -1,0 +1,11 @@
+{
+  "surface": "adapter",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-start",
+  "type": "sessionStart",
+  "operationId": "totum.op.cmd-1765800123456-4242-3",
+  "projectId": "prj.5e1d9c4b7a3028f6",
+  "cwd": "/work/example-project",
+  "prompt": "Explain what changes in this branch.",
+  "expiresAtUnixMs": 1765800780000
+}

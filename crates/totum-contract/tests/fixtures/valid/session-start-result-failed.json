@@ -1,0 +1,15 @@
+{
+  "surface": "adapter",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-session-start-failed",
+  "type": "sessionStartResult",
+  "operationId": "totum.op.cmd-1765800123456-4242-4",
+  "outcome": {
+    "outcome": "failed",
+    "error": {
+      "code": "targetUnavailable",
+      "retryable": true,
+      "detail": "runtime not reachable"
+    }
+  }
+}

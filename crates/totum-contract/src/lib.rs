@@ -38,6 +38,18 @@
 //! opachi, mai testo libero — rifiuta con `logError` quando il log non è
 //! disponibile, e lo `statusReport` porta lo stato del log.
 //!
+//! Dal N1 (AD-059) un controller può chiedere di avviare una sessione: sulla
+//! superficie B `startSession` è un comando senza sessione — agente, progetto
+//! dell'elenco locale e primo prompt — con le ricevute dei comandi, che ora
+//! portano l'identificatore della sessione nata (`sessionId`), e
+//! `listProjects`/`projectList` chiedono e ricevono dove si può avviare. Sulla
+//! superficie C `sessionStart` porta all'adapter il solo percorso del
+//! contratto, `cwd`, e `sessionStartResult` ne riporta l'esito con il
+//! descrittore della sessione. `ControllerAction` nomina l'azione concessa che
+//! l'autorizzazione richiede. Il contratto fissa il formato; concedere
+//! l'azione, risolvere il progetto in un percorso e applicare l'esito al
+//! catalogo appartiene all'hub. Le versioni restano `1.0` sulle tre superfici.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -76,10 +88,10 @@ pub use surface_a::{
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,
-    CommandReceipt, CommandState, CommandSubmit, Heartbeat, RequestDescriptor, RequestKind,
-    RequestState, RequestUpdate, ResyncReason, ResyncRequired, RiskBasis, RiskClass, SessionUpdate,
-    SessionView, StreamCursor, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot,
-    StructuredAction,
+    CommandReceipt, CommandState, CommandSubmit, ControllerAction, Heartbeat, ListProjects,
+    ProjectList, ProjectView, RequestDescriptor, RequestKind, RequestState, RequestUpdate,
+    ResyncReason, ResyncRequired, RiskBasis, RiskClass, SessionUpdate, SessionView, StartSession,
+    StreamCursor, StreamDelivery, StreamOpen, StreamResumed, StreamSnapshot, StructuredAction,
 };
 pub use surface_c::{
     AdapterHello, Attach, CompletionReason, ConversationRef, Detach, Discover, DiscoveryHint,
@@ -87,8 +99,9 @@ pub use surface_c::{
     Operation, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
     OperationResult, Ping, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
     RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
-    SessionEventKind, SessionMode, SessionState, Shutdown, ShutdownReason, UnavailableCapability,
-    UnavailableCapabilityReason, UnknownOutcomeReason, negotiate_adapter_handshake,
+    SessionEventKind, SessionMode, SessionStart, SessionStartOutcome, SessionStartResult,
+    SessionState, Shutdown, ShutdownReason, UnavailableCapability, UnavailableCapabilityReason,
+    UnknownOutcomeReason, negotiate_adapter_handshake,
 };
 pub use version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SUPPORTED_RANGE, ADMIN_SURFACE_VERSION,

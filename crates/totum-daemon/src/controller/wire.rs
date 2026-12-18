@@ -235,6 +235,8 @@ pub(crate) fn denial_receipt(command_id: &CommandId, error: &AuthzError) -> Comm
         state: CommandState::Rejected,
         outcome: None,
         error: Some(ProtocolError::new(code, retryable).with_detail(detail)),
+        // Un rifiuto non è uno stato finale: la ricevuta non nomina sessioni.
+        session_id: None,
     }
 }
 

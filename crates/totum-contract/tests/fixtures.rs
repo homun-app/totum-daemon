@@ -18,7 +18,7 @@ const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const VALID_FIXTURES: [&str; 45] = [
+const VALID_FIXTURES: [&str; 53] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
@@ -64,6 +64,14 @@ const VALID_FIXTURES: [&str; 45] = [
     "valid/resync-required.json",
     "valid/stream-delivery.json",
     "valid/heartbeat.json",
+    "valid/start-session.json",
+    "valid/list-projects.json",
+    "valid/project-list.json",
+    "valid/session-start.json",
+    "valid/session-start-result-started.json",
+    "valid/session-start-result-failed.json",
+    "valid/session-start-result-outcome-unknown.json",
+    "valid/command-receipt-start-session.json",
 ];
 
 fn fixture_path(relative: &str) -> PathBuf {
@@ -774,6 +782,11 @@ fn invalid_fixtures_are_refused_with_structured_errors() {
     assert!(matches!(
         decode_error("invalid/lookup-mismatch.json"),
         DecodeError::InvalidField { field, .. } if field == "result.commandId"
+    ));
+    // Di N1: la sessione nata si scrive soltanto in una ricevuta finale.
+    assert!(matches!(
+        decode_error("invalid/command-receipt-session-id-early.json"),
+        DecodeError::InvalidField { field, .. } if field == "sessionId"
     ));
 }
 

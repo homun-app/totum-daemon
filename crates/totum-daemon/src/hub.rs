@@ -1838,6 +1838,7 @@ fn rejection(command_id: &CommandId, error: ProtocolError) -> CommandReceipt {
         state: CommandState::Rejected,
         outcome: None,
         error: Some(error),
+        session_id: None,
     }
 }
 

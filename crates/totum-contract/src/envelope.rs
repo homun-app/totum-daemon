@@ -90,6 +90,11 @@ pub enum MessageType {
     OperationAccepted,
     OperationRejected,
     OperationResult,
+    /// Avvio di una nuova sessione, hub → adapter, e l'esito comunicato più
+    /// tardi dall'adapter (N1, AD-059). L'accettazione e il rifiuto immediato
+    /// riusano `operationAccepted` e `operationRejected`.
+    SessionStart,
+    SessionStartResult,
     Health,
     Ping,
     Pong,
@@ -107,6 +112,13 @@ pub enum MessageType {
     ResyncRequired,
     StreamDelivery,
     Heartbeat,
+    /// Avvio di una nuova sessione dal controller e consultazione
+    /// dell'elenco dei progetti (N1, AD-059): `startSession` condivide con i
+    /// comandi lo spazio degli identificatori, `listProjects` non ha campi e
+    /// `projectList` è la sua risposta.
+    StartSession,
+    ListProjects,
+    ProjectList,
 }
 
 impl MessageType {
@@ -148,6 +160,8 @@ impl MessageType {
             Self::OperationAccepted => "operationAccepted",
             Self::OperationRejected => "operationRejected",
             Self::OperationResult => "operationResult",
+            Self::SessionStart => "sessionStart",
+            Self::SessionStartResult => "sessionStartResult",
             Self::Health => "health",
             Self::Ping => "ping",
             Self::Pong => "pong",
@@ -165,6 +179,9 @@ impl MessageType {
             Self::ResyncRequired => "resyncRequired",
             Self::StreamDelivery => "streamDelivery",
             Self::Heartbeat => "heartbeat",
+            Self::StartSession => "startSession",
+            Self::ListProjects => "listProjects",
+            Self::ProjectList => "projectList",
         }
     }
 
@@ -203,7 +220,10 @@ impl MessageType {
             | Self::StreamResumed
             | Self::ResyncRequired
             | Self::StreamDelivery
-            | Self::Heartbeat => ApiSurface::Controller,
+            | Self::Heartbeat
+            | Self::StartSession
+            | Self::ListProjects
+            | Self::ProjectList => ApiSurface::Controller,
             _ => ApiSurface::Adapter,
         }
     }
@@ -255,6 +275,8 @@ impl MessageType {
             "operationAccepted" => Self::OperationAccepted,
             "operationRejected" => Self::OperationRejected,
             "operationResult" => Self::OperationResult,
+            "sessionStart" => Self::SessionStart,
+            "sessionStartResult" => Self::SessionStartResult,
             "health" => Self::Health,
             "ping" => Self::Ping,
             "pong" => Self::Pong,
@@ -271,6 +293,9 @@ impl MessageType {
             "resyncRequired" => Self::ResyncRequired,
             "streamDelivery" => Self::StreamDelivery,
             "heartbeat" => Self::Heartbeat,
+            "startSession" => Self::StartSession,
+            "listProjects" => Self::ListProjects,
+            "projectList" => Self::ProjectList,
             _ => return None,
         };
         if message_type.surface() == surface {
@@ -296,7 +321,9 @@ impl MessageType {
             | Self::LogRecords
             | Self::LogError
             | Self::StreamSnapshot
-            | Self::StreamResumed => Correlation::Required,
+            | Self::StreamResumed
+            // `projectList` risponde a `listProjects` (N1).
+            | Self::ProjectList => Correlation::Required,
             // `resyncRequired` risponde a uno `streamOpen` oppure arriva, senza
             // richiesta, a uno stream aperto quando i grant cambiano.
             Self::ResyncRequired => Correlation::Optional,

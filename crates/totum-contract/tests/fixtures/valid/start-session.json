@@ -1,0 +1,12 @@
+{
+  "surface": "controller",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-start-session",
+  "type": "startSession",
+  "commandId": "cmd-1765800123456-4242-3",
+  "productId": "example-product",
+  "projectId": "prj.5e1d9c4b7a3028f6",
+  "prompt": "Explain what changes in this branch.",
+  "confirmed": true,
+  "expiresAtUnixMs": 1765800780000
+}

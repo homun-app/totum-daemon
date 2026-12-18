@@ -1037,6 +1037,7 @@ mod tests {
                 state: CommandState::Succeeded,
                 outcome: None,
                 error: None,
+                session_id: None,
             }),
             "Comando cmd-1-2-3: succeeded"
         );
@@ -1049,6 +1050,7 @@ mod tests {
                     totum_contract::ErrorCode::PermissionDenied,
                     false
                 )),
+                session_id: None,
             }),
             "Comando cmd-1-2-3: rejected (permissionDenied)"
         );
