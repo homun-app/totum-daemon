@@ -44,24 +44,40 @@ pub fn neutralize(value: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Oltre `max` caratteri restano l'inizio, `…` e la fine del testo: la coda
+/// è un quarto del budget più un carattere, 65 su 256 come l'adapter di Claude
+/// Code, perché la parte che conta di un comando lungo è spesso in coda e chi
+/// approva deve vederla. Si taglia fra un carattere e l'altro, mai dentro uno.
+/// Con un budget troppo piccolo per testa, ellisse e coda restano i primi
+/// caratteri.
 pub fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
+    let count = value.chars().count();
+    if count <= max {
         return value.to_string();
     }
-    if max <= 3 {
+    if max < 3 {
         return value.chars().take(max).collect();
     }
-    let head: String = value.chars().take(max - 2).collect();
-    let tail: String = value
-        .chars()
-        .rev()
-        .take(1)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    format!("{head}…{tail}")
+    let (head_chars, tail_chars) = head_and_tail(max);
+    let mut shown: String = value.chars().take(head_chars).collect();
+    shown.push('…');
+    shown.extend(value.chars().skip(count - tail_chars));
+    shown
 }
+
+/// Quanto resta dell'inizio e della fine oltre `max` caratteri: testa,
+/// un'ellisse e una coda di un quarto del budget più un carattere.
+const fn head_and_tail(max: usize) -> (usize, usize) {
+    let tail_chars = max / 4 + 1;
+    (max - 1 - tail_chars, tail_chars)
+}
+
+// Alla lunghezza di una descrizione di permesso, un testo breve del
+// contratto, testa e coda sono quelle dell'adapter di Claude Code.
+const _: () = {
+    let (head_chars, tail_chars) = head_and_tail(256);
+    assert!(head_chars == 190 && tail_chars == 65);
+};
 
 pub fn short_description(value: &str, max: usize) -> String {
     let cleaned = neutralize(value);
@@ -165,6 +181,50 @@ mod tests {
         assert_eq!(short_description("a\u{061C}b", 256), "a b");
         assert!(short_description(&"x".repeat(500), 256).chars().count() <= 256);
         assert_eq!(short_description("\u{200B}", 256), "Azione richiesta");
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_head_and_a_tail_that_shows_how_it_ends() {
+        // Entro il limite il testo resta intero; oltre, restano i primi 190
+        // caratteri, un'ellisse e gli ultimi 65, come nell'adapter di Claude
+        // Code: la fine di un comando lungo si vede.
+        let fits = "y".repeat(256);
+        assert_eq!(truncate_chars(&fits, 256), fits);
+        // Un comando lungo, di cui la parte pericolosa sta in coda.
+        let command = "rm -rf /tmp/build";
+        let long = format!("{}{}{command}", "a".repeat(240), "b".repeat(20));
+        assert_eq!(long.chars().count(), 277);
+        assert_eq!(
+            truncate_chars(&long, 256),
+            format!(
+                "{}…{}{}{command}",
+                "a".repeat(190),
+                "a".repeat(28),
+                "b".repeat(20)
+            )
+        );
+        let cut = truncate_chars(&long, 256);
+        assert_eq!(cut.chars().count(), 256);
+        assert_eq!(cut.matches('…').count(), 1);
+        assert_eq!(
+            short_description(&long, 300),
+            truncate_chars(&long, 256),
+            "oltre 256 il limite è quello del contratto"
+        );
+        // La coda segue il budget: 88, un'ellisse e 31 su 120.
+        let label = truncate_chars(&"n".repeat(200), 120);
+        assert_eq!(label, format!("{}…{}", "n".repeat(88), "n".repeat(31)));
+        assert_eq!(label.chars().count(), 120);
+        // Si taglia fra un carattere e l'altro, mai dentro uno.
+        let wide = truncate_chars(&"⚡".repeat(300), 256);
+        assert_eq!(wide, format!("{}…{}", "⚡".repeat(190), "⚡".repeat(65)));
+        assert_eq!(wide.chars().count(), 256);
+        // Un budget minimo, dove testa, ellisse e coda non entrano.
+        for max in 0..3 {
+            assert_eq!(truncate_chars(&long, max), "a".repeat(max), "{max}");
+        }
+        assert_eq!(truncate_chars(&long, 3), "a…d");
+        assert_eq!(truncate_chars(&long, 4), "a…ld");
     }
 
     #[test]

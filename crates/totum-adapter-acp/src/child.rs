@@ -60,6 +60,7 @@ mod tests {
             observe_root: PathBuf::from("/tmp/work"),
             home: home.map(PathBuf::from),
             path: path.map(OsString::from),
+            hook_socket: None,
             decision_timeout: Duration::from_secs(5),
         }
     }

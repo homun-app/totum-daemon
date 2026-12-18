@@ -18,6 +18,8 @@
 //!   è JSON e una oltre il limite di lettura; subito dopo richiede
 //!   `fs/read_text_file`, manda una notifica sconosciuta e un aggiornamento
 //!   per una sessione ignota;
+//! - `--exit-at-start`: termina appena avviato, prima di leggere o rispondere
+//!   a `initialize` (l'handshake non si completa);
 //! - `--exit-on-prompt`: termina appena riceve `session/prompt`;
 //! - `--refuse <sessione>`: `session/resume` e `session/load` rispondono con
 //!   un errore per quella sessione.
@@ -72,6 +74,7 @@ struct Options {
     slow_init_ms: u64,
     auth_required: bool,
     garbage: bool,
+    exit_at_start: bool,
     exit_on_prompt: bool,
     refuse: Option<String>,
 }
@@ -88,6 +91,7 @@ impl Options {
             slow_init_ms: 0,
             auth_required: false,
             garbage: false,
+            exit_at_start: false,
             exit_on_prompt: false,
             refuse: None,
         };
@@ -117,6 +121,7 @@ impl Options {
                 }
                 "--auth-required" => options.auth_required = true,
                 "--garbage" => options.garbage = true,
+                "--exit-at-start" => options.exit_at_start = true,
                 "--exit-on-prompt" => options.exit_on_prompt = true,
                 "--refuse" => options.refuse = Some(value()?),
                 other => return Err(format!("unknown argument: {other}")),
@@ -525,6 +530,11 @@ fn main() -> ExitCode {
         next_request_id: 0,
     };
     agent.record("EVT", &format!("pid {}", std::process::id()));
+    if agent.options.exit_at_start {
+        // Sparisce prima di rispondere a `initialize`: per l'adapter è un
+        // figlio che parte e termina senza completare l'handshake.
+        return ExitCode::SUCCESS;
+    }
     let mut reader = BufReader::new(io::stdin());
     // La lettura si chiude da sola: quando l'adapter termina, il suo lato
     // dello standard input dell'agente si chiude e la lettura giunge alla fine.

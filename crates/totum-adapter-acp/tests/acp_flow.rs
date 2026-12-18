@@ -647,6 +647,30 @@ fn fake_count(h: &Harness, kind: &str, needle: &str) -> usize {
         .count()
 }
 
+/// Attende che una lettura del registro dell'agente finto dia il valore
+/// atteso. L'adapter scrive all'agente e risponde all'hub senza attendere che
+/// l'agente abbia letto: subito dopo una risposta all'hub il registro può
+/// restare indietro di un istante, e una lettura immediata è una corsa.
+fn wait_log<T: PartialEq + std::fmt::Debug>(
+    h: &mut Harness,
+    what: &str,
+    read: impl Fn(&Harness) -> T,
+    expected: T,
+) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let found = read(h);
+        if found == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {found:?}, atteso {expected:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn assert_no_secrets(h: &Harness) {
     let transcript = h.transcript();
     for secret in SECRETS {
@@ -925,9 +949,11 @@ fn approvals_use_single_use_options() {
         &approval,
         RequestResolution::Applied,
     );
-    assert_eq!(
-        fake_events(h, "permission s-alpha "),
-        vec!["permission s-alpha {\"optionId\":\"allow\",\"outcome\":\"selected\"}".to_string()]
+    wait_log(
+        h,
+        "permesso di alpha",
+        |h| fake_events(h, "permission s-alpha "),
+        vec!["permission s-alpha {\"optionId\":\"allow\",\"outcome\":\"selected\"}".to_string()],
     );
     wait_state(h, "alpha di nuovo al lavoro", &alpha, SessionState::Working);
     wait_state(h, "alpha a fine turno", &alpha, SessionState::Input);
@@ -999,9 +1025,11 @@ fn approvals_use_single_use_options() {
         &approval,
         RequestResolution::Applied,
     );
-    assert_eq!(
-        fake_events(h, "permission s-beta "),
-        vec!["permission s-beta {\"optionId\":\"reject\",\"outcome\":\"selected\"}".to_string()]
+    wait_log(
+        h,
+        "permesso di beta",
+        |h| fake_events(h, "permission s-beta "),
+        vec!["permission s-beta {\"optionId\":\"reject\",\"outcome\":\"selected\"}".to_string()],
     );
 
     // `s-gamma`: senza `reject_once` il rifiuto è `cancelled`.
@@ -1028,9 +1056,11 @@ fn approvals_use_single_use_options() {
         )),
         OperationOutcome::Succeeded { summary: None }
     );
-    assert_eq!(
-        fake_events(h, "permission s-gamma "),
-        vec!["permission s-gamma {\"outcome\":\"cancelled\"}".to_string()]
+    wait_log(
+        h,
+        "permesso di gamma",
+        |h| fake_events(h, "permission s-gamma "),
+        vec!["permission s-gamma {\"outcome\":\"cancelled\"}".to_string()],
     );
 
     // In tutto il registro `allow_always` e `reject_always` non sono mai
@@ -1064,14 +1094,18 @@ fn an_undecided_approval_expires_as_a_rejection() {
     done(reply(h, "expire", &session, &input, "ciao"));
     let approval = wait_request(h, "approvazione", &session, RequestKind::Approval);
     // Un titolo lungo è troncato: la descrizione resta entro i 256 caratteri
-    // del contratto, con la categoria in testa e l'ultimo carattere in coda.
+    // del contratto, con la categoria in testa e, in coda, un'ellisse e gli
+    // ultimi 65 caratteri del titolo, come nell'adapter di Claude Code.
     let description = approval.action.description.as_str();
     assert_eq!(description.chars().count(), 256);
     assert!(
         description.starts_with("Esecuzione di un comando o di codice: Run shell command: "),
         "{description}"
     );
-    assert!(description.ends_with("…x"), "{description}");
+    assert!(
+        description.ends_with(&format!("…{}", "x".repeat(65))),
+        "{description}"
+    );
     let expires_at = approval.expires_at_unix_ms.expect("scadenza dichiarata");
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1089,9 +1123,11 @@ fn an_undecided_approval_expires_as_a_rejection() {
         &approval,
         RequestResolution::OutcomeUnknown,
     );
-    assert_eq!(
-        fake_events(h, "permission s-expire "),
-        vec!["permission s-expire {\"optionId\":\"reject\",\"outcome\":\"selected\"}".to_string()]
+    wait_log(
+        h,
+        "permesso scaduto",
+        |h| fake_events(h, "permission s-expire "),
+        vec!["permission s-expire {\"optionId\":\"reject\",\"outcome\":\"selected\"}".to_string()],
     );
     wait_state(h, "di nuovo al lavoro", &session, SessionState::Working);
     assert_no_secrets(h);
@@ -1138,13 +1174,17 @@ fn stop_cancels_pending_permissions_and_observes_cancelled() {
         &approval,
         RequestResolution::OutcomeUnknown,
     );
-    assert_eq!(
-        fake_events(h, "permission s-stop "),
-        vec!["permission s-stop {\"outcome\":\"cancelled\"}".to_string()]
+    wait_log(
+        h,
+        "permesso annullato",
+        |h| fake_events(h, "permission s-stop "),
+        vec!["permission s-stop {\"outcome\":\"cancelled\"}".to_string()],
     );
-    assert_eq!(
-        fake_events(h, "cancel s-stop"),
-        vec!["cancel s-stop".to_string()]
+    wait_log(
+        h,
+        "annullamento del turno",
+        |h| fake_events(h, "cancel s-stop"),
+        vec!["cancel s-stop".to_string()],
     );
     wait_state(h, "in pausa", &session, SessionState::Paused);
     assert_eq!(
@@ -1197,7 +1237,12 @@ fn stop_is_unknown_without_a_running_turn_or_without_an_answer() {
         "l'esito incerto non attende la scadenza: {:?}",
         started.elapsed()
     );
-    assert_eq!(fake_count(h, "IN", "\"method\":\"session/cancel\""), 1);
+    wait_log(
+        h,
+        "annullamento su sessione ferma",
+        |h| fake_count(h, "IN", "\"method\":\"session/cancel\""),
+        1,
+    );
 
     // Con un turno che non risponde, l'esito è incerto dopo la scadenza
     // dell'operazione.
@@ -1554,7 +1599,12 @@ fn an_invalid_reply_is_rejected_without_a_prompt() {
     assert!(fake_requests(h, "session/prompt").is_empty());
     ping(h);
     done(reply(h, "valid", &session, &input, "ciao"));
-    assert_eq!(fake_requests(h, "session/prompt").len(), 1);
+    wait_log(
+        h,
+        "prompt della risposta valida",
+        |h| fake_requests(h, "session/prompt").len(),
+        1,
+    );
     assert!(shutdown(h).success());
 }
 

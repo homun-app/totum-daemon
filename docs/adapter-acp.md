@@ -3,7 +3,9 @@
 Stato: primo incremento del 18 dicembre 2026, implementato in
 `crates/totum-adapter-acp` come libreria e binario, non ancora abilitato nel
 daemon; questo documento descrive ciò che il crate fa oggi. Decisione:
-AD-056.
+AD-056. Il secondo incremento — gli hook di Gemini CLI per le sessioni del
+terminale, AD-057 — è descritto in
+[adapter-acp-gemini-hooks.md](adapter-acp-gemini-hooks.md).
 
 ## Scopo
 
@@ -23,8 +25,9 @@ su stdio. Cambia soltanto il protocollo del figlio: JSON-RPC 2.0 ACP invece di
 - Abilitazione nel daemon: nessuna modifica a `administration/adapters.rs`,
   ad `adapters.json`, alla CLI o all'applicazione desktop. Arriva in un passo
   successivo, dopo l'integrazione di DA4b.
-- Hook degli agenti (`BeforeTool` di Gemini e simili): le sessioni avviate a
-  mano nel terminale dell'utente non sono osservate.
+- Decisioni da remoto sugli hook degli agenti (`BeforeTool` di Gemini e
+  simili): dal secondo incremento (AD-057) le sessioni avviate a mano nel
+  terminale sono osservate soltanto come stato, con gli hook di Gemini CLI.
 - Lettura della cronologia, dei file, dei diff; avvio di nuovi task
   (`startTask` resta non disponibile, la superficie C non ha l'operazione).
 - Autenticazione: l'adapter non invia mai `authenticate`, non legge né passa
@@ -48,12 +51,16 @@ vuoto (come per ZCode).
 | `--home <percorso>` | no | `HOME` del figlio (credenziali OAuth già salvate dall'agente) |
 | `--path <valore>` | no | `PATH` del figlio |
 | `--decision-timeout-ms <n>` | no | come ZCode: 1 000–300 000, predefinito 300 000 |
+| `--hook-socket <percorso>` | no | dal secondo incremento (AD-057), su macOS e Linux: socket locale su cui `totum-gemini-hook` inoltra lo stato delle sessioni del terminale |
 
 Il profilo aggiunge i propri argomenti dopo gli `--agent-arg`: per `gemini`
 è `--acp`. Il figlio lavora con la radice osservata come directory corrente e
 con l'ambiente ridotto da `env_clear` a soltanto `HOME`, `PATH` e
 `NO_COLOR=1`, composto da una funzione a sé per poterlo provare. Uso
-scorretto degli argomenti: uscita 2; errori operativi: uscita 1.
+scorretto degli argomenti: uscita 2; errori operativi: uscita 1 — fra questi
+un agente che non parte, salvo con `--hook-socket`, quando l'adapter resta a
+osservare il terminale (AD-057, [Agente ACP
+assente](adapter-acp-gemini-hooks.md#agente-acp-assente)).
 
 Il profilo determina anche `ProductId` (`gemini-cli`), `TechnicalSurfaceId`
 (`acp`) e l'identificativo del runtime (`gemini-cli.acp`).
@@ -69,7 +76,8 @@ uscita e facoltativo in ingresso, lettura con limite per riga di 8 MiB (come
    risposta non è 1, il runtime è dichiarato `unavailable`, l'agente è chiuso
    in ordine e l'adapter esce con 0; se non risponde entro 10 s, la rifiuta
    o risponde con un documento inatteso, l'agente è perso e il runtime è
-   `unavailable`.
+   `unavailable`. Con `--hook-socket` nessuno di questi esiti chiude
+   l'adapter e il runtime è `degraded` (AD-057).
 2. Capacità lette da `agentCapabilities`: `sessionCapabilities.list`,
    `sessionCapabilities.resume`, `loadSession`. Nessun metodo viene chiamato
    se la capacità relativa non è dichiarata.
@@ -93,6 +101,9 @@ uscita e facoltativo in ingresso, lettura con limite per riga di 8 MiB (come
      capacità assenti con motivo — e il motivo viaggia nel messaggio
      `health`: stato `healthy`, dettaglio «the agent does not advertise
      session/list: discovery stays empty until the agent supports it».
+      Con `--hook-socket` (AD-057) la discovery non è più vuota — dichiara le
+      sessioni osservate dal terminale — e il dettaglio lo dice: «…discovery
+      holds only the sessions observed from the terminal…».
 4. **Attach**: `session/resume` se dichiarato (nessuna replica); altrimenti
    `session/load` se `loadSession` è vero, ignorando gli aggiornamenti
    replicati fino alla risposta; altrimenti l'attach è rifiutato e la
@@ -122,7 +133,9 @@ uscita e facoltativo in ingresso, lettura con limite per riga di 8 MiB (come
    dell'agente neutralizzato — i caratteri ingannevoli, di controllo e
    bidirezionali, nell'unione degli insiemi di ZCode e di Claude Code (U+061C
    compreso), diventano spazi e gli spazi bianchi si comprimono in uno —,
-   il tutto troncato a 256 caratteri (per esempio «Esecuzione di un comando o
+   il tutto entro 256 caratteri — oltre, restano i primi 190, `…` e gli
+   ultimi 65, come nell'adapter di Claude Code, così la fine di un comando
+   lungo resta leggibile — (per esempio «Esecuzione di un comando o
    di codice: shell: rm -rf /tmp/build»); se `title` manca, è vuoto o resta
    vuoto dopo la neutralizzazione, la descrizione è il solo titolo neutro. Il
    `title` è l'unico testo dell'agente che arriva a Totum: `rawInput`,
@@ -164,7 +177,9 @@ uscita e facoltativo in ingresso, lettura con limite per riga di 8 MiB (come
    ignorate. Messaggi malformati o righe oltre il limite: runtime `degraded`,
    nessun panic.
 10. Chiusura del figlio: runtime `unavailable`, richieste aperte chiuse come
-    in ZCode, uscita ordinata alla chiusura della superficie C.
+    in ZCode, uscita ordinata alla chiusura della superficie C. Con
+    `--hook-socket` il runtime è `degraded` e restano dichiarate le sole
+    sessioni osservate dal terminale (AD-057).
 
 ## Capacità
 
@@ -184,7 +199,8 @@ sola `readStatus` e le cinque operazioni assenti.
 
 - **Gemini CLI, oggi**, risponde a `initialize` annunciando soltanto
   `loadSession` e `sessionCapabilities.close`: né `session/list` né
-  `session/resume`. Con il profilo `gemini` la discovery è dunque vuota,
+  `session/resume`. Con il profilo `gemini` la discovery è dunque vuota —
+  salvo, con `--hook-socket`, le sessioni osservate dal terminale (AD-057) —,
   `discoverSessions` è assente dalle capacità del runtime e il motivo sta nel
   messaggio `health`; il collegamento passerebbe da `session/load`, ma senza
   `session/list` non c'è una sessione da collegare. Totum dichiara questo
@@ -200,14 +216,16 @@ sola `readStatus` e le cinque operazioni assenti.
   Per questo la descrizione apre con la categoria e la classe di rischio
   nasce da `kind`, non dal titolo.
 - L'adapter non riavvia l'agente: se il figlio termina, il runtime resta
-  `unavailable` finché l'hub non riavvia l'adapter.
+  `unavailable` — `degraded` con `--hook-socket`, quando continuano le
+  sessioni osservate dal terminale — finché l'hub non riavvia l'adapter.
 
 ## Prove
 
 - Unitarie su argomenti, ambiente del figlio, identificativi, tipi ACP,
   mappatura degli stati, descrizione dell'azione — titolo normale, assente,
-  vuoto, con caratteri ingannevoli o di controllo, lungo —, impronta
-  dell'azione e scelta dell'opzione di permesso.
+  vuoto, con caratteri ingannevoli o di controllo, lungo, con la coda che
+  mostra come finisce il comando —, impronta dell'azione e scelta
+  dell'opzione di permesso.
 - Integrazione in `crates/totum-adapter-acp/tests/acp_flow.rs`, diciotto
   prove, con un agente ACP finto (`src/bin/fake_agent.rs`, binario
   `totum-acp-fake-agent`, soltanto di prova e documentato come tale) guidato
