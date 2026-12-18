@@ -308,6 +308,7 @@ mod tests {
     /// Il finto `claude`: registra gli argomenti e risponde come Claude Code
     /// secondo il modo scritto nel file `mode` della sua cartella — `ok`, se
     /// manca. Non è il `claude` vero e non tocca alcuna configurazione.
+    #[cfg(unix)]
     const FAKE: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> '@LOG@'
 mode=$(cat '@MODE@' 2>/dev/null)
@@ -343,6 +344,7 @@ esac
 
     /// Un finto `claude` eseguibile: il programma, il suo registro degli
     /// argomenti e il file del modo.
+    #[cfg(unix)]
     fn fake_claude(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let directory = scratch(label);
         let log = directory.join("claude.log");
@@ -364,6 +366,7 @@ esac
         (program, log, mode)
     }
 
+    #[cfg(unix)]
     fn logged(log: &Path) -> Vec<String> {
         std::fs::read_to_string(log)
             .unwrap_or_default()
@@ -372,6 +375,7 @@ esac
             .collect()
     }
 
+    #[cfg(unix)]
     fn set_mode(mode: &Path, value: &str) {
         std::fs::write(mode, value).expect("modo");
     }
