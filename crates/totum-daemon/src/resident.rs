@@ -65,11 +65,19 @@
 //! canale TLS escono senza più accettare; [`Resident::stop`] attende i loro
 //! thread entro la scadenza complessiva. Le connessioni aperte si chiudono con
 //! il rilascio dei canali in uscita, lo stesso percorso dell'hub che si blocca.
-
+//!
+/// Dal D16 (AD-058) il residente scrive i suoi eventi nel log del processo,
+/// attraverso il canale che lo [`Startup`](crate::startup::Startup) apre dopo
+/// il lock: gli eventi della supervisione degli adapter — affidati al log a
+/// giro concluso, mai mentre l'hub è impegnato —, le scritture fallite del
+/// journal, le revoche applicate dal thread dell'hub e i controller che si
+/// collegano e si scollegano dal canale. Il thread dell'hub non produce un
+/// evento finché il binario non ha scritto `daemon.started`
+/// ([`Resident::started`]): ogni esecuzione comincia con quel record.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,7 +111,8 @@ use totum_contract::surface_c::SessionState;
 
 use crate::adapter_host::{HostConfig, HostState};
 use crate::administration::{self, AdapterEntry};
-use crate::hub::{Hub, HubAdapter, HubError, HubOptions};
+use crate::diagnostics::events::{Event, EventLog};
+use crate::hub::{Hub, HubAdapter, HubError, HubOptions, involves_a_write};
 use crate::journal::Journal;
 use crate::platform::VerifiedRoot;
 
@@ -528,6 +537,10 @@ pub struct Supervisor {
     /// Se la riconciliazione delle richieste all'avvio (C4, AD-037) è già
     /// avvenuta: si fa una sola volta, al primo giro completato.
     requests_reconciled: bool,
+    /// Canale verso il log del processo (D16): gli eventi di un giro gli sono
+    /// affidati a giro concluso, fuori da ogni percorso che può bloccare
+    /// l'hub. `None` senza log, per le prove e quando l'apertura è fallita.
+    log: Option<EventLog>,
 }
 
 impl fmt::Debug for Supervisor {
@@ -561,7 +574,15 @@ impl Supervisor {
             summary,
             clock,
             requests_reconciled: false,
+            log: None,
         }
+    }
+
+    /// Lo stesso supervisore con il log del processo (D16): da qui gli
+    /// avvii, le perdite e le attese degli adapter vi sono scritti.
+    pub(crate) fn with_log(mut self, log: EventLog) -> Self {
+        self.log = Some(log);
+        self
     }
 
     /// Hub supervisionato, in sola lettura.
@@ -624,6 +645,13 @@ impl Supervisor {
     /// scrittura rifiutata — blocca il supervisore: pubblica il riepilogo con
     /// stato `faulted`, ferma gli adapter e restituisce l'errore. I giri
     /// successivi restituiscono lo stesso `faulted` e non toccano più nulla.
+    ///
+    /// Gli eventi del log (D16) — avvio, prontezza, uscita e attesa di un
+    /// adapter — sono raccolti durante il giro e affidati al log a giro
+    /// concluso, anche quando il giro fallisce: nessuna scrittura avviene
+    /// mentre l'hub è impegnato, e con un hub bloccato gli adapter fermati
+    /// dall'arresto non lasciano un evento di uscita, perché non sono usciti
+    /// da sé.
     pub fn tick(&mut self, now: Instant) -> Result<Round, HubError> {
         let Self {
             hub,
@@ -632,6 +660,7 @@ impl Supervisor {
             summary,
             clock,
             requests_reconciled,
+            log,
         } = self;
         if let Some(detail) = fault {
             return Err(HubError::Faulted {
@@ -639,6 +668,7 @@ impl Supervisor {
             });
         }
         let mut busy = false;
+        let mut events = Vec::new();
         let round = hub.pump(PUMP_BUDGET).and_then(|applied| {
             busy |= applied > 0;
             // La discovery per avviso di questo giro, se c'è: una sola, per
@@ -652,6 +682,7 @@ impl Supervisor {
                     now,
                     &mut **clock,
                     served.as_deref() == Some(name.as_str()),
+                    &mut events,
                 )?;
             }
             if !*requests_reconciled {
@@ -663,6 +694,11 @@ impl Supervisor {
             }
             Ok(())
         });
+        if let Some(log) = log {
+            for event in events {
+                log.record(event);
+            }
+        }
         match round {
             Ok(()) => {
                 if busy {
@@ -700,7 +736,8 @@ impl Supervisor {
 
 /// Un giro di supervisione di un adapter. Restituisce `true` se ha fatto
 /// qualcosa che può cambiare il riepilogo. `hint_of_the_round` dice se la
-/// discovery per avviso di questo giro (M5.1) spetta a questo adapter.
+/// discovery per avviso di questo giro (M5.1) spetta a questo adapter. Gli
+/// eventi del log (D16) sono accodati in `events` con l'istante del giro.
 fn settle(
     hub: &mut Hub,
     name: &str,
@@ -708,6 +745,7 @@ fn settle(
     now: Instant,
     clock: &mut (dyn FnMut() -> Instant + Send),
     hint_of_the_round: bool,
+    events: &mut Vec<Event>,
 ) -> Result<bool, HubError> {
     let ready = hub.adapter_state(name) == Some(HostState::Ready);
 
@@ -715,17 +753,32 @@ fn settle(
     // al catalogo qui, in modo idempotente, e conta come un fallimento, così
     // il riavvio segue la stessa attesa crescente.
     if !ready && supervision.ready_since.take().is_some() {
-        return departed(hub, name, supervision, now);
+        return departed(hub, name, supervision, now, events);
     }
     if ready {
-        return settle_ready(hub, name, supervision, now, clock, hint_of_the_round);
+        return settle_ready(
+            hub,
+            name,
+            supervision,
+            now,
+            clock,
+            hint_of_the_round,
+            events,
+        );
     }
     if supervision.attempt_due(now) {
         hub.start_adapter(name)?;
+        // `adapter.started` dice che il processo è partito: un avvio fallito
+        // prima di crearlo — un programma assente — lascia soltanto la
+        // perdita e l'attesa del tentativo successivo.
+        if hub.adapter_spawned(name) == Some(true) {
+            events.push(Event::AdapterStarted(name.to_owned()));
+        }
         if hub.adapter_state(name) == Some(HostState::Ready) {
             supervision.became_ready(now);
+            events.push(Event::AdapterReady(name.to_owned()));
         } else {
-            return departed(hub, name, supervision, now);
+            return departed(hub, name, supervision, now, events);
         }
         return Ok(true);
     }
@@ -740,15 +793,23 @@ fn settle(
 /// cambia: l'hub applica già la perdita dove vede l'host cambiare stato, e
 /// ripeterla qui non scrive nulla; un percorso che la lasciasse indietro la
 /// troverebbe comunque applicata da questo giro. Restituisce `true`, perché un
-/// fallimento cambia il riepilogo.
+/// fallimento cambia il riepilogo. Nel log (D16) l'uscita dell'adapter è
+/// scritta prima della perdita al catalogo — l'adapter è uscito anche se il
+/// catalogo non può registrarla — e soltanto se il suo processo era partito;
+/// l'attesa del tentativo successivo segue il fallimento contato.
 fn departed(
     hub: &mut Hub,
     name: &str,
     supervision: &mut Supervision,
     now: Instant,
+    events: &mut Vec<Event>,
 ) -> Result<bool, HubError> {
+    if hub.adapter_spawned(name) == Some(true) {
+        events.push(Event::AdapterExited(name.to_owned()));
+    }
     hub.mark_lost(name)?;
     supervision.failed(now);
+    events.push(Event::AdapterBackoff(name.to_owned()));
     Ok(true)
 }
 
@@ -802,8 +863,16 @@ fn settle_ready(
     now: Instant,
     clock: &mut (dyn FnMut() -> Instant + Send),
     hint_of_the_round: bool,
+    events: &mut Vec<Event>,
 ) -> Result<bool, HubError> {
+    // L'adapter è pronto da questo giro soltanto se la supervisione non lo
+    // aveva ancora visto pronto: un avvio riuscito, oppure un adapter già
+    // pronto quando la supervisione lo incontra per la prima volta.
+    let first_sight = supervision.ready_since.is_none();
     let since = *supervision.ready_since.get_or_insert(now);
+    if first_sight {
+        events.push(Event::AdapterReady(name.to_owned()));
+    }
     let stable = now.saturating_duration_since(since) >= STABLE_AFTER;
     let hinted = hub.is_hinted(name);
     let for_a_hint = hint_of_the_round && hinted && supervision.hint_discovery_due(now);
@@ -823,7 +892,7 @@ fn settle_ready(
     }
     if hub.adapter_state(name) != Some(HostState::Ready) {
         // La discovery ha perso l'adapter: è un fallimento di questo giro.
-        return departed(hub, name, supervision, now);
+        return departed(hub, name, supervision, now, events);
     }
     settle_stable(supervision, stable);
     Ok(true)
@@ -966,7 +1035,20 @@ fn adapter_summary_state(hub: &Hub, name: &str, supervision: &Supervision) -> Ad
 /// proprietà esclusiva di questo thread fino alla fine (AD-029), si chiude con
 /// il suo rilascio. Un errore della chiusura non impedisce il rilascio del
 /// journal, che avviene comunque, ed è un passo dell'arresto fallito.
-fn supervise(slot: &mut Option<Supervisor>, mut requests: Requests, shutdown: Shutdown) {
+///
+/// Dal D16 (AD-058) una scrittura del journal fallita che blocca l'hub è
+/// scritta nel log come `journal.write_failed` prima che il ciclo termini: il
+/// daemon resta in esecuzione e continua a rispondere, ma la causa è nei log.
+fn supervise(
+    slot: &mut Option<Supervisor>,
+    mut requests: Requests,
+    shutdown: Shutdown,
+    log: Option<EventLog>,
+    gate: Arc<Barrier>,
+) {
+    // D16: nessun evento del thread dell'hub precede `daemon.started`, che il
+    // binario scrive prima di rilasciare questo cancello.
+    gate.wait();
     if let Some(supervisor) = slot.as_mut() {
         guarded(supervisor, |supervisor| {
             let mut wait = Duration::ZERO;
@@ -981,7 +1063,10 @@ fn supervise(slot: &mut Option<Supervisor>, mut requests: Requests, shutdown: Sh
                             Ok(Round::Idle) => {
                                 wait = if served { Duration::ZERO } else { IDLE_WAIT };
                             }
-                            Err(_) => break,
+                            Err(error) => {
+                                journal_write_failed(log.as_ref(), &error);
+                                break;
+                            }
                         }
                         if requests.poll(supervisor.hub_mut(), Instant::now()) {
                             wait = Duration::ZERO;
@@ -989,6 +1074,7 @@ fn supervise(slot: &mut Option<Supervisor>, mut requests: Requests, shutdown: Sh
                     }
                     Err(error) => {
                         supervisor.halt(&error.to_string());
+                        journal_write_failed(log.as_ref(), &error);
                         break;
                     }
                 }
@@ -999,6 +1085,17 @@ fn supervise(slot: &mut Option<Supervisor>, mut requests: Requests, shutdown: Sh
         Some(Ok(journal)) => drop(journal),
         Some(Err(error)) => shutdown.fail("chiusura dell'hub", error),
         None => {}
+    }
+}
+
+/// Scrive `journal.write_failed` per un errore che ha bloccato l'hub (D16):
+/// una scrittura che il journal non ha accettato, oppure l'hub già bloccato
+/// da quella scrittura. Gli altri errori dell'hub non passano di qui, perché
+/// non lo bloccano.
+fn journal_write_failed(log: Option<&EventLog>, error: &HubError) {
+    let write = involves_a_write(error) || matches!(error, HubError::Faulted { .. });
+    if write && let Some(log) = log {
+        log.record(Event::JournalWriteFailed);
     }
 }
 
@@ -1065,17 +1162,23 @@ impl PairingWorker {
 
 /// Lavori dell'amministrazione dei controller serviti dal thread dell'hub
 /// (D14): la revoca scrive il registro e pubblica l'evento nel journal, che ha
-/// un solo proprietario (AD-029).
+/// un solo proprietario (AD-029). Dal D16 (AD-058) una revoca che ha cambiato
+/// il registro è scritta nel log come `controller.revoked`.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ManageWorker {
     jobs: mpsc::Receiver<crate::admin::manage::Job>,
     shared: SharedRoot,
+    log: Option<EventLog>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl ManageWorker {
-    fn new(jobs: mpsc::Receiver<crate::admin::manage::Job>, shared: SharedRoot) -> Self {
-        Self { jobs, shared }
+    fn new(
+        jobs: mpsc::Receiver<crate::admin::manage::Job>,
+        shared: SharedRoot,
+        log: Option<EventLog>,
+    ) -> Self {
+        Self { jobs, shared, log }
     }
 
     /// Serve i lavori già in coda; vero se ne ha servito almeno uno.
@@ -1093,6 +1196,17 @@ impl ManageWorker {
                         &controller_id,
                         hub.journal_mut(),
                     );
+                    // La revoca applicata è scritta qui, dove è avvenuta: la
+                    // connessione del controller che si chiude è una
+                    // conseguenza, registrata da chi la chiude come
+                    // disconnessione. Una voce già revocata non lascia traccia.
+                    if matches!(
+                        result,
+                        Ok(crate::admin::manage::Revoked { changed: true, .. })
+                    ) && let Some(log) = &self.log
+                    {
+                        log.record(Event::ControllerRevoked(controller_id));
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -1317,6 +1431,9 @@ const PANIC_DETAIL: &str = "il thread dell'hub è terminato per un panico";
 pub struct Resident {
     summary: SummaryCell,
     thread: thread::JoinHandle<()>,
+    /// Cancello di partenza del thread dell'hub (D16): lo trattiene finché
+    /// il binario non ha scritto `daemon.started`.
+    gate: Arc<Barrier>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     controller: Option<Serving>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1343,6 +1460,15 @@ impl Resident {
     /// scrittura fallita, un panico o l'arresto ordinato hanno fermato l'hub.
     pub fn is_running(&self) -> bool {
         !self.thread.is_finished()
+    }
+
+    /// Rilascia il thread dell'hub (D16): fino a qui non ha prodotto alcun
+    /// evento e non ha supervisionato gli adapter. Il binario lo chiama
+    /// dopo aver scritto `daemon.started` — o dopo aver deciso di non
+    /// scriverlo, perché l'arresto era già richiesto —, così quel record è il
+    /// primo di ogni esecuzione.
+    pub fn started(&self) {
+        self.gate.wait();
     }
 
     /// Arresto ordinato (D15): attende la fine del thread dell'hub — che ha
@@ -1411,6 +1537,13 @@ impl Resident {
     }
 }
 
+/// Cancello di partenza del thread dell'hub (D16): due parti — il thread e il
+/// binario, che lo apre con [`Resident::started`].
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn start_gate() -> Arc<Barrier> {
+    Arc::new(Barrier::new(2))
+}
+
 /// Attende la fine di un thread, al più fino a `deadline`, e lo raccoglie.
 /// `Err` se non ha fatto in tempo: il suo handle è rilasciato e il thread
 /// termina con il processo, perché raccoglierlo a forza bloccherebbe oltre la
@@ -1466,11 +1599,21 @@ fn finished(what: &str, thread: thread::JoinHandle<()>, deadline: Instant) -> Re
 /// il canale amministrativo e con i segnali: qui viene collegata al canale — che
 /// da questo momento serve `shutdown` — e a ogni thread, così il ciclo di
 /// supervisione e i cicli di accettazione escono quando è richiesta.
+///
+/// Dal D16 (AD-058) il log del processo — il canale che lo [`Startup`] ha
+/// aperto dopo il lock, se l'apertura è riuscita — è consegnato a chi produce
+/// eventi: la supervisione degli adapter, il thread dell'hub per le revoche e
+/// le scritture fallite del journal, il servizio della finestra di pairing e
+/// le connessioni del canale. Il thread dell'hub resta dietro un cancello
+/// finché il binario non ha scritto `daemon.started` con [`Resident::started`],
+/// e il canale amministrativo riceve il log per servire `readLog` e dichiararne
+/// lo stato; senza log riceve lo stesso il collegamento, con l'indisponibilità.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn start(
     startup: &mut crate::startup::Startup,
     shutdown: &Shutdown,
 ) -> Result<Resident, ResidentError> {
+    let log = startup.log();
     let adapters = configured_adapters(startup.verified_root())?;
     let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
     let channel = match settings {
@@ -1514,7 +1657,10 @@ pub fn start(
         .map_err(ResidentError::Hub)?;
     }
     let summary = startup.hub_summary();
-    let supervisor = Supervisor::new(hub, summary.clone());
+    let supervisor = match &log {
+        Some(log) => Supervisor::new(hub, summary.clone()).with_log(log.clone()),
+        None => Supervisor::new(hub, summary.clone()),
+    };
     supervisor.publish();
     let (handle, requests) = mailbox();
     let (sink, surface) = if channel.is_some() {
@@ -1526,11 +1672,13 @@ pub fn start(
     // D12 P6: la finestra di pairing lavora sul thread dell'hub per il commit
     // e per la riconciliazione; il canale amministrativo la comanda.
     let (pairing_jobs, pairing_receiver) = mpsc::channel();
-    let pairing_service = Arc::new(endpoint::Service::new(
-        startup.shared().clone(),
-        pairing_jobs,
-        channel_port,
-    ));
+    let pairing_service = Arc::new({
+        let service = endpoint::Service::new(startup.shared().clone(), pairing_jobs, channel_port);
+        match &log {
+            Some(log) => service.with_log(log.clone()),
+            None => service,
+        }
+    });
     startup
         .admin()
         .pairing()
@@ -1549,6 +1697,8 @@ pub fn start(
                 None => ChannelSummary::Off,
             },
         });
+    // D16: il canale amministrativo legge il log e ne dichiara lo stato.
+    startup.admin().pairing().attach_log(log.clone());
     let inbox = Requests::new(
         requests,
         surface,
@@ -1556,15 +1706,22 @@ pub fn start(
             pairing_receiver,
             startup.shared().clone(),
         )),
-        Some(ManageWorker::new(manage_receiver, startup.shared().clone())),
+        Some(ManageWorker::new(
+            manage_receiver,
+            startup.shared().clone(),
+            log.clone(),
+        )),
     );
     // D15: il canale amministrativo serve `shutdown` da questo momento, prima
     // della prontezza.
     startup.admin().pairing().attach_shutdown(shutdown.clone());
     let stopping = shutdown.clone();
+    let supervised = log.clone();
+    let gate = start_gate();
+    let opened = Arc::clone(&gate);
     let thread = thread::Builder::new()
         .name("totum-hub".to_owned())
-        .spawn(move || supervise(&mut Some(supervisor), inbox, stopping))
+        .spawn(move || supervise(&mut Some(supervisor), inbox, stopping, supervised, opened))
         .map_err(|error| ResidentError::Thread {
             detail: error.to_string(),
         })?;
@@ -1580,7 +1737,7 @@ pub fn start(
         Some(server) => {
             let port = server.port();
             let sink = sink.expect("il canale è acceso soltanto con un Sink");
-            let thread = serve_channel(server, startup.shared(), sink, shutdown.clone())?;
+            let thread = serve_channel(server, startup.shared(), sink, shutdown.clone(), log)?;
             Some(ChannelServing { port, thread })
         }
         None => None,
@@ -1588,6 +1745,7 @@ pub fn start(
     Ok(Resident {
         summary,
         thread,
+        gate,
         controller,
         channel,
     })
@@ -1606,17 +1764,19 @@ struct ChannelServing {
 /// Avvia il thread che accetta le connessioni del canale (D13 P5), finché non
 /// è richiesto l'arresto ordinato (D15).
 ///
-/// Un errore qui è un avvio non riuscito, prima della prontezza.
+/// Un errore qui è un avvio non riuscito, prima della prontezza. `log` è il
+/// canale verso il log del processo (D16), per gli eventi dei controller.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn serve_channel(
     server: channel::Server,
     shared: SharedRoot,
     sink: Sink,
     shutdown: Shutdown,
+    log: Option<EventLog>,
 ) -> Result<thread::JoinHandle<()>, ResidentError> {
     thread::Builder::new()
         .name("totum-channel".to_owned())
-        .spawn(move || accept_channel(server, shared, sink, shutdown))
+        .spawn(move || accept_channel(server, shared, sink, shutdown, log))
         .map_err(|error| ResidentError::ChannelThread {
             detail: error.to_string(),
         })
@@ -1634,7 +1794,13 @@ fn serve_channel(
 /// successiva. Alla richiesta il listener si chiude con il thread e nessuna
 /// connessione nuova è più accettata.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink, shutdown: Shutdown) {
+fn accept_channel(
+    server: channel::Server,
+    shared: SharedRoot,
+    sink: Sink,
+    shutdown: Shutdown,
+    log: Option<EventLog>,
+) {
     while !shutdown.is_requested() {
         let accepted = match server.accept_raw() {
             Ok(Some(accepted)) => accepted,
@@ -1656,9 +1822,10 @@ fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink, shutd
         let shared = shared.clone();
         let sink = sink.clone();
         let stopping = shutdown.clone();
+        let log = log.clone();
         let _ = thread::Builder::new()
             .name("totum-channel-conn".to_owned())
-            .spawn(move || serve_channel_connection(accepted, &shared, &sink, &stopping));
+            .spawn(move || serve_channel_connection(accepted, &shared, &sink, &stopping, &log));
     }
 }
 
@@ -1670,6 +1837,13 @@ fn accept_channel(server: channel::Server, shared: SharedRoot, sink: Sink, shutd
 /// sola connessione, in silenzio: nessun dato applicativo, di percorso o di
 /// credenziale finisce sui log.
 ///
+/// Nel log del processo (D16) il controller comparisce due volte, come
+/// `controller.connected` dopo la prima consegna riuscita e come
+/// `controller.disconnected` quando la connessione si chiude, per qualunque
+/// motivo — il client, una revoca, un errore di trasporto —; l'identificativo
+/// è quello della voce nel registro, mai il nome. Una connessione rifiutata o
+/// scaduta prima della consegna non lascia traccia.
+///
 /// Con l'arresto ordinato (D15) la connessione si chiude in due punti: dopo
 /// l'handshake, se la richiesta è arrivata mentre era in corso, e durante la
 /// superficie B, quando la fine del thread dell'hub rilascia i canali in uscita
@@ -1680,6 +1854,7 @@ fn serve_channel_connection(
     shared: &SharedRoot,
     sink: &Sink,
     shutdown: &Shutdown,
+    log: &Option<EventLog>,
 ) {
     let Ok(Some(mut session)) = accepted.handshake() else {
         return;
@@ -1689,11 +1864,37 @@ fn serve_channel_connection(
     }
     match channel::contact::run(shared, &mut session, now_unix_ms()) {
         Ok(channel::contact::Outcome::Delivered { .. }) => {
+            let controller = controller_on_channel(shared, session.peer_spki());
+            let identified = match (log, controller) {
+                (Some(log), Some(controller)) => {
+                    log.record(Event::ControllerConnected(controller.clone()));
+                    Some((log.clone(), controller))
+                }
+                _ => None,
+            };
             let _ = channel::surface::serve_connection(shared, &mut session, sink);
+            if let Some((log, controller)) = identified {
+                log.record(Event::ControllerDisconnected(controller));
+            }
         }
         Ok(_) => {}
         Err(_) => {}
     }
+}
+
+/// L'identificativo nel registro della voce la cui chiave pubblica ha
+/// superato l'handshake (D16): `None` se il registro non si legge o la chiave
+/// non è più di una voce, e allora il log non nomina nessuno.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn controller_on_channel(
+    shared: &SharedRoot,
+    spki: Option<[u8; channel::cert::COMPRESSED_KEY_BYTES]>,
+) -> Option<String> {
+    let registry = administration::load_registry(shared.verified_root()).ok()?;
+    let public_key = controller_registry::hex_lower(&spki?);
+    registry
+        .by_public_key(&public_key)
+        .map(|controller| controller.id.clone())
 }
 
 /// Istante corrente in millisecondi dall'epoca, per il primo contatto del

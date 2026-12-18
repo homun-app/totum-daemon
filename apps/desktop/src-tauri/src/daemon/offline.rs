@@ -231,8 +231,35 @@ fn lock_root(initialized: bool) -> Result<SharedRoot, DaemonError> {
             .and_then(|classification| classification.require_initial())
             .map_err(|error| DaemonError::Uninitialized(error.to_string()))?;
     }
-    let locked = platform::lock(root).map_err(DaemonError::Platform)?;
+    let locked = lock_with_patience(root)?;
     Ok(locked.share())
+}
+
+/// Quanto aspettare il lock lasciato da un daemon appena fermato: l'arresto
+/// ordinato (D15) chiude il canale amministrativo prima di aver chiuso log e
+/// journal e rilasciato il lock, ed ha al più 10 secondi per farlo.
+const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Prende il lock esclusivo, riprovando finché un daemon che si sta fermando
+/// lo tiene ancora. Un daemon che resta acceso oltre la pazienza dà
+/// `AlreadyRunning`, come prima.
+fn lock_with_patience(root: VerifiedRoot) -> Result<platform::LockedRoot, DaemonError> {
+    let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+    let mut root = root;
+    loop {
+        match platform::lock(root) {
+            Ok(locked) => return Ok(locked),
+            Err(platform::PlatformError::AlreadyRunning { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                root = self::root()?.ok_or_else(|| DaemonError::StateAbsent {
+                    path: platform::state_root().unwrap_or_default(),
+                })?;
+            }
+            Err(error) => return Err(DaemonError::Platform(error)),
+        }
+    }
 }
 
 /// La radice di stato, se c'è.

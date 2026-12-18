@@ -24,7 +24,9 @@
 //!   una cella che il thread dell'hub aggiorna e che qui si copia senza mai
 //!   attendere l'hub; dal D12 P6 i messaggi della finestra di pairing, dal D14
 //!   l'amministrazione dei controller e dal D15 `shutdown`, con cui il canale
-//!   stesso chiede l'arresto ordinato del processo (AD-051);
+//!   stesso chiede l'arresto ordinato del processo (AD-051); dal D16 `readLog`
+//!   legge i log della radice e lo `statusReport` porta lo stato del log
+//!   (AD-058);
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
@@ -115,7 +117,7 @@ pub(crate) enum Lead {
 
 #[cfg(unix)]
 pub use client::{
-    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+    admin_exchange, log_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
 };
 pub use error::AdminError;
 #[cfg(unix)]
@@ -124,23 +126,26 @@ pub use status::Status;
 pub use totum_contract::surface_a::{
     AdapterSummary, AdapterSummaryState, ChannelSummary, ControllerError, ControllerErrorCode,
     ControllerList, ControllerRevoked, ControllerView, ControllerViewState, HubSummary,
-    HubSummaryState, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
+    HubSummaryState, ListControllers, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord,
+    LogRecords, LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError,
     PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
-    RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted,
+    ReadLog, RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted,
 };
 pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
 pub use windows::Listener;
 #[cfg(windows)]
 pub use windows::{
-    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+    admin_exchange, log_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
 };
 
+use crate::diagnostics::events::{self, EventLog};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::platform::Consumer;
 use crate::shutdown::{Shutdown, Source};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use totum_contract::limits;
 use totum_contract::{ADMIN_SURFACE_VERSION, Body, CorrelationId, Envelope, Message};
 
 /// Nome del socket amministrativo nella radice di stato per account.
@@ -257,8 +262,8 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONNECTIONS: usize = 8;
 
 /// Servizi del processo residente collegati al canale amministrativo: la
-/// finestra di pairing (D12 P6), l'amministrazione dei controller (D14) e la
-/// richiesta di arresto ordinato (D15).
+/// finestra di pairing (D12 P6), l'amministrazione dei controller (D14), la
+/// richiesta di arresto ordinato (D15) e il log del daemon (D16).
 ///
 /// Il listener le crea vuote e il binario o il thread dell'hub vi collega i
 /// servizi all'avvio, prima che il canale serva connessioni. Una richiesta
@@ -270,6 +275,20 @@ pub(crate) struct ResidentHandle {
     pairing: Arc<Mutex<Option<Arc<crate::pairing::endpoint::Service>>>>,
     manage: Arc<Mutex<Option<manage::Link>>>,
     shutdown: Arc<Mutex<Option<Shutdown>>>,
+    log: Arc<Mutex<LogAttachment>>,
+}
+
+/// Il log del processo residente come lo conosce il canale (D16).
+#[derive(Clone, Debug, Default)]
+enum LogAttachment {
+    /// Il processo non ha collegato alcun log: non è il residente o non è
+    /// ancora avviato. Il rapporto non dichiara nulla.
+    #[default]
+    Absent,
+    /// Il log è aperto e il thread del log vi scrive.
+    Available(EventLog),
+    /// L'apertura è fallita: il processo gira senza log.
+    Unavailable,
 }
 
 impl ResidentHandle {
@@ -288,6 +307,16 @@ impl ResidentHandle {
     /// `shutdown` è servito.
     pub(crate) fn attach_shutdown(&self, shutdown: Shutdown) {
         *self.shutdown.lock().unwrap_or_else(PoisonError::into_inner) = Some(shutdown);
+    }
+
+    /// Collega il log del processo residente (D16): `Some` quando è aperto,
+    /// `None` quando l'apertura è fallita e il processo gira senza log. Da
+    /// qui `readLog` è servito e lo `statusReport` dichiara lo stato del log.
+    pub(crate) fn attach_log(&self, log: Option<EventLog>) {
+        *self.log.lock().unwrap_or_else(PoisonError::into_inner) = match log {
+            Some(log) => LogAttachment::Available(log),
+            None => LogAttachment::Unavailable,
+        };
     }
 
     fn service(&self) -> Option<Arc<crate::pairing::endpoint::Service>> {
@@ -310,6 +339,24 @@ impl ResidentHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// Il canale verso il log, se il processo ne ha uno aperto.
+    fn log(&self) -> Option<EventLog> {
+        match &*self.log.lock().unwrap_or_else(PoisonError::into_inner) {
+            LogAttachment::Available(log) => Some(log.clone()),
+            LogAttachment::Absent | LogAttachment::Unavailable => None,
+        }
+    }
+
+    /// Lo stato del log per lo `statusReport`: `None` per un processo che non
+    /// ne dichiara uno.
+    fn log_summary(&self) -> Option<LogSummary> {
+        match &*self.log.lock().unwrap_or_else(PoisonError::into_inner) {
+            LogAttachment::Absent => None,
+            LogAttachment::Available(_) => Some(LogSummary::Available),
+            LogAttachment::Unavailable => Some(LogSummary::Unavailable),
+        }
+    }
 }
 
 /// Risposta a una richiesta della superficie A, con la correlazione della
@@ -329,7 +376,25 @@ pub(crate) fn respond(
     match body {
         AdminMessage::GetStatus(_) => {
             let channel = pairing.manage().map(|link| link.channel);
-            status.report(&envelope, channel).ok()
+            status
+                .report(&envelope, channel, pairing.log_summary())
+                .ok()
+        }
+        // D16: i log si leggono dalla radice, come l'elenco dei controller,
+        // senza attendere il thread che vi scrive: una lettura concorrente
+        // non vede mai una riga parziale. Senza un log aperto il rifiuto è
+        // tipizzato, non una chiusura muta.
+        AdminMessage::ReadLog(request) => {
+            let limit = request.limit.unwrap_or(limits::DEFAULT_LOG_RECORDS);
+            let min_level = request.min_level.unwrap_or(LogMinLevel::Info);
+            let body = match pairing.log() {
+                Some(log) => match log.read(limit, min_level) {
+                    Ok(records) => AdminMessage::LogRecords(events::fit(records)),
+                    Err(_) => log_refusal("lettura del log fallita in questo processo"),
+                },
+                None => log_refusal("il log non è disponibile in questo processo"),
+            };
+            reply(&envelope, body)
         }
         // D15: la richiesta di arresto è accettata e l'arresto ordinato parte
         // dal thread che lo esegue. Una seconda richiesta, arrivata mentre
@@ -436,6 +501,15 @@ fn unmanaged() -> manage::Refusal {
         code: totum_contract::surface_a::ControllerErrorCode::Unavailable,
         detail: "il processo non amministra i controller".to_owned(),
     }
+}
+
+/// Rifiuto tipizzato di una lettura del log (D16): il codice è quello del
+/// contratto e il dettaglio è una categoria, mai un percorso.
+fn log_refusal(detail: &str) -> AdminMessage {
+    AdminMessage::LogError(LogError {
+        code: LogErrorCode::LogUnavailable,
+        detail: detail.to_owned(),
+    })
 }
 
 /// Vero per l'errore con cui una rimozione dice che la voce di un endpoint o

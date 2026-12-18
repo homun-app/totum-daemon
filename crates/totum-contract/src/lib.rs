@@ -33,6 +33,11 @@
 //! discovery dell'adapter, al più una volta al secondo — appartiene all'hub,
 //! e la verifica di provenienza delle richieste non cambia.
 //!
+//! Dal D16 (AD-058) la superficie A legge il log del daemon residente con
+//! `readLog`/`logRecords` — tempo, livello, codice stabile e identificativi
+//! opachi, mai testo libero — rifiuta con `logError` quando il log non è
+//! disponibile, e lo `statusReport` porta lo stato del log.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -64,9 +69,10 @@ pub use surface_a::{
     AdapterSummary, AdapterSummaryState, AdminShutdown, ChannelSummary, ControllerError,
     ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView, ControllerViewState,
     Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, HubSummary, HubSummaryState,
-    IdentityState, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
+    IdentityState, ListControllers, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord,
+    LogRecords, LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError,
     PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
-    RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted, StatusReport,
+    ReadLog, RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted, StatusReport,
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,

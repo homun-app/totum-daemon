@@ -1,6 +1,6 @@
 # Canale amministrativo locale (D5.1 su macOS, D5.2 su Linux, D5.3 su Windows)
 
-**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux; esteso a Windows con D5.3 (AD-024) e verificato dal job Windows a token non elevato.** Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti. Il dettaglio del backend Windows è in [windows-pipe.md](windows-pipe.md). Dal 4 dicembre 2026 (M2.3, [AD-030](decisions.md#ad-030--revisione-totum-perdita-delladapter-e-supervisione-dellhub-residente-m23)) la risposta porta il riepilogo dell'hub residente, letto da una cella in memoria. Dal 17 dicembre 2026 (D15, [AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) il canale serve anche `shutdown`, con cui il processo si arresta in modo ordinato.
+**Stato al 3 dicembre 2026: implementato e provato su macOS; esteso a Linux con D5.2 e verificato dalla CI Linux; esteso a Windows con D5.3 (AD-024) e verificato dal job Windows a token non elevato.** Il canale è locale, per account e a richiesta/risposta singola: non è un protocollo di rete, non è il futuro trasporto mobile e non introduce sessioni, adapter o comandi remoti. Il dettaglio del backend Windows è in [windows-pipe.md](windows-pipe.md). Dal 4 dicembre 2026 (M2.3, [AD-030](decisions.md#ad-030--revisione-totum-perdita-delladapter-e-supervisione-dellhub-residente-m23)) la risposta porta il riepilogo dell'hub residente, letto da una cella in memoria. Dal 17 dicembre 2026 (D15, [AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) il canale serve anche `shutdown`, con cui il processo si arresta in modo ordinato. Dal 18 dicembre 2026 (D16, [AD-058](decisions.md#ad-056--log-del-daemon-residente-d16)) serve `readLog`, con cui si legge il log del daemon mentre è in esecuzione, e lo `statusReport` porta lo stato del log.
 
 ## Endpoint
 
@@ -67,6 +67,7 @@ Ogni frame è un **prefisso di lunghezza unsigned a 32 bit big-endian** seguito 
 - `hubVersion` è la versione del pacchetto del **daemon**, mai quella della CLI;
 - `identity` è lo stato persistito reale: dal D11 la prima esecuzione crea l'archivio delle chiavi, quindi la risposta è `present` con l'impronta del contratto; `notInitialized` resta il valore di un'identità assente o schema 1 senza archivio. Il client non inventa mai un'impronta;
 - dal M2.3 (AD-030) la risposta porta anche `hub`, il riepilogo dell'hub residente descritto sotto;
+- dal D16 (AD-058) la risposta porta `log`: `{ "state": "available" }` quando il processo possiede il log e vi scrive, `{ "state": "unavailable" }` quando l'apertura è fallita e il daemon gira senza log; un rapporto di un processo che non dichiara il log resta valido senza il campo;
 - `openPairing` risponde `pairingOpened` solo se il processo serve finestre: altrimenti `pairingError` con `unavailable`. Una seconda finestra viva è `alreadyOpen`;
 - `pairingStatus` osserva la finestra senza aprirla e senza servizio risponde `inactive`;
 - `pairingConfirm` decide la conferma locale soltanto nella fase `awaitingConfirmation` e con l'identificativo della finestra corrente; ogni altro caso è `pairingError` con `wrongPhase` o `pairingMismatch`. La conferma resta un gesto locale: `totum pair` la chiede su `/dev/tty`, mai al controller.
@@ -96,6 +97,21 @@ Da D15 ([AD-051](decisions.md#ad-051--avvio-e-arresto-ordinato-del-daemon-d15)) 
 - il client di libreria è `admin::request_shutdown`: verifica l'account del processo server come `getStatus`, pretende `shutdownAccepted` con la correlazione della richiesta e restituisce `Ok(())` soltanto per quella risposta. `Ok(())` dice che la richiesta è accettata, non che il daemon è uscito.
 
 **Rimozione delle voci all'arresto.** Su macOS e Linux `admin.sock` e `admin.sock.evidence` sono rimossi in modo esplicito, con lo stesso criterio del recupero del residuo: chiuse le connessioni in corso, il socket in ascolto si chiude, la voce viene riclassificata e si cancella soltanto se tipo, proprietario, modalità, dispositivo e inode coincidono ancora con quelli creati e protetti da questo processo; l'evidenza si rimuove soltanto insieme al socket e soltanto se è ancora il file creato da questa istanza. Una voce diversa al suo posto **non viene toccata**: produce la riga `totum-daemon: arresto ordinato: endpoint amministrativo inatteso (…): la voce non coincide più con quella creata da questo processo; nessuna rimozione`, che è una diagnosi e non un errore d'uscita. Al riavvio quella voce è un residuo di provenienza non dimostrata e l'avvio esce con 1 come per qualunque socket estraneo. Su Windows non c'è nulla da rimuovere: la pipe sparisce con l'ultimo handle.
+
+### Lettura del log (D16)
+
+Da D16 ([AD-058](decisions.md#ad-056--log-del-daemon-residente-d16)) il canale legge il log del daemon residente — i file redatti di [d10-diagnostics.md](d10-diagnostics.md), che il processo ora scrive — con gli stessi messaggi sui tre sistemi. Specifica: [d16-log.md](d16-log.md).
+
+| Richiesta | Risposte | Correlazione |
+| --- | --- | --- |
+| `readLog { limit?, minLevel? }` | `logRecords { records, truncated }` oppure `logError { code, detail }` | obbligatoria nelle risposte, vietata nella richiesta |
+
+- `limit` è facoltativo, da 1 a 500, e vale 200 se manca: sono gli ultimi record, dal più vecchio al più recente. `minLevel` è facoltativo fra `info`, `warn` ed `error` e vale `info`: il filtro è applicato prima del limite, così `limit` conta soltanto i record che lo superano; `debug` non si può chiedere. Un campo sconosciuto, un limite fuori intervallo o una `correlationId` nella richiesta chiudono la connessione senza risposta;
+- ogni record porta `timestampMs`, `level`, `code` e gli identificativi opachi facoltativi `session`, `request`, `controller`, `adapter` e `project`, nient'altro: una voce che portasse un campo di contenuto — testo, percorso, nome, porta o impronta — è rifiutata dalla decodifica, come il record su disco. `adapter` è il nome della tabella chiusa degli adapter, `controller` l'identificativo opaco del registro, mai il nome del telefono;
+- `truncated` è vero quando il log conservava altri record che superano il filtro e non sono stati elencati, per `limit` o per il limite di un messaggio: un elenco che non entra in 64 KiB perde i record più vecchi finché ci sta, e nessun record è mai riportato a metà;
+- la lettura è servita dal thread della connessione e non attende il thread che scrive il log: legge i file dalla radice con la stessa lettura tollerante di D10 (righe parziali e documenti estranei scartati), e una rotazione in corso non la fa fallire. Valgono le stesse regole di accesso di ogni lettura del canale (stesso account);
+- se il processo non ha un log — l'apertura è fallita, oppure il log non si legge in quel momento — la risposta è `logError` con il codice `logUnavailable` e un dettaglio di categoria, mai un percorso: la connessione non si chiude in silenzio. Lo `statusReport` lo dichiara in anticipo con `log` = `unavailable`;
+- il client di libreria è `admin::log_exchange`: scoperta, verifica del processo server e correlazione sono quelle della finestra di pairing, e un `logError` è una risposta valida che viene restituita al chiamante. `totum log` ne è il lato CLI: con il daemon in esecuzione passa da qui, altrimenti legge sotto lock ([cli.md](cli.md)).
 
 ### Riepilogo dell'hub
 
@@ -242,7 +258,7 @@ Tutte le prove usano radici temporanee e `HOME` (macOS) o `XDG_STATE_HOME` (Linu
 
 ## Cosa questo canale non fa
 
-- Non espone sessioni, comandi remoti, pairing, biometria o autorizzazione operativa. Dal M2.3 il rapporto porta il riepilogo dell'hub — stati e conteggi, mai identificativi o contenuto di sessioni — letto da una cella in memoria. Dal D15 chiede l'arresto ordinato del processo con `shutdown`, servito a qualunque processo dello stesso account.
+- Non espone sessioni, comandi remoti, pairing, biometria o autorizzazione operativa. Dal M2.3 il rapporto porta il riepilogo dell'hub — stati e conteggi, mai identificativi o contenuto di sessioni — letto da una cella in memoria. Dal D15 chiede l'arresto ordinato del processo con `shutdown`, servito a qualunque processo dello stesso account. Dal D16 legge i log redatti del daemon con `readLog`: codici e identificativi opachi, mai contenuto.
 - Non legge il journal: la CLI non apre mai `journal.redb` e il daemon risponde con lo stato già in memoria.
 - Non introduce un protocollo di rete, TCP, TLS o relay; `admin.sock` è raggiungibile solo dal filesystem dell'account e la named pipe solo dal namespace locale del sistema.
 - Non crea identità, chiavi, impronte o token e non modifica lo stato persistito durante un'interrogazione.

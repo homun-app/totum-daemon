@@ -73,6 +73,16 @@ del `shutdown.json` della superficie C, che chiede l'arresto dell'adapter e port
 correlazione obbligatoria pari all'`id` della richiesta. Entrambi rifiutano i
 campi sconosciuti.
 
+Di D16 (AD-058): `admin-read-log.json`, `admin-log-records.json`,
+`admin-log-error.json` e `admin-status-report-log.json`, verificati da
+`d16_acceptance.rs` e nell'elenco `VALID_FIXTURES` di `fixtures.rs`.
+`readLog` porta `limit` e `minLevel` facoltativi; `logRecords` è l'elenco dei
+record — tempo, livello, codice e identificativi opachi — con `truncated`, ed
+è chiuso ai campi sconosciuti come il record su disco di D10: un contenuto non
+ha un campo dove stare; `logError` porta il solo codice `logUnavailable` con
+un dettaglio breve; lo `statusReport` porta lo stato del log, `available`
+oppure `unavailable`.
+
 ## `incompatible/`
 
 `adapter-hello-v2.json` dichiara la maggiore 2.0: la decodifica la rifiuta come

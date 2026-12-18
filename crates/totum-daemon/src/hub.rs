@@ -595,6 +595,13 @@ impl Hub {
         self.adapters.get(name).map(AdapterLifecycle::generation)
     }
 
+    /// Vero se la generazione corrente di un adapter configurato ha avviato
+    /// il proprio processo (D16): distingue un avvio fallito prima del
+    /// processo da un adapter partito e poi uscito.
+    pub fn adapter_spawned(&self, name: &str) -> Option<bool> {
+        self.adapters.get(name).map(AdapterLifecycle::spawned)
+    }
+
     /// Legge e applica i messaggi disponibili degli adapter in esecuzione,
     /// finché non ce ne sono più o finché il budget non è esaurito. Almeno un
     /// giro di sondaggio viene sempre fatto. Scaduti i messaggi, chiude le

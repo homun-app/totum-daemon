@@ -466,6 +466,7 @@ mod tests {
                 },
             }),
             channel: Some(ChannelSummary::Listening { port: 7777 }),
+            log: None,
         }
     }
 

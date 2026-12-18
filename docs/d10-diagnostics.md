@@ -3,8 +3,10 @@
 `totum_daemon::diagnostics` realizza la parte dei log di AD-021 (Q23) e prepara
 la diagnostica di D10: file strutturati locali, per account, nella radice già
 verificata, con protezione 0600 e senza alcun campo di contenuto. Il modulo è
-una libreria testabile: non è collegato al binario residente, non apre canali,
-non invia nulla in rete e non aggiunge dipendenze esterne.
+una libreria testabile, non apre canali, non invia nulla in rete e non
+aggiunge dipendenze esterne; dal D16 (AD-058) il binario residente lo usa per
+scrivere i propri eventi, attraverso il modulo [`events`](../crates/totum-daemon/src/diagnostics/events.rs)
+descritto in [d16-log.md](d16-log.md).
 
 ## Record
 
@@ -76,7 +78,11 @@ Nessun contenuto viene interpretato o restituito oltre ai campi del record.
 Diagnostics` della radice, che impedisce una seconda istanza dei log sulla stessa
 radice prima di toccare i file, mentre configurazione, journal e diagnostica
 coesistono in slot distinti. Il file corrente viene aperto e chiuso a ogni
-scrittura: nessun handle resta aperto fra un record e l'altro.
+scrittura: nessun handle resta aperto fra un record e l'altro. Nel residente lo
+slot è tenuto per tutta la vita del processo dal thread che possiede
+l'oggetto; con il daemon fermo lo prende chi apre il log — la CLI per
+`totum log`, la libreria dopo una modifica amministrativa — e lo rilascia
+subito.
 
 ## Prove
 
@@ -103,12 +109,20 @@ comandi della stessa fase sono descritti in
 
 ## Limiti
 
-- Il modulo non è collegato all'avvio del daemon: nessun record viene scritto
-  dal processo residente e l'integrazione con i percorsi operativi arriva con
-  gli incrementi successivi. `totum doctor` non cancella log.
+- Dal D16 (AD-058) il modulo è collegato all'avvio del daemon: il residente
+  apre il log dopo il lock, scrive i propri eventi attraverso
+  [`events`](../crates/totum-daemon/src/diagnostics/events.rs) — un canale
+  verso il thread che possiede l'oggetto — e il canale amministrativo legge
+  con `readLog`; la cancellazione legata all'identità è di D11. `totum doctor`
+  non cancella log. Con più scrittori possibili — il residente, e a daemon
+  fermo la CLI e l'applicazione dopo una modifica — una lettura concorrente
+  tollera un file che sparisce fra l'elenco dei nomi e l'apertura per una
+  rotazione in corso.
 - Non esiste durabilità per record: non c'è una sincronizzazione dopo ogni
   scrittura e una caduta può lasciare l'ultima riga incompleta, che la lettura
-  scarta.
+  scarta. L'ultimo record di un arresto ordinato è scritto e atteso prima che
+  lo stato sia rilasciato; un processo ucciso non lascia `daemon.stopped`, ed
+  è ciò che l'avvio seguente legge come arresto inatteso.
 - La cancellazione legata all'azzeramento dell'identità arriva con D11; qui i
   log restano finché la retention non li rimuove. La rimozione manuale dei file
   `daemon.log*` nella radice di stato è ammessa e documentata da questo limite.

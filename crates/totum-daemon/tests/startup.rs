@@ -70,16 +70,19 @@ fn scratch_base() -> PathBuf {
 
 /// Voci confrontabili per contenuto e inode: il socket amministrativo e la sua
 /// evidenza, dove esistono, vengono ricreati a ogni avvio e non sono documenti
-/// persistiti.
+/// persistiti; il log del daemon (D16) cresce a ogni esecuzione con i record
+/// di avvio e di arresto, quindi non è un documento da confrontare byte per
+/// byte fra un'esecuzione e l'altra.
 fn persistent_name(name: &str) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        name != totum_daemon::admin::SOCKET_FILE && name != totum_daemon::admin::EVIDENCE_FILE
+        name != totum_daemon::admin::SOCKET_FILE
+            && name != totum_daemon::admin::EVIDENCE_FILE
+            && !name.starts_with(totum_daemon::diagnostics::CURRENT_FILE)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = name;
-        true
+        !name.starts_with(totum_daemon::diagnostics::CURRENT_FILE)
     }
 }
 
@@ -433,6 +436,8 @@ fn first_run_creates_state_and_a_restart_does_not_rewrite_it() {
         JOURNAL_FILE.to_owned(),
         KEY_ARCHIVE_FILE.to_owned(),
         LOCK_FILE.to_owned(),
+        // Dal D16 (AD-058) il residente scrive i suoi eventi nel log.
+        totum_daemon::diagnostics::CURRENT_FILE.to_owned(),
     ];
     // Finché il processo è in servizio, l'endpoint e la sua evidenza esistono
     // e sono protetti; con l'arresto ordinato del D15 vengono rimossi.

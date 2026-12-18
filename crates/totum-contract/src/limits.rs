@@ -60,6 +60,17 @@ pub const MAX_LISTED_CONTROLLERS: usize = 64;
 /// Destinazioni massime elencate per controller (D14).
 pub const MAX_LISTED_DESTINATIONS: usize = 16;
 
+/// Record massimi restituiti da un `logRecords` (D16): è anche il valore
+/// massimo di `limit` in un `readLog`.
+pub const MAX_LOG_RECORDS: u32 = 500;
+
+/// Record che un `readLog` restituisce quando `limit` manca (D16).
+pub const DEFAULT_LOG_RECORDS: u32 = 200;
+
+/// Lunghezza massima in byte del codice di un record del log (D16): la stessa
+/// regola dei codici stabili di D10.
+pub const MAX_LOG_CODE_BYTES: usize = 64;
+
 /// Lunghezza massima in byte del cursore opaco di uno stream (M3.1).
 pub const MAX_CURSOR_BYTES: usize = 128;
 
@@ -122,6 +133,30 @@ pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<(), Valida
         return Err(ValidationError::invalid(
             field,
             "contains characters outside [A-Za-z0-9._:-]",
+        ));
+    }
+    Ok(())
+}
+
+/// Regola di lavoro del codice di un record del log (D16), la stessa di D10:
+/// una lettera minuscola, poi lettere minuscole, cifre e i separatori `.`,
+/// `-` e `_`, entro [`MAX_LOG_CODE_BYTES`]. Un codice è una classe di evento,
+/// non un messaggio: non può portare spazi né testo libero.
+pub(crate) fn validate_log_code(field: &str, value: &str) -> Result<(), ValidationError> {
+    let mut bytes = value.bytes();
+    if !bytes.next().is_some_and(|byte| byte.is_ascii_lowercase()) {
+        return Err(ValidationError::invalid(
+            field,
+            "must start with a lowercase letter",
+        ));
+    }
+    check_len(field, value.len(), MAX_LOG_CODE_BYTES)?;
+    if !bytes.all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
+    }) {
+        return Err(ValidationError::invalid(
+            field,
+            "contains characters outside [a-z0-9._-]",
         ));
     }
     Ok(())

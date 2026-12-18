@@ -24,6 +24,12 @@
 //! - alla scadenza il record diventa `expired`, la fase lo dichiara e la
 //!   decisione locale in sospeso viene sciolta senza commit. Un guasto del
 //!   commit porta la fase a `failed` con motivo `internal`.
+//!
+//! Dal D16 (AD-058) il servizio scrive nel log del processo — se il residente
+//! gli ha consegnato il canale con [`Service::with_log`] — aperture,
+//! conferma, rifiuto e scadenza della finestra, con l'identificativo opaco
+//! del controller e mai il suo nome. Ogni evento è affidato al log fuori dal
+//! lock dello stato della finestra: nessuna scrittura avviene sotto quel lock.
 
 use std::error::Error;
 use std::fmt;
@@ -44,6 +50,7 @@ use super::commit::Committed;
 use super::flow::{self, Channel, FlowError, Host, Pending};
 use super::{Record, State, load, save};
 use crate::channel::cert;
+use crate::diagnostics::events::{Event, EventLog};
 use crate::platform::{self, SharedRoot, VerifiedRoot};
 
 /// Attesa fra due tentativi di accettazione senza connessioni.
@@ -200,6 +207,9 @@ pub struct Service {
     /// `tls=<porta>` perché il client la usi dopo la cerimonia. Assente senza
     /// canale abilitato; il servizio non apre né chiude quel listener.
     channel: Option<u16>,
+    /// Canale verso il log del processo residente (D16): `None` in un
+    /// processo senza log o quando l'apertura è fallita.
+    log: Option<EventLog>,
 }
 
 impl fmt::Debug for Service {
@@ -226,6 +236,7 @@ impl Service {
             opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
             channel,
+            log: None,
         }
     }
 
@@ -239,6 +250,21 @@ impl Service {
             opening: Mutex::new(()),
             next_token: AtomicU64::new(0),
             channel: None,
+            log: None,
+        }
+    }
+
+    /// Lo stesso servizio con il log del processo residente (D16): da qui
+    /// apertura, conferma, rifiuto e scadenza della finestra vi sono scritti.
+    pub fn with_log(mut self, log: EventLog) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Affida un evento della finestra al log, fuori dai lock del servizio.
+    fn note(&self, event: Event) {
+        if let Some(log) = &self.log {
+            log.record(event);
         }
     }
 
@@ -391,6 +417,7 @@ impl Service {
                 "il thread della finestra non è partito",
             ));
         }
+        self.note(Event::PairingOpened);
 
         Ok(Opened {
             pairing_id: record.pairing_id().to_owned(),
@@ -599,52 +626,75 @@ impl Service {
     fn abort(&self, token: u64, mut record: Record, reason: PairingReason) {
         let _ = record.cancel(now_ms());
         let _ = save(self.shared.verified_root(), &record);
-        let mut window = lock(&self.state);
-        if window.token == token {
-            window.phase = PairingPhase::Cancelled;
-            window.reason = Some(reason);
-            window.pending = None;
-            window.decision = None;
-            window.record = Some(record);
+        let current = {
+            let mut window = lock(&self.state);
+            if window.token != token {
+                false
+            } else {
+                window.phase = PairingPhase::Cancelled;
+                window.reason = Some(reason);
+                window.pending = None;
+                window.decision = None;
+                window.record = Some(record);
+                true
+            }
+        };
+        if current {
+            self.note(Event::PairingDeclined);
         }
     }
 
     /// Nessuna connessione entro la scadenza: il record scade e la fase lo
     /// dichiara. Una decisione in sospeso viene sciolta senza commit.
     fn expire(&self, token: u64) {
-        let mut window = lock(&self.state);
-        if window.token != token
-            || !matches!(
-                window.phase,
-                PairingPhase::Listening | PairingPhase::AwaitingConfirmation
-            )
-        {
-            return;
+        let expired = {
+            let mut window = lock(&self.state);
+            if window.token != token
+                || !matches!(
+                    window.phase,
+                    PairingPhase::Listening | PairingPhase::AwaitingConfirmation
+                )
+            {
+                false
+            } else {
+                if let Some(record) = window.record.as_mut() {
+                    record.expire_if_due(now_ms());
+                    let _ = save(self.shared.verified_root(), record);
+                }
+                window.phase = PairingPhase::Expired;
+                window.reason = Some(PairingReason::Expired);
+                window.pending = None;
+                window.decision = None;
+                true
+            }
+        };
+        if expired {
+            self.note(Event::PairingExpired);
         }
-        if let Some(record) = window.record.as_mut() {
-            record.expire_if_due(now_ms());
-            let _ = save(self.shared.verified_root(), record);
-        }
-        window.phase = PairingPhase::Expired;
-        window.reason = Some(PairingReason::Expired);
-        window.pending = None;
-        window.decision = None;
     }
 
-    /// Errore di accettazione: una connessione non è più servibile.
+    /// Errore di accettazione: una connessione non è più servibile. Nel log
+    /// (D16) la finestra che si chiude qui non è confermata: `pairing.declined`.
     fn fail(&self, token: u64) {
-        let mut window = lock(&self.state);
-        if window.token != token {
-            return;
+        let current = {
+            let mut window = lock(&self.state);
+            if window.token != token {
+                false
+            } else {
+                if let Some(record) = window.record.as_mut() {
+                    let _ = record.cancel(now_ms());
+                    let _ = save(self.shared.verified_root(), record);
+                }
+                window.phase = PairingPhase::Failed;
+                window.reason = Some(PairingReason::Internal);
+                window.pending = None;
+                window.decision = None;
+                true
+            }
+        };
+        if current {
+            self.note(Event::PairingDeclined);
         }
-        if let Some(record) = window.record.as_mut() {
-            let _ = record.cancel(now_ms());
-            let _ = save(self.shared.verified_root(), record);
-        }
-        window.phase = PairingPhase::Failed;
-        window.reason = Some(PairingReason::Internal);
-        window.pending = None;
-        window.decision = None;
     }
 
     /// La cerimonia è terminata con un errore che non ha già chiuso la
@@ -657,6 +707,10 @@ impl Service {
     /// record al disco: la transizione può essere già avvenuta nel thread
     /// dell'hub e una scrittura concorrente la sovrascriverebbe. Un record
     /// `committing` residuo viene riconosciuto all'apertura successiva.
+    ///
+    /// Nel log (D16) una finestra che si chiude qui senza conferma è
+    /// `pairing.declined`, soltanto se la cerimonia non l'aveva già chiusa
+    /// con il suo motivo: in quel caso l'evento è già stato scritto.
     fn finish_failure(&self, token: u64, mut record: Record, in_doubt: bool) {
         if !in_doubt {
             if !record.state().is_terminal() {
@@ -664,17 +718,24 @@ impl Service {
             }
             let _ = save(self.shared.verified_root(), &record);
         }
-        let mut window = lock(&self.state);
-        if window.token != token {
-            return;
+        let unclosed = {
+            let mut window = lock(&self.state);
+            if window.token != token {
+                return;
+            }
+            let unclosed = !terminal(window.phase);
+            if unclosed {
+                window.phase = PairingPhase::Failed;
+                window.reason = Some(PairingReason::Internal);
+            }
+            window.pending = None;
+            window.decision = None;
+            window.record = Some(record);
+            unclosed
+        };
+        if unclosed {
+            self.note(Event::PairingDeclined);
         }
-        if !terminal(window.phase) {
-            window.phase = PairingPhase::Failed;
-            window.reason = Some(PairingReason::Internal);
-        }
-        window.pending = None;
-        window.decision = None;
-        window.record = Some(record);
     }
 
     /// Annulla un record che non è mai stato osservato in una finestra.
@@ -785,41 +846,70 @@ impl Host for EndpointHost {
     }
 
     fn cancelled(&mut self, reason: &'static str) {
-        let mut window = lock(&self.service.state);
-        if window.token != self.token {
-            return;
+        let event = {
+            let mut window = lock(&self.service.state);
+            if window.token != self.token {
+                return;
+            }
+            let mut event = None;
+            if !terminal(window.phase) {
+                let mapped = match reason {
+                    "attempts" => PairingReason::Attempts,
+                    "controller" => PairingReason::Controller,
+                    "linkLost" => PairingReason::LinkLost,
+                    "localConfirmation" => PairingReason::LocalConfirmation,
+                    "expired" => PairingReason::Expired,
+                    _ => PairingReason::Internal,
+                };
+                window.phase = if mapped == PairingReason::Expired {
+                    PairingPhase::Expired
+                } else {
+                    PairingPhase::Cancelled
+                };
+                window.reason = Some(mapped);
+                // D16: una scadenza durante la cerimonia è la finestra che
+                // scade; ogni altro motivo è un pairing non confermato.
+                event = Some(if mapped == PairingReason::Expired {
+                    Event::PairingExpired
+                } else {
+                    Event::PairingDeclined
+                });
+            }
+            window.pending = None;
+            window.decision = None;
+            event
+        };
+        if let Some(event) = event {
+            self.service.note(event);
         }
-        if !terminal(window.phase) {
-            let mapped = match reason {
-                "attempts" => PairingReason::Attempts,
-                "controller" => PairingReason::Controller,
-                "linkLost" => PairingReason::LinkLost,
-                "localConfirmation" => PairingReason::LocalConfirmation,
-                "expired" => PairingReason::Expired,
-                _ => PairingReason::Internal,
-            };
-            window.phase = if mapped == PairingReason::Expired {
-                PairingPhase::Expired
-            } else {
-                PairingPhase::Cancelled
-            };
-            window.reason = Some(mapped);
-        }
-        window.pending = None;
-        window.decision = None;
     }
 
     fn finished(&mut self, record: &Record) {
-        let mut window = lock(&self.service.state);
-        if window.token != self.token {
-            return;
+        let event = {
+            let mut window = lock(&self.service.state);
+            if window.token != self.token {
+                return;
+            }
+            window.phase = phase_of(record.state());
+            let confirmed = matches!(record.state(), State::Confirmed | State::Closed);
+            if record.state().is_terminal() {
+                window.pending = None;
+                window.decision = None;
+            }
+            window.record = Some(record.clone());
+            // D16: l'associazione è scritta nel registro, con l'identificativo
+            // opaco del controller e mai il nome che ha dichiarato.
+            if confirmed {
+                record
+                    .controller()
+                    .map(|controller| Event::PairingConfirmed(controller.id.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some(event) = event {
+            self.service.note(event);
         }
-        window.phase = phase_of(record.state());
-        if record.state().is_terminal() {
-            window.pending = None;
-            window.decision = None;
-        }
-        window.record = Some(record.clone());
     }
 }
 

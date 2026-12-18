@@ -1,0 +1,9 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-log-error",
+  "correlationId": "fixture-read-log",
+  "type": "logError",
+  "code": "logUnavailable",
+  "detail": "the log is not available in this process"
+}

@@ -251,6 +251,7 @@ fn respond(pipe: Pipe) {
             identity: IdentityState::NotInitialized,
             hub: None,
             channel: None,
+            log: None,
         })),
     };
     let text = encode(&response).expect("risposta codificabile");

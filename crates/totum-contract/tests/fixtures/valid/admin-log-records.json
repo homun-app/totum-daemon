@@ -1,0 +1,12 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-log-records",
+  "correlationId": "fixture-read-log",
+  "type": "logRecords",
+  "records": [
+    { "timestampMs": 1766040000000, "level": "info", "code": "daemon.started" },
+    { "timestampMs": 1766040005000, "level": "warn", "code": "adapter.exited", "adapter": "reference" }
+  ],
+  "truncated": true
+}

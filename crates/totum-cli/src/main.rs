@@ -18,6 +18,9 @@
 //! staccato dal terminale e ne attende la prontezza, `daemon stop` ne chiede
 //! l'arresto ordinato sul canale amministrativo, e `autostart install`
 //! registra `totum-daemon` — accanto a questo eseguibile — e non più la CLI.
+//! Da D16 (AD-058) `log` legge il log del daemon — dal canale amministrativo
+//! con il daemon acceso, sotto lock quando è fermo — e ogni modifica applicata
+//! a daemon fermo è scritta in quel log come `admin.changed`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -35,6 +38,7 @@ use totum_daemon::administration::{
 use totum_daemon::autostart::Autostart;
 use totum_daemon::channel;
 use totum_daemon::controller_registry::{self, Registry};
+use totum_daemon::diagnostics::events::{self, Event, LogMinLevel, LogRecords};
 use totum_daemon::doctor;
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
@@ -86,11 +90,14 @@ Comandi:
   pair recover --pairing-id <hex> --nonce <hex>
                                 esito di un pairing confermato (sola lettura)
   pair cancel                   annulla una finestra di pairing ancora aperta
+  log [--limit <n>] [--level info|warn|error] [--json]
+                                log del daemon: dal canale amministrativo con il daemon acceso, dalla radice quando è fermo
   doctor                        controlli locali in sola lettura
   --version
 
 Le modifiche richiedono che il daemon non sia in esecuzione; fanno eccezione
 controllers list e controllers revoke, serviti dal daemon quando è attivo.
+Le modifiche applicate a daemon fermo sono scritte nel log del daemon.
 daemon start avvia soltanto totum-daemon accanto a questo eseguibile, senza PATH
 né variabili d'ambiente; autostart install registra lo stesso binario.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
@@ -171,6 +178,9 @@ fn main() -> ExitCode {
     if command == OsStr::new("pair") {
         return pair(rest);
     }
+    if command == OsStr::new("log") {
+        return log_command(rest);
+    }
     if command == OsStr::new("doctor") {
         return if rest.is_empty() {
             doctor_command()
@@ -202,6 +212,156 @@ fn strings(args: &[OsString]) -> Vec<String> {
     args.iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect()
+}
+
+/// `totum log [--limit <n>] [--level info|warn|error] [--json]` (D16).
+///
+/// Gli argomenti sono decisi prima di qualunque accesso allo stato. Con il
+/// daemon in esecuzione il log si legge dal canale amministrativo, con
+/// `readLog`; quando non risponde — radice o endpoint assenti — si legge sotto
+/// il lock esclusivo della radice, come una modifica. L'uscita è 0, 1 se il log
+/// non è disponibile o leggibile, 2 per un uso non valido.
+fn log_command(rest: &[OsString]) -> ExitCode {
+    let options = match Options::parse(&strings(rest)) {
+        Ok(options) => options,
+        Err(message) => return usage_error(message),
+    };
+    if !options.allows_only(&["limit", "level", "json"]) {
+        return usage_error("opzioni non riconosciute per log");
+    }
+    if options.values.contains_key("json") {
+        return usage_error("--json è un'opzione senza valore");
+    }
+    let limit = match options.value("limit") {
+        None => events::DEFAULT_LIMIT,
+        Some(text) => match text.parse::<u32>() {
+            Ok(value) if (1..=events::MAX_LIMIT).contains(&value) => value,
+            _ => {
+                return usage_error(format!(
+                    "--limit non valido: {text} (da 1 a {})",
+                    events::MAX_LIMIT
+                ));
+            }
+        },
+    };
+    let min_level = match options.value("level").map(String::as_str) {
+        None => LogMinLevel::Info,
+        Some("info") => LogMinLevel::Info,
+        Some("warn") => LogMinLevel::Warn,
+        Some("error") => LogMinLevel::Error,
+        Some(text) => {
+            return usage_error(format!(
+                "--level non valido: {text} (info, warn oppure error)"
+            ));
+        }
+    };
+    let json = options.flag("json");
+    let records = match daemon_log(limit, min_level) {
+        Some(outcome) => match outcome {
+            Ok(records) => records,
+            Err(code) => return code,
+        },
+        None => match events::read_stopped(limit, min_level) {
+            Ok(records) => records,
+            Err(error) => return fail(format!("log non leggibile: {error}")),
+        },
+    };
+    print_log(&records, json)
+}
+
+/// `totum log` servito dal daemon in esecuzione; `None` quando il daemon non
+/// è in esecuzione e la lettura passa alla radice su disco.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_log(limit: u32, min_level: LogMinLevel) -> Option<Result<LogRecords, ExitCode>> {
+    use totum_daemon::admin::{self, AdminError, AdminMessage, ReadLog};
+
+    let request = AdminMessage::ReadLog(ReadLog {
+        limit: Some(limit),
+        min_level: Some(min_level),
+    });
+    match admin::log_exchange(request) {
+        Ok(AdminMessage::LogRecords(records)) => Some(Ok(records)),
+        Ok(AdminMessage::LogError(error)) => Some(Err(fail(format!(
+            "log non disponibile ({}): {}",
+            error.code.wire_name(),
+            error.detail
+        )))),
+        Ok(_) => Some(Err(fail("risposta inattesa per readLog"))),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(Err(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        )))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_log(_limit: u32, _min_level: LogMinLevel) -> Option<Result<LogRecords, ExitCode>> {
+    None
+}
+
+/// Stampa i record letti: in testo, una riga per record — ora in UTC, livello,
+/// codice e identificativi `nome=valore` —; con `--json` il corpo `logRecords`
+/// com'è sul filo, così il tempo resta esatto.
+fn print_log(records: &LogRecords, json: bool) -> ExitCode {
+    if json {
+        return match events::document(records) {
+            Ok(document) => {
+                println!("{document}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(format!("log non codificabile: {error}")),
+        };
+    }
+    if records.records.is_empty() {
+        println!("Nessun record.");
+    }
+    for record in &records.records {
+        let second = (record.timestamp_ms / 1_000) % 86_400;
+        let (hour, minute, sec) = (second / 3_600, second / 60 % 60, second % 60);
+        let identifiers: Vec<String> = [
+            ("session", &record.session),
+            ("request", &record.request),
+            ("controller", &record.controller),
+            ("adapter", &record.adapter),
+            ("project", &record.project),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.as_ref().map(|value| format!("{name}={value}")))
+        .collect();
+        // `HH:MM:SS  livello  codice  identificativi`: l'ora è in UTC, perché
+        // il fuso locale richiederebbe una libreria o primitive di sistema
+        // che la CLI non ha; `--json` porta il tempo esatto.
+        if identifiers.is_empty() {
+            println!(
+                "{hour:02}:{minute:02}:{sec:02} UTC  {}  {}",
+                record.level.wire_name(),
+                record.code
+            );
+        } else {
+            println!(
+                "{hour:02}:{minute:02}:{sec:02} UTC  {}  {}  {}",
+                record.level.wire_name(),
+                record.code,
+                identifiers.join(" ")
+            );
+        }
+    }
+    if records.truncated {
+        println!("Elenco accorciato: il log conserva altri record.");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Scrive nel log della radice l'evento di una modifica appena applicata
+/// (D16), sotto il lock che `mutate` detiene ancora. Un log che non si scrive
+/// non cambia l'esito del comando: la modifica è applicata.
+fn note(shared: &totum_daemon::platform::SharedRoot, event: &Event) {
+    let written = events::record_here(shared, std::time::SystemTime::now(), event);
+    if let Err(error) = written {
+        eprintln!(
+            "totum: il log del daemon non è scrivibile: {error}; la modifica è applicata lo stesso"
+        );
+    }
 }
 
 fn fail(message: impl std::fmt::Display) -> ExitCode {
@@ -438,7 +598,12 @@ fn revoke_controller(id: &str) -> ExitCode {
                 .revoke(id, &mut journal)
                 .map_err(|error| error.to_string())?;
             report_registry_applied("revoca", &applied);
-            Ok(())
+            // D16: la revoca a daemon fermo è scritta nel log come la revoca
+            // che il residente applica dal canale.
+            Ok(applied
+                .change
+                .changed
+                .then(|| Event::ControllerRevoked(id.to_owned())))
         }),
     }
 }
@@ -493,7 +658,8 @@ fn controllers_offline(words: &[String]) -> ExitCode {
                 .rename(id, name, &mut journal)
                 .map_err(|error| error.to_string())?;
             report_registry_applied("rinomina", &applied);
-            Ok(())
+            // D16: il log della modifica lo scrive l'amministrazione.
+            Ok(None)
         }),
         [word, id, rest @ ..] if word == "grants" => {
             let options = match Options::parse(rest) {
@@ -546,7 +712,7 @@ fn controllers_offline(words: &[String]) -> ExitCode {
                     .set_grants(&id, grants, confirmation, &mut journal)
                     .map_err(|error| error.to_string())?;
                 report_registry_applied("grant", &applied);
-                Ok(())
+                Ok(None)
             })
         }
         [word, action, rest @ ..] if word == controller_registry::LOCAL_TEST_ID => {
@@ -583,7 +749,7 @@ fn local_test(action: &str, rest: &[String]) -> ExitCode {
                     .enable_local_test(confirmation, &mut journal)
                     .map_err(|error| error.to_string())?;
                 report_registry_applied("abilitazione", &applied);
-                Ok(())
+                Ok(None)
             })
         }
         "disable" => {
@@ -600,7 +766,7 @@ fn local_test(action: &str, rest: &[String]) -> ExitCode {
                     .disable_local_test(&mut journal)
                     .map_err(|error| error.to_string())?;
                 report_registry_applied("disabilitazione", &applied);
-                Ok(())
+                Ok(None)
             })
         }
         other => usage_error(format!("azione non supportata per local-test: {other}")),
@@ -737,7 +903,7 @@ fn policy(rest: &[OsString]) -> ExitCode {
         } else {
             println!("Policy invariata.");
         }
-        Ok(())
+        Ok(None)
     })
 }
 
@@ -798,7 +964,7 @@ fn agents_command(rest: &[OsString]) -> ExitCode {
                 )
                 .map_err(|error| error.to_string())?;
             report_adapter(&applied.change);
-            Ok(())
+            Ok(None)
         });
     }
     if options.flag("confirm") {
@@ -894,7 +1060,7 @@ fn agents_enable(words: &[String]) -> ExitCode {
             .enable_adapter(&name, &program, &arguments, confirmation, &mut journal)
             .map_err(|error| error.to_string())?;
         report_adapter(&applied.change);
-        Ok(())
+        Ok(None)
     })
 }
 
@@ -947,7 +1113,7 @@ fn agents_disable(words: &[String]) -> ExitCode {
         if applied.durability == Some(administration::Durability::Unknown) {
             println!("Durabilità della voce di directory non confermata.");
         }
-        Ok(())
+        Ok(None)
     })
 }
 
@@ -1459,7 +1625,7 @@ fn channel_change(port: Option<u16>, enabled: bool) -> ExitCode {
         if !commit.durable() {
             println!("Durabilità della voce di directory non confermata.");
         }
-        Ok(())
+        Ok(None)
     })
 }
 
@@ -1502,10 +1668,13 @@ fn print_report(report: &doctor::Report) -> ExitCode {
 /// Rifiuta l'esecuzione elevata, richiede che identità e registro siano già
 /// inizializzati e apre journal e amministrazione sulla radice bloccata. Se un
 /// altro processo detiene `state.lock` — tipicamente il daemon residente — la
-/// modifica è rifiutata senza attendere.
+/// modifica è rifiutata senza attendere. Dal D16 (AD-058) la modifica
+/// applicata, quando l'operazione restituisce il suo evento, è scritta nel log
+/// del daemon sotto lo stesso lock: un log che non si scrive non cambia
+/// l'esito.
 fn mutate<F>(operation: F) -> ExitCode
 where
-    F: FnOnce(totum_daemon::platform::SharedRoot) -> Result<(), String>,
+    F: FnOnce(totum_daemon::platform::SharedRoot) -> Result<Option<Event>, String>,
 {
     if let Err(code) = reject_elevation() {
         return code;
@@ -1537,8 +1706,13 @@ where
         }
     };
     let shared = locked.share();
-    match operation(shared) {
-        Ok(()) => ExitCode::SUCCESS,
+    match operation(shared.clone()) {
+        Ok(event) => {
+            if let Some(event) = event {
+                note(&shared, &event);
+            }
+            ExitCode::SUCCESS
+        }
         Err(message) => fail(message),
     }
 }
@@ -1570,7 +1744,8 @@ fn report_registry_applied(time: &str, applied: &administration::RegistryApplied
     }
 }
 
-/// Opzioni `--nome valore`, `--nome=valore` e `--flag`.
+/// Opzioni `--nome valore`, `--nome=valore`, `--flag` e i flag senza valore
+/// `--confirm` e `--json`.
 struct Options {
     values: BTreeMap<String, Vec<String>>,
     flags: BTreeSet<String>,
@@ -1809,7 +1984,7 @@ fn print_qr(text: &str) {
     }
 }
 
-fn run_pairing(shared: platform::SharedRoot) -> Result<(), String> {
+fn run_pairing(shared: platform::SharedRoot) -> Result<Option<Event>, String> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
@@ -1822,15 +1997,17 @@ fn run_pairing(shared: platform::SharedRoot) -> Result<(), String> {
     {
         eprintln!("totum: durabilità non confermata per una scrittura del pairing");
     }
-    Ok(())
+    // La cerimonia a stdio non è una modifica amministrativa: nel log del
+    // daemon la finestra del residente è l'unica che lascia eventi.
+    Ok(None)
 }
 
-fn cancel_pairing(shared: platform::SharedRoot) -> Result<(), String> {
+fn cancel_pairing(shared: platform::SharedRoot) -> Result<Option<Event>, String> {
     match pairing_flow::cancel(&shared, now_ms()).map_err(|error| error.to_string())? {
         None => Err("nessun pairing registrato".to_owned()),
         Some(state) => {
             println!("Pairing: {}", state.as_str());
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -1942,7 +2119,7 @@ impl Options {
             let Some(name) = word.strip_prefix("--") else {
                 return Err(format!("argomento inatteso: {word}"));
             };
-            if name == "confirm" {
+            if name == "confirm" || name == "json" {
                 options.flags.insert(name.to_owned());
                 index += 1;
                 continue;

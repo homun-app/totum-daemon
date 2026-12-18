@@ -386,6 +386,9 @@ pub struct AdapterHost {
     pending_operations: HashSet<String>,
     last_health: Option<Health>,
     consecutive_failures: usize,
+    /// Vero quando la generazione corrente ha avviato il proprio processo:
+    /// falso dopo un avvio fallito prima del processo (D16).
+    spawned: bool,
 }
 
 impl AdapterHost {
@@ -414,6 +417,7 @@ impl AdapterHost {
             pending_operations: HashSet::new(),
             last_health: None,
             consecutive_failures: 0,
+            spawned: false,
         }
     }
 
@@ -423,6 +427,13 @@ impl AdapterHost {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Vero se la generazione corrente ha avviato il proprio processo, anche
+    /// se poi l'ha perso o fermato; falso prima del primo avvio e dopo un
+    /// avvio fallito prima di creare il processo.
+    pub fn spawned(&self) -> bool {
+        self.spawned
     }
 
     pub fn hello(&self) -> Option<&AdapterHello> {
@@ -456,6 +467,7 @@ impl AdapterHost {
         }
         self.generation += 1;
         self.state = HostState::Starting;
+        self.spawned = false;
         match self.spawn_process() {
             Ok(()) => {}
             Err(error) => {
@@ -463,6 +475,7 @@ impl AdapterHost {
                 return Err(error);
             }
         }
+        self.spawned = true;
         self.state = HostState::Negotiating;
         match self.handshake() {
             Ok(()) => {

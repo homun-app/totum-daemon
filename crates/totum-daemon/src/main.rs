@@ -1,7 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use totum_daemon::config::{BackupState, Commit as ConfigCommit, GenerationFailure, StartupKind};
+use totum_daemon::diagnostics::events::Event;
 use totum_daemon::identity::Commit as IdentityCommit;
 use totum_daemon::journal::{self, Publication};
 use totum_daemon::platform;
@@ -11,11 +13,21 @@ use totum_daemon::startup::{self, Startup};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::controller_registry;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use totum_daemon::resident;
+use totum_daemon::resident::{self, ResidentError};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use totum_daemon::shutdown::signals;
 
 const USAGE: &str = "Uso: totum-daemon [--version]";
+
+/// Quanto la prontezza attende che il log abbia scritto `daemon.started`
+/// (D16): il tempo che serve a un file locale, con ampio margine.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const LOG_FLUSH: Duration = Duration::from_secs(5);
+
+/// Quanto un'uscita per errore attende che il log abbia scritto il suo ultimo
+/// record (D16), prima che il processo termini.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const LOG_CLOSE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     // D15 (AD-051): su macOS e Linux SIGTERM, SIGINT e SIGHUP sono bloccati
@@ -92,6 +104,15 @@ fn run_daemon(shutdown: Shutdown) -> ExitCode {
 /// dichiarata e la sequenza chiude lo stato che l'avvio ha creato; un avvio
 /// che fallisce per un suo motivo resta un avvio non riuscito, qualunque
 /// richiesta sia arrivata nel frattempo.
+///
+/// Dal D16 (AD-058) il log del processo — aperto da [`start`] dopo il lock,
+/// salvo un'apertura fallita — accompagna il resto: la prima richiesta di
+/// arresto vi scrive `daemon.stop_requested`, `daemon.started` è il primo
+/// record dell'esecuzione ed è scritto prima della riga di prontezza — poi il
+/// thread dell'hub è rilasciato e i suoi eventi lo seguono —, un listener del
+/// canale che non si apre vi scrive `channel.bind_failed` prima dell'uscita, e
+/// l'ultima cosa che il processo fa prima di rilasciare lo stato è scrivere
+/// il suo ultimo record.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn start_and_serve(shutdown: Shutdown) -> ExitCode {
     if shutdown.is_requested() {
@@ -104,6 +125,10 @@ fn start_and_serve(shutdown: Shutdown) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let log = startup.log();
+    if let Some(log) = &log {
+        observe_shutdown(&shutdown, log);
+    }
 
     // L'hub residente riceve il journal dello Startup e supervisiona gli
     // adapter elencati in adapters.json sul proprio thread (M2.3). La prontezza
@@ -113,6 +138,12 @@ fn start_and_serve(shutdown: Shutdown) -> ExitCode {
         Ok(resident) => resident,
         Err(error) => {
             eprintln!("totum-daemon: avvio non riuscito: {error}");
+            // D16: il listener del canale che non si apre è nel log prima
+            // dell'uscita, perché oggi impedisce l'avvio e di lui non resta
+            // altra traccia.
+            if matches!(error, ResidentError::Channel(_)) {
+                startup.finish_log(Event::ChannelBindFailed, Instant::now() + LOG_CLOSE);
+            }
             return ExitCode::from(1);
         }
     };
@@ -121,8 +152,21 @@ fn start_and_serve(shutdown: Shutdown) -> ExitCode {
     // dichiarata; ciò che l'avvio ha persistito è comunque riportato.
     if !shutdown.is_requested() {
         announce_controller(&resident);
+        // D16: `daemon.started` è il primo record dell'esecuzione e precede
+        // la riga di prontezza; lo seguono il listener del canale, se è
+        // aperto, e poi gli eventi del thread dell'hub, che attende il
+        // cancello. Chi legge il log dopo aver visto la prontezza li trova
+        // già scritti.
+        if let Some(log) = &log {
+            log.record(Event::Started);
+            if resident.channel_port().is_some() {
+                log.record(Event::ChannelListening);
+            }
+            log.flush(LOG_FLUSH);
+        }
         announce(&startup, &resident);
     }
+    resident.started();
     serve(startup, resident, shutdown)
 }
 
@@ -139,6 +183,17 @@ fn start_and_serve(shutdown: Shutdown) -> ExitCode {
     report(&startup);
     announce(&startup);
     serve(startup)
+}
+
+/// Collega il log alla richiesta di arresto (D16): da qui la prima richiesta
+/// scrive `daemon.stop_requested`. Una richiesta arrivata prima che il log
+/// esistesse è scritta subito, con lo stesso record.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn observe_shutdown(shutdown: &Shutdown, log: &totum_daemon::diagnostics::events::EventLog) {
+    let requested = log.clone();
+    if let Some(_source) = shutdown.observe(move |_| requested.record(Event::StopRequested)) {
+        log.record(Event::StopRequested);
+    }
 }
 
 /// Dichiara la prontezza soltanto dopo che configurazione, journal, hub
@@ -194,16 +249,28 @@ fn announce(startup: &Startup) {
 /// Lo [`Startup`] trattiene store, radice, lock ed endpoint, e l'hub residente
 /// i suoi thread, fino alla fine del servizio. Il ciclo di accettazione esce
 /// soltanto sulla richiesta di arresto; un suo errore resta un'interruzione
-/// con uscita 1, senza prontezza più valida.
+/// con uscita 1, senza prontezza più valida. Dal D16 (AD-058) è anche l'errore
+/// che termina il residente dopo la prontezza: `daemon.fatal` è l'ultimo
+/// record del processo, e l'avvio seguente legge l'arresto come inatteso.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn serve(startup: Startup, resident: resident::Resident, shutdown: Shutdown) -> ExitCode {
     match startup.admin().serve(&shutdown) {
         Ok(()) => shutdown_sequence(startup, resident, &shutdown),
         Err(error) => {
             eprintln!("totum-daemon: servizio amministrativo interrotto: {error}");
+            fatal(startup);
             ExitCode::from(1)
         }
     }
+}
+
+/// Uscita per un errore dopo la prontezza (D16): `daemon.fatal` è scritto
+/// come ultimo record, poi lo stato — e con lui il lock — è rilasciato. Il
+/// processo non si è arrestato in ordine e il record lo dice.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn fatal(mut startup: Startup) {
+    startup.finish_log(Event::Fatal, Instant::now() + LOG_CLOSE);
+    drop(startup);
 }
 
 /// Arresto ordinato del D15 (AD-051), nell'ordine della specifica.
@@ -216,8 +283,12 @@ fn serve(startup: Startup, resident: resident::Resident, shutdown: Shutdown) -> 
 /// 5. `admin.sock` e la sua evidenza sono rimossi con il ricontrollo
 ///    dell'identità, dopo che le connessioni amministrative in corso hanno
 ///    concluso entro il limite dello scambio;
-/// 6. lo stato è distrutto in modo esplicito;
-/// 7. riga finale e uscita con 0.
+/// 6. `daemon.stopped` è scritto come ultimo record del log (D16), prima che
+///    lo stato sia rilasciato: nessun record segue l'arresto e nessuna
+///    scrittura avviene senza il lock. Un log che non risponde entro la
+///    scadenza non trattiene l'uscita e non è un errore del passo;
+/// 7. lo stato è distrutto in modo esplicito;
+/// 8. riga finale e uscita con 0.
 ///
 /// Un errore in un passo non salta i seguenti: è riportato e l'uscita diventa
 /// pari a 1. La scadenza complessiva è garantita dalla guardia avviata alla
@@ -226,7 +297,8 @@ fn serve(startup: Startup, resident: resident::Resident, shutdown: Shutdown) -> 
 /// appena un passo ritorna oltre la scadenza, ed è l'unica se il thread di
 /// guardia non è partito. L'uscita per scadenza non completa la sequenza: il
 /// sistema rilascia il lock e l'esecuzione successiva recupera il residuo come
-/// dopo un arresto non ordinato.
+/// dopo un arresto non ordinato — e, dal D16, trova l'ultimo record del log
+/// diverso da `daemon.stopped`.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn shutdown_sequence(
     mut startup: Startup,
@@ -253,6 +325,9 @@ fn shutdown_sequence(
         }
         Err(error) => shutdown.fail("endpoint amministrativo", error),
     }
+    shutdown.enforce_deadline();
+    // D16: l'ultimo record del processo precede il rilascio del lock.
+    startup.finish_log(Event::Stopped, deadline);
     // Lo stato — store, radice, lock ed endpoint — è rilasciato qui in modo
     // esplicito; l'hub residente è già stato consumato dall'attesa dei thread.
     drop(startup);
@@ -304,7 +379,8 @@ fn start() -> Result<Startup, String> {
 
 /// Riporta gli esiti della prima esecuzione, del recupero, della migrazione e
 /// della durabilità non confermata. Un commit avvenuto senza durabilità resta
-/// un'operazione riuscita e non viene ritentato.
+/// un'operazione riuscita e non viene ritentato. Dal D16 (AD-058) riporta
+/// anche un log che non si è aperto: il daemon gira lo stesso, senza log.
 fn report(startup: &Startup) {
     // M3.2: una voce `local-test` attiva ma alterata conta come non abilitata.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -419,6 +495,12 @@ fn report(startup: &Startup) {
             report_preserved(preserved.as_ref());
             report_config_commit(commit);
         }
+    }
+
+    if let Some(detail) = startup.log_failure() {
+        eprintln!(
+            "totum-daemon: log non disponibile: {detail}; il daemon continua senza log, `totum status` lo dichiara e `totum log` lo rifiuta"
+        );
     }
 }
 

@@ -18,13 +18,17 @@ const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234
 
 const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-const VALID_FIXTURES: [&str; 41] = [
+const VALID_FIXTURES: [&str; 45] = [
     "valid/admin-get-status.json",
     "valid/admin-status-report.json",
     "valid/admin-get-hub-identity.json",
     "valid/admin-hub-identity-not-initialized.json",
     "valid/admin-shutdown.json",
     "valid/admin-shutdown-accepted.json",
+    "valid/admin-read-log.json",
+    "valid/admin-log-records.json",
+    "valid/admin-log-error.json",
+    "valid/admin-status-report-log.json",
     "valid/adapter-hello.json",
     "valid/hub-hello.json",
     "valid/discover.json",

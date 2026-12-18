@@ -11,6 +11,10 @@
 //!
 //! Dal D15 (AD-051) la superficie chiede anche l'arresto ordinato del daemon
 //! con `shutdown`/`shutdownAccepted`, due messaggi senza campi.
+//!
+//! Dal D16 (AD-058) la superficie legge il log del daemon residente con
+//! `readLog`/`logRecords`, rifiuta con `logError` quando il log non è
+//! disponibile e lo `statusReport` porta lo stato del log (`log`).
 
 use std::fmt;
 
@@ -53,6 +57,10 @@ pub struct StatusReport {
     /// Facoltativo come `hub`: un rapporto senza il campo resta valido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<ChannelSummary>,
+    /// Stato del log del daemon residente (D16). Facoltativo come `hub`: un
+    /// rapporto senza il campo resta valido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogSummary>,
 }
 
 impl StatusReport {
@@ -62,6 +70,7 @@ impl StatusReport {
             identity: reader.take("identity")?,
             hub: reader.take_optional("hub")?,
             channel: reader.take_optional("channel")?,
+            log: reader.take_optional("log")?,
         })
     }
 
@@ -931,6 +940,268 @@ impl ShutdownAccepted {
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         Ok(())
+    }
+}
+
+/// Stato del log del daemon residente in uno `statusReport` (D16): aperto e
+/// scrivibile, oppure non aperto perché l'apertura è fallita. Non dice nulla
+/// dei record: si leggono con `readLog`.
+///
+/// Sul filo è `{ "state": "available" }` oppure `{ "state": "unavailable" }`,
+/// chiuso ai campi sconosciuti in entrambe le varianti: un conteggio o un
+/// percorso non hanno un campo dove stare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LogSummary {
+    /// Il processo possiede il log e vi scrive.
+    Available,
+    /// L'apertura è fallita: il processo gira senza log e `readLog` risponde
+    /// `logUnavailable`.
+    Unavailable,
+}
+
+/// Forma wire dello stato del log: un oggetto con il solo campo `state`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LogSummaryWire {
+    state: LogState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LogState {
+    Available,
+    Unavailable,
+}
+
+impl<'de> Deserialize<'de> for LogSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // La deserializzazione passa da un oggetto chiuso: un'enumerazione
+        // con tag interno lascerebbe passare i campi sconosciuti accanto a
+        // una variante senza campi.
+        match LogSummaryWire::deserialize(deserializer)?.state {
+            LogState::Available => Ok(Self::Available),
+            LogState::Unavailable => Ok(Self::Unavailable),
+        }
+    }
+}
+
+/// Richiesta di lettura del log del daemon residente (D16).
+///
+/// I due campi sono facoltativi: assenti valgono [`limits::DEFAULT_LOG_RECORDS`]
+/// record e livello minimo `info`. Un campo sconosciuto è rifiutato.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadLog {
+    /// Quanti record restituire al più, da 1 a [`limits::MAX_LOG_RECORDS`]:
+    /// sempre gli ultimi, dal più vecchio al più recente.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Livello minimo dei record restituiti; il filtro viene applicato prima
+    /// del limite, così `limit` conta soltanto i record che lo superano.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_level: Option<LogMinLevel>,
+}
+
+impl ReadLog {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let request = Self {
+            limit: reader.take_optional("limit")?,
+            min_level: reader.take_optional("minLevel")?,
+        };
+        reader.ensure_empty()?;
+        Ok(request)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        if !matches!(self.limit, None | Some(1..=limits::MAX_LOG_RECORDS)) {
+            return Err(ValidationError::invalid(
+                "limit",
+                format!("must be between 1 and {}", limits::MAX_LOG_RECORDS),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Livello minimo richiesto a un `readLog` (D16). `debug` non si può chiedere:
+/// i record `debug` non vengono mai restituiti.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogMinLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogMinLevel {
+    /// Nome wire del livello minimo, come compare in `minLevel`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Livello di un record del log, dal più severo al meno severo (D16): è
+/// l'ordine con cui `readLog` confronta il record con `minLevel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    /// Nome wire del livello, come compare nel record.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// Vero se il livello è almeno `minimum` per severità.
+    pub fn at_least(self, minimum: LogMinLevel) -> bool {
+        self <= match minimum {
+            LogMinLevel::Info => Self::Info,
+            LogMinLevel::Warn => Self::Warn,
+            LogMinLevel::Error => Self::Error,
+        }
+    }
+}
+
+/// Record del log letto dal daemon residente (D16): tempo, livello, codice
+/// stabile e al più cinque identificativi opachi.
+///
+/// La voce è chiusa ai campi sconosciuti, come il record su disco di D10:
+/// prompt, transcript, percorsi, token e impronte non hanno un campo dove
+/// stare, e un documento che li portasse viene rifiutato.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogRecord {
+    /// Millisecondi dall'epoca Unix, dal clock dell'hub.
+    pub timestamp_ms: u64,
+    pub level: LogLevel,
+    /// Codice stabile dell'evento: minuscole, cifre, `.`, `-` e `_`.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl LogRecord {
+    fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_log_code("records.code", &self.code)?;
+        for (field, id) in [
+            ("records.session", &self.session),
+            ("records.request", &self.request),
+            ("records.controller", &self.controller),
+            ("records.adapter", &self.adapter),
+            ("records.project", &self.project),
+        ] {
+            if let Some(id) = id {
+                limits::validate_identifier(field, id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Risposta a [`ReadLog`] (D16): gli ultimi record conservati che superano il
+/// livello minimo, dal più vecchio al più recente.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogRecords {
+    /// Al più [`limits::MAX_LOG_RECORDS`] voci, e comunque entro il limite di
+    /// un messaggio.
+    pub records: Vec<LogRecord>,
+    /// Vero quando il log conservava altri record che superano il filtro e
+    /// che non sono stati elencati, per `limit` o per il limite del messaggio.
+    pub truncated: bool,
+}
+
+impl LogRecords {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let records = Self {
+            records: reader.take("records")?,
+            truncated: reader.take("truncated")?,
+        };
+        reader.ensure_empty()?;
+        Ok(records)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::check_len(
+            "records",
+            self.records.len(),
+            limits::MAX_LOG_RECORDS as usize,
+        )?;
+        for record in &self.records {
+            record.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Rifiuto di una lettura del log (D16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogError {
+    pub code: LogErrorCode,
+    pub detail: String,
+}
+
+impl LogError {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let error = Self {
+            code: reader.take("code")?,
+            detail: reader.take("detail")?,
+        };
+        reader.ensure_empty()?;
+        Ok(error)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_detail("detail", &self.detail)
+    }
+}
+
+/// Motivo di un rifiuto della lettura del log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogErrorCode {
+    /// Il log non è disponibile: l'apertura è fallita oppure i file non sono
+    /// leggibili in questo processo.
+    LogUnavailable,
+}
+
+impl LogErrorCode {
+    /// Nome wire del codice, come compare in `logError`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::LogUnavailable => "logUnavailable",
+        }
     }
 }
 

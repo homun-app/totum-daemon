@@ -34,6 +34,14 @@
 //! [`Administration::record_first_contact`] fissa il primo contatto. Entrambe
 //! non avanzano la revisione dei grant e non pubblicano eventi; sono riservate
 //! al canale e non hanno un comando.
+//!
+//! Dal D16 (AD-058) ogni modifica amministrativa che ha cambiato qualcosa è
+//! anche scritta nel log della radice come `admin.changed`, con l'identificativo
+//! dell'adapter o del controller: una traccia di chi ha cambiato cosa, senza
+//! percorsi né contenuti. Il log è best-effort — la modifica è già scritta e
+//! pubblicata, e un log che non si apre o non si scrive è soltanto segnalato
+//! su standard error — e la revoca non passa da qui: nel residente è il thread
+//! dell'hub a scrivere `controller.revoked`.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -48,6 +56,7 @@ use serde::Serialize;
 use crate::controller_registry::{
     self, Change, ControllerState, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
 };
+use crate::diagnostics::events::{self, Change as AdminChange, Event};
 use crate::journal::{Journal, JournalError};
 use crate::platform::{
     self, Consumer, DirectorySync, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
@@ -341,6 +350,9 @@ impl From<RegistryError> for AdminError {
 /// Amministrazione locale su una radice bloccata e condivisa.
 #[derive(Debug)]
 pub struct Administration {
+    /// La radice bloccata: dopo una modifica applicata è dove si apre il log
+    /// per scriverla (D16), sotto lo stesso lock.
+    shared: SharedRoot,
     claim: RootClaim,
 }
 
@@ -351,7 +363,10 @@ impl Administration {
         let claim = root
             .claim(Consumer::Administration)
             .ok_or(AdminError::AlreadyOpen { path })?;
-        Ok(Self { claim })
+        Ok(Self {
+            shared: root.clone(),
+            claim,
+        })
     }
 
     /// Radice ancorata su cui opera l'amministrazione.
@@ -375,6 +390,7 @@ impl Administration {
     }
 
     /// Rinomina un controller. Il nome del controller di prova locale è fisso.
+    /// La modifica applicata è scritta nel log (D16).
     pub fn rename(
         &self,
         id: &str,
@@ -384,13 +400,16 @@ impl Administration {
         controller_registry::check_fixed(id)?;
         let mut registry = load_registry(self.root())?;
         let change = registry.rename(id, name)?;
-        self.commit_registry(registry, change, journal)
+        self.commit_registry_noted(registry, change, journal, || {
+            AdminChange::Controller(id.to_owned())
+        })
     }
 
     /// Sostituisce i grant di un controller attivo.
     ///
     /// Un ampliamento richiede [`Confirmation::Confirmed`]; una riduzione no.
-    /// I grant del controller di prova locale sono fissi.
+    /// I grant del controller di prova locale sono fissi. La modifica
+    /// applicata è scritta nel log (D16).
     pub fn set_grants(
         &self,
         id: &str,
@@ -422,7 +441,9 @@ impl Administration {
             });
         }
         let change = registry.set_grants(id, grants)?;
-        self.commit_registry(registry, change, journal)
+        self.commit_registry_noted(registry, change, journal, || {
+            AdminChange::Controller(id.to_owned())
+        })
     }
 
     /// Inserisce la voce nata da un pairing (D12 P3), in modo idempotente.
@@ -578,22 +599,27 @@ impl Administration {
                 operation: "l'abilitazione del controller local-test",
             });
         }
-        self.commit_registry(registry, change, journal)
+        self.commit_registry_noted(registry, change, journal, || {
+            AdminChange::Controller(controller_registry::LOCAL_TEST_ID.to_owned())
+        })
     }
 
     /// Disabilita il controller di prova locale (M3.1): lo revoca e pubblica
     /// `controllerChanged` con il tipo `revoked`. Non richiede conferma; una
-    /// voce assente o già revocata non cambia nulla.
+    /// voce assente o già revocata non cambia nulla. La disabilitazione
+    /// applicata è scritta nel log (D16).
     pub fn disable_local_test(&self, journal: &mut Journal) -> Result<RegistryApplied, AdminError> {
         let mut registry = load_registry(self.root())?;
         let change = registry.disable_local_test()?;
-        self.commit_registry(registry, change, journal)
+        self.commit_registry_noted(registry, change, journal, || {
+            AdminChange::Controller(controller_registry::LOCAL_TEST_ID.to_owned())
+        })
     }
 
     /// Sostituisce la policy.
     ///
     /// Un allentamento richiede [`Confirmation::Confirmed`]; una policy più
-    /// severa o identica no.
+    /// severa o identica no. La modifica applicata è scritta nel log (D16).
     pub fn set_policy(
         &self,
         next: AdminPolicy,
@@ -616,6 +642,7 @@ impl Administration {
         let bytes = policy::serialize(&next)?;
         let durability = write_document(self.root(), POLICY_FILE, &bytes)?;
         let event_seq = publish_controller_change(journal, None, "policyChanged", 0)?;
+        events::note_here(&self.shared, &Event::AdminChanged(AdminChange::Policy));
         Ok(PolicyApplied {
             changed: true,
             durability: Some(durability),
@@ -628,6 +655,7 @@ impl Administration {
     /// L'abilitazione richiede [`Confirmation::Confirmed`]: aggiunge capacità
     /// osservabile agli altri controller attraverso l'evento pubblicato. La
     /// prima voce diversa dal riferimento porta il documento allo schema 2.
+    /// L'abilitazione applicata è scritta nel log (D16).
     pub fn enable_adapter(
         &self,
         name: &str,
@@ -663,6 +691,10 @@ impl Administration {
             detail: "evento non codificabile".to_owned(),
         })?;
         let event_seq = publish_event(journal, payload)?;
+        events::note_here(
+            &self.shared,
+            &Event::AdminChanged(AdminChange::Adapter(change.name.clone())),
+        );
         Ok(AdapterApplied {
             change,
             durability: Some(durability),
@@ -675,7 +707,8 @@ impl Administration {
     ///
     /// Non richiede conferma: toglie capacità, non la aggiunge. Pubblica
     /// `adapterChanged` con la revisione della voce tolta; una voce assente
-    /// non cambia nulla e non pubblica alcun evento.
+    /// non cambia nulla e non pubblica alcun evento. La rimozione applicata è
+    /// scritta nel log (D16).
     pub fn disable_adapter(
         &self,
         name: &str,
@@ -703,11 +736,33 @@ impl Administration {
             detail: "evento non codificabile".to_owned(),
         })?;
         let event_seq = publish_event(journal, payload)?;
+        events::note_here(
+            &self.shared,
+            &Event::AdminChanged(AdminChange::Adapter(change.name.clone())),
+        );
         Ok(AdapterApplied {
             change,
             durability: Some(durability),
             event_seq: Some(event_seq),
         })
+    }
+
+    /// Come [`Self::commit_registry`] e, quando la modifica ha cambiato
+    /// qualcosa, la scrive nel log della radice come `admin.changed` (D16)
+    /// con il soggetto restituito da `subject`. Una richiesta identica non
+    /// lascia traccia, come non pubblica eventi.
+    fn commit_registry_noted(
+        &self,
+        registry: Registry,
+        change: Change,
+        journal: &mut Journal,
+        subject: impl FnOnce() -> AdminChange,
+    ) -> Result<RegistryApplied, AdminError> {
+        let applied = self.commit_registry(registry, change, journal)?;
+        if applied.change.changed {
+            events::note_here(&self.shared, &Event::AdminChanged(subject()));
+        }
+        Ok(applied)
     }
 
     fn commit_registry(

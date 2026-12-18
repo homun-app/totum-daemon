@@ -71,6 +71,11 @@ pub enum MessageType {
     /// un'altra superficie: la superficie dichiarata decide quale dei due è.
     AdminShutdown,
     ShutdownAccepted,
+    /// Lettura del log del daemon residente (D16) e le sue due risposte,
+    /// l'elenco dei record oppure il rifiuto tipizzato.
+    ReadLog,
+    LogRecords,
+    LogError,
     AdapterHello,
     HubHello,
     Discover,
@@ -126,6 +131,9 @@ impl MessageType {
             Self::ControllerError => "controllerError",
             Self::AdminShutdown => "shutdown",
             Self::ShutdownAccepted => "shutdownAccepted",
+            Self::ReadLog => "readLog",
+            Self::LogRecords => "logRecords",
+            Self::LogError => "logError",
             Self::AdapterHello => "adapterHello",
             Self::HubHello => "hubHello",
             Self::Discover => "discover",
@@ -180,7 +188,10 @@ impl MessageType {
             | Self::ControllerRevoked
             | Self::ControllerError
             | Self::AdminShutdown
-            | Self::ShutdownAccepted => ApiSurface::Admin,
+            | Self::ShutdownAccepted
+            | Self::ReadLog
+            | Self::LogRecords
+            | Self::LogError => ApiSurface::Admin,
             Self::SessionUpdate
             | Self::RequestUpdate
             | Self::CommandSubmit
@@ -227,6 +238,9 @@ impl MessageType {
                 ApiSurface::Controller => return None,
             },
             "shutdownAccepted" => Self::ShutdownAccepted,
+            "readLog" => Self::ReadLog,
+            "logRecords" => Self::LogRecords,
+            "logError" => Self::LogError,
             "adapterHello" => Self::AdapterHello,
             "hubHello" => Self::HubHello,
             "discover" => Self::Discover,
@@ -279,6 +293,8 @@ impl MessageType {
             | Self::ControllerRevoked
             | Self::ControllerError
             | Self::ShutdownAccepted
+            | Self::LogRecords
+            | Self::LogError
             | Self::StreamSnapshot
             | Self::StreamResumed => Correlation::Required,
             // `resyncRequired` risponde a uno `streamOpen` oppure arriva, senza

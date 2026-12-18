@@ -142,6 +142,12 @@ impl AdapterLifecycle {
         self.host.generation()
     }
 
+    /// Vero se la generazione corrente dell'host ha avviato il proprio
+    /// processo.
+    pub fn spawned(&self) -> bool {
+        self.host.spawned()
+    }
+
     /// Esegue una discovery e riconcilia il catalogo. Lo snapshot si journala
     /// soltanto se cambia il catalogo (M2.3, AD-030): una discovery identica
     /// alla precedente non lascia record nel journal e l'esito lo dichiara con
