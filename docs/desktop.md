@@ -173,6 +173,11 @@ Riferimento visivo: la schermata «Settings window» della bozza approvata. La s
   - «Restart daemon» con il pulsante Restart (lo stesso percorso di Connections).
 - **Reset**: «Reset this computer's identity» — «Unpairs every phone. Can't be undone.» Il pulsante apre una conferma che chiede di scrivere `reset` prima di abilitare il pulsante rosso; poi ferma il daemon, chiama la funzione della libreria usata da `totum identity reset --confirm`, riavvia il daemon e mostra l'esito.
 
+### Note di revisione
+
+- La lingua di sistema la risolve il processo Rust (CoreFoundation su macOS, variabili d'ambiente su Linux, `GetUserDefaultLocaleName` su Windows) senza dipendenze nuove; la CI aggiunge il job `desktop (Windows clippy)` per compilare il codice Windows.
+- Con il daemon fermo la conferma del canale dice che la modifica vale al prossimo avvio; l'app non crea mai la radice di stato.
+
 ### Prove
 
 - Rust: lettura e scrittura di `settings.json` (valori iniziali, campo sconosciuto ignorato, file rovinato, scrittura atomica); filtro delle notifiche con le preferenze; sequenza stop → modifica → start con un daemon vero per il canale (prova d'integrazione su radice temporanea, come in DA2).

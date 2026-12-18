@@ -1,7 +1,7 @@
 [package]
 name = "totum-desktop"
 version = "0.1.0"
-description = "Totum desktop application (DA2, DA3): menu bar popover, Connections window and phone pairing that govern the daemon through its administrative channel"
+description = "Totum desktop application (DA2, DA3, DA4): menu bar popover, Connections window, phone pairing and settings that govern the daemon through its administrative channel"
 edition = "2024"
 publish = false
 

@@ -11,11 +11,14 @@
 //! - [`channel`]: il client del canale, oppure la risposta `unsupported` sul
 //!   sistema che non lo ha;
 //! - [`monitor`]: la vista condivisa, il thread di osservazione e i flussi;
+//! - [`offline`]: le modifiche che richiedono il daemon fermo (DA4) — canale
+//!   del controller e azzeramento dell'identità — e la lettura dell'ascolto;
 //! - [`error`]: gli errori tipizzati dei comandi.
 
 pub(crate) mod channel;
 pub(crate) mod error;
 mod monitor;
+pub(crate) mod offline;
 mod view;
 
 use std::ffi::OsString;
@@ -26,6 +29,7 @@ pub use monitor::{
     Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome, list_controllers,
     restart, revoke, shutdown, start, stop,
 };
+pub use offline::{ChannelConfigView, ResetView, channel_config, reset_identity, set_channel};
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,
     ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState, HubView, IdentityView,

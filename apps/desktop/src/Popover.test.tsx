@@ -14,6 +14,7 @@ const handlers = {
   onStart: noop,
   onPair: noop,
   onConnections: noop,
+  onSettings: noop,
   onQuit: noop,
   onDismissError: noop,
 };
@@ -33,6 +34,7 @@ describe("Popover", () => {
     expect(html).toContain("Start the daemon to see your sessions, phones and agents.");
     expect(html).toContain(">Start daemon</button>");
     expect(html).toContain(">Connections…</button>");
+    expect(html).toContain(">Settings…</button>");
     expect(html).toContain(">Quit Totum</button>");
     expect(html).not.toContain("waiting for you");
     expect(html).not.toContain("Paired phones");
@@ -163,18 +165,20 @@ describe("Popover", () => {
     expect(html).toContain("1 approvazione, 1 domanda. Rispondi dal telefono.");
     expect(html).toContain(">Associa un telefono</button>");
     expect(html).toContain(">Connessioni…</button>");
+    expect(html).toContain(">Impostazioni…</button>");
     expect(html).toContain(">Esci da Totum</button>");
     expect(html).not.toContain("waiting for you");
   });
 
-  it("in esecuzione offre «Pair a phone» sopra le due azioni di fondo", () => {
+  it("in esecuzione offre «Pair a phone» sopra le tre azioni di fondo", () => {
     const html = plain(renderToString(<Popover view={running()} controllers={null} {...handlers} />));
 
     expect(html.match(/>Pair a phone<\/button>/g)).toHaveLength(1);
     // Viene prima di «Connections…» e «Quit Totum», in fondo al popover.
     expect(html.indexOf(">Pair a phone</button>")).toBeGreaterThan(html.indexOf("Agents"));
     expect(html.indexOf(">Pair a phone</button>")).toBeLessThan(html.indexOf(">Connections…</button>"));
-    expect(html.indexOf(">Connections…</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
+    expect(html.indexOf(">Connections…</button>")).toBeLessThan(html.indexOf(">Settings…</button>"));
+    expect(html.indexOf(">Settings…</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
   });
 
   it("non mostra ciò che il daemon non espone", () => {

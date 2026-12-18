@@ -1,10 +1,12 @@
 {
   "tray": {
     "open": "Open Totum",
+    "settings": "Settings…",
     "quit": "Quit Totum"
   },
   "windows": {
     "connections": "Connections",
+    "settings": "Settings",
     "pairing": "Pair a phone"
   },
   "connections": {
@@ -14,6 +16,7 @@
     "title": "Totum",
     "tagline": "All your agents. One place.",
     "connections": "Connections…",
+    "settings": "Settings…",
     "quit": "Quit Totum",
     "phones": "Paired phones",
     "empty": {
@@ -263,6 +266,70 @@
       "body": "“{{name}}” is waiting for your confirmation. Code {{code}}."
     }
   },
+  "settings": {
+    "title": "Settings",
+    "language": {
+      "label": "Language",
+      "appLanguage": "App language",
+      "useSystem": "Use the system language when it's installed",
+      "systemInUse": "System language: {{name}}",
+      "systemMissing": "Totum isn't available in your system language yet: English is used.",
+      "names": {
+        "en": "English",
+        "it": "Italiano"
+      }
+    },
+    "general": {
+      "label": "General",
+      "appearance": "Appearance",
+      "theme": {
+        "system": "System",
+        "light": "Light",
+        "dark": "Dark"
+      }
+    },
+    "notifications": {
+      "label": "Notifications",
+      "phoneWaiting": "A phone wants to connect",
+      "phoneWaitingNote": "Always on: pairing needs you here",
+      "agentWontStart": "An agent won't start",
+      "daemonStopped": "The daemon stopped"
+    },
+    "channel": {
+      "label": "Daemon and channel",
+      "network": "Let phones connect over the network",
+      "port": "TLS channel on port {{port}}",
+      "restart": "Restart daemon",
+      "turnOn": "Turn on",
+      "turnOff": "Turn off",
+      "confirmTurnOn": {
+        "title": "Turn on the phone channel?",
+        "body": "Phones on your network can connect to this computer."
+      },
+      "confirmTurnOff": {
+        "title": "Turn off the phone channel?",
+        "body": "Paired phones can't connect until you turn it on again."
+      },
+      "confirmRestart": "The daemon restarts to apply this. Phones reconnect on their own.",
+      "confirmNextStart": "It applies the next time the daemon starts."
+    },
+    "reset": {
+      "label": "Reset",
+      "identity": "Reset this computer's identity",
+      "identityNote": "Unpairs every phone. Can't be undone.",
+      "action": "Reset…",
+      "dialog": {
+        "title": "Reset this computer's identity?",
+        "body": "Every phone is unpaired and this computer gets a new identity. This can't be undone.",
+        "prompt": "Type “{{word}}” to confirm",
+        "confirm": "Reset identity"
+      },
+      "done": {
+        "title": "Identity reset",
+        "body": "Every phone is unpaired. New identity: {{fingerprint}}."
+      }
+    }
+  },
   "errors": {
     "dismiss": "Dismiss",
     "stateAbsent": "Not set up yet",
@@ -282,9 +349,17 @@
     "unsupportedController": "This controller cannot be revoked while the daemon is running",
     "unavailable": "The daemon cannot serve this request right now",
     "pairing": "The daemon refused the pairing request",
+    "elevated": "Totum is running with higher privileges",
+    "notInitialized": "Start the daemon once first",
+    "stateLocked": "Totum's state is in use by another program",
+    "channelConfig": "The phone channel settings can't be used",
+    "restartFailed": "The change was applied, but the daemon didn't restart",
+    "resetFailed": "The identity couldn't be reset",
     "internal": "Something went wrong"
   },
   "common": {
-    "empty": "—"
+    "empty": "—",
+    "cancel": "Cancel",
+    "pages": "Pages"
   }
 }

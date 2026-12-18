@@ -1,8 +1,8 @@
 // Il popover (360×560): intestazione con nome e stato, ciò che aspetta
 // l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti e, in
-// fondo, «Pair a phone», «Connections…» e «Quit Totum». Con il daemon fermo
-// mostra lo stato vuoto con «Start daemon». Non mostra ciò che il daemon non
-// espone.
+// fondo, «Pair a phone», «Connections…», «Settings…» e «Quit Totum». Con il
+// daemon fermo mostra lo stato vuoto con «Start daemon». Non mostra ciò che il
+// daemon non espone.
 
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -31,6 +31,8 @@ export type PopoverProps = {
   /** «Pair a phone»: apre la finestra di pairing. */
   onPair: () => void;
   onConnections: () => void;
+  /** «Settings…»: apre la finestra Connections sulle impostazioni. */
+  onSettings: () => void;
   onQuit: () => void;
   onDismissError: () => void;
 };
@@ -56,6 +58,7 @@ export function Popover({
   onStart,
   onPair,
   onConnections,
+  onSettings,
   onQuit,
   onDismissError,
 }: PopoverProps) {
@@ -168,6 +171,9 @@ export function Popover({
         <div className="popover__footerRow">
           <button type="button" className="button button--secondary" onClick={onConnections}>
             {t("popover.connections")}
+          </button>
+          <button type="button" className="button button--secondary" onClick={onSettings}>
+            {t("popover.settings")}
           </button>
           <button type="button" className="button button--secondary" onClick={onQuit}>
             {t("popover.quit")}

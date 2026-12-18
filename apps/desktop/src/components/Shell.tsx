@@ -1,0 +1,67 @@
+// La cornice delle pagine della finestra Connections (DA4): la barra laterale
+// con il marchio, la navigazione interna e lo stato del daemon, e il contenuto
+// della pagina corrente. I dialoghi modali passano da `dialog` e stanno fuori
+// dalla cornice, che diventa `inert` finché sono aperti: il focus resta nel
+// dialogo.
+
+import type { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import type { DaemonView } from "../daemon/types";
+import type { Page } from "../navigation";
+import { ConnectionsIcon, Mascot, SettingsIcon } from "./Icons";
+import { stateLabel } from "./status";
+
+export type ShellProps = {
+  page: Page;
+  /** La vista del daemon, per lo stato in fondo alla barra. */
+  view: DaemonView | null;
+  /** Un dialogo modale è aperto: la cornice non prende il focus. */
+  modal?: boolean;
+  dialog?: ReactNode;
+  onNavigate: (page: Page) => void;
+  children: ReactNode;
+};
+
+export function Shell({ page, view, modal = false, dialog = null, onNavigate, children }: ShellProps) {
+  const { t } = useTranslation();
+  const running = view?.state === "running" ? view : null;
+  const hub = running?.hub ?? null;
+
+  return (
+    <>
+      <div className="window" inert={modal}>
+        <aside className="sidebar">
+          <div className="sidebar__brand">
+            <Mascot className="sidebar__mascot" />
+            <span className="sidebar__wordmark">{t("popover.title")}</span>
+          </div>
+          <nav className="sidebar__nav" aria-label={t("common.pages")}>
+            <button
+              type="button"
+              className={`nav${page === "connections" ? " nav--active" : ""}`}
+              aria-current={page === "connections" ? "page" : undefined}
+              onClick={() => onNavigate("connections")}
+            >
+              <ConnectionsIcon />
+              {t("connections.title")}
+            </button>
+            <button
+              type="button"
+              className={`nav${page === "settings" ? " nav--active" : ""}`}
+              aria-current={page === "settings" ? "page" : undefined}
+              onClick={() => onNavigate("settings")}
+            >
+              <SettingsIcon />
+              {t("settings.title")}
+            </button>
+          </nav>
+          <div className="sidebar__foot">
+            {running !== null && hub !== null ? t(`daemon.hub.${hub.state}`) : stateLabel(view, t)}
+          </div>
+        </aside>
+        {children}
+      </div>
+      {dialog}
+    </>
+  );
+}

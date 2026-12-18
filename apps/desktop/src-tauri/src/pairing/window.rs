@@ -16,7 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow};
 use super::Watcher;
 use crate::connections;
 use crate::daemon::Monitor;
-use crate::i18n;
+use crate::i18n::{self, Labels};
 use crate::tray;
 
 /// Etichetta della finestra in `tauri.conf.json` e nella capability.
@@ -29,7 +29,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     // Prima la politica, poi la finestra: con `Accessory` una finestra che
     // appare non prende il focus e l'applicazione resta senza icona nel Dock.
     connections::activate(app, true)?;
-    window.set_title(&i18n::Labels::english()?.pairing)?;
+    window.set_title(&i18n::labels(app)?.windows.pairing)?;
     window.show()?;
     window.set_focus()?;
     // Una finestra che si apre mostra dati freschi: il daemon è osservato
@@ -75,6 +75,12 @@ fn hide<R: Runtime>(app: &AppHandle<R>) {
 pub fn find<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<WebviewWindow<R>> {
     app.get_webview_window(LABEL)
         .ok_or(tauri::Error::WindowNotFound)
+}
+
+/// Riscrive il titolo nella lingua dell'interfaccia: si chiama quando la lingua
+/// cambia.
+pub fn retitle<R: Runtime>(app: &AppHandle<R>, labels: &Labels) -> tauri::Result<()> {
+    find(app)?.set_title(&labels.windows.pairing)
 }
 
 /// Vero se la finestra è visibile: la webview lo chiede al proprio avvio,

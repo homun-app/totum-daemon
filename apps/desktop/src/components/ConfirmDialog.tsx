@@ -1,0 +1,90 @@
+// Un dialogo di conferma sopra la finestra. Chi lo mostra rende `inert` la
+// cornice e lo passa fuori da essa — vedi `Shell` — così il focus non la
+// raggiunge; qui il focus entra sull'azione sicura e `Escape` annulla. Il
+// contenuto extra va fra il corpo e le azioni: la conferma scritta
+// dell'azzeramento, per esempio.
+
+import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+
+export type ConfirmDialogProps = {
+  title: ReactNode;
+  body: ReactNode;
+  /** L'etichetta dell'azione confermata. */
+  confirmLabel: string;
+  /** L'azione è distruttiva: la colora di rosso e la stacca dall'azione sicura. */
+  danger?: boolean;
+  /** Un'azione è in corso: i pulsanti attendono il suo esito. */
+  busy?: boolean;
+  /** L'azione confermata resta spenta finché chi mostra il dialogo non lo
+   * permette. */
+  disabled?: boolean;
+  /** Dove il focus entra: sull'azione sicura, oppure lo decide chi mostra il
+   * dialogo con un proprio controllo. */
+  initialFocus?: "cancel" | "none";
+  onConfirm: () => void;
+  onCancel: () => void;
+  children?: ReactNode;
+};
+
+export function ConfirmDialog({
+  title,
+  body,
+  confirmLabel,
+  danger = false,
+  busy = false,
+  disabled = false,
+  initialFocus = "cancel",
+  onConfirm,
+  onCancel,
+  children,
+}: ConfirmDialogProps) {
+  const { t } = useTranslation();
+  const cancel = useRef<HTMLButtonElement>(null);
+  const id = useId();
+
+  useEffect(() => {
+    if (initialFocus === "cancel") {
+      cancel.current?.focus();
+    }
+  }, [initialFocus]);
+
+  return (
+    <div className="overlay">
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={`${id}-title`}
+        aria-describedby={`${id}-body`}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            onCancel();
+          }
+        }}
+      >
+        <h2 className="dialog__title" id={`${id}-title`}>
+          {title}
+        </h2>
+        <div id={`${id}-body`}>
+          <p className="dialog__body">{body}</p>
+          {children}
+        </div>
+        <div className="dialog__actions">
+          <button type="button" className="button" ref={cancel} disabled={busy} onClick={onCancel}>
+            {t("common.cancel")}
+          </button>
+          <button
+            type="button"
+            className={`button${danger ? " button--danger" : " button--primary"}`}
+            disabled={busy || disabled}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

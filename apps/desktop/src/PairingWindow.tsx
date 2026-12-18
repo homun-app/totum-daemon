@@ -23,6 +23,7 @@ import {
 import { isTerminal } from "./pairing/format";
 import type { PairingOpenedView, PairingView } from "./pairing/types";
 import { Pairing } from "./components/Pairing";
+import { useSettings } from "./settings/useSettings";
 
 type Busy = "opening" | "deciding" | null;
 
@@ -41,6 +42,9 @@ function useNow(running: boolean): number {
 
 export function PairingWindow() {
   const { view } = useDaemonView();
+  // Le preferenze arrivano dal processo: la lingua e l'aspetto cambiano in
+  // tutte le finestre con lo stesso evento.
+  useSettings();
   const [opened, setOpened] = useState<PairingOpenedView | null>(null);
   const [status, setStatus] = useState<PairingView | null>(null);
   const [busy, setBusy] = useState<Busy>(null);

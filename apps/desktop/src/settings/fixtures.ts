@@ -1,0 +1,38 @@
+// Fixture delle preferenze per le prove: gli stessi documenti che il processo
+// Rust invia alla webview, con dati inventati di prova.
+
+import type { SettingsView } from "./types";
+
+/** I valori iniziali: inglese, aspetto di sistema, tutto acceso. */
+export const initial: SettingsView = {
+  language: "en",
+  appearance: "system",
+  notifications: { agentWontStart: true, daemonStopped: true },
+  effectiveLanguage: "en",
+  systemLanguages: ["en"],
+};
+
+/** L'italiano scelto, col tema scuro e una notifica spenta. */
+export const italian: SettingsView = {
+  language: "it",
+  appearance: "dark",
+  notifications: { agentWontStart: false, daemonStopped: true },
+  effectiveLanguage: "it",
+  systemLanguages: ["it"],
+};
+
+/** La lingua di sistema, inclusa: è quella in uso. */
+export const systemItalian: SettingsView = {
+  ...initial,
+  language: "system",
+  effectiveLanguage: "it",
+  systemLanguages: ["fr", "it"],
+};
+
+/** La lingua di sistema, non inclusa: vale l'inglese. */
+export const systemEnglish: SettingsView = {
+  ...initial,
+  language: "system",
+  effectiveLanguage: "en",
+  systemLanguages: ["fr", "de"],
+};

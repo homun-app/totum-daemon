@@ -1,10 +1,12 @@
 {
   "tray": {
     "open": "Apri Totum",
+    "settings": "Impostazioni…",
     "quit": "Esci da Totum"
   },
   "windows": {
     "connections": "Connessioni",
+    "settings": "Impostazioni",
     "pairing": "Associa un telefono"
   },
   "connections": {
@@ -14,6 +16,7 @@
     "title": "Totum",
     "tagline": "All your agents. One place.",
     "connections": "Connessioni…",
+    "settings": "Impostazioni…",
     "quit": "Esci da Totum",
     "phones": "Telefoni associati",
     "empty": {
@@ -263,6 +266,70 @@
       "body": "“{{name}}” aspetta la tua conferma. Codice {{code}}."
     }
   },
+  "settings": {
+    "title": "Impostazioni",
+    "language": {
+      "label": "Lingua",
+      "appLanguage": "Lingua dell'app",
+      "useSystem": "Usa la lingua di sistema quando è inclusa",
+      "systemInUse": "Lingua di sistema: {{name}}",
+      "systemMissing": "Totum non è ancora disponibile nella lingua di questo sistema: si usa l'inglese.",
+      "names": {
+        "en": "English",
+        "it": "Italiano"
+      }
+    },
+    "general": {
+      "label": "Generali",
+      "appearance": "Aspetto",
+      "theme": {
+        "system": "Sistema",
+        "light": "Chiaro",
+        "dark": "Scuro"
+      }
+    },
+    "notifications": {
+      "label": "Notifiche",
+      "phoneWaiting": "Un telefono vuole collegarsi",
+      "phoneWaitingNote": "Sempre attiva: l'associazione ha bisogno di te",
+      "agentWontStart": "Un agente non riparte",
+      "daemonStopped": "Il daemon si è fermato"
+    },
+    "channel": {
+      "label": "Daemon e canale",
+      "network": "Consenti ai telefoni di collegarsi tramite la rete",
+      "port": "Canale TLS sulla porta {{port}}",
+      "restart": "Riavvia daemon",
+      "turnOn": "Accendi",
+      "turnOff": "Spegni",
+      "confirmTurnOn": {
+        "title": "Accendere il canale del telefono?",
+        "body": "I telefoni sulla tua rete possono collegarsi a questo computer."
+      },
+      "confirmTurnOff": {
+        "title": "Spegnere il canale del telefono?",
+        "body": "I telefoni associati non possono collegarsi finché non lo riaccendi."
+      },
+      "confirmRestart": "Il daemon si riavvia per applicare la modifica. I telefoni si ricollegano da soli.",
+      "confirmNextStart": "Si applica al prossimo avvio del daemon."
+    },
+    "reset": {
+      "label": "Azzeramento",
+      "identity": "Azzera l'identità di questo computer",
+      "identityNote": "Scollega ogni telefono. Non si può annullare.",
+      "action": "Azzera…",
+      "dialog": {
+        "title": "Azzerare l'identità di questo computer?",
+        "body": "Ogni telefono viene scollegato e questo computer riceve una nuova identità. Non si può annullare.",
+        "prompt": "Digita “{{word}}” per confermare",
+        "confirm": "Azzera l'identità"
+      },
+      "done": {
+        "title": "Identità azzerata",
+        "body": "Ogni telefono è scollegato. Nuova identità: {{fingerprint}}."
+      }
+    }
+  },
   "errors": {
     "dismiss": "Chiudi",
     "stateAbsent": "Non ancora configurato",
@@ -282,9 +349,17 @@
     "unsupportedController": "Questo controller non si può revocare con il daemon acceso",
     "unavailable": "Il daemon non può servire questa richiesta adesso",
     "pairing": "Il daemon ha rifiutato la richiesta di associazione",
+    "elevated": "Totum è in esecuzione con privilegi elevati",
+    "notInitialized": "Avvia prima il daemon una volta",
+    "stateLocked": "Lo stato di Totum è in uso da un altro programma",
+    "channelConfig": "Le impostazioni del canale del telefono non sono utilizzabili",
+    "restartFailed": "La modifica è stata applicata, ma il daemon non è ripartito",
+    "resetFailed": "L'identità non è stata azzerata",
     "internal": "Qualcosa è andato storto"
   },
   "common": {
-    "empty": "—"
+    "empty": "—",
+    "cancel": "Annulla",
+    "pages": "Pagine"
   }
 }

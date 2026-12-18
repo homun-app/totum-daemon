@@ -1,10 +1,12 @@
 //! L'icona nella barra dei menu: il clic sinistro mostra o nasconde il popover,
-//! il clic destro apre il menu «Open Totum» / «Quit Totum». Ha tre aspetti —
-//! normale, attesa e fermo — scelti dalla vista del daemon ([`aspect`]) e
-//! ridisegnati soltanto quando cambiano ([`refresh`]).
+//! il clic destro apre il menu «Open Totum» / «Settings…» / «Quit Totum». Ha
+//! tre aspetti — normale, attesa e fermo — scelti dalla vista del daemon
+//! ([`aspect`]) e ridisegnati soltanto quando cambiano ([`refresh`]).
 //!
-//! Da DA2 «Open Totum» apre la finestra Connections. «Quit Totum» chiude
-//! soltanto l'applicazione, come in DA1: il daemon non viene toccato e
+//! Da DA2 «Open Totum» apre la finestra Connections. Da DA4 «Settings…» apre la
+//! stessa finestra sulla pagina delle impostazioni, e le voci si riscrivono
+//! nella lingua dell'interfaccia quando cambia ([`relabel`]). «Quit Totum»
+//! chiude soltanto l'applicazione, come in DA1: il daemon non viene toccato e
 //! continua a funzionare.
 
 mod aspect;
@@ -28,6 +30,7 @@ use aspect::Aspect;
 const ID: &str = "main";
 
 const MENU_OPEN: &str = "open";
+const MENU_SETTINGS: &str = "settings";
 const MENU_QUIT: &str = "quit";
 
 /// Immagine template monocromatica, nera su trasparente: su macOS il sistema
@@ -50,9 +53,7 @@ pub struct Current(Mutex<Option<Aspect>>);
 
 /// Crea l'icona nella barra dei menu con il suo menu.
 pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, MENU_OPEN, labels.open, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, labels.quit, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = menu(app, &labels)?;
 
     let builder = TrayIconBuilder::with_id(ID)
         .menu(&menu)
@@ -61,6 +62,8 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
         .on_menu_event(|app, event| match event.id().as_ref() {
             // La finestra Connections: «Open Totum» apre l'applicazione.
             MENU_OPEN => report(connections::show(app)),
+            // La stessa finestra sulle impostazioni.
+            MENU_SETTINGS => report(connections::show_page(app, connections::Page::Settings)),
             // Chiude soltanto l'applicazione: il daemon non viene toccato e
             // continua a funzionare. Si ferma soltanto con «Stop daemon»
             // nella finestra Connections, dietro conferma, oppure con
@@ -104,6 +107,32 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
 
     builder.build(app)?;
     Ok(())
+}
+
+/// Il menu dell'icona, nella lingua dell'interfaccia.
+fn menu<R: Runtime, M: Manager<R>>(app: &M, labels: &Labels) -> tauri::Result<Menu<R>> {
+    let open = MenuItem::with_id(app, MENU_OPEN, &labels.menu.open, true, None::<&str>)?;
+    let settings = MenuItem::with_id(
+        app,
+        MENU_SETTINGS,
+        &labels.menu.settings,
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, &labels.menu.quit, true, None::<&str>)?;
+    Menu::with_items(app, &[&open, &settings, &quit])
+}
+
+/// Riscrive il menu dell'icona con i testi dati: si chiama quando la lingua
+/// dell'interfaccia cambia. Le voci mantengono il loro identificativo, quindi
+/// il menu continua a fare ciò che faceva.
+pub fn relabel<R: Runtime>(app: &AppHandle<R>, labels: &Labels) {
+    let Some(tray) = app.tray_by_id(ID) else {
+        return;
+    };
+    if let Err(error) = menu(app, labels).and_then(|next| tray.set_menu(Some(next))) {
+        eprintln!("totum-desktop: {error}");
+    }
 }
 
 /// Sceglie l'aspetto dall'ultima vista del daemon e dalla finestra di pairing

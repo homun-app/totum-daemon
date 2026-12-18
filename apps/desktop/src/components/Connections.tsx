@@ -1,6 +1,6 @@
-// La finestra Connections: barra laterale con la sola voce «Connections», le
-// schede «Daemon», «Phone channel» e «Sessions», la tabella dei telefoni e
-// quella degli agenti. Mostra soltanto ciò che il daemon espone.
+// La finestra Connections: le schede «Daemon», «Phone channel» e «Sessions»,
+// la tabella dei telefoni e quella degli agenti, nella cornice condivisa con
+// le impostazioni (DA4). Mostra soltanto ciò che il daemon espone.
 //
 // È l'unico posto dell'applicazione che ferma il daemon: «Stop daemon» chiede
 // prima una conferma, in un dialogo sopra la finestra. «Quit Totum» — menu e
@@ -10,9 +10,11 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { CommandError, ControllerList, DaemonView } from "../daemon/types";
 import { PILL_KEYS, tileInitial, tileTone } from "../daemon/format";
+import type { Page } from "../navigation";
 import { ErrorNotice } from "./ErrorNotice";
-import { ConnectionsIcon, Mascot, StatusDot } from "./Icons";
 import { PhoneRow } from "./PhoneRow";
+import { Shell } from "./Shell";
+import { StatusDot } from "./Icons";
 import { StopDaemonDialog } from "./StopDaemonDialog";
 import { agentNoteText, agentStatus } from "./summaries";
 import { canStart, stateLabel, toneOf } from "./status";
@@ -30,6 +32,8 @@ export type ConnectionsProps = {
   onPair: () => void;
   /** Vero se la revoca è stata applicata o lo era già. */
   onRevoke: (controllerId: string) => Promise<boolean>;
+  /** La barra laterale passa a un'altra pagina della finestra. */
+  onNavigate: (page: Page) => void;
   onDismissError: () => void;
 };
 
@@ -44,6 +48,7 @@ export function Connections({
   onRestart,
   onPair,
   onRevoke,
+  onNavigate,
   onDismissError,
 }: ConnectionsProps) {
   const { t } = useTranslation();
@@ -104,25 +109,15 @@ export function Connections({
       : null;
 
   return (
-    <>
-      {/* Finché la conferma è aperta la finestra è `inert`: il focus resta nel dialogo. */}
-      <div className="window" inert={askingStop}>
-        <aside className="sidebar">
-          <div className="sidebar__brand">
-            <Mascot className="sidebar__mascot" />
-            <span className="sidebar__wordmark">{t("popover.title")}</span>
-          </div>
-          <nav className="sidebar__nav" aria-label={t("connections.title")}>
-            <span className="nav nav--active" aria-current="page">
-              <ConnectionsIcon />
-              {t("connections.title")}
-            </span>
-          </nav>
-          <div className="sidebar__foot">
-            {running !== null && hub !== null ? t(`daemon.hub.${hub.state}`) : stateLabel(view, t)}
-          </div>
-        </aside>
-
+    <Shell
+      page="connections"
+      view={view}
+      modal={askingStop}
+      dialog={
+        askingStop ? <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} /> : null
+      }
+      onNavigate={onNavigate}
+    >
         <main className="content">
           <div className="content__head">
             <h1 className="content__title">{t("connections.title")}</h1>
@@ -343,11 +338,6 @@ export function Connections({
             </table>
           </section>
         </main>
-      </div>
-
-      {askingStop && (
-        <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} />
-      )}
-    </>
+    </Shell>
   );
 }

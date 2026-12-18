@@ -22,6 +22,12 @@ export type ErrorKind =
   | "unsupportedController"
   | "unavailable"
   | "pairing"
+  | "elevated"
+  | "notInitialized"
+  | "stateLocked"
+  | "channelConfig"
+  | "restartFailed"
+  | "resetFailed"
   | "internal";
 
 export type DaemonView =
