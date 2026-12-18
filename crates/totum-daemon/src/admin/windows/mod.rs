@@ -35,7 +35,7 @@ mod tests;
 pub(super) use super::error::AdminError;
 
 pub use client::{
-    admin_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
+    admin_exchange, log_exchange, pairing_exchange, query_status, request_shutdown, status_endpoint,
 };
 pub(crate) use client::{expected_daemon_path, pipe_connect_error, verify_server};
 pub(crate) use endpoint::PipeEndpoint;

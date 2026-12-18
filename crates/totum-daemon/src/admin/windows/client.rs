@@ -84,6 +84,14 @@ pub fn admin_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
     pairing_exchange(body)
 }
 
+/// Invia una richiesta di lettura del log (D16), `readLog`, al daemon in
+/// esecuzione e restituisce la risposta tipizzata. Scoperta, verifica del
+/// processo server e correlazione sono quelle della finestra di pairing; un
+/// `logError` è una risposta valida e viene restituito al chiamante.
+pub fn log_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    pairing_exchange(body)
+}
+
 /// Chiede al daemon in esecuzione l'arresto ordinato (D15) e attende la
 /// risposta `shutdownAccepted`.
 ///

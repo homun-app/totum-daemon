@@ -129,12 +129,20 @@ fn is_pairing_request(request: &Envelope) -> bool {
     )
 }
 
-/// Decodifica una risposta della finestra di pairing o dell'amministrazione
-/// dei controller (D14) e ne verifica la correlazione.
+/// Vero per la richiesta di lettura del log (D16): le sue risposte sono
+/// l'elenco dei record e il rifiuto tipizzato.
+fn is_log_request(request: &Envelope) -> bool {
+    request.message_type == MessageType::ReadLog
+}
+
+/// Decodifica una risposta della finestra di pairing, dell'amministrazione
+/// dei controller (D14) o della lettura del log (D16) e ne verifica la
+/// correlazione.
 ///
-/// Sono ammesse le quattro risposte del contratto, compreso `pairingError`:
-/// un rifiuto tipizzato è una risposta valida, non un guasto del canale. Ogni
-/// risposta appartiene alla propria famiglia di richieste.
+/// Sono ammesse le risposte del contratto di quelle famiglie, comprese le
+/// due tipizzate come rifiuto — `pairingError` e `logError` —: un rifiuto
+/// tipizzato è una risposta valida, non un guasto del canale. Ogni risposta
+/// appartiene alla propria famiglia di richieste.
 pub(super) fn interpret_pairing(
     document: &[u8],
     request: &Envelope,
@@ -153,6 +161,11 @@ pub(super) fn interpret_pairing(
             | AdminMessage::ControllerRevoked(_)
             | AdminMessage::ControllerError(_)),
         ) if is_controller_request(request) => Ok(body),
+        Body::Admin(body @ (AdminMessage::LogRecords(_) | AdminMessage::LogError(_)))
+            if is_log_request(request) =>
+        {
+            Ok(body)
+        }
         _ => Err(AdminError::UnexpectedResponse {
             detail: format!(
                 "tipo {}, atteso una risposta a {}",

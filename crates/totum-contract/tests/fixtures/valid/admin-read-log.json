@@ -1,0 +1,8 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-read-log",
+  "type": "readLog",
+  "limit": 2,
+  "minLevel": "info"
+}

@@ -34,6 +34,13 @@
 //! ([`Startup::close_admin`]) e lo stato — store, radice e lock — è distrutto
 //! in modo esplicito dal binario, che possiede lo [`Startup`].
 //!
+//! Dal D16 (AD-058) lo [`Startup`] possiede anche il log del processo: il log
+//! si apre subito dopo il lock e prima del journal, resta vivo per tutta la
+//! vita del processo e si chiude con [`Startup::finish_log`], che scrive
+//! l'ultimo record prima che lo stato — e con lui il lock — sia rilasciato.
+//! Un'apertura che fallisce non è un errore di avvio: il processo gira senza
+//! log e la diagnosi è riportata dal binario prima della prontezza.
+//!
 //! Non esistono qui classificatori, regole di persistenza o controlli di
 //! sicurezza propri: ogni decisione, scrittura, recupero, migrazione e rifiuto
 //! appartiene a `identity`, `config`, `journal`, `admin`, `controller` e
@@ -43,8 +50,10 @@
 use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
 
 use crate::config::{ConfigError, Store};
+use crate::diagnostics::events::{Event, EventLog, LogService};
 use crate::identity::{IdentityError, InitError};
 use crate::journal::{Journal, JournalError};
 use crate::platform::{LockedRoot, SharedRoot};
@@ -86,6 +95,13 @@ pub struct Startup {
     /// Stato della voce `local-test` letto all'avvio (M3.2).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     local_test: LocalTest,
+    /// Log del processo residente (D16): il servizio che possiede
+    /// `Diagnostics` per tutta la vita del processo. `None` quando l'apertura
+    /// è fallita, e in quel caso `log_failure` ne conserva la diagnosi.
+    log: Option<LogService>,
+    /// Diagnosi di un'apertura del log fallita (D16): il processo gira senza
+    /// log e il binario la riporta prima della prontezza.
+    log_failure: Option<String>,
 }
 
 impl Startup {
@@ -155,6 +171,30 @@ impl Startup {
     /// Esito dell'apertura del journal.
     pub fn journal_startup(&self) -> &journal::Startup {
         &self.journal_startup
+    }
+
+    /// Il canale verso il log del processo (D16), da dare ai componenti che
+    /// producono eventi; `None` quando l'apertura è fallita.
+    pub fn log(&self) -> Option<EventLog> {
+        self.log.as_ref().map(LogService::log)
+    }
+
+    /// La diagnosi di un'apertura del log fallita (D16); `None` quando il log
+    /// è aperto.
+    pub fn log_failure(&self) -> Option<&str> {
+        self.log_failure.as_deref()
+    }
+
+    /// Chiude il log del processo (D16): scrive `last` come ultimo record e
+    /// attende che sia scritto, al più fino a `deadline`. Nulla è lasciato per
+    /// il rilascio dello stato, così nessun record segue l'ultimo e nessuna
+    /// scrittura avviene senza il lock. Un log non aperto, già chiuso o che
+    /// non ha fatto in tempo non è un errore: l'esito dell'arresto non
+    /// dipende mai dal log.
+    pub fn finish_log(&mut self, last: Event, deadline: Instant) {
+        if let Some(service) = self.log.take() {
+            service.finish(last, deadline);
+        }
     }
 
     /// Percorso della radice di stato ancorata.
@@ -290,14 +330,19 @@ impl Error for StartupError {
 ///    sotto il lock (D13 P2); [`Store::open_shared`] applica poi la propria
 ///    decisione con la coerenza aggiornata, persistendo prima esecuzione,
 ///    recupero o migrazione;
-/// 4. [`Journal::open`] classifica o inizializza il journal sullo stesso
+/// 4. il log del processo si apre (D16): [`LogService::start`] occupa lo
+///    slot della diagnostica, applica la retention, scrive l'eventuale
+///    `daemon.unclean_stop` dell'esecuzione precedente e avvia il thread che
+///    possiede l'oggetto. Un'apertura che fallisce non ferma l'avvio: il
+///    processo gira senza log e la diagnosi è riportata dal binario;
+/// 5. [`Journal::open`] classifica o inizializza il journal sullo stesso
 ///    accesso, prima che il daemon dichiari la prontezza. Un errore bloccante
 ///    produce una diagnosi e nessuna prontezza;
-/// 5. [`Listener::bind`] crea e protegge l'endpoint amministrativo —
+/// 6. [`Listener::bind`] crea e protegge l'endpoint amministrativo —
 ///    `admin.sock` nella stessa radice su macOS e Linux, la prima istanza della
 ///    named pipe su Windows —, recuperando soltanto un residuo verificato.
 ///    Anche questo errore precede la prontezza;
-/// 6. il registro dei controller viene letto una volta (M3.2): se `local-test`
+/// 7. il registro dei controller viene letto una volta (M3.2): se `local-test`
 ///    è attivo con nome e grant fissi, l'endpoint del controller viene creato
 ///    e protetto con le stesse primitive — `controller.sock` su macOS e Linux,
 ///    la prima istanza di `\\.\pipe\totum-controller-<SID>` su Windows
@@ -334,6 +379,12 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
 
     let (store, config_startup) =
         Store::open_shared(shared.clone(), coherence).map_err(StartupError::Configuration)?;
+    // D16: il log precede il journal e resta aperto per tutta la vita del
+    // processo; un'apertura che fallisce lascia il daemon senza log.
+    let (log, log_failure) = match LogService::start(shared.clone(), SystemTime::now()) {
+        Ok(service) => (Some(service), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let (journal, journal_startup) =
         Journal::open(shared.clone()).map_err(StartupError::Journal)?;
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -355,6 +406,8 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         controller,
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         local_test,
+        log,
+        log_failure,
     })
 }
 

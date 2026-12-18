@@ -12,6 +12,9 @@
 //!   [`Shutdown::wait`] o [`Shutdown::wait_timeout`]: sono i cicli di
 //!   accettazione dei listener e il ciclo di supervisione dell'hub, che da lì
 //!   escono senza attendere la fine di un sonno;
+//! - la prima richiesta può essere osservata ([`Shutdown::observe`], D16): il
+//!   log del daemon residente vi scrive `daemon.stop_requested`, e così il
+//!   record precede quelli degli eventi che l'arresto stesso provoca;
 //! - la scadenza complessiva è [`DEADLINE`] dall'istante della prima richiesta
 //!   ed è garantita: la prima richiesta avvia anche un thread di guardia che,
 //!   se l'arresto non è concluso allo scadere, scrive
@@ -120,6 +123,29 @@ impl fmt::Debug for OnExpire {
     }
 }
 
+/// Osservatore della prima richiesta (D16): una funzione che riceve la
+/// sorgente, al più una volta. È preso dalla prima richiesta, quindi un
+/// osservatore registrato dopo non viene mai chiamato.
+type Observe = Arc<dyn Fn(Source) + Send + Sync>;
+
+struct OnRequest(Mutex<Option<Observe>>);
+
+impl fmt::Debug for OnRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OnRequest")
+            .field(
+                "armed",
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some(),
+            )
+            .finish()
+    }
+}
+
 /// Stato condiviso fra chi richiede l'arresto, chi lo attende, chi lo esegue
 /// e la guardia della scadenza.
 #[derive(Debug)]
@@ -130,6 +156,8 @@ struct Shared {
     record: Mutex<Record>,
     /// Risveglia chi attende: i cicli dei listener, l'hub e la guardia.
     wake: Condvar,
+    /// Osservatore della prima richiesta (D16), finché non arriva.
+    observer: OnRequest,
     /// Scadenza complessiva, dall'istante della prima richiesta: nel daemon è
     /// [`DEADLINE`].
     limit: Duration,
@@ -194,6 +222,7 @@ impl Shutdown {
             requested: AtomicBool::new(false),
             record: Mutex::new(Record::default()),
             wake: Condvar::new(),
+            observer: OnRequest(Mutex::new(None)),
             limit,
             on_expire,
         }))
@@ -222,11 +251,47 @@ impl Shutdown {
             "totum-daemon: arresto ordinato richiesto ({})",
             source.label()
         );
+        // L'osservatore della prima richiesta (D16) riceve la sorgente con la
+        // richiesta già registrata e prima che i thread svegliati possano
+        // agire: il suo record precede quelli degli eventi che l'arresto
+        // provoca. È preso qui, sotto lo stesso lock di [`Self::observe`],
+        // quindi una richiesta e un'osservazione in corsa si ordinano.
+        let observer = self
+            .0
+            .observer
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(observer) = observer {
+            observer(source);
+        }
         drop(record);
         // La guardia parte a richiesta registrata, con il lock rilasciato:
         // trova già la scadenza da attendere.
         self.start_guard();
         true
+    }
+
+    /// Registra l'osservatore della prima richiesta (D16), chiamato al più
+    /// una volta con la sorgente e mai dopo la seconda richiesta.
+    ///
+    /// Restituisce la sorgente se la richiesta era già arrivata: in quel caso
+    /// l'osservatore non la vedrà e il chiamante ne tiene conto come crede.
+    /// L'osservatore è chiamato con lo stato dell'arresto ancora bloccato,
+    /// come l'azione della scadenza, e non deve leggere lo stesso `Shutdown`.
+    pub fn observe(&self, observer: impl Fn(Source) + Send + Sync + 'static) -> Option<Source> {
+        let record = self.lock();
+        if let Some(source) = record.source {
+            return Some(source);
+        }
+        *self
+            .0
+            .observer
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(observer));
+        None
     }
 
     /// Avvia il thread di guardia. Ci arriva soltanto la prima richiesta —
@@ -549,6 +614,44 @@ mod tests {
         assert!(shutdown.failed());
         shutdown.fail("altro passo", 42);
         assert!(shutdown.failed());
+    }
+
+    /// La prima richiesta è osservata una sola volta e con la sua sorgente
+    /// (D16): è il log del residente che scrive `daemon.stop_requested`. Un
+    /// osservatore registrato quando la richiesta era già arrivata non la
+    /// vedrà e riceve invece la sorgente già fissata.
+    #[test]
+    fn the_first_request_is_observed_once_by_an_observer_registered_before_it() {
+        let shutdown = Shutdown::without_guard();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        assert_eq!(
+            shutdown.observe(move |source| {
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(source)
+            }),
+            None
+        );
+
+        assert!(shutdown.request(CHANNEL));
+        shutdown.request(CHANNEL);
+        shutdown.request(CHANNEL);
+        assert_eq!(
+            *seen.lock().unwrap_or_else(PoisonError::into_inner),
+            [CHANNEL]
+        );
+
+        // Troppo tardi: la sorgente è già fissata e l'osservatore non è
+        // chiamato.
+        let late = Shutdown::without_guard();
+        assert!(late.request(CHANNEL));
+        assert_eq!(
+            late.observe(|_| panic!("un osservatore in ritardo non è chiamato")),
+            Some(CHANNEL)
+        );
+        // Le richieste successive non la riavviano e non chiamano l'osservatore.
+        assert!(!late.request(CHANNEL));
     }
 
     #[test]

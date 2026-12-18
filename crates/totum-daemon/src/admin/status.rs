@@ -7,8 +7,13 @@
 //! [`SummaryCell`] condivisa con il thread dell'hub (AD-030). La lettura è una
 //! copia dal lock tenuto per un istante: `getStatus` non attende mai il thread
 //! dell'hub e il lock non è mai tenuto durante un'operazione di I/O.
+//!
+//! Dal D16 (AD-058) il rapporto porta anche lo stato del log: aperto, oppure
+//! non aperto perché l'apertura è fallita. Lo decide il processo, che lo
+//! collega al canale all'avvio: un rapporto di un processo senza log non
+//! dichiara nulla.
 
-use totum_contract::surface_a::ChannelSummary;
+use totum_contract::surface_a::{ChannelSummary, LogSummary};
 use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, Fingerprint, IdentityState,
     Message, MessageType, StatusReport,
@@ -62,11 +67,13 @@ impl Status {
     /// Risposta a `getStatus`, con la correlazione della richiesta. Il
     /// riepilogo è copiato dalla cella prima di costruire il documento: il lock
     /// della cella è rilasciato quando la copia è fatta e non si estende alla
-    /// codifica, che avviene nel chiamante.
+    /// codifica, che avviene nel chiamante. `channel` e `log` sono `None` per
+    /// un processo che non li dichiara.
     pub(super) fn report(
         &self,
         request: &Envelope,
         channel: Option<ChannelSummary>,
+        log: Option<LogSummary>,
     ) -> Result<Message, AdminError> {
         let hub = self.summary.current();
         let correlation = CorrelationId::new(request.message_id.as_str()).map_err(|error| {
@@ -88,6 +95,7 @@ impl Status {
                 identity: self.identity.clone(),
                 hub,
                 channel,
+                log,
             })),
         })
     }

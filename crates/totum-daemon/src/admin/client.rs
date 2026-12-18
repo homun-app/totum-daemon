@@ -1,6 +1,6 @@
 //! Client del canale amministrativo: scoperta in sola lettura, verifica
 //! dell'account del server, una richiesta — `getStatus`, della finestra di
-//! pairing, dei controller o `shutdown` — e una risposta.
+//! pairing, dei controller, del log o `shutdown` — e una risposta.
 //!
 //! La scoperta non crea directory o file, non apre `state.lock` e non ripara
 //! protezioni: usa la stessa verifica della radice del daemon in variante non
@@ -69,6 +69,14 @@ pub fn pairing_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> 
 /// tipizzata. Scoperta, verifica del server e correlazione sono quelle della
 /// finestra di pairing; un `controllerError` è una risposta valida.
 pub fn admin_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
+    pairing_exchange(body)
+}
+
+/// Invia una richiesta di lettura del log (D16), `readLog`, al daemon in
+/// esecuzione e restituisce la risposta tipizzata. Scoperta, verifica del
+/// server e correlazione sono quelle della finestra di pairing; un
+/// `logError` è una risposta valida e viene restituito al chiamante.
+pub fn log_exchange(body: AdminMessage) -> Result<AdminMessage, AdminError> {
     pairing_exchange(body)
 }
 

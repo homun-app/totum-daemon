@@ -21,11 +21,16 @@
 //!   record redatti e avviene soltanto su richiesta esplicita del chiamante.
 //!
 //! I log non promettono durabilità: non c'è una sincronizzazione per record e
-//! una caduta può lasciare l'ultima riga incompleta. Il modulo non è collegato
-//! al binario residente, non cancella nulla da `totum doctor` e non tocca il
-//! journal: la cancellazione legata all'identità arriva con D11.
+//! una caduta può lasciare l'ultima riga incompleta. Il modulo non cancella
+//! nulla da `totum doctor` e non tocca il journal: la cancellazione legata
+//! all'identità è di D11. Dal D16 (AD-058) il binario residente scrive i
+//! propri eventi attraverso [`events`], che possiede l'oggetto in un thread
+//! dedicato, e la lettura è possibile mentre il daemon scrive: una lettura
+//! concorrente non vede mai una riga parziale e tollera una rotazione in
+//! corso.
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -36,6 +41,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::platform::{Consumer, PlatformError, RootClaim, SharedRoot, VerifiedRoot};
+
+pub mod events;
 
 /// Nome del file di log corrente.
 pub const CURRENT_FILE: &str = "daemon.log";
@@ -64,14 +71,23 @@ const MAX_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// Limite di sicurezza per la lettura di un singolo file, anche se corrotto.
 const MAX_READ_BYTES: u64 = MAX_TOTAL_BYTES;
 
-/// Livello del record, senza testo libero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Livello del record, senza testo libero. L'ordine di dichiarazione va dal
+/// più severo al meno severo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Error,
     Warn,
     Info,
     Debug,
+}
+
+impl Level {
+    /// Vero se il livello è severo almeno quanto `minimum`: `error` supera
+    /// ogni minimo, `info` non supera `warn`.
+    pub fn at_least(self, minimum: Self) -> bool {
+        self <= minimum
+    }
 }
 
 /// Codice stabile dell'evento, minuscolo e senza spazi.
@@ -467,14 +483,30 @@ impl Diagnostics {
     ///
     /// Una riga parziale, un documento estraneo o un documento di schema
     /// futuro vengono scartati; un file illeggibile o con protezioni errate
-    /// produce un errore.
+    /// produce un errore. Non occupa l'oggetto: è la stessa lettura di
+    /// [`read_retained`] sulla radice dell'istanza.
     pub fn read(&self, limit: usize) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-        let mut records = collect(self.root())?;
-        if records.len() > limit {
-            let excess = records.len() - limit;
-            records.drain(..excess);
+        read_retained(self.root(), limit)
+    }
+
+    /// L'ultimo record conservato che supera `keep`, cercato dal più recente
+    /// e fermatosi al primo: i file più vecchi non si leggono se non serve.
+    /// `None` quando nessun record conservato lo supera.
+    pub(crate) fn last_retained(
+        &self,
+        keep: impl Fn(&Record) -> bool,
+    ) -> Result<Option<StoredRecord>, DiagnosticsError> {
+        for name in log_file_names(self.root())?.into_iter().rev() {
+            let records = read_file(self.root(), &name)?;
+            if let Some(last) = records
+                .into_iter()
+                .rev()
+                .find(|stored| keep(stored.record()))
+            {
+                return Ok(Some(last));
+            }
         }
-        Ok(records)
+        Ok(None)
     }
 
     /// Tutti i record conservati, dal più vecchio al più recente.
@@ -600,6 +632,50 @@ pub fn inspect(root: &VerifiedRoot) -> Result<LogStats, DiagnosticsError> {
     stats_of(root)
 }
 
+/// Gli ultimi `limit` record conservati in una radice verificata, dal più
+/// vecchio al più recente, senza occupare lo slot del componente.
+///
+/// È la lettura di chi non possiede l'oggetto — il canale amministrativo
+/// mentre il daemon scrive — e vale per la stessa radice dell'istanza che
+/// scrive: scarta righe parziali, documenti estranei e documenti di schema
+/// futuro, mentre un file illeggibile o con protezioni errate produce un
+/// errore. Con `limit` zero non restituisce nulla.
+pub fn read_retained(
+    root: &VerifiedRoot,
+    limit: usize,
+) -> Result<Vec<StoredRecord>, DiagnosticsError> {
+    read_filtered(root, limit, |_| true).map(|(records, _)| records)
+}
+
+/// Come [`read_retained`], soltanto fra i record che superano `keep`, e con
+/// quanti fra quelli non rientrano nel limite: è la coda filtrata di D16, con
+/// il filtro applicato prima del limite.
+pub(crate) fn read_filtered(
+    root: &VerifiedRoot,
+    limit: usize,
+    keep: impl Fn(&Record) -> bool,
+) -> Result<(Vec<StoredRecord>, usize), DiagnosticsError> {
+    let mut tail: VecDeque<StoredRecord> = VecDeque::new();
+    let mut dropped = 0usize;
+    for name in log_file_names(root)? {
+        for stored in read_file(root, &name)? {
+            if !keep(stored.record()) {
+                continue;
+            }
+            if limit == 0 {
+                dropped += 1;
+                continue;
+            }
+            if tail.len() == limit {
+                tail.pop_front();
+                dropped += 1;
+            }
+            tail.push_back(stored);
+        }
+    }
+    Ok((tail.into_iter().collect(), dropped))
+}
+
 fn stats_of(root: &VerifiedRoot) -> Result<LogStats, DiagnosticsError> {
     let names = log_file_names(root)?;
     let mut total_bytes = 0;
@@ -627,8 +703,13 @@ fn stats_of(root: &VerifiedRoot) -> Result<LogStats, DiagnosticsError> {
 }
 
 fn file_len(root: &VerifiedRoot, name: &str) -> Result<u64, DiagnosticsError> {
-    let file = root.open_file(OsStr::new(name))?;
-    Ok(file.metadata()?.len())
+    match root.open_file(OsStr::new(name)) {
+        Ok(file) => Ok(file.metadata()?.len()),
+        // Fra l'elenco dei nomi e l'apertura una rotazione può aver rinominato
+        // il file, o una rimozione manuale lo ha tolto: non è illeggibile.
+        Err(PlatformError::FileAbsent { .. }) => Ok(0),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn last_timestamp(root: &VerifiedRoot, name: &str) -> Result<Option<u64>, DiagnosticsError> {
@@ -665,7 +746,14 @@ fn collect(root: &VerifiedRoot) -> Result<Vec<StoredRecord>, DiagnosticsError> {
 }
 
 fn read_file(root: &VerifiedRoot, name: &str) -> Result<Vec<StoredRecord>, DiagnosticsError> {
-    let file = root.open_file(OsStr::new(name))?;
+    let file = match root.open_file(OsStr::new(name)) {
+        Ok(file) => file,
+        // Fra l'elenco dei nomi e l'apertura una rotazione può aver rinominato
+        // il file, o una rimozione manuale lo ha tolto: non è illeggibile e
+        // non contiene più record da leggere.
+        Err(PlatformError::FileAbsent { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     let mut data = Vec::new();
     file.take(MAX_READ_BYTES).read_to_end(&mut data)?;
     let mut records = Vec::new();

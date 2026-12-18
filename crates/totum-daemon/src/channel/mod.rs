@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::events::{self, Event};
 use crate::identity::IdentityError;
 use crate::platform::{DirectorySync, PlatformError, SharedRoot, VerifiedRoot, sync_file};
 
@@ -158,7 +159,8 @@ pub fn load_shared(shared: &SharedRoot) -> Result<Option<Settings>, ChannelError
 /// Come le altre modifiche dello stato, richiede il lock esclusivo: il
 /// chiamante arriva qui soltanto con un [`SharedRoot`] ottenuto da
 /// [`platform::lock`](crate::platform::lock), quindi mai mentre il daemon è in
-/// esecuzione.
+/// esecuzione. La modifica applicata è scritta nel log della radice come
+/// `admin.changed` (D16).
 pub fn save(shared: &SharedRoot, settings: &Settings) -> Result<Commit, ChannelError> {
     let root = shared.verified_root();
     root.verify_path().map_err(ChannelError::Protection)?;
@@ -181,7 +183,9 @@ pub fn save(shared: &SharedRoot, settings: &Settings) -> Result<Commit, ChannelE
             source: error,
         })?;
     temp.keep();
-    sync_directory(root)
+    let commit = sync_directory(root)?;
+    events::note_here(shared, &Event::AdminChanged(events::Change::Channel));
+    Ok(commit)
 }
 
 fn sync_directory(root: &VerifiedRoot) -> Result<Commit, ChannelError> {

@@ -7,9 +7,9 @@ use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{
     AdminShutdown, ControllerError, ControllerList, ControllerRevoked, GetHubIdentity, GetStatus,
-    HubIdentityReport, ListControllers, OpenPairing, PairingConfirm, PairingDecision, PairingError,
-    PairingOpened, PairingStatus, PairingStatusReport, RevokeController, ShutdownAccepted,
-    StatusReport,
+    HubIdentityReport, ListControllers, LogError, LogRecords, OpenPairing, PairingConfirm,
+    PairingDecision, PairingError, PairingOpened, PairingStatus, PairingStatusReport, ReadLog,
+    RevokeController, ShutdownAccepted, StatusReport,
 };
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, RequestUpdate,
@@ -44,6 +44,11 @@ pub enum AdminMessage {
     /// Arresto ordinato del daemon residente (D15).
     AdminShutdown(AdminShutdown),
     ShutdownAccepted(ShutdownAccepted),
+    /// Lettura del log del daemon residente (D16): l'elenco dei record oppure
+    /// il rifiuto `logError`.
+    ReadLog(ReadLog),
+    LogRecords(LogRecords),
+    LogError(LogError),
 }
 
 impl AdminMessage {
@@ -68,6 +73,9 @@ impl AdminMessage {
             Self::ControllerError(_) => MessageType::ControllerError,
             Self::AdminShutdown(_) => MessageType::AdminShutdown,
             Self::ShutdownAccepted(_) => MessageType::ShutdownAccepted,
+            Self::ReadLog(_) => MessageType::ReadLog,
+            Self::LogRecords(_) => MessageType::LogRecords,
+            Self::LogError(_) => MessageType::LogError,
         }
     }
 
@@ -126,6 +134,9 @@ impl AdminMessage {
             MessageType::ShutdownAccepted => Ok(Self::ShutdownAccepted(
                 ShutdownAccepted::from_payload(reader)?,
             )),
+            MessageType::ReadLog => Ok(Self::ReadLog(ReadLog::from_payload(reader)?)),
+            MessageType::LogRecords => Ok(Self::LogRecords(LogRecords::from_payload(reader)?)),
+            MessageType::LogError => Ok(Self::LogError(LogError::from_payload(reader)?)),
             other => Err(DecodeError::UnknownMessageType {
                 surface: ApiSurface::Admin,
                 message_type: other.wire_name().to_string(),
@@ -154,6 +165,9 @@ impl AdminMessage {
             Self::ControllerError(body) => body.validate(),
             Self::AdminShutdown(body) => body.validate(),
             Self::ShutdownAccepted(body) => body.validate(),
+            Self::ReadLog(body) => body.validate(),
+            Self::LogRecords(body) => body.validate(),
+            Self::LogError(body) => body.validate(),
         }
     }
 
@@ -177,6 +191,9 @@ impl AdminMessage {
             Self::ControllerError(body) => to_value(body),
             Self::AdminShutdown(body) => to_value(body),
             Self::ShutdownAccepted(body) => to_value(body),
+            Self::ReadLog(body) => to_value(body),
+            Self::LogRecords(body) => to_value(body),
+            Self::LogError(body) => to_value(body),
         }
     }
 }

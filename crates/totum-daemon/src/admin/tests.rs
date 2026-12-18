@@ -169,7 +169,9 @@ fn the_report_carries_the_daemon_version_the_real_identity_and_the_correlation()
     let status = Status::new(&identity::Identity::initial());
     assert_eq!(status.hub_version(), env!("CARGO_PKG_VERSION"));
     let request = request();
-    let response = status.report(&request, None).expect("risposta costruita");
+    let response = status
+        .report(&request, None, None)
+        .expect("risposta costruita");
     assert_eq!(response.envelope.surface, ApiSurface::Admin);
     assert_eq!(response.envelope.message_type, MessageType::StatusReport);
     assert_eq!(response.envelope.version, ADMIN_SURFACE_VERSION);
@@ -444,4 +446,230 @@ fn controller_requests_without_a_resident_link_are_refused_as_unavailable() {
         panic!("atteso uno statusReport");
     };
     assert_eq!(report.channel, None);
+    assert_eq!(
+        report.log, None,
+        "senza log collegato il rapporto non lo dichiara"
+    );
+
+    // D16: senza un log aperto `readLog` riceve il rifiuto tipizzato, con la
+    // correlazione della richiesta, e non una chiusura muta.
+    let response = respond(
+        &status,
+        &empty,
+        pairing_envelope(MessageType::ReadLog, "log.unavailable"),
+        Body::Admin(AdminMessage::ReadLog(totum_contract::ReadLog::default())),
+    )
+    .expect("rifiuto tipizzato");
+    assert_eq!(
+        response
+            .envelope
+            .correlation_id
+            .as_ref()
+            .map(|value| value.as_str()),
+        Some("log.unavailable")
+    );
+    let Body::Admin(AdminMessage::LogError(error)) = &response.body else {
+        panic!("atteso un logError, ricevuto {:?}", response.body);
+    };
+    assert_eq!(
+        error.code,
+        totum_contract::surface_a::LogErrorCode::LogUnavailable
+    );
+
+    // Con il log dichiarato indisponibile — l'apertura è fallita — lo stato
+    // lo dice e il rifiuto resta lo stesso.
+    let unavailable = ResidentHandle::default();
+    unavailable.attach_log(None);
+    let response = respond(
+        &status,
+        &unavailable,
+        pairing_envelope(MessageType::GetStatus, "log.status"),
+        Body::Admin(AdminMessage::GetStatus(totum_contract::GetStatus {})),
+    )
+    .expect("rapporto");
+    let Body::Admin(AdminMessage::StatusReport(report)) = &response.body else {
+        panic!("atteso uno statusReport");
+    };
+    assert_eq!(
+        report.log,
+        Some(totum_contract::surface_a::LogSummary::Unavailable)
+    );
+}
+
+/// D16: con il log del processo collegato `readLog` legge i record dalla
+/// radice con `limit` e `minLevel`, lo stato dichiara il log disponibile e
+/// l'elenco che non entra in un messaggio perde i record più vecchi.
+#[test]
+fn read_log_serves_the_records_of_the_root_with_limit_and_level() {
+    use super::{ResidentHandle, respond};
+    use crate::diagnostics::events::{Change, Event, LogService};
+    use totum_contract::surface_a::{LogLevel, LogSummary};
+
+    let scratch = PairingScratch::new();
+    let shared = scratch.shared();
+    let service = LogService::start(shared.clone(), std::time::UNIX_EPOCH).expect("log avviato");
+    let log = service.log();
+    for event in [
+        Event::Started,
+        Event::ChannelListening,
+        Event::AdapterStarted("reference".to_owned()),
+        Event::AdapterReady("reference".to_owned()),
+        Event::AdapterExited("reference".to_owned()),
+        Event::AdapterBackoff("reference".to_owned()),
+        Event::AdminChanged(Change::Policy),
+    ] {
+        log.record(event);
+    }
+    assert!(log.flush(std::time::Duration::from_secs(30)));
+    let handle = ResidentHandle::default();
+    handle.attach_log(Some(log.clone()));
+    let status = Status::new(&identity::Identity::initial());
+
+    let Body::Admin(AdminMessage::StatusReport(report)) = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::GetStatus, "log.available"),
+        Body::Admin(AdminMessage::GetStatus(totum_contract::GetStatus {})),
+    )
+    .expect("rapporto")
+    .body
+    else {
+        panic!("atteso uno statusReport");
+    };
+    assert_eq!(report.log, Some(LogSummary::Available));
+
+    let read = |id: &str,
+                limit: Option<u32>,
+                min_level: Option<totum_contract::surface_a::LogMinLevel>| {
+        let Body::Admin(AdminMessage::LogRecords(records)) = respond(
+            &status,
+            &handle,
+            pairing_envelope(MessageType::ReadLog, id),
+            Body::Admin(AdminMessage::ReadLog(totum_contract::ReadLog {
+                limit,
+                min_level,
+            })),
+        )
+        .unwrap_or_else(|| panic!("risposta a {id}"))
+        .body
+        else {
+            panic!("atteso un logRecords per {id}");
+        };
+        records
+    };
+
+    // I predefiniti del contratto: 200 record e livello `info`.
+    let all = read("log.all", None, None);
+    assert!(!all.truncated);
+    assert_eq!(
+        all.records
+            .iter()
+            .map(|record| record.code.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "daemon.started",
+            "channel.listening",
+            "adapter.started",
+            "adapter.ready",
+            "adapter.exited",
+            "adapter.backoff",
+            "admin.changed",
+        ]
+    );
+    assert_eq!(all.records[2].adapter.as_deref(), Some("reference"));
+    assert_eq!(all.records[4].level, LogLevel::Warn);
+    assert!(all.records[6].adapter.is_none() && all.records[6].controller.is_none());
+    // La risposta è un messaggio del contratto codificabile.
+    let response = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::ReadLog, "log.encoded"),
+        Body::Admin(AdminMessage::ReadLog(totum_contract::ReadLog::default())),
+    )
+    .expect("risposta");
+    let text = encode(&response).expect("codificabile");
+    assert!(text.len() <= 64 * 1024);
+    assert!(text.contains(r#""type":"logRecords""#), "{text}");
+
+    let last_two = read("log.two", Some(2), None);
+    assert!(last_two.truncated);
+    assert_eq!(
+        last_two
+            .records
+            .iter()
+            .map(|record| record.code.as_str())
+            .collect::<Vec<_>>(),
+        ["adapter.backoff", "admin.changed"]
+    );
+    let warnings = read(
+        "log.warn",
+        None,
+        Some(totum_contract::surface_a::LogMinLevel::Warn),
+    );
+    assert!(!warnings.truncated);
+    assert_eq!(
+        warnings
+            .records
+            .iter()
+            .map(|record| record.code.as_str())
+            .collect::<Vec<_>>(),
+        ["adapter.exited", "adapter.backoff"]
+    );
+    assert!(
+        warnings
+            .records
+            .iter()
+            .all(|record| record.level == LogLevel::Warn)
+    );
+    assert!(
+        read(
+            "log.error",
+            None,
+            Some(totum_contract::surface_a::LogMinLevel::Error)
+        )
+        .records
+        .is_empty()
+    );
+    let _ = service.finish(
+        Event::Stopped,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+}
+
+/// D16: un elenco che non entra in un messaggio perde i record più vecchi e
+/// lo dichiara; uno che ci sta resta com'è.
+#[test]
+fn a_log_list_that_does_not_fit_loses_the_oldest_records() {
+    use crate::diagnostics::events::{self, fit};
+    use totum_contract::limits::MAX_MESSAGE_BYTES;
+
+    let record = |index: usize| totum_contract::surface_a::LogRecord {
+        timestamp_ms: index as u64,
+        level: totum_contract::surface_a::LogLevel::Info,
+        code: "daemon.started".to_owned(),
+        session: Some("s".repeat(120)),
+        request: Some("r".repeat(120)),
+        controller: None,
+        adapter: None,
+        project: None,
+    };
+    let large = totum_contract::surface_a::LogRecords {
+        records: (0..500).map(record).collect(),
+        truncated: false,
+    };
+    let fitted = fit(large);
+    assert!(fitted.truncated);
+    assert!(fitted.records.len() < 500);
+    assert!(!fitted.records.is_empty());
+    assert!(events::document(&fitted).expect("documento").len() <= MAX_MESSAGE_BYTES - 1024);
+    // Restano gli ultimi: i tempi crescono fino all'ultimo letto.
+    assert_eq!(
+        fitted.records.last().map(|record| record.timestamp_ms),
+        Some(499)
+    );
+    let small = totum_contract::surface_a::LogRecords {
+        records: (0..3).map(record).collect(),
+        truncated: false,
+    };
+    assert_eq!(fit(small.clone()), small);
 }

@@ -552,6 +552,7 @@ mod tests {
             identity: totum_contract::IdentityState::NotInitialized,
             hub: None,
             channel: None,
+            log: None,
         }))
         .expect_err("uno statusReport non è una revoca");
         assert!(
@@ -632,6 +633,7 @@ mod tests {
                 identity: totum_contract::IdentityState::NotInitialized,
                 hub: None,
                 channel: None,
+                log: None,
             }),
             |reply| match reply {
                 AdminMessage::PairingDecision(_) => Some(()),
