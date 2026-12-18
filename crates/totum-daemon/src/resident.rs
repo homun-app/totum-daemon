@@ -1828,10 +1828,24 @@ mod tests {
         }
     }
 
+    /// Apre il journal riprendendo il lock per un breve tratto: un processo
+    /// figlio avviato da un'altra prova dello stesso binario può trattenere per
+    /// un istante una copia del descrittore del lock, fra la `fork` e la
+    /// chiusura `CLOEXEC` all'`exec`, e il lock appare ancora preso.
     fn open_journal(root: &Path) -> Journal {
-        let verified = platform::prepare_root(root).expect("radice verificata");
-        let locked = platform::lock(verified).expect("lock della radice");
-        Journal::open(locked.share()).expect("journal aperto").0
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let verified = platform::prepare_root(root).expect("radice verificata");
+            match platform::lock(verified) {
+                Ok(locked) => return Journal::open(locked.share()).expect("journal aperto").0,
+                Err(platform::PlatformError::AlreadyRunning { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("lock della radice: {error:?}"),
+            }
+        }
     }
 
     /// Journal con un catalogo di due sessioni, una delle quali conclusa.

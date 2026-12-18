@@ -351,12 +351,16 @@ fn p6_09_without_a_resident_the_stdio_ceremony_is_unchanged() {
     let mut reader = BufReader::new(stdout);
     let mut window = String::new();
     reader.read_line(&mut window).expect("prima riga");
-    child.kill().expect("arresto della cerimonia");
-    let _ = child.wait();
+    let _ = child.kill();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+    }
+    let status = child.wait();
 
     assert!(
         window.contains("\"kind\":\"window\""),
-        "attesa finestra a stdio, trovato: {window}"
+        "attesa finestra a stdio, trovato: {window:?}; uscita {status:?}; stderr: {stderr}"
     );
     assert_eq!(field(&window, "pairingId").len(), 32);
     let long_code = field(&window, "longCode");
