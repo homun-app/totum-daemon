@@ -35,6 +35,8 @@
   --color-idle: #858585;
   --color-danger: #b5453a;
   --color-danger-border: rgba(181, 69, 58, 0.4);
+  /* Il riquadro di un guasto (DA6): il rosso, appena accennato. */
+  --color-error-soft: rgba(200, 54, 43, 0.12);
   /* Il velo sotto un dialogo modale. */
   --color-backdrop: rgba(0, 0, 0, 0.32);
 
@@ -80,6 +82,7 @@
   --color-idle: #8d8c87;
   --color-danger: #ff847d;
   --color-danger-border: rgba(255, 132, 125, 0.4);
+  --color-error-soft: rgba(252, 88, 85, 0.12);
   --color-backdrop: rgba(0, 0, 0, 0.55);
 
   --color-switch-track: #3d3d3b;
@@ -1999,4 +2002,377 @@ body {
 .setup__detail {
   color: var(--color-text-muted);
   overflow-wrap: anywhere;
+}
+
+/* --- pagina Diagnostics (DA6) -------------------------------------------- */
+
+/* Il problema in evidenza: il più grave fra i controlli, in rosso se è un
+   guasto e in ambra se aspetta l'utente, con le azioni a destra. */
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--color-attention);
+  border-radius: 12px;
+  background: var(--color-attention-soft);
+}
+
+.alert--error {
+  border-color: var(--color-error);
+  background: var(--color-error-soft);
+}
+
+.alert__icon {
+  flex: none;
+  margin-top: 3px;
+  color: var(--color-attention);
+}
+
+.alert__icon--error {
+  color: var(--color-error);
+}
+
+.alert__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.alert__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.alert__body {
+  margin-top: 4px;
+  color: var(--color-text-secondary);
+  line-height: 1.45;
+}
+
+.alert__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* I controlli e la scheda del report, affiancati; sotto una certa larghezza
+   una sola colonna. */
+.diagnostics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .diagnostics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.card--checks,
+.card--report {
+  min-width: 0;
+}
+
+.card--checks {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.card--report {
+  gap: 8px;
+  padding: 14px 16px 16px;
+}
+
+/* Un controllo: il segno, il nome e ciò che significa. */
+.check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+}
+
+.check + .check,
+.check__foot {
+  border-top: 1px solid var(--color-border);
+}
+
+.check__mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+
+.check__mark--ok {
+  color: var(--color-running);
+}
+
+.check__mark--warning {
+  color: var(--color-attention);
+}
+
+.check__mark--failure {
+  color: var(--color-error);
+}
+
+.check__name {
+  flex: 1;
+}
+
+.check__detail {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  text-align: right;
+}
+
+.check__foot {
+  padding: 12px 16px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.report__intro {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.report__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  line-height: 1.45;
+}
+
+.report__list li {
+  display: flex;
+  gap: 10px;
+}
+
+.report__mark {
+  flex: none;
+  width: 1em;
+  font-weight: 600;
+  text-align: center;
+}
+
+.report__mark--yes {
+  color: var(--color-running);
+}
+
+.report__mark--no {
+  color: var(--color-danger);
+}
+
+.report__caption {
+  margin-top: 6px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.report__stop {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.card--report .linkbutton {
+  align-self: flex-start;
+  font-size: 12px;
+}
+
+/* La tabella del log: dal più recente, con i filtri accanto al titolo. */
+.log {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.log__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.log__title {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.table--log th:nth-child(1) {
+  width: 14%;
+}
+
+.table--log th:nth-child(2) {
+  width: 12%;
+}
+
+.table--log th:nth-child(3) {
+  width: 34%;
+}
+
+.table--log th:nth-child(4) {
+  width: 40%;
+}
+
+.table--log td {
+  padding: 8px 14px;
+  font-size: 12px;
+}
+
+.table--log thead th {
+  padding: 9px 14px;
+}
+
+.log__level--error {
+  color: var(--color-error);
+}
+
+.log__level--warn {
+  color: var(--color-attention-text);
+}
+
+.log__level--info {
+  color: var(--color-text-muted);
+}
+
+/* --- foglio della disinstallazione (DA6) --------------------------------- */
+
+.dialog--uninstall {
+  width: min(420px, 100%);
+  margin-top: 8px;
+}
+
+.uninstall {
+  display: flex;
+  flex-direction: column;
+  margin-top: 14px;
+}
+
+/* Una scelta: la casella, il testo e la sua nota. */
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.choice__input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.choice__input:disabled {
+  cursor: default;
+}
+
+.choice__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.choice__label {
+  font-weight: 500;
+}
+
+.choice__note {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* L'avanzamento: una riga per passo, con il segno dello stato. */
+.uninstall__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.uninstall__head .dialog__title {
+  font-size: 18px;
+}
+
+.uninstall__mascot {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  color: var(--color-text-muted);
+}
+
+.uninstall__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.uninstall__step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.uninstall__mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+
+.uninstall__step--pending,
+.uninstall__step--running {
+  color: var(--color-text-muted);
+}
+
+.uninstall__step--done .uninstall__mark {
+  color: var(--color-running);
+}
+
+.uninstall__step--failed {
+  color: var(--color-text);
+}
+
+.uninstall__step--failed .uninstall__mark {
+  color: var(--color-error);
+}
+
+.uninstall__stepText {
+  min-width: 0;
+}
+
+.uninstall__note {
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.dialog--uninstall .notice {
+  margin: 14px 0 0;
 }

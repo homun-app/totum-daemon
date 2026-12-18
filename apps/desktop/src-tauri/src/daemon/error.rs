@@ -98,6 +98,16 @@ pub enum DaemonError {
     /// L'avvio al login (DA5) non è stato letto o cambiato: la categoria dice
     /// se è qualcos'altro a occupare il posto della registrazione di Totum.
     Autostart(crate::autostart::Error),
+    /// Il log del daemon non si è potuto leggere, dal canale o dalla radice
+    /// (DA6).
+    Log(crate::diagnostics::LogReadError),
+    /// Il registro dei controller, a daemon fermo, non è leggibile né il
+    /// cambiamento è stato accettato (DA6).
+    Registry(administration::AdminError),
+    /// Un file dell'applicazione non si è potuto togliere durante la
+    /// disinstallazione (DA6): il dettaglio è quello dell'errore, senza
+    /// percorso.
+    Uninstall(String),
 }
 
 impl DaemonError {
@@ -188,7 +198,22 @@ impl DaemonError {
                 error
             }
             Self::Autostart(error) => CommandError::new(error.kind(), error.to_string()),
+            // Il motivo tecnico di un log illeggibile porta il percorso della
+            // radice: verso la webview resta la sola categoria.
+            Self::Log(_) => CommandError::new(ErrorKind::LogUnavailable, String::new()),
+            Self::Registry(error) => match error {
+                administration::AdminError::Platform(error) => platform_error(error),
+                other => CommandError::new(ErrorKind::Registry, other.to_string()),
+            },
+            Self::Uninstall(detail) => CommandError::new(ErrorKind::Uninstall, detail.clone()),
         }
+    }
+
+    /// La categoria dell'errore, senza comporre il messaggio: è ciò che il
+    /// processo ricorda di un avvio fallito (DA6) e ciò che Diagnostics porta
+    /// al posto dei dettagli, che nominano percorsi.
+    pub(crate) fn kind(&self) -> ErrorKind {
+        self.command_error().kind
     }
 
     /// Un errore interno dell'applicazione, con il suo dettaglio.
@@ -217,10 +242,15 @@ impl From<DaemonError> for CommandError {
     }
 }
 
-/// Per lo standard error dell'applicazione: il messaggio tecnico.
+/// Per lo standard error dell'applicazione: il messaggio tecnico. Un log che
+/// non si legge lo dice con il suo motivo, che verso la webview resta una
+/// categoria.
 impl fmt::Display for DaemonError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.command_error().message)
+        match self {
+            Self::Log(error) => write!(formatter, "{error}"),
+            other => formatter.write_str(&other.command_error().message),
+        }
     }
 }
 

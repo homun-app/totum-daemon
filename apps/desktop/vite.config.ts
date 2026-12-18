@@ -35,5 +35,8 @@ export default defineConfig({
     // Le prove rendono sul server: non serve un DOM.
     environment: "node",
     include: ["src/**/*.test.{ts,tsx}"],
+    // Tutta la suite gira in UTC, qualunque sia il fuso della macchina: le
+    // attese con le ore sono quelle.
+    globalSetup: ["./scripts/vitest-global-setup.mjs"],
   },
 });

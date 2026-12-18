@@ -13,11 +13,14 @@
 //! - [`monitor`]: la vista condivisa, il thread di osservazione e i flussi;
 //! - [`offline`]: le modifiche che richiedono il daemon fermo (DA4) — canale
 //!   del controller, azzeramento dell'identità e voci di `adapters.json`
-//!   (DA4b) — e le letture senza lock;
+//!   (DA4b) —, le letture senza lock e, da DA6, i telefoni associati letti dal
+//!   registro e la loro revoca a daemon fermo;
 //! - [`error`]: gli errori tipizzati dei comandi.
 //!
 //! Gli agenti che l'applicazione collega — Claude Code e ZCode — sono in
-//! [`super::agents`], che usa le funzioni di [`offline`] per le voci.
+//! [`super::agents`], che usa le funzioni di [`offline`] per le voci. La
+//! diagnostica e la disinstallazione (DA6) sono in [`super::diagnostics`] e
+//! [`super::uninstall`].
 
 pub(crate) mod channel;
 pub(crate) mod error;
@@ -28,14 +31,16 @@ mod view;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub use channel::Presence;
 pub use error::{CommandError, DaemonError, Step};
 pub use monitor::{
-    Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome, list_controllers,
-    restart, revoke, shutdown, start, stop,
+    Binary, Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome,
+    list_controllers, presence, restart, revoke, shutdown, start, start_with, stop,
 };
+pub(crate) use offline::LOCK_PATIENCE;
 pub use offline::{
     ChannelConfigView, ResetView, adapters_config, channel_config, disable_adapter, enable_adapter,
-    reset_identity, set_channel,
+    open_state_root, paired_phones, reset_identity, revoke_stopped, set_channel, state_root,
 };
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,

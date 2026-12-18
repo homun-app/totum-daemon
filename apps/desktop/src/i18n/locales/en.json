@@ -1,12 +1,15 @@
 {
   "tray": {
     "open": "Open Totum",
+    "diagnostics": "Diagnostics…",
     "settings": "Settings…",
+    "uninstall": "Uninstall Totum…",
     "quit": "Quit Totum"
   },
   "windows": {
     "connections": "Connections",
     "agents": "Agents",
+    "diagnostics": "Diagnostics",
     "settings": "Settings",
     "pairing": "Pair a phone",
     "welcome": "Welcome to Totum"
@@ -201,6 +204,7 @@
     "tryAgain": "Try again",
     "lookingFor": "Looking for another tool? New integrations appear in What's new.",
     "rescan": "Rescan",
+    "openDiagnostics": "Diagnostics",
     "scanning": "Looking for the agents on this computer…",
     "unavailableNow": "The agents on this computer are not available right now.",
     "sheet": {
@@ -240,6 +244,121 @@
       "plugin": "the Claude Code plugin",
       "adapter": "the adapter in Totum",
       "restart": "the daemon restart"
+    }
+  },
+  "diagnosticsPage": {
+    "title": "Diagnostics",
+    "copySummary": "Copy summary",
+    "export": "Export report…",
+    "copied": {
+      "title": "Summary copied",
+      "body": "Paste it where you report the problem."
+    },
+    "reportSaved": {
+      "title": "Report saved",
+      "body": "It's where you chose to save it."
+    },
+    "checks": {
+      "title": "Health checks",
+      "daemon": "Daemon",
+      "adminChannel": "Admin channel",
+      "stateFolder": "State folder",
+      "phoneChannel": "Phone channel",
+      "agents": "Agents",
+      "login": "Start at login",
+      "checked": "Checked {{time}}",
+      "runAgain": "Run again",
+      "checking": "Running the checks…",
+      "running": "Running",
+      "starting": "Starting…",
+      "stopping": "Stopping…",
+      "stopped": "Stopped",
+      "notSetUp": "Not set up yet",
+      "wontStart": "Didn't start · {{reason}}",
+      "unreadable": "Can't be checked · {{reason}}",
+      "reachable": "Same account verified",
+      "notChecked": "Not checked: the daemon is off",
+      "foreignAccount": "Another account's daemon answers here",
+      "unsupported": "Not supported on this system",
+      "ownerOnly": "Owner only",
+      "wrongProtections": "Permissions are not what Totum requires",
+      "listening": "Listening on port {{port}}",
+      "off": "Off",
+      "configured": "On at the next start · port {{port}}",
+      "notReported": "Not reported",
+      "ready": "{{ready}} of {{total}} ready",
+      "waiting_one": "· {{count}} waiting to retry",
+      "waiting_other": "· {{count}} waiting to retry",
+      "noAgents": "No agents",
+      "on": "On",
+      "partial": "Only partly set up",
+      "requiresApproval": "Turned off in System Settings › Login Items",
+      "notAvailable": "Not available here"
+    },
+    "headline": {
+      "daemonStopped": {
+        "title": "The daemon is not running",
+        "body": "Your phones can't reach this computer until it's running."
+      },
+      "daemonWontStart": {
+        "title": "The daemon didn't start",
+        "body": "The last attempt failed: {{reason}}. Try again, or export a report to attach to the problem."
+      },
+      "daemonError": {
+        "title": "Totum can't read the daemon's state",
+        "body": "{{reason}}. If it goes on, export a report to attach to the problem."
+      },
+      "agentBackoff": {
+        "title": "An agent keeps failing to start",
+        "body_one": "{{count}} agent is waiting to retry. Totum tries again on its own; see which one and what it needs.",
+        "body_other": "{{count}} agents are waiting to retry. Totum tries again on its own; see which ones and what they need."
+      },
+      "stateProtections": {
+        "title": "The state folder's permissions are wrong",
+        "body": "Totum needs its state folder open to your account only. Check it with totum doctor from the terminal; Totum won't change the permissions for you."
+      }
+    },
+    "report": {
+      "title": "Export a report",
+      "intro": "One file to attach to a bug report: versions, the checks above, the latest log codes and the state of each agent.",
+      "included": "Included: versions, states, log codes, counts",
+      "neverIncluded": "Never included: prompts, transcripts, file paths, keys",
+      "lastStop": "Last unexpected stop",
+      "noStop": "None in the retained log.",
+      "details": "Details",
+      "cause": {
+        "fatal": "An internal error stopped the daemon.",
+        "journal": "The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
+        "channelBind": "The phone channel's port was already in use, so the daemon could not start.",
+        "unknown": "The daemon stopped without leaving a reason: a crash, a forced quit or a power loss."
+      }
+    },
+    "log": {
+      "title": "Log",
+      "level": "Level",
+      "all": "All",
+      "warnings": "Warnings",
+      "errors": "Errors",
+      "column": {
+        "time": "Time",
+        "level": "Level",
+        "code": "Code",
+        "detail": "Detail"
+      },
+      "empty": "No records in the log yet.",
+      "unavailable": "The log can't be read right now.",
+      "truncated": "Showing the latest {{count}} records; the log holds more."
+    },
+    "summary": {
+      "title": "Totum diagnostics",
+      "versions": "Totum desktop {{app}} · daemon {{daemon}} · {{os}} {{arch}}",
+      "notRunning": "not running",
+      "adapters": "Agents: {{list}}",
+      "noAdapters": "Agents: none",
+      "failures_one": "{{state}} ({{count}} failure in a row)",
+      "failures_other": "{{state}} ({{count}} failures in a row)",
+      "lastStop": "Last unexpected stop: {{when}} · {{cause}}",
+      "noStop": "Last unexpected stop: none in the retained log"
     }
   },
   "pairing": {
@@ -447,6 +566,9 @@
     "pluginCommand": "Claude Code didn't complete the command",
     "autostart": "Start at login couldn't be set up",
     "autostartForeign": "Something else already uses Totum's login item",
+    "logUnavailable": "The daemon log can't be read",
+    "registry": "The phone registry can't be used",
+    "uninstall": "A file couldn't be removed",
     "internal": "Something went wrong"
   },
   "common": {
@@ -464,6 +586,76 @@
     "requiresApproval": "Turned off in System Settings › Login Items",
     "openLoginItems": "Open Login Items",
     "incompatible": "Not recognized as set up by Totum"
+  },
+  "uninstall": {
+    "label": "Uninstall Totum",
+    "note": "Daemon, login item, hooks and data",
+    "action": "Uninstall…",
+    "sheet": {
+      "title": "Uninstall Totum?",
+      "intro": "Choose what to remove. Nothing outside this list is touched.",
+      "running": "Uninstalling Totum…",
+      "alwaysIncluded": "Always included",
+      "stop": "Stop Totum and remove it from login",
+      "hooks": "Remove hooks from {{agents}}",
+      "hooksNote": "Restores each agent's original settings",
+      "phones_one": "Unpair {{count}} phone",
+      "phones_other": "Unpair {{count}} phones",
+      "phonesEvery": "Unpair every phone",
+      "phonesNote": "They'll show this computer as removed",
+      "identity": "Delete this computer's identity and logs",
+      "identityNote": "A reinstall starts as a new computer",
+      "keepSettings": "Keep my settings for a later reinstall",
+      "keepSettingsNote": "Language, notifications, theme",
+      "confirm": "Uninstall",
+      "stopped": {
+        "title": "The uninstall stopped",
+        "body": "The step “{{step}}” didn't complete. Nothing after it was done; what was already done stays done.",
+        "tryAgain": "Try again",
+        "close": "Close"
+      },
+      "done": {
+        "title": "Totum is removed",
+        "trash": "Last step: drag Totum from Applications to the Trash.",
+        "uninstaller": "Last step: remove Totum from your system's list of installed apps.",
+        "showInFinder": "Show in Finder",
+        "quit": "Quit Totum"
+      }
+    },
+    "step": {
+      "phones": {
+        "name": "Unpair the phones",
+        "running": "Unpairing phones…",
+        "done": "Phones unpaired",
+        "done_one": "{{count}} phone unpaired",
+        "done_other": "{{count}} phones unpaired"
+      },
+      "stop": {
+        "name": "Stop the daemon",
+        "running": "Stopping the daemon…",
+        "done": "Daemon stopped"
+      },
+      "hooks": {
+        "name": "Remove the hooks",
+        "running": "Removing hooks…",
+        "done": "Hooks removed, settings restored"
+      },
+      "login": {
+        "name": "Remove Totum from login",
+        "running": "Removing from login…",
+        "done": "Login item removed"
+      },
+      "identity": {
+        "name": "Delete the identity and the logs",
+        "running": "Deleting identity and logs…",
+        "done": "Identity, keys and logs deleted"
+      },
+      "settings": {
+        "name": "Remove the settings",
+        "running": "Removing settings…",
+        "done": "Settings removed"
+      }
+    }
   },
   "welcome": {
     "intro": "Totum lives in your menu bar and lets your phone follow your coding agents and answer them when they need you.",

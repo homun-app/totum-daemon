@@ -5,17 +5,23 @@
 //!
 //! Da DA2 «Open Totum» apre la finestra Connections. Da DA4 «Settings…» apre la
 //! stessa finestra sulla pagina delle impostazioni, e le voci si riscrivono
-//! nella lingua dell'interfaccia quando cambia ([`relabel`]). «Quit Totum»
+//! nella lingua dell'interfaccia quando cambia ([`relabel`]). Da DA6
+//! «Diagnostics…» apre la diagnostica e, su macOS, «Uninstall Totum…» sta nel
+//! menu soltanto con il tasto Opzione premuto ([`option`]). «Quit Totum»
 //! chiude soltanto l'applicazione, come in DA1: il daemon non viene toccato e
 //! continua a funzionare.
 
 mod aspect;
+mod option;
+
+use crate::uninstall;
+use option::Watch;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauri::Emitter;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{IsMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId};
 use tauri::{App, AppHandle, Manager, PhysicalPosition, Rect, Runtime, WebviewWindow};
 use tauri_plugin_positioner::{Position, WindowExt, on_tray_event};
@@ -30,7 +36,9 @@ use aspect::Aspect;
 const ID: &str = "main";
 
 const MENU_OPEN: &str = "open";
+const MENU_DIAGNOSTICS: &str = "diagnostics";
 const MENU_SETTINGS: &str = "settings";
+const MENU_UNINSTALL: &str = "uninstall";
 const MENU_QUIT: &str = "quit";
 
 /// Immagine template monocromatica, nera su trasparente: su macOS il sistema
@@ -51,9 +59,18 @@ fn template() -> Image<'static> {
 #[derive(Default)]
 pub struct Current(Mutex<Option<Aspect>>);
 
+/// Se il menu mostra «Uninstall Totum…»: su macOS soltanto con il tasto
+/// Opzione premuto, altrove mai.
+#[derive(Default)]
+pub struct Optional(Mutex<bool>);
+
+/// Il thread che segue il tasto Opzione finché il puntatore resta sull'icona.
+#[derive(Default)]
+pub struct Hovering(Mutex<Option<Watch>>);
+
 /// Crea l'icona nella barra dei menu con il suo menu.
 pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()> {
-    let menu = menu(app, &labels)?;
+    let menu = menu(app, &labels, false)?;
 
     let builder = TrayIconBuilder::with_id(ID)
         .menu(&menu)
@@ -62,8 +79,13 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
         .on_menu_event(|app, event| match event.id().as_ref() {
             // La finestra Connections: «Open Totum» apre l'applicazione.
             MENU_OPEN => report(connections::show(app)),
+            // La stessa finestra sulla diagnostica (DA6).
+            MENU_DIAGNOSTICS => report(connections::show_page(app, connections::Page::Diagnostics)),
             // La stessa finestra sulle impostazioni.
             MENU_SETTINGS => report(connections::show_page(app, connections::Page::Settings)),
+            // Il foglio della disinstallazione, sulle impostazioni (DA6): la
+            // voce c'è soltanto con il tasto Opzione premuto.
+            MENU_UNINSTALL => report(uninstall::open(app)),
             // Chiude soltanto l'applicazione: il daemon non viene toccato e
             // continua a funzionare. Si ferma soltanto con «Stop daemon»
             // nella finestra Connections, dietro conferma, oppure con
@@ -86,6 +108,10 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
                     button_state: MouseButtonState::Up,
                     ..
                 } => report(toggle(tray.app_handle())),
+                // Il puntatore entra nell'icona o la lascia: finché resta, su
+                // macOS, si segue il tasto Opzione.
+                TrayIconEvent::Enter { .. } => hover(tray.app_handle(), true),
+                TrayIconEvent::Leave { .. } => hover(tray.app_handle(), false),
                 _ => {}
             }
         });
@@ -109,9 +135,21 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()>
     Ok(())
 }
 
-/// Il menu dell'icona, nella lingua dell'interfaccia.
-fn menu<R: Runtime, M: Manager<R>>(app: &M, labels: &Labels) -> tauri::Result<Menu<R>> {
+/// Il menu dell'icona, nella lingua dell'interfaccia: «Uninstall Totum…»
+/// soltanto con `optional`, che su macOS è il tasto Opzione premuto.
+fn menu<R: Runtime, M: Manager<R>>(
+    app: &M,
+    labels: &Labels,
+    optional: bool,
+) -> tauri::Result<Menu<R>> {
     let open = MenuItem::with_id(app, MENU_OPEN, &labels.menu.open, true, None::<&str>)?;
+    let diagnostics = MenuItem::with_id(
+        app,
+        MENU_DIAGNOSTICS,
+        &labels.menu.diagnostics,
+        true,
+        None::<&str>,
+    )?;
     let settings = MenuItem::with_id(
         app,
         MENU_SETTINGS,
@@ -119,8 +157,27 @@ fn menu<R: Runtime, M: Manager<R>>(app: &M, labels: &Labels) -> tauri::Result<Me
         true,
         None::<&str>,
     )?;
+    let uninstall = MenuItem::with_id(
+        app,
+        MENU_UNINSTALL,
+        &labels.menu.uninstall,
+        true,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, MENU_QUIT, &labels.menu.quit, true, None::<&str>)?;
-    Menu::with_items(app, &[&open, &settings, &quit])
+    let mut items: Vec<&dyn IsMenuItem<R>> = vec![&open, &diagnostics, &settings];
+    if optional {
+        items.push(&uninstall);
+    }
+    items.push(&quit);
+    Menu::with_items(app, &items)
+}
+
+/// Se il menu mostra «Uninstall Totum…»: lo stato del tasto Opzione, che su
+/// macOS cambia mentre il puntatore è sull'icona.
+fn shows_uninstall<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<Optional>()
+        .is_some_and(|state| *locked(&state.0))
 }
 
 /// Riscrive il menu dell'icona con i testi dati: si chiama quando la lingua
@@ -130,8 +187,42 @@ pub fn relabel<R: Runtime>(app: &AppHandle<R>, labels: &Labels) {
     let Some(tray) = app.tray_by_id(ID) else {
         return;
     };
-    if let Err(error) = menu(app, labels).and_then(|next| tray.set_menu(Some(next))) {
+    let next = menu(app, labels, shows_uninstall(app)).and_then(|next| tray.set_menu(Some(next)));
+    if let Err(error) = next {
         eprintln!("totum-desktop: {error}");
+    }
+}
+
+/// Mostra nel menu, o toglie, «Uninstall Totum…»: lo chiama dal thread
+/// dell'interfaccia chi segue il tasto Opzione ([`option`]), quando lo stato
+/// del tasto cambia. Uno stato che non cambia non riscrive nulla.
+pub fn optional<R: Runtime>(app: &AppHandle<R>, pressed: bool) {
+    let Some(current) = app.try_state::<Optional>() else {
+        return;
+    };
+    {
+        let mut shown = locked(&current.0);
+        if *shown == pressed {
+            return;
+        }
+        *shown = pressed;
+    }
+    let labels = match crate::i18n::labels(app) {
+        Ok(labels) => labels,
+        Err(error) => return eprintln!("totum-desktop: {error}"),
+    };
+    relabel(app, &labels);
+}
+
+/// Il puntatore è entrato nell'icona o l'ha lasciata. Su macOS, finché resta,
+/// un thread legge lo stato del tasto Opzione e il menu lo segue; uscito, il
+/// thread finisce. Altrove non c'è nulla da seguire.
+pub fn hover<R: Runtime>(app: &AppHandle<R>, inside: bool) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    if let Some(hovering) = app.try_state::<Hovering>() {
+        *locked(&hovering.0) = inside.then(|| Watch::start(app));
     }
 }
 

@@ -11,7 +11,7 @@
 //! girano fuori dal thread dell'interfaccia: i comandi Tauri le chiamano su un
 //! thread di lavoro.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,7 +22,7 @@ use totum_contract::{AdminMessage, ListControllers, RevokeController};
 
 use super::channel::{self, Presence, launch};
 use super::error::{self, DaemonError};
-use super::view::{ControllerListView, ControllerRevokedView, DaemonView, reconcile};
+use super::view::{ControllerListView, ControllerRevokedView, DaemonView, ErrorKind, reconcile};
 
 /// Quanto passa fra due osservazioni del thread.
 pub const POLL: Duration = Duration::from_secs(2);
@@ -37,10 +37,19 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Chi riceve una vista nuova: quella che se ne va e quella che arriva.
 pub type OnChange = Box<dyn Fn(&DaemonView, &DaemonView) + Send + Sync>;
 
+/// Il binario del daemon, cercato quando serve: in produzione la variabile o
+/// la cartella dell'eseguibile, nelle prove un percorso fisso.
+pub type Binary = dyn Fn() -> Result<PathBuf, DaemonError>;
+
 /// La vista del daemon, condivisa fra il thread di osservazione, i comandi e
 /// le finestre.
 pub struct Monitor {
     view: Mutex<DaemonView>,
+    /// La categoria dell'ultimo avvio fallito (DA6), finché il daemon non
+    /// risponde `running`: è l'unico posto dove «il daemon non parte» resta
+    /// leggibile dopo che il comando ha restituito l'errore, perché la vista
+    /// da sola mostra soltanto ciò che il canale risponde.
+    start_failure: Mutex<Option<ErrorKind>>,
     on_change: OnChange,
     wake: Sender<()>,
     inbox: Mutex<Option<Receiver<()>>>,
@@ -54,6 +63,7 @@ impl Monitor {
         let (wake, inbox) = mpsc::channel();
         Self {
             view: Mutex::new(probe()),
+            start_failure: Mutex::new(None),
             on_change,
             wake,
             inbox: Mutex::new(Some(inbox)),
@@ -66,12 +76,29 @@ impl Monitor {
         locked(&self.view).clone()
     }
 
+    /// La categoria dell'ultimo avvio fallito (DA6), `None` se l'ultimo avvio
+    /// è riuscito o se il daemon è stato visto in esecuzione da allora.
+    pub fn start_failure(&self) -> Option<ErrorKind> {
+        *locked(&self.start_failure)
+    }
+
+    /// Un avvio non è riuscito: la categoria resta finché il daemon risponde.
+    fn start_failed(&self, kind: ErrorKind) {
+        *locked(&self.start_failure) = Some(kind);
+    }
+
+    /// Il daemon risponde: un avvio fallito prima di ora non dice più nulla.
+    fn forget_start_failure(&self) {
+        *locked(&self.start_failure) = None;
+    }
+
     /// Sostituisce la vista con quella data, senza passarci per
     /// [`reconcile`]: è il comando che apre una fase transitiva o che ne
     /// pubblica l'esito con un'osservazione fresca. Una vista identica alla
     /// corrente non è un cambiamento e non viene annunciata.
     pub fn publish(&self, next: DaemonView) {
         let mut current = locked(&self.view);
+        self.remember(&next);
         if *current == next {
             return;
         }
@@ -86,11 +113,22 @@ impl Monitor {
         let observed = probe();
         let mut current = locked(&self.view);
         let Some(next) = reconcile(&current, &observed) else {
+            self.remember(&observed);
             return;
         };
+        self.remember(&next);
         let previous = std::mem::replace(&mut *current, next);
         drop(current);
         (self.on_change)(&previous, &observed);
+    }
+
+    /// Ciò che una vista dice dell'ultimo avvio: un daemon che risponde
+    /// `running` cancella il fallimento ricordato, anche quando l'avvio lo
+    /// aveva dichiarato fallito — è diventato pronto dopo la scadenza.
+    fn remember(&self, view: &DaemonView) {
+        if matches!(view, DaemonView::Running { .. }) {
+            self.forget_start_failure();
+        }
     }
 
     /// Osserva subito e pubblica l'esito: chiude una fase transitiva con ciò
@@ -172,6 +210,12 @@ pub fn probe() -> DaemonView {
     }
 }
 
+/// Se il daemon risponde in questo momento: la stessa presenza che decide un
+/// arresto o una modifica a daemon fermo.
+pub fn presence() -> Presence {
+    channel::presence()
+}
+
 /// Esito di una richiesta di arresto.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownOutcome {
@@ -217,12 +261,33 @@ pub fn shutdown(timeout: Duration) -> Result<ShutdownOutcome, DaemonError> {
 ///
 /// La vista passa per `starting` e, all'esito, diventa ciò che il canale dice:
 /// `running` se il daemon ha risposto, altrimenti lo stato osservato — con
-/// l'errore restituito al chiamante, che lo mostra accanto allo stato.
+/// l'errore restituito al chiamante, che lo mostra accanto allo stato. Un
+/// avvio fallito è ricordato con la sua categoria finché il daemon non
+/// risponde `running` (DA6): è ciò che Diagnostics mostra come «il daemon non
+/// parte».
 pub fn start(monitor: &Monitor, binary: &Path) -> Result<DaemonView, DaemonError> {
     monitor.publish(DaemonView::Starting);
     let outcome = launch::start_detached(binary, START_TIMEOUT).map_err(DaemonError::Launch);
     let settled = monitor.settle();
+    if matches!(settled, DaemonView::Running { .. }) {
+        // È diventato pronto, magari dopo la scadenza: l'avvio è riuscito.
+        monitor.forget_start_failure();
+    } else if let Err(error) = &outcome {
+        monitor.start_failed(error.kind());
+    }
     outcome.map(|_| settled)
+}
+
+/// Cerca il binario del daemon e lo avvia: anche il binario mancante è un
+/// avvio che non parte, e Diagnostics lo mostra come gli altri (DA6).
+pub fn start_with(monitor: &Monitor, binary: &Binary) -> Result<DaemonView, DaemonError> {
+    match binary() {
+        Ok(binary) => start(monitor, &binary),
+        Err(error) => {
+            monitor.start_failed(error.kind());
+            Err(error)
+        }
+    }
 }
 
 /// Chiede l'arresto e attende che l'endpoint sparisca.
@@ -235,9 +300,9 @@ pub fn stop(monitor: &Monitor) -> Result<DaemonView, DaemonError> {
 
 /// Arresta e riavvia: due transizioni complete, con l'arresto che deve
 /// riuscire prima che l'avvio cominci.
-pub fn restart(monitor: &Monitor, binary: &Path) -> Result<DaemonView, DaemonError> {
+pub fn restart(monitor: &Monitor, binary: &Binary) -> Result<DaemonView, DaemonError> {
     stop(monitor)?;
-    start(monitor, binary)
+    start_with(monitor, binary)
 }
 
 /// Elenco dei controller (D14): richiede il daemon in esecuzione.

@@ -31,6 +31,8 @@ const handlers = {
   onChannel: noop,
   onRestart: noop,
   onReset: noop,
+  onUninstall: noop,
+  uninstall: null,
   onDismissError: noop,
   onDismissOutcome: noop,
 };
@@ -87,22 +89,26 @@ describe("pagina delle impostazioni", () => {
     for (const text of ["Start Totum at login", "Keeps your phone in touch after a restart", ">Show the welcome again</button>"]) {
       expect(html, text).toContain(text);
     }
-    // Niente disinstallazione, diagnostica, aggiornamenti né lingue da
-    // scaricare: appartengono ad altri passi.
+    // Da DA6, accanto al reset, «Uninstall Totum».
+    for (const text of ["Uninstall Totum", "Daemon, login item, hooks and data", ">Uninstall…</button>"]) {
+      expect(html, text).toContain(text);
+    }
+    // Niente aggiornamenti né lingue da scaricare: appartengono ad altri
+    // passi. Il foglio della disinstallazione non è aperto.
     for (const absent of [
-      "Uninstall",
-      "Diagnostics",
+      "Uninstall Totum?",
+      "Choose what to remove",
       "Updates",
       "Download",
-      "Remove",
       "Built in",
       "Stable",
       "Beta",
     ]) {
       expect(html, absent).not.toContain(absent);
     }
-    // La barra laterale ha le due pagine, con quella corrente in rilievo.
+    // La barra laterale ha le quattro pagine, con quella corrente in rilievo.
     expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html).toContain('aria-label="Pages"');
@@ -189,6 +195,25 @@ describe("pagina delle impostazioni", () => {
     expect(stoppedDialog).toContain("It applies the next time the daemon starts.");
     expect(stoppedDialog).toContain(">Turn off</button>");
     expect(stoppedDialog).not.toContain("reconnect");
+  });
+
+  it("«Uninstall…» sta accanto al reset, attende le azioni lunghe e apre il foglio sopra la pagina (DA6)", () => {
+    // La disinstallazione non dipende dallo stato del daemon: si disinstalla
+    // anche da un account mai configurato.
+    const unset = page(initial, {
+      view: { state: "error", kind: "stateAbsent", message: "" },
+    });
+    expect(unset).toMatch(/button--danger">Uninstall…<\/button>/);
+    expect(unset.indexOf(">Uninstall…</button>")).toBeGreaterThan(unset.indexOf(">Reset…</button>"));
+    // Un'azione lunga in corso spegne anche questa.
+    const busy = page(initial, { busy: "reset" });
+    expect(busy).toContain('class="button button--small button--danger" disabled="">Uninstall…</button>');
+    // Il foglio è della finestra: la pagina lo mostra sopra ogni suo dialogo e
+    // rende `inert` la cornice.
+    const sheet = page(initial, { uninstall: <p>foglio di prova</p> });
+    expect(sheet).toContain("foglio di prova");
+    expect(sheet).toContain('class="window" inert=""');
+    expect(sheet).not.toContain('role="dialog"');
   });
 
   it("«Restart daemon» e l'azzeramento seguono lo stato del daemon", () => {
@@ -284,6 +309,9 @@ describe("pagina delle impostazioni", () => {
       "Azzera l'identità di questo computer",
       "Scollega ogni telefono. Non si può annullare.",
       ">Azzera…</button>",
+      "Disinstalla Totum",
+      "Daemon, voce di avvio, hook e dati",
+      ">Disinstalla…</button>",
       "Avvia Totum all'accesso",
       "Mantiene il telefono in contatto dopo un riavvio",
       "Disattivato in Impostazioni di Sistema › Elementi login",

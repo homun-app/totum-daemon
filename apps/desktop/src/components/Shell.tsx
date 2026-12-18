@@ -1,6 +1,7 @@
 // La cornice delle pagine della finestra Connections (DA4): la barra laterale
 // con il marchio, la navigazione interna e lo stato del daemon, e il contenuto
-// della pagina corrente. I dialoghi modali passano da `dialog` e stanno fuori
+// della pagina corrente. Da DA6 la barra ha anche Diagnostics, prima delle
+// impostazioni; «What's new» arriverà con DA7 e finora non si mostra. I dialoghi modali passano da `dialog` e stanno fuori
 // dalla cornice, che diventa `inert` finché sono aperti: il focus resta nel
 // dialogo.
 
@@ -8,7 +9,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
-import { AgentsIcon, ConnectionsIcon, Mascot, SettingsIcon } from "./Icons";
+import { AgentsIcon, ConnectionsIcon, Mascot, PulseIcon, SettingsIcon } from "./Icons";
 import { stateLabel } from "./status";
 
 export type ShellProps = {
@@ -53,6 +54,15 @@ export function Shell({ page, view, modal = false, dialog = null, onNavigate, ch
             >
               <AgentsIcon />
               {t("agentsPage.title")}
+            </button>
+            <button
+              type="button"
+              className={`nav${page === "diagnostics" ? " nav--active" : ""}`}
+              aria-current={page === "diagnostics" ? "page" : undefined}
+              onClick={() => onNavigate("diagnostics")}
+            >
+              <PulseIcon />
+              {t("diagnosticsPage.title")}
             </button>
             <button
               type="button"

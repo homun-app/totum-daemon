@@ -38,6 +38,12 @@ export type ErrorKind =
   | "pluginCommand"
   | "autostart"
   | "autostartForeign"
+  /** DA6: il log del daemon non si può leggere. */
+  | "logUnavailable"
+  /** DA6: il registro dei telefoni non è utilizzabile. */
+  | "registry"
+  /** DA6: la disinstallazione non ha potuto togliere un file. */
+  | "uninstall"
   | "internal";
 
 export type DaemonView =

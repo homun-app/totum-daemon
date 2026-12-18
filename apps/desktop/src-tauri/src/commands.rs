@@ -1,5 +1,5 @@
 //! I comandi Tauri della webview: ciò che le finestre possono chiedere al
-//! processo Rust (DA2, DA3, DA4, DA5).
+//! processo Rust (DA2, DA3, DA4, DA4b, DA5, DA6).
 //!
 //! `daemon_status`, `pairing_status` e `settings_get` restituiscono l'ultima
 //! vista senza toccare il canale; gli altri comandi parlano con il daemon e
@@ -32,11 +32,21 @@
 //! permesso delle notifiche e i due comandi che chiudono o riaprono il
 //! benvenuto: `onboarding_finish` e `show_welcome` sono gli unici a cambiare
 //! `onboarding`, e lo fanno scrivendo il documento prima.
+//!
+//! La diagnostica e la disinstallazione (DA6) hanno `diagnostics_view` e
+//! `diagnostics_log`, che leggono i controlli e il log; `copy_text`, che porta
+//! agli appunti il riassunto composto dalla webview; `export_report`, che
+//! rilegge tutto, chiede dove salvare e scrive il file; `uninstall_plan` e
+//! `uninstall_run`, che eseguono i passi annunciandoli con l'evento
+//! `uninstall-progress`; `reveal_in_finder`, che mostra il pacchetto di Totum
+//! nel Finder. Nessuno di questi prende un percorso dalla webview: il report
+//! ha il solo nome del file, e il nome è quello dell'applicazione con la data.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::agents::{self, Agent, AgentsView, Places};
 use crate::autostart::{self, AutostartView};
@@ -45,9 +55,11 @@ use crate::daemon::{
     self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonError,
     DaemonView, Monitor, ResetView,
 };
+use crate::diagnostics::{self, DiagnosticsView, LogFilter, LogView};
 use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
 use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
+use crate::uninstall::{self, Choices, Plan, Progress, UninstallStep};
 use crate::welcome;
 
 /// Evento con la vista nuova, emesso soltanto quando la vista cambia.
@@ -68,9 +80,9 @@ pub async fn daemon_start(monitor: State<'_, Arc<Monitor>>) -> Result<DaemonView
     let monitor = monitor.inner().clone();
     on_worker(move || {
         // Il binario si cerca prima di aprire la fase transitiva: se manca,
-        // la vista non passa per `starting`.
-        let binary = daemon::daemon_binary()?;
-        daemon::start(&monitor, &binary).map_err(CommandError::from)
+        // la vista non passa per `starting` — e Diagnostics ricorda che
+        // l'avvio non è partito.
+        daemon::start_with(&monitor, &daemon::daemon_binary).map_err(CommandError::from)
     })
     .await
 }
@@ -88,11 +100,8 @@ pub async fn daemon_stop(monitor: State<'_, Arc<Monitor>>) -> Result<DaemonView,
 #[tauri::command]
 pub async fn daemon_restart(monitor: State<'_, Arc<Monitor>>) -> Result<DaemonView, CommandError> {
     let monitor = monitor.inner().clone();
-    on_worker(move || {
-        let binary = daemon::daemon_binary()?;
-        daemon::restart(&monitor, &binary).map_err(CommandError::from)
-    })
-    .await
+    on_worker(move || daemon::restart(&monitor, &daemon::daemon_binary).map_err(CommandError::from))
+        .await
 }
 
 /// L'elenco dei controller dal daemon in esecuzione (D14).
@@ -132,6 +141,7 @@ pub fn current_page(app: AppHandle) -> &'static str {
     match connections::current_page(&app) {
         connections::Page::Connections => "connections",
         connections::Page::Agents => "agents",
+        connections::Page::Diagnostics => "diagnostics",
         connections::Page::Settings => "settings",
     }
 }
@@ -425,6 +435,116 @@ pub async fn close_pairing(app: AppHandle) -> Result<(), CommandError> {
 #[tauri::command]
 pub fn pairing_window_visible(app: AppHandle) -> bool {
     pairing::window::visible(&app)
+}
+
+/// La diagnostica letta ora (DA6): i controlli, il problema in evidenza, gli
+/// adapter, se il log si può leggere e l'arresto inatteso. Le letture sono
+/// bloccanti — il log, a daemon fermo, si legge sotto lock — e girano fuori
+/// dal thread dell'interfaccia.
+#[tauri::command]
+pub async fn diagnostics_view(
+    monitor: State<'_, Arc<Monitor>>,
+) -> Result<DiagnosticsView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || Ok(diagnostics::collect(&monitor).view)).await
+}
+
+/// La tabella del log col filtro dato (DA6): dal daemon se risponde, altrimenti
+/// dalla radice. Un log che non si può leggere è una tabella vuota che lo dice.
+#[tauri::command]
+pub async fn diagnostics_log(filter: LogFilter) -> LogView {
+    on_worker(move || Ok(diagnostics::table(filter)))
+        .await
+        .unwrap_or_else(|_| LogView::unavailable())
+}
+
+/// Il più lungo riassunto che ha senso copiare: oltre, non è il riassunto
+/// dell'applicazione.
+const MAX_SUMMARY_BYTES: usize = 64 * 1024;
+
+/// «Copy summary» (DA6): porta agli appunti il riassunto che la webview ha
+/// composto nella lingua dell'interfaccia. Il processo lo copia e basta: è
+/// la webview a sapere che cosa dice.
+#[tauri::command]
+pub fn copy_text(app: AppHandle, text: String) -> Result<(), CommandError> {
+    if text.is_empty() || text.len() > MAX_SUMMARY_BYTES {
+        return Err(CommandError::internal("the summary is empty or too long"));
+    }
+    app.clipboard()
+        .write_text(text)
+        .map_err(|error| CommandError::internal(error.to_string()))
+}
+
+/// «Export report…» (DA6): rilegge tutto, compone il report, chiede dove
+/// salvarlo con la finestra di sistema — dalla finestra Connections — e scrive
+/// il file. Falso se l'utente ha chiuso la finestra. Dalla webview arriva il
+/// solo nome del file, che deve essere quello dell'applicazione con la data.
+#[tauri::command]
+pub async fn export_report(app: AppHandle, file_name: String) -> Result<bool, CommandError> {
+    let monitor = app.state::<Arc<Monitor>>().inner().clone();
+    on_worker(move || {
+        if !diagnostics::accepted(&file_name) {
+            return Err(CommandError::internal("unexpected report file name"));
+        }
+        let report = diagnostics::collect(&monitor).report();
+        let window =
+            connections::find(&app).map_err(|error| CommandError::internal(error.to_string()))?;
+        diagnostics::export(&app, &window, &file_name, &report).map_err(CommandError::internal)
+    })
+    .await
+}
+
+/// Il piano della disinstallazione (DA6), prima del foglio: quanti telefoni
+/// sono associati, dal registro su disco, e come si tolgono i file del
+/// programma su questo sistema.
+#[tauri::command]
+pub async fn uninstall_plan() -> Plan {
+    on_worker(move || Ok(uninstall::Plan::read()))
+        .await
+        .unwrap_or(Plan {
+            phones: None,
+            program_removal: uninstall::program_removal(),
+        })
+}
+
+/// Esegue la disinstallazione (DA6) con le scelte del foglio, dal passo `from`
+/// — dopo un fallimento, quello da ripetere — o dal primo. Ogni passo è
+/// annunciato alla finestra con l'evento `uninstall-progress` appena cambia
+/// stato; al ritorno l'avanzamento completo. Le cartelle sono quelle del
+/// processo, mai della webview.
+#[tauri::command]
+pub async fn uninstall_run(
+    app: AppHandle,
+    monitor: State<'_, Arc<Monitor>>,
+    choices: Choices,
+    from: Option<UninstallStep>,
+) -> Result<Progress, CommandError> {
+    let monitor = monitor.inner().clone();
+    let settings = app.state::<Arc<Store>>().path().to_path_buf();
+    let places = places(&app)?;
+    on_worker(move || {
+        let binary = daemon::daemon_binary;
+        let mut removal = uninstall::Removal {
+            monitor: &monitor,
+            places: &places,
+            binary: &binary,
+            settings: &settings,
+        };
+        let handle = app.clone();
+        Ok(uninstall::run(choices, from, &mut removal, move |step| {
+            if let Err(error) = handle.emit(uninstall::PROGRESS_EVENT, step) {
+                eprintln!("totum-desktop: {error}");
+            }
+        }))
+    })
+    .await
+}
+
+/// «Show in Finder» (DA6): rivela il pacchetto di Totum. Su macOS soltanto;
+/// altrove non c'è nulla da rivelare e non accade nulla.
+#[tauri::command]
+pub async fn reveal_in_finder() -> Result<(), CommandError> {
+    on_worker(|| uninstall::reveal().map_err(CommandError::from)).await
 }
 
 /// Esegue un lavoro bloccante su un thread di lavoro, lontano dal thread

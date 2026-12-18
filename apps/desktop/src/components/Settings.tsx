@@ -7,6 +7,8 @@
 //
 // Da DA5, in Generali, l'avvio al login — un interruttore sullo stato letto
 // dal sistema, con le righe che lo spiegano — e «Show the welcome again».
+// Da DA6, accanto al reset, «Uninstall Totum»: apre il foglio della
+// disinstallazione, che la finestra mostra sopra la pagina.
 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -69,6 +71,11 @@ export type SettingsProps = {
   onRestart: () => void;
   /** L'utente ha scritto la conferma: azzera l'identità. */
   onReset: () => void;
+  /** «Uninstall…» (DA6): apre il foglio della disinstallazione. */
+  onUninstall: () => void;
+  /** Il foglio della disinstallazione, quando è aperto: sta sopra ogni altro
+   * dialogo della pagina. */
+  uninstall: ReactNode;
   onDismissError: () => void;
   onDismissOutcome: () => void;
 };
@@ -93,6 +100,8 @@ export function Settings({
   onChannel,
   onRestart,
   onReset,
+  onUninstall,
+  uninstall,
   onDismissError,
   onDismissOutcome,
 }: SettingsProps) {
@@ -114,7 +123,9 @@ export function Settings({
   const system = installedSystemLanguage(settings);
 
   let dialog: ReactNode = null;
-  if (confirming !== null) {
+  if (uninstall !== null) {
+    dialog = uninstall;
+  } else if (confirming !== null) {
     dialog = (
       <ChannelDialog
         enabled={confirming}
@@ -268,6 +279,16 @@ export function Settings({
                   }}
                 >
                   {t("settings.reset.action")}
+                </button>
+              </Row>
+              <Row label={t("uninstall.label")} note={t("uninstall.note")}>
+                <button
+                  type="button"
+                  className="button button--small button--danger"
+                  disabled={daemonLocked}
+                  onClick={onUninstall}
+                >
+                  {t("uninstall.action")}
                 </button>
               </Row>
             </Section>

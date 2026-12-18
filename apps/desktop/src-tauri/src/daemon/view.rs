@@ -97,6 +97,15 @@ pub enum ErrorKind {
     /// Qualcos'altro occupa il posto della registrazione di avvio di Totum
     /// (DA5): non viene sovrascritto né rimosso.
     AutostartForeign,
+    /// Il log del daemon non si può leggere (DA6): è indipendente dal motivo,
+    /// perché i motivi del daemon portano percorsi.
+    LogUnavailable,
+    /// Il registro dei controller non è leggibile né modificabile a daemon
+    /// fermo (DA6): conta i telefoni e li revoca la disinstallazione.
+    Registry,
+    /// Un passo della disinstallazione non è riuscito su un file
+    /// dell'applicazione (DA6): il dettaglio lo dice.
+    Uninstall,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }
