@@ -1,0 +1,174 @@
+import { renderToString } from "react-dom/server";
+import { afterEach, describe, expect, it } from "vitest";
+import { Popover } from "./components/Popover";
+import { activePhone, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
+import type { ControllerEntry } from "./daemon/types";
+import i18n from "./i18n";
+import { plain } from "./testutils";
+
+const noop = () => {};
+
+const handlers = {
+  busy: false,
+  error: null,
+  onStart: noop,
+  onConnections: noop,
+  onQuit: noop,
+  onDismissError: noop,
+};
+
+afterEach(async () => {
+  await i18n.changeLanguage("en");
+});
+
+describe("Popover", () => {
+  it("con il daemon fermo mostra lo stato vuoto con «Start daemon»", () => {
+    const html = plain(renderToString(<Popover view={stopped} controllers={null} {...handlers} />));
+
+    // Il nome viene dal file di lingua; il minuscolo è dello stile.
+    expect(html).toContain('<div class="popover__wordmark">Totum</div>');
+    expect(html).toContain("Stopped");
+    expect(html).toContain("The daemon is not running.");
+    expect(html).toContain("Start the daemon to see your sessions, phones and agents.");
+    expect(html).toContain(">Start daemon</button>");
+    expect(html).toContain(">Connections…</button>");
+    expect(html).toContain(">Quit Totum</button>");
+    expect(html).not.toContain("waiting for you");
+    expect(html).not.toContain("Paired phones");
+  });
+
+  it("con la radice di stato assente lo dice e offre comunque l'avvio", () => {
+    const view = { state: "error", kind: "stateAbsent", message: "/stato/assente" } as const;
+    const html = plain(renderToString(<Popover view={view} controllers={null} {...handlers} />));
+
+    expect(html).toContain("Not set up yet");
+    expect(html).toContain("/stato/assente");
+    expect(html).toContain(">Start daemon</button>");
+  });
+
+  it("con un errore che l'avvio non risolve mostra l'errore senza il pulsante", () => {
+    const view = { state: "error", kind: "foreignServer", message: "uid 0" } as const;
+    const html = plain(renderToString(<Popover view={view} controllers={null} {...handlers} />));
+
+    expect(html).toContain("The daemon belongs to another account");
+    expect(html).toContain("uid 0");
+    expect(html).not.toContain(">Start daemon</button>");
+  });
+
+  it("in esecuzione senza sessioni mostra lo stato e nessun riquadro di attesa", () => {
+    const html = plain(renderToString(<Popover view={running()} controllers={null} {...handlers} />));
+
+    expect(html).toContain("Running · channel listening on port 7777");
+    expect(html).not.toContain("waiting for you");
+    expect(html).not.toContain(">Start daemon</button>");
+    // Il popover non ha l'arresto del daemon: si ferma soltanto dalla
+    // finestra Connections, dietro conferma.
+    expect(html).not.toContain(">Stop daemon</button>");
+    expect(html).not.toContain("Stop the daemon?");
+    // Le pillole ci sono sempre, con i loro zeri.
+    expect(html).toContain("0 working");
+    expect(html).toContain("0 approvals");
+    expect(html).toContain("0 questions");
+    expect(html).toContain("0 errors");
+    // Gli agenti vengono dal riepilogo dell'hub.
+    expect(html).toContain("reference");
+    expect(html).toContain("Ready");
+    expect(html).toContain("Retrying · 3 failures");
+    expect(html).toContain("Starting…");
+  });
+
+  it("in esecuzione con il canale spento non nomina nessuna porta", () => {
+    const html = plain(
+      renderToString(
+        <Popover view={{ ...running(), channel: { state: "off" } }} controllers={null} {...handlers} />,
+      ),
+    );
+    expect(html).toContain(">Running</div>");
+    expect(html).not.toContain("port");
+  });
+
+  it("con sessioni in attesa mostra il riquadro con il dettaglio per tipo", () => {
+    const html = plain(
+      renderToString(<Popover view={running(waitingSessions)} controllers={null} {...handlers} />),
+    );
+
+    expect(html).toContain("2 sessions are waiting for you");
+    expect(html).toContain("1 approval, 1 question. Answer from your phone.");
+    // Il riquadro viene prima delle pillole.
+    expect(html.indexOf("sessions are waiting")).toBeLessThan(html.indexOf("2 working"));
+    expect(html.indexOf("2 working")).toBeLessThan(html.indexOf("Agents"));
+    expect(html).toContain("2 working");
+    expect(html).toContain("1 approval");
+    expect(html).toContain("1 question");
+    expect(html).toContain("1 error");
+  });
+
+  it("con una sola sessione in attesa usa il singolare", () => {
+    const view = running({
+      total: 1,
+      ended: 0,
+      byState: [{ state: "input", count: 1 }],
+    });
+    const html = plain(renderToString(<Popover view={view} controllers={null} {...handlers} />));
+
+    expect(html).toContain("1 session is waiting for you");
+    expect(html).toContain("1 question. Answer from your phone.");
+  });
+
+  it("elenca i telefoni attivi con i permessi in breve", () => {
+    const controllers: ControllerEntry[] = [
+      activePhone,
+      { ...activePhone, controllerId: "b", name: "Pixel 8", kinds: [], maxClass: "low" },
+      revokedPhone,
+    ];
+    const html = plain(renderToString(<Popover view={running()} controllers={controllers} {...handlers} />));
+
+    expect(html).toContain("Paired phones");
+    expect(html).toContain("Fabio's iPhone");
+    expect(html).toContain("Approves up to medium risk · whole hub");
+    expect(html).toContain("Pixel 8");
+    expect(html).toContain("View only · whole hub");
+    // Un telefono revocato non è fra quelli accoppiati.
+    expect(html).not.toContain("Old iPad");
+  });
+
+  it("mostra l'errore di un'azione con il suo dettaglio", () => {
+    const html = plain(
+      renderToString(
+        <Popover
+          view={stopped}
+          controllers={null}
+          {...handlers}
+          error={{ kind: "binaryMissing", message: "/app/totum-daemon" }}
+        />,
+      ),
+    );
+
+    expect(html).toContain("Daemon not found");
+    expect(html).toContain("/app/totum-daemon");
+    expect(html).toContain('role="alert"');
+  });
+
+  it("renderizza i testi di un'altra lingua inclusa nel pacchetto", async () => {
+    await i18n.changeLanguage("it");
+    const html = plain(
+      renderToString(<Popover view={running(waitingSessions)} controllers={null} {...handlers} />),
+    );
+
+    expect(html).toContain("In esecuzione · canale in ascolto sulla porta 7777");
+    expect(html).toContain("2 sessioni aspettano te");
+    expect(html).toContain("1 approvazione, 1 domanda. Rispondi dal telefono.");
+    expect(html).toContain(">Connessioni…</button>");
+    expect(html).toContain(">Esci da Totum</button>");
+    expect(html).not.toContain("waiting for you");
+  });
+
+  it("non mostra ciò che il daemon non espone", () => {
+    const html = plain(renderToString(<Popover view={running(waitingSessions)} controllers={[activePhone]} {...handlers} />));
+
+    // Né indirizzi di rete, né tempi di attività, né aggiornamenti.
+    for (const absent of ["192.168", "Connected now", "Seen", "Update", "Restart to update", "Pair a phone"]) {
+      expect(html).not.toContain(absent);
+    }
+  });
+});

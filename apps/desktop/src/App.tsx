@@ -1,36 +1,36 @@
-import { invoke } from "@tauri-apps/api/core";
-import { useTranslation } from "react-i18next";
+// La finestra popover: il contenitore che collega il componente presentazionale
+// allo stato del daemon e ai comandi del processo Rust.
 
-// Popover di DA1: in questo passo non chiama il daemon. «Quit» esegue il
-// comando Tauri `quit_app`, che chiude soltanto l'applicazione.
+import { useState } from "react";
+import { Popover } from "./components/Popover";
+import { openConnections, quitApp, toCommandError } from "./daemon/api";
+import type { CommandError } from "./daemon/types";
+import { useDaemon } from "./daemon/useDaemon";
+
 export default function App() {
-  const { t } = useTranslation();
-
-  const quit = () => {
-    invoke("quit_app").catch((error: unknown) => {
-      console.error(error);
-    });
-  };
+  const daemon = useDaemon();
+  // Gli errori dei due comandi che non passano dal `useDaemon`: aprire
+  // Connections e uscire.
+  const [commandError, setCommandError] = useState<CommandError | null>(null);
 
   return (
-    <main className="popover">
-      <header className="popover__header">
-        <h1 className="popover__title">{t("popover.title")}</h1>
-        <p className="popover__tagline">{t("popover.tagline")}</p>
-      </header>
-
-      <section className="popover__body">
-        <p className="popover__status">
-          <span className="popover__status-dot" aria-hidden="true" />
-          {t("popover.daemon.status", { status: t("popover.daemon.unknown") })}
-        </p>
-      </section>
-
-      <footer className="popover__footer">
-        <button type="button" className="popover__quit" onClick={quit}>
-          {t("popover.quit")}
-        </button>
-      </footer>
-    </main>
+    <Popover
+      view={daemon.view}
+      controllers={daemon.controllers?.controllers ?? null}
+      busy={daemon.busy !== null}
+      error={daemon.error ?? commandError}
+      onStart={() => void daemon.start()}
+      onConnections={() => {
+        setCommandError(null);
+        openConnections().catch((failure: unknown) => setCommandError(toCommandError(failure)));
+      }}
+      onQuit={() => {
+        quitApp().catch((failure: unknown) => setCommandError(toCommandError(failure)));
+      }}
+      onDismissError={() => {
+        setCommandError(null);
+        daemon.dismissError();
+      }}
+    />
   );
 }

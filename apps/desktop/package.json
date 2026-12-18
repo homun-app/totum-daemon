@@ -17,6 +17,7 @@
     "icons": "node scripts/make-icons.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
     "@tauri-apps/api": "^2.13.0",
     "i18next": "^27.2.13",
     "react": "^19.3.1",

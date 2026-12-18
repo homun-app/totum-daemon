@@ -15,12 +15,24 @@
         "label": "popover",
         "title": "Totum",
         "width": 360,
-        "height": 520,
+        "height": 560,
         "center": true,
         "decorations": false,
         "resizable": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
+        "visible": false
+      },
+      {
+        "label": "connections",
+        "title": "Totum",
+        "url": "connections.html",
+        "width": 980,
+        "height": 680,
+        "minWidth": 820,
+        "minHeight": 560,
+        "center": true,
+        "resizable": true,
         "visible": false
       }
     ],

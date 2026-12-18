@@ -1,0 +1,703 @@
+//! Vista del daemon verso la webview (DA2): ciò che il processo Rust mostra
+//! dell'hub, in tipi serializzabili in `camelCase` e indipendenti dal
+//! contratto di lavoro.
+//!
+//! Le viste nascono dai documenti della superficie A — [`DaemonView`] da uno
+//! `statusReport`, [`ControllerListView`] da un `controllerList` — e portano
+//! soltanto ciò che il daemon espone: niente è inventato e un campo che il
+//! rapporto non ha resta assente (`null`), invece di diventare uno zero o uno
+//! stato presunto.
+//!
+//! [`reconcile`] decide se un'osservazione sostituisce la vista corrente: è
+//! la funzione pura con cui il thread di osservazione emette soltanto sui
+//! cambiamenti e lascia a un comando in corso — avvio o arresto — la propria
+//! fase transitiva.
+
+use serde::Serialize;
+use totum_contract::surface_a::{
+    AdapterSummary, ChannelSummary, ControllerList, ControllerView, ControllerViewState,
+    HubSummary, SessionCounts, StatusReport,
+};
+use totum_contract::surface_c::SessionState;
+use totum_contract::{IdentityState, RequestKind, RiskClass};
+
+/// Categoria di un errore: è ciò che la webview traduce in un'etichetta,
+/// mentre il messaggio resta un dettaglio tecnico.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorKind {
+    /// La radice di stato dell'account non esiste: il daemon non è mai stato
+    /// avviato su questo account.
+    StateAbsent,
+    /// Il processo che risponde appartiene a un altro account oppure non è il
+    /// daemon atteso.
+    ForeignServer,
+    /// La risposta non è un documento valido del contratto.
+    InvalidResponse,
+    /// Lo scambio non si è concluso entro il limite.
+    Timeout,
+    /// Connessione o trasporto locale falliti.
+    Transport,
+    /// La radice di stato o l'endpoint non sono utilizzabili o verificabili.
+    Platform,
+    /// Il canale amministrativo non ha un client su questa piattaforma.
+    Unsupported,
+    /// Nessun daemon risponde a una richiesta che ne richiede uno in
+    /// esecuzione.
+    NotRunning,
+    /// Il binario del daemon manca.
+    BinaryMissing,
+    /// Il processo del daemon non è stato creato.
+    SpawnFailed,
+    /// Il daemon è terminato prima di diventare pronto.
+    ExitedBeforeReady,
+    /// Il daemon non ha risposto entro la scadenza dell'avvio.
+    NotReady,
+    /// Il daemon risponde ancora dopo la richiesta di arresto e la scadenza.
+    StillRunning,
+    /// Nessun controller con l'identificativo dato.
+    UnknownController,
+    /// Il controller non si administra con il daemon acceso.
+    UnsupportedController,
+    /// Il processo non serve la richiesta.
+    Unavailable,
+    /// Un guasto interno o una risposta inattesa.
+    Internal,
+}
+
+/// Stato del daemon come lo mostra l'applicazione.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum DaemonView {
+    /// Nessun daemon risponde: radice o endpoint assenti, connessione
+    /// rifiutata.
+    Stopped,
+    /// Un avvio è in corso.
+    Starting,
+    /// Un arresto è in corso.
+    Stopping,
+    /// Il daemon risponde con un rapporto valido.
+    Running {
+        hub_version: String,
+        identity: IdentityView,
+        /// `None` per un rapporto senza riepilogo dell'hub.
+        hub: Option<HubView>,
+        /// `None` per un rapporto che non dichiara il canale.
+        channel: Option<ChannelView>,
+    },
+    /// L'endpoint c'è ma non dà uno stato chiaro, oppure la radice manca.
+    Error { kind: ErrorKind, message: String },
+}
+
+/// Identità dell'hub: presente con la sua impronta, oppure non inizializzata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum IdentityView {
+    NotInitialized,
+    Present { fingerprint: String },
+}
+
+/// Canale TLS del controller nel daemon residente.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ChannelView {
+    Off,
+    Listening { port: u16 },
+}
+
+/// Riepilogo dell'hub residente.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubView {
+    pub state: HubState,
+    pub adapters: Vec<AdapterView>,
+    pub sessions: SessionCountsView,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HubState {
+    Running,
+    /// Una scrittura sul journal è fallita: gli adapter non sono più
+    /// supervisionati finché l'hub non riparte.
+    Faulted,
+}
+
+/// Adapter configurato, come appare nella supervisione dell'hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterView {
+    pub name: String,
+    pub state: AdapterState,
+    /// Avvii dell'host: avanza a ogni avvio, zero prima del primo.
+    pub generation: u64,
+    pub consecutive_failures: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdapterState {
+    /// Nessun tentativo ancora concluso.
+    Starting,
+    Ready,
+    /// In attesa del prossimo tentativo, dopo un fallimento o una perdita.
+    Backoff,
+}
+
+/// Sessioni del catalogo: concluse e, fra quelle in corso, divise per stato.
+/// Gli stati con conteggio zero non compaiono.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCountsView {
+    pub total: u64,
+    pub ended: u64,
+    pub by_state: Vec<SessionStateCountView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStateCountView {
+    pub state: SessionState,
+    pub count: u64,
+}
+
+impl From<&StatusReport> for DaemonView {
+    fn from(report: &StatusReport) -> Self {
+        Self::Running {
+            hub_version: report.hub_version.clone(),
+            identity: IdentityView::from(&report.identity),
+            hub: report.hub.as_ref().map(HubView::from),
+            channel: report.channel.map(ChannelView::from),
+        }
+    }
+}
+
+impl From<&IdentityState> for IdentityView {
+    fn from(identity: &IdentityState) -> Self {
+        match identity {
+            IdentityState::NotInitialized => Self::NotInitialized,
+            IdentityState::Present { fingerprint } => Self::Present {
+                fingerprint: fingerprint.as_str().to_owned(),
+            },
+        }
+    }
+}
+
+impl From<ChannelSummary> for ChannelView {
+    fn from(channel: ChannelSummary) -> Self {
+        match channel {
+            ChannelSummary::Off => Self::Off,
+            ChannelSummary::Listening { port } => Self::Listening { port },
+        }
+    }
+}
+
+impl From<&HubSummary> for HubView {
+    fn from(hub: &HubSummary) -> Self {
+        Self {
+            state: match hub.state {
+                totum_contract::surface_a::HubSummaryState::Running => HubState::Running,
+                totum_contract::surface_a::HubSummaryState::Faulted => HubState::Faulted,
+            },
+            adapters: hub.adapters.iter().map(AdapterView::from).collect(),
+            sessions: SessionCountsView::from(&hub.sessions),
+        }
+    }
+}
+
+impl From<&AdapterSummary> for AdapterView {
+    fn from(adapter: &AdapterSummary) -> Self {
+        Self {
+            name: adapter.name.clone(),
+            state: match adapter.state {
+                totum_contract::surface_a::AdapterSummaryState::Starting => AdapterState::Starting,
+                totum_contract::surface_a::AdapterSummaryState::Ready => AdapterState::Ready,
+                totum_contract::surface_a::AdapterSummaryState::Backoff => AdapterState::Backoff,
+            },
+            generation: adapter.generation,
+            consecutive_failures: adapter.consecutive_failures,
+        }
+    }
+}
+
+impl From<&SessionCounts> for SessionCountsView {
+    fn from(sessions: &SessionCounts) -> Self {
+        Self {
+            total: sessions.total,
+            ended: sessions.ended,
+            by_state: sessions
+                .by_state
+                .iter()
+                .map(|entry| SessionStateCountView {
+                    state: entry.state,
+                    count: entry.count,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Elenco dei controller del registro (D14), come lo mostra l'applicazione.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerListView {
+    pub grant_revision: u64,
+    pub controllers: Vec<ControllerEntry>,
+    /// Il registro contiene voci non elencate.
+    pub truncated: bool,
+}
+
+/// Voce dell'elenco.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerEntry {
+    pub controller_id: String,
+    pub name: String,
+    pub state: ControllerState,
+    /// Classe massima che il controller può decidere.
+    pub max_class: RiskClass,
+    /// Destinazioni visibili: `hub`, `project:<id>` oppure `session:<id>`.
+    pub destinations: Vec<String>,
+    /// Numero totale delle destinazioni: supera la lunghezza di `destinations`
+    /// quando l'elenco è stato accorciato.
+    pub destination_count: u64,
+    /// Tipi di richiesta che il controller può decidere.
+    pub kinds: Vec<RequestKind>,
+    /// Impronta della chiave, in 16 esadecimali; assente per le voci senza
+    /// chiave.
+    pub fingerprint: Option<String>,
+    /// Prima consegna sul canale, in millisecondi dall'epoca Unix.
+    pub first_contact_ms: Option<u64>,
+    /// La voce è il controller di prova locale, che non è un telefono e non
+    /// si revoca con il daemon acceso.
+    pub local_test: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerState {
+    Active,
+    Revoked,
+}
+
+impl ControllerListView {
+    /// Converte l'elenco del contratto; `local_test` dice se una voce con
+    /// quell'identificativo è il controller di prova locale.
+    pub fn from_list(list: &ControllerList, local_test: impl Fn(&str) -> bool) -> Self {
+        Self {
+            grant_revision: list.grant_revision,
+            controllers: list
+                .controllers
+                .iter()
+                .map(|controller| ControllerEntry::from_view(controller, &local_test))
+                .collect(),
+            truncated: list.truncated,
+        }
+    }
+}
+
+impl ControllerEntry {
+    fn from_view(controller: &ControllerView, local_test: &impl Fn(&str) -> bool) -> Self {
+        Self {
+            controller_id: controller.controller_id.clone(),
+            name: controller.name.clone(),
+            state: match controller.state {
+                ControllerViewState::Active => ControllerState::Active,
+                ControllerViewState::Revoked => ControllerState::Revoked,
+            },
+            max_class: controller.max_class,
+            destinations: controller.destinations.clone(),
+            destination_count: controller.destination_count,
+            kinds: controller.kinds.clone(),
+            fingerprint: controller.fingerprint.clone(),
+            first_contact_ms: controller.first_contact_ms,
+            local_test: local_test(&controller.controller_id),
+        }
+    }
+}
+
+/// Esito di una revoca.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerRevokedView {
+    pub controller_id: String,
+    /// Falso quando la voce era già revocata.
+    pub changed: bool,
+    pub grant_revision: u64,
+}
+
+/// Nome breve della fase di una vista, per i registri e le prove.
+pub fn phase(view: &DaemonView) -> &'static str {
+    match view {
+        DaemonView::Stopped => "stopped",
+        DaemonView::Starting => "starting",
+        DaemonView::Stopping => "stopping",
+        DaemonView::Running { .. } => "running",
+        DaemonView::Error { .. } => "error",
+    }
+}
+
+/// Decide se un'osservazione sostituisce la vista corrente.
+///
+/// Una fase transitiva appartiene al comando che l'ha aperta e dura fino al
+/// suo esito: durante un avvio soltanto la vista `running` lo completa — un
+/// daemon che ancora non c'è è la situazione attesa, non un cambiamento — e
+/// durante un arresto soltanto `stopped`, perché un endpoint che smette di
+/// servire può chiudere una connessione a metà senza che sia un errore da
+/// mostrare. Fuori dalle transizioni conta la sola differenza fra le due viste:
+/// `None` significa che nulla è cambiato e nulla va emesso.
+pub fn reconcile(current: &DaemonView, observed: &DaemonView) -> Option<DaemonView> {
+    let completes = match current {
+        DaemonView::Starting => matches!(observed, DaemonView::Running { .. }),
+        DaemonView::Stopping => matches!(observed, DaemonView::Stopped),
+        _ => current != observed,
+    };
+    completes.then(|| observed.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use totum_contract::surface_a::{
+        AdapterSummary, ChannelSummary, ControllerList, ControllerView, HubSummary,
+        HubSummaryState, SessionCounts, SessionStateCount, StatusReport,
+    };
+    use totum_contract::{IdentityState, RequestKind, RiskClass};
+
+    use super::{
+        AdapterState, ChannelView, ControllerEntry, ControllerListView, ControllerState,
+        DaemonView, ErrorKind, HubState, IdentityView, phase, reconcile,
+    };
+
+    fn identity() -> IdentityState {
+        IdentityState::Present {
+            fingerprint: totum_contract::Fingerprint::new("0011223344556677").expect("impronta"),
+        }
+    }
+
+    fn running_report() -> StatusReport {
+        StatusReport {
+            hub_version: "0.1.0".to_owned(),
+            identity: identity(),
+            hub: Some(HubSummary {
+                state: HubSummaryState::Running,
+                adapters: vec![AdapterSummary {
+                    name: "reference".to_owned(),
+                    state: totum_contract::surface_a::AdapterSummaryState::Ready,
+                    generation: 2,
+                    consecutive_failures: 0,
+                }],
+                sessions: SessionCounts {
+                    total: 6,
+                    ended: 1,
+                    // In ordine di nome sul filo, come li elenca l'hub.
+                    by_state: vec![
+                        SessionStateCount {
+                            state: totum_contract::surface_c::SessionState::Approval,
+                            count: 1,
+                        },
+                        SessionStateCount {
+                            state: totum_contract::surface_c::SessionState::Input,
+                            count: 1,
+                        },
+                        SessionStateCount {
+                            state: totum_contract::surface_c::SessionState::Working,
+                            count: 3,
+                        },
+                    ],
+                },
+            }),
+            channel: Some(ChannelSummary::Listening { port: 7777 }),
+        }
+    }
+
+    fn controller(id: &str, name: &str, state: ControllerState) -> ControllerView {
+        let mut view = controller_full(id, name);
+        view.state = match state {
+            ControllerState::Active => totum_contract::surface_a::ControllerViewState::Active,
+            ControllerState::Revoked => totum_contract::surface_a::ControllerViewState::Revoked,
+        };
+        view
+    }
+
+    fn controller_full(id: &str, name: &str) -> ControllerView {
+        ControllerView {
+            controller_id: id.to_owned(),
+            name: name.to_owned(),
+            state: totum_contract::surface_a::ControllerViewState::Active,
+            revision: 3,
+            max_class: RiskClass::Medium,
+            destinations: vec!["hub".to_owned()],
+            destination_count: 1,
+            kinds: vec![RequestKind::Approval, RequestKind::Input],
+            fingerprint: Some("a41c9e0733d2f810".to_owned()),
+            first_contact_ms: Some(1_765_800_000_000),
+        }
+    }
+
+    #[test]
+    fn a_status_report_becomes_a_running_view_with_what_it_declares() {
+        let view = DaemonView::from(&running_report());
+        let DaemonView::Running {
+            hub_version,
+            identity,
+            hub,
+            channel,
+        } = &view
+        else {
+            panic!("un rapporto valido è un daemon in esecuzione: {view:?}");
+        };
+        assert_eq!(hub_version, "0.1.0");
+        assert_eq!(
+            identity,
+            &IdentityView::Present {
+                fingerprint: "0011223344556677".to_owned()
+            }
+        );
+        let hub = hub.as_ref().expect("il rapporto dichiara l'hub");
+        assert_eq!(hub.state, HubState::Running);
+        assert_eq!(hub.adapters.len(), 1);
+        assert_eq!(hub.adapters[0].name, "reference");
+        assert_eq!(hub.adapters[0].state, AdapterState::Ready);
+        assert_eq!(hub.adapters[0].generation, 2);
+        assert_eq!(hub.adapters[0].consecutive_failures, 0);
+        assert_eq!(hub.sessions.total, 6);
+        assert_eq!(hub.sessions.ended, 1);
+        assert_eq!(hub.sessions.by_state.len(), 3);
+        assert_eq!(
+            hub.sessions.by_state[0],
+            super::SessionStateCountView {
+                state: totum_contract::surface_c::SessionState::Approval,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            hub.sessions.by_state[2],
+            super::SessionStateCountView {
+                state: totum_contract::surface_c::SessionState::Working,
+                count: 3,
+            },
+            "l'ordine del rapporto è conservato"
+        );
+        assert_eq!(channel, &Some(ChannelView::Listening { port: 7777 }));
+    }
+
+    #[test]
+    fn what_the_report_does_not_declare_stays_absent() {
+        let mut report = running_report();
+        report.hub = None;
+        report.channel = None;
+        report.identity = IdentityState::NotInitialized;
+        let DaemonView::Running {
+            identity,
+            hub,
+            channel,
+            ..
+        } = DaemonView::from(&report)
+        else {
+            panic!("il daemon risponde anche senza riepilogo");
+        };
+        assert_eq!(identity, IdentityView::NotInitialized);
+        assert_eq!(hub, None, "nessun riepilogo diventa `null`, non zeri");
+        assert_eq!(channel, None, "nessun canale dichiarato non è `off`");
+    }
+
+    #[test]
+    fn the_view_is_serialized_in_camel_case() {
+        let json =
+            serde_json::to_value(DaemonView::from(&running_report())).expect("serializzabile");
+        assert_eq!(json["state"], "running");
+        assert_eq!(json["hubVersion"], "0.1.0");
+        assert_eq!(json["identity"]["state"], "present");
+        assert_eq!(json["identity"]["fingerprint"], "0011223344556677");
+        assert_eq!(json["hub"]["state"], "running");
+        assert_eq!(json["hub"]["adapters"][0]["consecutiveFailures"], 0);
+        assert_eq!(json["hub"]["adapters"][0]["generation"], 2);
+        assert_eq!(json["hub"]["sessions"]["byState"][0]["state"], "approval");
+        assert_eq!(json["hub"]["sessions"]["byState"][2]["state"], "working");
+        assert_eq!(json["hub"]["sessions"]["byState"][2]["count"], 3);
+        assert_eq!(json["channel"]["state"], "listening");
+        assert_eq!(json["channel"]["port"], 7777);
+        assert_eq!(
+            serde_json::to_value(DaemonView::Stopped).unwrap()["state"],
+            "stopped"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonView::Error {
+                kind: ErrorKind::StateAbsent,
+                message: "x".to_owned()
+            })
+            .unwrap()["kind"],
+            "stateAbsent"
+        );
+    }
+
+    #[test]
+    fn a_controller_list_becomes_the_view_of_the_phones() {
+        let list = ControllerList {
+            grant_revision: 4,
+            controllers: vec![
+                controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Fabio's iPhone"),
+                controller(
+                    "77be0c19a2f45d61ea77be0c19a2f4",
+                    "Old iPad",
+                    ControllerState::Revoked,
+                ),
+                ControllerView {
+                    controller_id: "local-test".to_owned(),
+                    name: "Prova locale".to_owned(),
+                    state: totum_contract::surface_a::ControllerViewState::Active,
+                    revision: 1,
+                    max_class: RiskClass::High,
+                    destinations: vec!["hub".to_owned()],
+                    destination_count: 1,
+                    kinds: vec![],
+                    fingerprint: None,
+                    first_contact_ms: None,
+                },
+            ],
+            truncated: false,
+        };
+        let view = ControllerListView::from_list(&list, |id| id == "local-test");
+        assert_eq!(view.grant_revision, 4);
+        assert!(!view.truncated);
+        assert_eq!(view.controllers.len(), 3);
+
+        let ControllerEntry {
+            controller_id,
+            name,
+            state,
+            max_class,
+            destinations,
+            destination_count,
+            kinds,
+            fingerprint,
+            first_contact_ms,
+            local_test,
+        } = &view.controllers[0];
+        assert_eq!(controller_id, "1f2e3d4c5b6a79881f2e3d4c5b6a7988");
+        assert_eq!(name, "Fabio's iPhone");
+        assert_eq!(*state, ControllerState::Active);
+        assert_eq!(*max_class, RiskClass::Medium);
+        assert_eq!(destinations, &["hub".to_owned()]);
+        assert_eq!(*destination_count, 1);
+        assert_eq!(*kinds, vec![RequestKind::Approval, RequestKind::Input]);
+        assert_eq!(fingerprint.as_deref(), Some("a41c9e0733d2f810"));
+        assert_eq!(*first_contact_ms, Some(1_765_800_000_000));
+        assert!(!*local_test);
+
+        assert_eq!(view.controllers[1].state, ControllerState::Revoked);
+        assert!(view.controllers[2].local_test);
+        assert_eq!(view.controllers[2].fingerprint, None);
+        assert_eq!(view.controllers[2].first_contact_ms, None);
+        assert_eq!(view.controllers[2].kinds, Vec::<RequestKind>::new());
+
+        let json = serde_json::to_value(&view).expect("serializzabile");
+        assert_eq!(json["grantRevision"], 4);
+        assert_eq!(
+            json["controllers"][0]["controllerId"],
+            "1f2e3d4c5b6a79881f2e3d4c5b6a7988"
+        );
+        assert_eq!(json["controllers"][0]["maxClass"], "medium");
+        assert_eq!(
+            json["controllers"][0]["kinds"],
+            serde_json::json!(["approval", "input"])
+        );
+        assert_eq!(
+            json["controllers"][0]["firstContactMs"],
+            1_765_800_000_000_u64
+        );
+        assert_eq!(json["controllers"][2]["localTest"], true);
+        assert_eq!(
+            json["controllers"][2]["fingerprint"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn outside_a_transition_only_a_difference_is_a_change() {
+        let running = DaemonView::from(&running_report());
+        assert_eq!(reconcile(&running, &running), None);
+        assert_eq!(
+            reconcile(&DaemonView::Stopped, &running).as_ref(),
+            Some(&running)
+        );
+        assert_eq!(
+            reconcile(&running, &DaemonView::Stopped).as_ref(),
+            Some(&DaemonView::Stopped)
+        );
+        let mut other = running_report();
+        other.channel = Some(ChannelSummary::Off);
+        let changed = DaemonView::from(&other);
+        assert_eq!(reconcile(&running, &changed).as_ref(), Some(&changed));
+    }
+
+    #[test]
+    fn a_starting_view_is_completed_only_by_a_running_daemon() {
+        let current = DaemonView::Starting;
+        let running = DaemonView::from(&running_report());
+        assert_eq!(reconcile(&current, &running).as_ref(), Some(&running));
+        assert_eq!(reconcile(&current, &DaemonView::Stopped), None);
+        assert_eq!(
+            reconcile(
+                &current,
+                &DaemonView::Error {
+                    kind: ErrorKind::Transport,
+                    message: String::new()
+                }
+            ),
+            None
+        );
+        assert_eq!(reconcile(&current, &DaemonView::Starting), None);
+    }
+
+    #[test]
+    fn a_stopping_view_is_completed_only_by_a_stopped_daemon() {
+        let current = DaemonView::Stopping;
+        assert_eq!(
+            reconcile(&current, &DaemonView::Stopped).as_ref(),
+            Some(&DaemonView::Stopped)
+        );
+        // Un endpoint che smette di servire può chiudere a metà: durante
+        // l'arresto non è un errore da mostrare.
+        assert_eq!(
+            reconcile(
+                &current,
+                &DaemonView::Error {
+                    kind: ErrorKind::InvalidResponse,
+                    message: String::new()
+                }
+            ),
+            None
+        );
+        let running = DaemonView::from(&running_report());
+        assert_eq!(reconcile(&current, &running), None);
+    }
+
+    #[test]
+    fn the_phase_names_the_state_of_the_view() {
+        let running = DaemonView::from(&running_report());
+        assert_eq!(phase(&DaemonView::Stopped), "stopped");
+        assert_eq!(phase(&DaemonView::Starting), "starting");
+        assert_eq!(phase(&DaemonView::Stopping), "stopping");
+        assert_eq!(phase(&running), "running");
+        assert_eq!(
+            phase(&DaemonView::Error {
+                kind: ErrorKind::Unsupported,
+                message: String::new()
+            }),
+            "error"
+        );
+    }
+}

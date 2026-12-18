@@ -3,13 +3,183 @@
     "open": "Apri Totum",
     "quit": "Esci da Totum"
   },
+  "windows": {
+    "connections": "Connessioni"
+  },
+  "connections": {
+    "title": "Connessioni"
+  },
   "popover": {
     "title": "Totum",
     "tagline": "All your agents. One place.",
-    "daemon": {
-      "status": "Stato del daemon: {{status}}",
-      "unknown": "non ancora verificato"
+    "connections": "Connessioni…",
+    "quit": "Esci da Totum",
+    "phones": "Telefoni associati",
+    "empty": {
+      "stopped": "Il daemon non è in esecuzione.",
+      "hint": "Avvia il daemon per vedere sessioni, telefoni e agenti."
+    }
+  },
+  "daemon": {
+    "label": "Daemon",
+    "start": "Avvia daemon",
+    "stop": "Arresta daemon",
+    "restart": "Riavvia",
+    "stopConfirm": {
+      "title": "Arrestare il daemon?",
+      "body": "Gli agenti smetteranno di raggiungere i tuoi telefoni finché non lo riavvii.",
+      "cancel": "Annulla"
     },
-    "quit": "Esci"
+    "status": {
+      "stopped": "Fermato",
+      "starting": "Avvio in corso…",
+      "stopping": "Arresto in corso…",
+      "running": "In esecuzione",
+      "runningWithChannel": "In esecuzione · canale in ascolto sulla porta {{port}}"
+    },
+    "version": "Versione {{version}}",
+    "identity": {
+      "notInitialized": "Identità non inizializzata",
+      "present": "Identità dell'hub {{fingerprint}}"
+    },
+    "hub": {
+      "running": "Hub attivo",
+      "faulted": "Hub bloccato"
+    }
+  },
+  "channel": {
+    "label": "Canale del telefono",
+    "off": "Spento",
+    "listening": "In ascolto",
+    "unknown": "Non dichiarato",
+    "tls": "TLS sulla porta"
+  },
+  "sessions": {
+    "label": "Sessioni",
+    "openAndEnded": "Aperte: {{open}} · concluse: {{ended}}",
+    "note": "Solo conteggi: i dettagli si aprono sul telefono.",
+    "waiting_one": "{{count}} sessione aspetta te",
+    "waiting_other": "{{count}} sessioni aspettano te",
+    "waitingHint": "Rispondi dal telefono.",
+    "pill": {
+      "working_one": "{{count}} al lavoro",
+      "working_other": "{{count}} al lavoro",
+      "approval_one": "{{count}} approvazione",
+      "approval_other": "{{count}} approvazioni",
+      "question_one": "{{count}} domanda",
+      "question_other": "{{count}} domande",
+      "error_one": "{{count}} errore",
+      "error_other": "{{count}} errori",
+      "paused_one": "{{count}} in pausa",
+      "paused_other": "{{count}} in pausa",
+      "offline_one": "{{count}} offline",
+      "offline_other": "{{count}} offline",
+      "unknown_one": "{{count}} di stato sconosciuto",
+      "unknown_other": "{{count}} di stato sconosciuto",
+      "completed_one": "{{count}} concluse",
+      "completed_other": "{{count}} concluse"
+    }
+  },
+  "phones": {
+    "label": "Telefoni",
+    "active_one": "{{count}} attivo",
+    "active_other": "{{count}} attivi",
+    "revoked_one": "{{count}} revocato",
+    "revoked_other": "{{count}} revocati",
+    "none": "Nessun telefono associato",
+    "start": "Avvia il daemon per vedere i telefoni associati.",
+    "unavailable": "L'elenco dei telefoni non è disponibile adesso.",
+    "status": {
+      "active": "Attivo",
+      "revoked": "Revocato"
+    },
+    "localTest": "Prova locale",
+    "column": {
+      "name": "Nome",
+      "status": "Stato",
+      "fingerprint": "Impronta",
+      "permissions": "Permessi",
+      "firstContact": "Prima connessione"
+    },
+    "revoke": "Revoca",
+    "confirm": "Revocare questo telefono?",
+    "confirmYes": "Revoca",
+    "confirmNo": "Annulla",
+    "truncated": "Alcuni telefoni non sono mostrati.",
+    "never": "Mai"
+  },
+  "permissions": {
+    "none": "Nessun accesso",
+    "viewOnly": "Sola lettura",
+    "approve": "Approva fino a rischio {{class}}",
+    "reply": "Risponde fino a rischio {{class}}",
+    "scope": {
+      "hub": "Tutto l'hub",
+      "projects_one": "{{count}} progetto",
+      "projects_other": "{{count}} progetti",
+      "sessions_one": "{{count}} sessione",
+      "sessions_other": "{{count}} sessioni",
+      "more_one": "+{{count}} altra",
+      "more_other": "+{{count}} altre"
+    },
+    "kinds": {
+      "approval": "approvazioni",
+      "input": "risposte"
+    }
+  },
+  "risk": {
+    "low": "basso",
+    "medium": "medio",
+    "high": "alto"
+  },
+  "agents": {
+    "label": "Agenti",
+    "subtitle": "Adapter abilitati su questo computer",
+    "none": "Nessun agente configurato",
+    "start": "Avvia il daemon per vedere gli agenti.",
+    "state": {
+      "ready": "Pronto",
+      "starting": "Avvio in corso…",
+      "backoff": "Nuovo tentativo"
+    },
+    "waitingToRetry": "In attesa di un nuovo tentativo",
+    "retrying_one": "Nuovo tentativo · {{count}} fallimento",
+    "retrying_other": "Nuovo tentativo · {{count}} fallimenti",
+    "column": {
+      "agent": "Agente",
+      "status": "Stato",
+      "starts": "Avvii",
+      "notes": "Note"
+    },
+    "note": {
+      "clean": "Nessun fallimento recente",
+      "failures_one": "{{count}} fallimento di fila",
+      "failures_other": "{{count}} fallimenti di fila",
+      "notStarted": "Mai avviato",
+      "firstStart": "Primo avvio"
+    }
+  },
+  "errors": {
+    "dismiss": "Chiudi",
+    "stateAbsent": "Non ancora configurato",
+    "foreignServer": "Il daemon appartiene a un altro account",
+    "invalidResponse": "Risposta non valida dal daemon",
+    "timeout": "Il daemon non risponde",
+    "transport": "Impossibile raggiungere il daemon",
+    "platform": "La cartella di stato non è utilizzabile",
+    "unsupported": "Non supportato su questo sistema",
+    "notRunning": "Il daemon non è in esecuzione",
+    "binaryMissing": "Daemon non trovato",
+    "spawnFailed": "Impossibile avviare il daemon",
+    "exitedBeforeReady": "Il daemon è terminato prima di essere pronto",
+    "notReady": "Il daemon non è diventato pronto in tempo",
+    "stillRunning": "Il daemon è ancora in esecuzione",
+    "unknownController": "Telefono non trovato",
+    "unsupportedController": "Questo controller non si può revocare con il daemon acceso",
+    "unavailable": "Il daemon non può servire questa richiesta adesso",
+    "internal": "Qualcosa è andato storto"
+  },
+  "common": {
+    "empty": "—"
   }
 }

@@ -1,7 +1,7 @@
 [package]
 name = "totum-desktop"
 version = "0.1.0"
-description = "Totum desktop application (DA1): menu bar skeleton, single instance and languages"
+description = "Totum desktop application (DA2): menu bar popover and Connections window that govern the daemon through its administrative channel"
 edition = "2024"
 publish = false
 
@@ -24,3 +24,9 @@ tauri-plugin-single-instance = "2.5"
 # stessi `en.json` e `it.json` della webview restano l'unica fonte dei testi.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# DA2: l'applicazione parla con il daemon soltanto attraverso il client del
+# canale amministrativo e l'avvio staccato della libreria del daemon, per
+# percorso (AD-052); `totum-contract` fornisce i tipi da cui nascono le viste
+# verso la webview. Nessuna dipendenza esterna nuova.
+totum-daemon = { path = "../../../crates/totum-daemon" }
+totum-contract = { path = "../../../crates/totum-contract" }

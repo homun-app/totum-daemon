@@ -26,9 +26,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use std::path::Path;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
 
 use totum_daemon::administration::{
     self, Administration, Confirmation, ControllerGrants, POLICY_FILE, agents, parse_request_kind,
@@ -44,9 +42,9 @@ use totum_daemon::pairing::{self, commit as pairing_commit, flow as pairing_flow
 use totum_daemon::platform;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use totum_daemon::admin::AdminError;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use totum_daemon::admin::{AdapterSummaryState, HubSummary, HubSummaryState, IdentityState};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use totum_daemon::admin::{AdminError, launch};
 
 mod surface;
 
@@ -914,13 +912,10 @@ const DAEMON_FILE_NAME: &str = "totum-daemon.exe";
 const DAEMON_FILE_NAME: &str = "totum-daemon";
 
 /// Quanto `totum daemon start` attende la prontezza del processo avviato e
-/// quanto `totum daemon stop` attende che l'endpoint smetta di rispondere.
+/// quanto `totum daemon stop` attende che l'endpoint smetta di rispondere: la
+/// scadenza di D15, quella della libreria.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const DAEMON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Intervallo fra due interrogazioni `getStatus`.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const DAEMON_TIMEOUT: std::time::Duration = launch::TIMEOUT;
 
 /// `totum daemon start|stop` (D15): avvio staccato del daemon e arresto
 /// ordinato.
@@ -929,6 +924,11 @@ const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// comandi sono gli stessi sui tre sistemi: cambia soltanto come il processo
 /// viene staccato dal terminale e, come per `totum status`, il trasporto del
 /// canale amministrativo.
+///
+/// Da DA2 la lettura della presenza e l'avvio staccato con l'attesa della
+/// prontezza sono nella libreria del daemon (`admin::launch`), condivisi con
+/// l'applicazione desktop; la CLI aggiunge la ricerca del binario accanto a
+/// sé e i propri messaggi.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn daemon(rest: &[OsString]) -> ExitCode {
     match strings(rest).as_slice() {
@@ -975,19 +975,24 @@ fn daemon_binary() -> Result<PathBuf, ExitCode> {
 /// Se un daemon risponde a `getStatus` è già in esecuzione e nulla viene
 /// avviato. Con radice di stato o endpoint assenti, il daemon accanto alla CLI
 /// è avviato staccato dal terminale, senza argomenti, e la prontezza è attesa
-/// interrogando `getStatus` ogni 100 millisecondi fino a 15 secondi. Un figlio
-/// che esce prima è riportato con il suo codice d'uscita; oltre la scadenza il
-/// processo avviato non viene ucciso.
+/// interrogando `getStatus` fino a 15 secondi, con la logica della libreria
+/// (`admin::launch`) condivisa con l'applicazione desktop. Un figlio che esce
+/// prima è riportato con il suo codice d'uscita; oltre la scadenza il processo
+/// avviato non viene ucciso.
 ///
 /// Un endpoint che c'è ma non dà una risposta valida non è uno stato chiaro e
 /// non viene avviato nulla: in quel caso il daemon stesso rifiuterebbe l'avvio
 /// — per il lock o per l'endpoint — con la diagnosi sul suo standard error, che
 /// qui è su null. La diagnosi della domanda è riportata al suo posto.
+///
+/// La presenza è letta prima di cercare il binario: con il daemon già in
+/// esecuzione, o con un endpoint dallo stato poco chiaro, l'esito non dipende
+/// dal `totum-daemon` accanto alla CLI.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn daemon_start() -> ExitCode {
-    use std::time::Instant;
+    use totum_daemon::admin::launch::{LaunchError, Presence, Started};
 
-    match presence() {
+    match launch::presence() {
         Presence::Running(_) => {
             println!("Il daemon è già in esecuzione.");
             return ExitCode::SUCCESS;
@@ -999,54 +1004,40 @@ fn daemon_start() -> ExitCode {
         Ok(path) => path,
         Err(code) => return code,
     };
-    let mut child = match spawn_daemon(&daemon) {
-        Ok(child) => child,
-        Err(error) => {
-            return fail(format!("avvio di {} fallito: {error}", daemon.display()));
+    match launch::start_detached(&daemon, DAEMON_TIMEOUT) {
+        // Il daemon ha cominciato a rispondere fra la lettura qui sopra e
+        // quella della libreria: è l'esito richiesto.
+        Ok(Started::AlreadyRunning) => {
+            println!("Il daemon è già in esecuzione.");
+            ExitCode::SUCCESS
         }
-    };
-    let pid = child.id();
-    let deadline = Instant::now() + DAEMON_TIMEOUT;
-    // Ultima diagnosi dell'endpoint, se ha risposto senza una risposta valida.
-    let mut last: Option<AdminError>;
-    loop {
-        // Prima il figlio: il pid riportato come avviato non è mai quello di
-        // un processo già terminato.
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return fail(format!(
-                    "{} è terminato prima di diventare pronto ({}); per la diagnosi esegui `{}` in primo piano oppure `totum doctor`",
-                    daemon.display(),
-                    exit_label(status),
-                    daemon.display()
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return fail(format!(
-                    "stato del processo avviato (pid {pid}) non leggibile: {error}"
-                ));
-            }
+        Ok(Started::Launched { pid }) => {
+            println!("Daemon avviato (pid {pid}).");
+            ExitCode::SUCCESS
         }
-        match presence() {
-            Presence::Running(_) => {
-                println!("Daemon avviato (pid {pid}).");
-                return ExitCode::SUCCESS;
-            }
-            Presence::Absent => last = None,
-            Presence::Failed(error) => last = Some(error),
+        Err(LaunchError::Unavailable(error)) => unavailable(error),
+        Err(LaunchError::Spawn { detail }) => {
+            fail(format!("avvio di {} fallito: {detail}", daemon.display()))
         }
-        if Instant::now() >= deadline {
+        Err(LaunchError::ExitedBeforeReady { status }) => fail(format!(
+            "{} è terminato prima di diventare pronto ({}); per la diagnosi esegui `{}` in primo piano oppure `totum doctor`",
+            daemon.display(),
+            exit_label(status),
+            daemon.display()
+        )),
+        Err(LaunchError::ChildUnreadable { pid, detail }) => fail(format!(
+            "stato del processo avviato (pid {pid}) non leggibile: {detail}"
+        )),
+        Err(LaunchError::NotReady { pid, last }) => {
             let detail = match last {
                 Some(error) => format!("; ultima diagnosi: {error}"),
                 None => String::new(),
             };
-            return fail(format!(
+            fail(format!(
                 "totum-daemon (pid {pid}) non risponde a `getStatus` entro {} secondi ed è lasciato in esecuzione; controlla con `totum status` oppure `totum doctor`{detail}",
                 DAEMON_TIMEOUT.as_secs()
-            ));
+            ))
         }
-        std::thread::sleep(DAEMON_POLL);
     }
 }
 
@@ -1059,9 +1050,12 @@ fn daemon_start() -> ExitCode {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn daemon_stop() -> ExitCode {
     use std::time::Instant;
-    use totum_daemon::admin;
+    use totum_daemon::admin::{
+        self,
+        launch::{POLL, Presence},
+    };
 
-    let endpoint = match presence() {
+    let endpoint = match launch::presence() {
         Presence::Running(endpoint) => endpoint,
         Presence::Absent => return not_running(),
         Presence::Failed(error) => return unavailable(error),
@@ -1087,76 +1081,8 @@ fn daemon_stop() -> ExitCode {
                 DAEMON_TIMEOUT.as_secs()
             ));
         }
-        std::thread::sleep(DAEMON_POLL);
+        std::thread::sleep(POLL);
     }
-}
-
-/// Cosa dice il canale amministrativo a una domanda `getStatus`.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-enum Presence {
-    /// Il daemon ha risposto; porta il percorso dell'endpoint che ha risposto.
-    Running(PathBuf),
-    /// Radice di stato o endpoint assenti: nessun daemon in ascolto, la stessa
-    /// lettura di `totum status`.
-    Absent,
-    /// L'endpoint c'è ma la risposta non è valida: lo stato non è chiaro.
-    Failed(AdminError),
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn presence() -> Presence {
-    use totum_daemon::admin;
-
-    let endpoint = match admin::status_endpoint() {
-        Ok(endpoint) => endpoint,
-        Err(AdminError::StateAbsent { .. }) => return Presence::Absent,
-        Err(error) => return Presence::Failed(error),
-    };
-    match admin::query_status(&endpoint) {
-        Ok(_) => Presence::Running(endpoint),
-        Err(AdminError::EndpointAbsent { .. }) => Presence::Absent,
-        Err(error) => Presence::Failed(error),
-    }
-}
-
-/// Avvia il daemon staccato dal terminale, senza argomenti e con i tre flussi
-/// su null: la CLI esce subito dopo la prontezza e il daemon resta vivo senza
-/// condividere con lei alcun descrittore.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn spawn_daemon(daemon: &Path) -> std::io::Result<Child> {
-    let mut command = Command::new(daemon);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    detach(&mut command);
-    command.spawn()
-}
-
-/// Stacca il figlio dal terminale: su Unix in un nuovo gruppo di processi,
-/// così Ctrl-C nella CLI non lo raggiunge.
-#[cfg(unix)]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    command.process_group(0);
-}
-
-/// Stacca il figlio dal terminale: senza console e in un nuovo gruppo di
-/// processi.
-///
-/// I due valori sono quelli di `WinBase.h` — `DETACHED_PROCESS` 0x00000008 e
-/// `CREATE_NEW_PROCESS_GROUP` 0x00000200 —, fissi dall'ABI di Windows NT. In
-/// `windows-sys` stanno sotto la feature `Win32_System_Threading`, che questa
-/// crate non ha e che D15 non aggiunge: sono scritti qui.
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
 }
 
 /// Uscita di un processo come testo: il codice, oppure il segnale che lo ha
