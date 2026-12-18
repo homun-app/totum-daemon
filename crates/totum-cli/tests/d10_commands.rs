@@ -12,8 +12,9 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
@@ -21,6 +22,26 @@ use totum_daemon::platform;
 use totum_daemon::streaming::{self, Decoded};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+
+/// Coordinazione dell'harness fra avvio dei processi figli e lock della radice,
+/// come in `tests/lock.rs` e `tests/journal.rs` del daemon.
+///
+/// Un figlio forchettato eredita i descrittori aperti del padre finché non
+/// esegue, e `flock` è legato alla open file description: un riferimento
+/// ereditato tiene il lock anche dopo che il padre ha chiuso il proprio
+/// descrittore, finché il figlio non lo chiude a `exec`. Le prove di questo
+/// binario girano in thread paralleli e ciascuna prepara la propria radice
+/// tenendone il lock, poi avvia `totum`, che deve riprenderlo: un figlio avviato
+/// da un'altra prova mentre la radice veniva preparata, e che il sistema
+/// impiega a far eseguire, fa vedere alla CLI un lock altrui. Chi prende e
+/// rilascia un lock prende questo mutex, che ogni `spawn` tiene finché `exec`
+/// non è avvenuto: nessun avvio di un figlio può cadere mentre un lock è
+/// detenuto. Non è un'attesa e non disattiva il parallelismo delle prove.
+static FORKS: Mutex<()> = Mutex::new(());
+
+fn fork_window() -> MutexGuard<'static, ()> {
+    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Scratch {
     path: PathBuf,
@@ -63,9 +84,14 @@ impl Scratch {
 
     fn initialize(&self) -> PathBuf {
         let state = self.create_state();
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
+        // Il lock è preso e rilasciato dentro la guardia: `locked` esce prima
+        // di `_forks`.
+        {
+            let _forks = fork_window();
+            let verified = platform::prepare_root(&state).expect("radice verificata");
+            let mut locked = platform::lock(verified).expect("lock della radice");
+            identity::initialize(&mut locked).expect("identità inizializzata");
+        }
         state
     }
 
@@ -93,8 +119,22 @@ impl Scratch {
         command
     }
 
+    /// Esegue `totum` e ne attende l'uscita, con standard input nullo e le
+    /// altre due condutture raccolte come `Command::output`. La guardia copre
+    /// soltanto la `spawn`, che ritorna quando il figlio ha eseguito: l'attesa
+    /// dell'uscita resta fuori e le prove restano in parallelo.
     fn run(&self, args: &[&str]) -> Output {
-        self.totum().args(args).output().expect("totum eseguito")
+        let child = {
+            let _forks = fork_window();
+            self.totum()
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("totum eseguito")
+        };
+        child.wait_with_output().expect("totum terminato")
     }
 }
 
@@ -133,6 +173,9 @@ fn entries(root: &Path) -> Vec<String> {
 
 /// Payload degli eventi del flusso presenti nel journal della radice.
 fn journal_events(state: &Path) -> Vec<String> {
+    // Anche questo lock vive e muore dentro la guardia: `journal` esce prima
+    // di `_forks`.
+    let _forks = fork_window();
     let verified = platform::prepare_root(state).expect("radice verificata");
     let locked = platform::lock(verified).expect("lock della radice");
     let shared = locked.share();

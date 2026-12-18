@@ -52,17 +52,6 @@ function page(overrides: Partial<DiagnosticsProps> = {}) {
   return plain(renderToString(<Diagnostics {...handlers} {...overrides} />));
 }
 
-/** L'ora locale com'è: nelle prove non si fissa il fuso, si confronta con ciò
- * che il sistema scrive. */
-function local(milliseconds: number, withSeconds: boolean): string {
-  return new Intl.DateTimeFormat("en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    ...(withSeconds ? { second: "2-digit" } : {}),
-    hourCycle: "h23",
-  }).format(new Date(milliseconds));
-}
-
 /** Quante volte compare un testo. */
 function count(html: string, needle: string): number {
   return html.split(needle).length - 1;
@@ -139,7 +128,8 @@ describe("pagina Diagnostics", () => {
     expect(html.indexOf(">Daemon</span>")).toBeLessThan(html.indexOf(">Admin channel</span>"));
     expect(html.indexOf(">Agents</span>")).toBeGreaterThan(html.indexOf(">Phone channel</span>"));
     expect(html.indexOf(">Start at login</span>")).toBeGreaterThan(html.indexOf(">Agents</span>"));
-    expect(html).toContain(`Checked ${local(view.checkedAtMs, false)} · `);
+    // L'ora locale, che nella suite è UTC (`scripts/vitest-global-setup.mjs`).
+    expect(html).toContain("Checked 16:21 · ");
     expect(html).toContain('class="linkbutton" disabled="">Run again</button>');
     // Il percorso della cartella di stato non si mostra.
     expect(html).not.toContain("/Users/");
@@ -172,17 +162,10 @@ describe("pagina Diagnostics", () => {
     expect(html.indexOf("Included:")).toBeLessThan(html.indexOf("Never included:"));
     expect(html).toContain(">Last unexpected stop</div>");
     expect(html).toContain(">Details</button>");
-    // La data dell'arresto, locale, con la frase della causa.
-    const at = new Date(2026, 11, 17, 18, 2);
-    const when = new Intl.DateTimeFormat("en", {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    }).format(at);
+    // La data dell'arresto, nell'ora locale della suite (UTC), con la frase
+    // della causa.
     expect(html).toContain(
-      `Last unexpected stop: ${when} · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.`,
+      "Last unexpected stop: Dec 17, 17:02 · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
     );
     // Senza arresti lo dice, e non c'è «Details».
     const quiet = plain(
@@ -275,9 +258,10 @@ describe("problema in evidenza", () => {
 });
 
 describe("tabella del log", () => {
-  /** L'inizio della riga di un record: l'ora locale, il livello e il codice. */
-  function row(record: (typeof records)[number]): string {
-    return `<td class="table__mono table__note">${local(record.timestampMs, true)}</td><td class="log__level log__level--${
+  /** L'inizio della riga di un record: l'ora — locale, cioè UTC nella suite
+   * (`scripts/vitest-global-setup.mjs`) —, il livello e il codice. */
+  function row(record: (typeof records)[number], time: string): string {
+    return `<td class="table__mono table__note">${time}</td><td class="log__level log__level--${
       record.level === "error" ? "error" : record.level === "warn" ? "warn" : "info"
     }">${record.level}</td><td class="table__mono">${record.code}</td>`;
   }
@@ -305,10 +289,10 @@ describe("tabella del log", () => {
   it("mostra i record dal più recente, con l'ora locale, il livello, il codice com'è e gli identificativi", () => {
     const html = page();
     // I record arrivano dal più vecchio: in tabella si legge dal più recente.
-    expect(html.indexOf(row(records[4]!))).toBeLessThan(html.indexOf(row(records[3]!)));
-    expect(html.indexOf(row(records[3]!))).toBeLessThan(html.indexOf(row(records[2]!)));
-    expect(html.indexOf(row(records[2]!))).toBeLessThan(html.indexOf(row(records[1]!)));
-    expect(html.indexOf(row(records[1]!))).toBeLessThan(html.indexOf(row(records[0]!)));
+    expect(html.indexOf(row(records[4]!, "16:20:42"))).toBeLessThan(html.indexOf(row(records[3]!, "16:20:41")));
+    expect(html.indexOf(row(records[3]!, "16:20:41"))).toBeLessThan(html.indexOf(row(records[2]!, "16:17:30")));
+    expect(html.indexOf(row(records[2]!, "16:17:30"))).toBeLessThan(html.indexOf(row(records[1]!, "16:02:11")));
+    expect(html.indexOf(row(records[1]!, "16:02:11"))).toBeLessThan(html.indexOf(row(records[0]!, "15:47:09")));
     // Il codice non si traduce.
     expect(html).toContain(">channel.bind_failed</td>");
     expect(html).toContain(">adapter.backoff</td>");
@@ -323,8 +307,8 @@ describe("tabella del log", () => {
     expect(html).toContain("log__level--info");
     // Un record senza identificativi ha il trattino.
     expect(count(html, ">—</td>")).toBe(2);
-    // La riga più recente è l'ultima arrivata: le sue ore sono locali.
-    expect(html).toContain(local(records[4]!.timestampMs, true));
+    // La riga più recente è l'ultima arrivata: le sue ore sono locali (UTC).
+    expect(html).toContain("16:20:42");
   });
 
   it("dice quando il log non si può leggere, quando è vuoto e quando è accorciato", () => {
@@ -387,7 +371,7 @@ describe("esiti e errori", () => {
   it("i controlli da soli scrivono l'ora nella lingua data", () => {
     const view = diagnostics(healthyChecks);
     const html = plain(renderToString(<HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} locale="en-GB" />));
-    expect(html).toContain(`Checked ${local(view.checkedAtMs, false)}`);
+    expect(html).toContain("Checked 16:21");
     expect(html).toContain('class="linkbutton">Run again</button>');
   });
 });

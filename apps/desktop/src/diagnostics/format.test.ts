@@ -27,6 +27,7 @@ import {
   diagnostics,
   errorChecks,
   healthyChecks,
+  journalStop,
   log,
   protectionsChecks,
   records,
@@ -38,17 +39,12 @@ import type { Checks, DiagnosticsView } from "./types";
 
 const t = i18n.t as unknown as TFunction;
 
-/** L'ora locale con le stesse opzioni della pagina: nelle prove non si
- * fissa il fuso, si confronta con ciò che il sistema scrive. */
-function local(milliseconds: number, options: Intl.DateTimeFormatOptions): string {
-  return new Intl.DateTimeFormat("en-GB", { hourCycle: "h23", ...options }).format(
-    new Date(milliseconds),
-  );
-}
-
+// La suite gira in UTC (`scripts/vitest-global-setup.mjs`): l'ora locale delle
+// prove è quella, e le attese la scrivono. `STOP` è l'istante della fixture,
+// quello che anche il riassunto copiato mostra.
 const CHECKED = Date.UTC(2026, 11, 18, 16, 21);
-const STOP = new Date(2026, 11, 17, 18, 2).getTime();
-const NOW = new Date(2026, 11, 18, 19, 0).getTime();
+const STOP = journalStop.atMs;
+const NOW = Date.UTC(2026, 11, 18, 19, 0);
 
 afterEach(async () => {
   await i18n.changeLanguage("en");
@@ -257,17 +253,15 @@ describe("tabella del log", () => {
     expect(log().records).toHaveLength(5);
   });
 
-  it("l'ora è locale, come la scrive il sistema", () => {
+  it("l'ora è locale, e nella suite è UTC", () => {
     const at = records[3]!.timestampMs;
-    expect(formatTime(at, "en-GB")).toBe(local(at, { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
-    expect(formatTime(at, "en-GB")).toMatch(/^\d{2}:\d{2}:\d{2}$/);
-    expect(formatClock(CHECKED, "en-GB")).toBe(local(CHECKED, { hour: "2-digit", minute: "2-digit" }));
-    expect(formatClock(CHECKED, "en-GB")).toMatch(/^\d{2}:\d{2}$/);
+    expect(formatTime(at, "en-GB")).toBe("16:20:41");
+    expect(formatClock(CHECKED, "en-GB")).toBe("16:21");
     // La data di un arresto: giorno, mese e ora; l'anno soltanto se non è
     // quello corrente.
-    expect(formatStopDate(STOP, "en-US", NOW)).toBe("Dec 17, 18:02");
-    expect(formatStopDate(STOP, "en-US", new Date(2027, 0, 1).getTime())).toBe("Dec 17, 2026, 18:02");
-    expect(formatStopDate(STOP, "it-IT", NOW)).toMatch(/17 dic(embre)?,? 18:02/);
+    expect(formatStopDate(STOP, "en-US", NOW)).toBe("Dec 17, 17:02");
+    expect(formatStopDate(STOP, "en-US", Date.UTC(2027, 0, 1))).toBe("Dec 17, 2026, 17:02");
+    expect(formatStopDate(STOP, "it-IT", NOW)).toMatch(/17 dic(embre)?,? 17:02/);
   });
 
   it("l'arresto inatteso ha una frase per causa, e una riga senza", () => {
@@ -275,16 +269,16 @@ describe("tabella del log", () => {
     expect(causeKey("fatal")).toBe("fatal");
     expect(stopText(null, t, "en-US", NOW)).toBe("None in the retained log.");
     expect(stopText({ atMs: STOP, cause: "journal" }, t, "en-US", NOW)).toBe(
-      "Last unexpected stop: Dec 17, 18:02 · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
+      "Last unexpected stop: Dec 17, 17:02 · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
     );
     expect(stopText({ atMs: STOP, cause: "fatal" }, t, "en-US", NOW)).toContain(
-      "Dec 17, 18:02 · An internal error stopped the daemon.",
+      "Dec 17, 17:02 · An internal error stopped the daemon.",
     );
     expect(stopText({ atMs: STOP, cause: "channelBind" }, t, "en-US", NOW)).toContain(
-      "Dec 17, 18:02 · The phone channel's port was already in use, so the daemon could not start.",
+      "Dec 17, 17:02 · The phone channel's port was already in use, so the daemon could not start.",
     );
     expect(stopText({ atMs: STOP, cause: null }, t, "en-US", NOW)).toContain(
-      "Dec 17, 18:02 · The daemon stopped without leaving a reason: a crash, a forced quit or a power loss.",
+      "Dec 17, 17:02 · The daemon stopped without leaving a reason: a crash, a forced quit or a power loss.",
     );
   });
 
@@ -308,7 +302,7 @@ describe("«Copy summary»", () => {
         "Agents: 1 of 2 ready · 1 waiting to retry",
         "Start at login: On",
         "Agents: claude-code Ready, zcode Retrying (3 failures in a row)",
-        "Last unexpected stop: Dec 17, 18:02 · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
+        "Last unexpected stop: Dec 17, 17:02 · The journal could not be written (for example, the disk was full). Totum stopped its agents safely.",
       ].join("\n"),
     );
     // Col daemon fermo la versione manca e lo dice; senza adapter, lo dice.
@@ -378,7 +372,7 @@ describe("«Copy summary»", () => {
       "Agenti: 2 di 2 pronti",
       "Avvio all'accesso: Acceso",
       "Agenti: claude-code Pronto, zcode Pronto",
-      "Ultimo arresto inatteso: 17 dic, 18:02 · Il journal non si è potuto scrivere (per esempio col disco pieno). Totum ha fermato gli agenti in sicurezza.",
+      "Ultimo arresto inatteso: 17 dic, 17:02 · Il journal non si è potuto scrivere (per esempio col disco pieno). Totum ha fermato gli agenti in sicurezza.",
     ]);
   });
 });
