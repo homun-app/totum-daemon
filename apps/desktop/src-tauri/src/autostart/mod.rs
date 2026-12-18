@@ -162,7 +162,7 @@ pub struct Autostart {
 
 impl Autostart {
     /// Le registrazioni date: così le prove le portano su cartelle temporanee.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn new(daemon: Box<dyn Registration>, app: Box<dyn Registration>) -> Self {
         Self { daemon, app }
     }
