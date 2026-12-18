@@ -1,0 +1,108 @@
+// Specchio dei tipi serializzabili del processo Rust (`src-tauri/src/daemon`):
+// la stessa forma in camelCase, tenuta a mano allineata a `daemon::view`.
+
+/** Categoria di un errore: l'interfaccia la traduce in un'etichetta. */
+export type ErrorKind =
+  | "stateAbsent"
+  | "foreignServer"
+  | "invalidResponse"
+  | "timeout"
+  | "transport"
+  | "platform"
+  | "unsupported"
+  | "notRunning"
+  | "binaryMissing"
+  | "spawnFailed"
+  | "exitedBeforeReady"
+  | "notReady"
+  | "stillRunning"
+  | "unknownController"
+  | "unsupportedController"
+  | "unavailable"
+  | "internal";
+
+export type DaemonView =
+  | { state: "stopped" }
+  | { state: "starting" }
+  | { state: "stopping" }
+  | {
+      state: "running";
+      hubVersion: string;
+      identity: IdentityView;
+      /** `null` quando il rapporto non porta il riepilogo dell'hub. */
+      hub: HubView | null;
+      /** `null` quando il rapporto non dichiara il canale. */
+      channel: ChannelView | null;
+    }
+  | { state: "error"; kind: ErrorKind; message: string };
+
+export type IdentityView =
+  | { state: "notInitialized" }
+  | { state: "present"; fingerprint: string };
+
+export type ChannelView = { state: "off" } | { state: "listening"; port: number };
+
+export type HubView = {
+  state: "running" | "faulted";
+  adapters: AdapterView[];
+  sessions: SessionCounts;
+};
+
+export type AdapterView = {
+  name: string;
+  state: "starting" | "ready" | "backoff";
+  /** Avvii dell'host: avanza a ogni avvio, zero prima del primo. */
+  generation: number;
+  consecutiveFailures: number;
+};
+
+/** Gli otto stati visivi di una sessione; `input` è la domanda. */
+export type SessionState =
+  | "approval"
+  | "error"
+  | "input"
+  | "working"
+  | "completed"
+  | "paused"
+  | "offline"
+  | "unknown";
+
+export type SessionCounts = {
+  total: number;
+  ended: number;
+  /** Solo gli stati con conteggio maggiore di zero. */
+  byState: { state: SessionState; count: number }[];
+};
+
+export type ControllerEntry = {
+  controllerId: string;
+  name: string;
+  state: "active" | "revoked";
+  maxClass: "low" | "medium" | "high";
+  /** `hub`, `project:<id>` oppure `session:<id>`. */
+  destinations: string[];
+  destinationCount: number;
+  kinds: ("approval" | "input")[];
+  fingerprint: string | null;
+  firstContactMs: number | null;
+  /** Il controller di prova locale: non è un telefono e non si revoca qui. */
+  localTest: boolean;
+};
+
+export type ControllerList = {
+  grantRevision: number;
+  controllers: ControllerEntry[];
+  truncated: boolean;
+};
+
+export type ControllerRevoked = {
+  controllerId: string;
+  changed: boolean;
+  grantRevision: number;
+};
+
+/** Errore tipizzato di un comando: l'etichetta viene da `kind`, il messaggio è un dettaglio tecnico. */
+export type CommandError = {
+  kind: ErrorKind;
+  message: string;
+};

@@ -1,13 +1,22 @@
 //! L'icona nella barra dei menu: il clic sinistro mostra o nasconde il popover,
 //! il clic destro apre il menu «Open Totum» / «Quit Totum».
+//!
+//! Da DA2 «Open Totum» apre la finestra Connections. «Quit Totum» chiude
+//! soltanto l'applicazione, come in DA1: il daemon non viene toccato e
+//! continua a funzionare.
 
+use std::sync::Arc;
+use tauri::Emitter;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId};
-use tauri::{App, AppHandle, PhysicalPosition, Rect, Runtime, WebviewWindow};
+
+use tauri::{App, AppHandle, Manager, PhysicalPosition, Rect, Runtime, WebviewWindow};
 use tauri_plugin_positioner::{Position, WindowExt, on_tray_event};
 
-use crate::i18n::TrayMenu;
+use crate::connections;
+use crate::daemon::Monitor;
+use crate::i18n::Labels;
 use crate::popover::{self, Toggle};
 
 const ID: &str = "main";
@@ -28,7 +37,7 @@ fn template() -> Image<'static> {
 }
 
 /// Crea l'icona nella barra dei menu con il suo menu.
-pub fn create<R: Runtime>(app: &mut App<R>, labels: TrayMenu) -> tauri::Result<()> {
+pub fn create<R: Runtime>(app: &mut App<R>, labels: Labels) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, MENU_OPEN, labels.open, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, labels.quit, true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -38,9 +47,12 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: TrayMenu) -> tauri::Result<(
         // Il clic sinistro è del popover: il menu resta al clic destro.
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            MENU_OPEN => report(show(app)),
+            // La finestra Connections: «Open Totum» apre l'applicazione.
+            MENU_OPEN => report(connections::show(app)),
             // Chiude soltanto l'applicazione: il daemon non viene toccato e
-            // continua a funzionare.
+            // continua a funzionare. Si ferma soltanto con «Stop daemon»
+            // nella finestra Connections, dietro conferma, oppure con
+            // `totum daemon stop`.
             MENU_QUIT => app.exit(0),
             _ => {}
         })
@@ -82,8 +94,8 @@ pub fn create<R: Runtime>(app: &mut App<R>, labels: TrayMenu) -> tauri::Result<(
     Ok(())
 }
 
-/// Mostra il popover sotto l'icona: è ciò che fanno la voce «Open Totum» e un
-/// secondo avvio dell'applicazione.
+/// Mostra il popover sotto l'icona: è ciò che fa un secondo avvio
+/// dell'applicazione.
 pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     reveal(app)
 }
@@ -132,8 +144,14 @@ fn reveal<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     if let (Ok(()), Some((_, rect))) = (placed, reported) {
         let _ = clear_of_icon(&popover, rect);
     }
+    // Un popover che si apre mostra dati freschi: il daemon è osservato
+    // subito e la webview, appena mostrata, ricarica i telefoni.
+    if let Some(monitor) = app.try_state::<Arc<Monitor>>() {
+        monitor.wake();
+    }
     popover.show()?;
-    popover.set_focus()
+    popover.set_focus()?;
+    popover.emit(super::WINDOW_SHOWN_EVENT, ())
 }
 
 /// Tiene il popover sotto l'icona. Quando sopra l'icona non c'è spazio, il

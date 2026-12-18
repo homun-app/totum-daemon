@@ -1,24 +1,34 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import App from "./App";
-import i18n from "./i18n";
+import { ConnectionsWindow } from "./ConnectionsWindow";
+import "./i18n";
+import { plain } from "./testutils";
 
-describe("App", () => {
-  it("renderizza i testi inglesi", () => {
-    const html = renderToString(<App />);
+// I contenitori collegano i componenti allo stato del daemon. Sul server gli
+// effetti non girano e il processo non risponde: qui si prova che, prima della
+// prima risposta, le finestre non mostrano né uno stato presunto né un'azione.
 
-    expect(html).toContain("Totum");
-    expect(html).toContain("All your agents. One place.");
-    expect(html).toContain("Daemon status: not checked yet");
-    expect(html).toContain(">Quit</button>");
+describe("finestra popover", () => {
+  it("rende le azioni prima della prima risposta del processo", () => {
+    const html = plain(renderToString(<App />));
+
+    expect(html).toContain("Connections…");
+    expect(html).toContain("Quit Totum");
+    expect(html).not.toContain(">Start daemon</button>");
+    expect(html).not.toContain("Stopped");
+    expect(html).not.toContain("Running");
   });
+});
 
-  it("renderizza i testi di un'altra lingua inclusa nel pacchetto", async () => {
-    await i18n.changeLanguage("it");
-    const html = renderToString(<App />);
+describe("finestra Connections", () => {
+  it("rende la pagina prima della prima risposta del processo", () => {
+    const html = plain(renderToString(<ConnectionsWindow />));
 
-    expect(html).toContain("Stato del daemon: non ancora verificato");
-    expect(html).toContain(">Esci</button>");
-    expect(html).not.toContain("not checked yet");
+    expect(html).toContain(">Connections<");
+    expect(html).toContain("Phones");
+    expect(html).toContain("Agents");
+    expect(html).not.toContain(">Start daemon</button>");
+    expect(html).not.toContain("Stopped");
   });
 });

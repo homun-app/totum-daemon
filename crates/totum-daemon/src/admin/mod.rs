@@ -48,8 +48,16 @@
 //!   connessioni in corso concludono entro il limite dello scambio e il
 //!   binario chiude il resto. La risposta `shutdownAccepted` è scritta prima
 //!   che i listener si chiudano.
+//!
+//! [`launch`] è il lato client dell'avvio (D15, DA2): la lettura della
+//! presenza del daemon e l'avvio staccato del binario con l'attesa della
+//! prontezza, condivisi da `totum daemon start` e dall'applicazione desktop.
 
 mod error;
+// L'avvio staccato interroga il canale come un client: esiste dove esiste il
+// client, cioè sugli stessi sistemi di `client` e di `windows`.
+#[cfg(any(unix, windows))]
+pub mod launch;
 pub(crate) mod manage;
 mod protocol;
 mod status;

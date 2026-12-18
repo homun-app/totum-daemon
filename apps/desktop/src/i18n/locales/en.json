@@ -3,13 +3,183 @@
     "open": "Open Totum",
     "quit": "Quit Totum"
   },
+  "windows": {
+    "connections": "Connections"
+  },
+  "connections": {
+    "title": "Connections"
+  },
   "popover": {
     "title": "Totum",
     "tagline": "All your agents. One place.",
-    "daemon": {
-      "status": "Daemon status: {{status}}",
-      "unknown": "not checked yet"
+    "connections": "Connections…",
+    "quit": "Quit Totum",
+    "phones": "Paired phones",
+    "empty": {
+      "stopped": "The daemon is not running.",
+      "hint": "Start the daemon to see your sessions, phones and agents."
+    }
+  },
+  "daemon": {
+    "label": "Daemon",
+    "start": "Start daemon",
+    "stop": "Stop daemon",
+    "restart": "Restart",
+    "stopConfirm": {
+      "title": "Stop the daemon?",
+      "body": "Agents will stop reaching your phones until you start it again.",
+      "cancel": "Cancel"
     },
-    "quit": "Quit"
+    "status": {
+      "stopped": "Stopped",
+      "starting": "Starting…",
+      "stopping": "Stopping…",
+      "running": "Running",
+      "runningWithChannel": "Running · channel listening on port {{port}}"
+    },
+    "version": "Version {{version}}",
+    "identity": {
+      "notInitialized": "Identity not initialized",
+      "present": "Hub identity {{fingerprint}}"
+    },
+    "hub": {
+      "running": "Hub running",
+      "faulted": "Hub faulted"
+    }
+  },
+  "channel": {
+    "label": "Phone channel",
+    "off": "Off",
+    "listening": "Listening",
+    "unknown": "Not reported",
+    "tls": "TLS on port"
+  },
+  "sessions": {
+    "label": "Sessions",
+    "openAndEnded": "{{open}} open · {{ended}} ended",
+    "note": "Counts only: details open on your phone.",
+    "waiting_one": "{{count}} session is waiting for you",
+    "waiting_other": "{{count}} sessions are waiting for you",
+    "waitingHint": "Answer from your phone.",
+    "pill": {
+      "working_one": "{{count}} working",
+      "working_other": "{{count}} working",
+      "approval_one": "{{count}} approval",
+      "approval_other": "{{count}} approvals",
+      "question_one": "{{count}} question",
+      "question_other": "{{count}} questions",
+      "error_one": "{{count}} error",
+      "error_other": "{{count}} errors",
+      "paused_one": "{{count}} paused",
+      "paused_other": "{{count}} paused",
+      "offline_one": "{{count}} offline",
+      "offline_other": "{{count}} offline",
+      "unknown_one": "{{count}} unknown",
+      "unknown_other": "{{count}} unknown",
+      "completed_one": "{{count}} completed",
+      "completed_other": "{{count}} completed"
+    }
+  },
+  "phones": {
+    "label": "Phones",
+    "active_one": "{{count}} active",
+    "active_other": "{{count}} active",
+    "revoked_one": "{{count}} revoked",
+    "revoked_other": "{{count}} revoked",
+    "none": "No phones paired yet",
+    "start": "Start the daemon to see the paired phones.",
+    "unavailable": "The list of phones is not available right now.",
+    "status": {
+      "active": "Active",
+      "revoked": "Revoked"
+    },
+    "localTest": "Local test",
+    "column": {
+      "name": "Name",
+      "status": "Status",
+      "fingerprint": "Fingerprint",
+      "permissions": "Permissions",
+      "firstContact": "First connection"
+    },
+    "revoke": "Revoke",
+    "confirm": "Revoke this phone?",
+    "confirmYes": "Revoke",
+    "confirmNo": "Cancel",
+    "truncated": "Some phones are not shown.",
+    "never": "Never"
+  },
+  "permissions": {
+    "none": "No access",
+    "viewOnly": "View only",
+    "approve": "Approves up to {{class}} risk",
+    "reply": "Replies up to {{class}} risk",
+    "scope": {
+      "hub": "Whole hub",
+      "projects_one": "{{count}} project",
+      "projects_other": "{{count}} projects",
+      "sessions_one": "{{count}} session",
+      "sessions_other": "{{count}} sessions",
+      "more_one": "+{{count}} more",
+      "more_other": "+{{count}} more"
+    },
+    "kinds": {
+      "approval": "approvals",
+      "input": "replies"
+    }
+  },
+  "risk": {
+    "low": "low",
+    "medium": "medium",
+    "high": "high"
+  },
+  "agents": {
+    "label": "Agents",
+    "subtitle": "Adapters enabled on this computer",
+    "none": "No agents configured",
+    "start": "Start the daemon to see the agents.",
+    "state": {
+      "ready": "Ready",
+      "starting": "Starting…",
+      "backoff": "Retrying"
+    },
+    "waitingToRetry": "Waiting to retry",
+    "retrying_one": "Retrying · {{count}} failure",
+    "retrying_other": "Retrying · {{count}} failures",
+    "column": {
+      "agent": "Agent",
+      "status": "Status",
+      "starts": "Starts",
+      "notes": "Notes"
+    },
+    "note": {
+      "clean": "No recent failures",
+      "failures_one": "{{count}} failure in a row",
+      "failures_other": "{{count}} failures in a row",
+      "notStarted": "Not started yet",
+      "firstStart": "First start"
+    }
+  },
+  "errors": {
+    "dismiss": "Dismiss",
+    "stateAbsent": "Not set up yet",
+    "foreignServer": "The daemon belongs to another account",
+    "invalidResponse": "Invalid response from the daemon",
+    "timeout": "The daemon is not answering",
+    "transport": "Cannot reach the daemon",
+    "platform": "The state folder cannot be used",
+    "unsupported": "Not supported on this system",
+    "notRunning": "The daemon is not running",
+    "binaryMissing": "Daemon not found",
+    "spawnFailed": "The daemon could not be started",
+    "exitedBeforeReady": "The daemon exited before it was ready",
+    "notReady": "The daemon did not become ready in time",
+    "stillRunning": "The daemon is still running",
+    "unknownController": "Phone not found",
+    "unsupportedController": "This controller cannot be revoked while the daemon is running",
+    "unavailable": "The daemon cannot serve this request right now",
+    "internal": "Something went wrong"
+  },
+  "common": {
+    "empty": "—"
   }
 }

@@ -1,5 +1,5 @@
-//! Il popover: l'unica finestra dell'applicazione, mostrata e nascosta
-//! dall'icona della barra dei menu.
+//! Il popover: la finestra che l'icona della barra dei menu mostra e nasconde
+//! e che, all'occorrenza, perde il focus.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
