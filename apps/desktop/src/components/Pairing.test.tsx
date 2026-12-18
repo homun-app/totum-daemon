@@ -227,4 +227,3 @@ describe("finestra di pairing in un'altra lingua", () => {
     expect(scan).toContain("Scade fra 1:27");
   });
 });
-
