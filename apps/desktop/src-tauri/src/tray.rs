@@ -1,0 +1,171 @@
+//! L'icona nella barra dei menu: il clic sinistro mostra o nasconde il popover,
+//! il clic destro apre il menu «Open Totum» / «Quit Totum».
+
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId};
+use tauri::{App, AppHandle, PhysicalPosition, Rect, Runtime, WebviewWindow};
+use tauri_plugin_positioner::{Position, WindowExt, on_tray_event};
+
+use crate::i18n::TrayMenu;
+use crate::popover::{self, Toggle};
+
+const ID: &str = "main";
+
+const MENU_OPEN: &str = "open";
+const MENU_QUIT: &str = "quit";
+
+/// Immagine template monocromatica, nera su trasparente: su macOS il sistema
+/// la ricolora in base al tema della barra dei menu.
+///
+/// È RGBA grezzo, come lo scrive `scripts/make-icons.mjs`: tauri legge i PNG
+/// soltanto con la feature `image-png`, che l'applicazione non accende.
+const TEMPLATE: &[u8] = include_bytes!("../icons/tray-template.rgba");
+const TEMPLATE_SIZE: u32 = 44;
+
+fn template() -> Image<'static> {
+    Image::new_owned(TEMPLATE.to_vec(), TEMPLATE_SIZE, TEMPLATE_SIZE)
+}
+
+/// Crea l'icona nella barra dei menu con il suo menu.
+pub fn create<R: Runtime>(app: &mut App<R>, labels: TrayMenu) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, MENU_OPEN, labels.open, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, labels.quit, true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+
+    let builder = TrayIconBuilder::with_id(ID)
+        .menu(&menu)
+        // Il clic sinistro è del popover: il menu resta al clic destro.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            MENU_OPEN => report(show(app)),
+            // Chiude soltanto l'applicazione: il daemon non viene toccato e
+            // continua a funzionare.
+            MENU_QUIT => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            // `Position::TrayCenter` conosce la posizione dell'icona soltanto
+            // dagli eventi che le vengono inoltrati: prima si registra, poi si usa.
+            on_tray_event(tray.app_handle(), &event);
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => popover::press(tray.app_handle()),
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => report(toggle(tray.app_handle())),
+                _ => {}
+            }
+        });
+
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(template());
+
+    // Windows e Linux non hanno le immagini template: mostrano l'icona
+    // dell'applicazione, che resta leggibile sulle barre chiare e scure.
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let icon = app
+            .default_window_icon()
+            .cloned()
+            .map(Image::to_owned)
+            .unwrap_or_else(template);
+        builder.icon(icon)
+    };
+
+    builder.build(app)?;
+    Ok(())
+}
+
+/// Mostra il popover sotto l'icona: è ciò che fanno la voce «Open Totum» e un
+/// secondo avvio dell'applicazione.
+pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    reveal(app)
+}
+
+/// Comunica al plugin la posizione attuale dell'icona senza attendere un
+/// evento del mouse e la restituisce.
+fn report_position<R: Runtime>(app: &AppHandle<R>) -> Option<(TrayIconId, Rect)> {
+    let found = icon(app);
+    if let Some((id, rect)) = &found {
+        on_tray_event(
+            app,
+            &TrayIconEvent::Move {
+                id: id.clone(),
+                // Il plugin legge soltanto `rect`, che la barra riporta in
+                // pixel fisici: la posizione del cursore, qui quella
+                // dell'icona, e il fattore di scala non contano.
+                position: rect.position.to_physical::<f64>(1.0),
+                rect: *rect,
+            },
+        );
+    }
+    found
+}
+
+/// L'icona della barra con il suo rettangolo attuale, in pixel fisici.
+fn icon<R: Runtime>(app: &AppHandle<R>) -> Option<(TrayIconId, Rect)> {
+    let tray = app.tray_by_id(ID)?;
+    let rect = tray.rect().ok().flatten()?;
+    Some((tray.id().clone(), rect))
+}
+
+fn toggle<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    match popover::release(app)? {
+        Toggle::Show => reveal(app),
+        Toggle::Hide => popover::find(app)?.hide(),
+    }
+}
+
+/// Mostra il popover sotto l'icona e gli dà il focus.
+fn reveal<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let reported = report_position(app);
+    let popover = popover::find(app)?;
+    // Se la barra non ha ancora una posizione da dare al plugin, il popover
+    // resta dove si trova.
+    let placed = popover.move_window_constrained(Position::TrayCenter);
+    if let (Ok(()), Some((_, rect))) = (placed, reported) {
+        let _ = clear_of_icon(&popover, rect);
+    }
+    popover.show()?;
+    popover.set_focus()
+}
+
+/// Tiene il popover sotto l'icona. Quando sopra l'icona non c'è spazio, il
+/// plugin appoggia il bordo superiore del popover sul bordo superiore
+/// dell'icona: è ciò che accade su macOS, dove la barra dei menu copre il bordo
+/// superiore dello schermo e nasconderebbe l'intestazione del popover. Il
+/// popover scende allora fino al bordo inferiore dell'icona; se il plugin lo ha
+/// già messo sotto l'icona, non cambia nulla.
+fn clear_of_icon<R: Runtime>(popover: &WebviewWindow<R>, icon: Rect) -> tauri::Result<()> {
+    let top = popover.outer_position()?;
+    let icon_top = icon.position.to_physical::<i32>(1.0);
+    if top.y >= icon_top.y {
+        let height = icon.size.to_physical::<i32>(1.0).height;
+        popover.set_position(PhysicalPosition::new(top.x, icon_top.y + height))?;
+    }
+    Ok(())
+}
+
+// Le callback del menu e della barra non hanno un chiamante a cui restituire
+// un errore: viene diagnosticato sullo standard error.
+fn report(result: tauri::Result<()>) {
+    if let Err(error) = result {
+        eprintln!("totum-desktop: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TEMPLATE, TEMPLATE_SIZE};
+
+    #[test]
+    fn the_template_has_one_rgba_pixel_for_each_point_of_the_icon() {
+        assert_eq!(TEMPLATE.len(), (TEMPLATE_SIZE * TEMPLATE_SIZE * 4) as usize);
+    }
+}

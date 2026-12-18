@@ -1,0 +1,7 @@
+# Dipendenze e prodotti di build del frontend
+node_modules/
+dist/
+
+# Sorgenti di Rust: prodotti della compilazione e schemi generati da tauri-build
+src-tauri/target/
+src-tauri/gen/schemas/
