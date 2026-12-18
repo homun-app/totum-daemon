@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import App from "./App";
 import { ConnectionsWindow } from "./ConnectionsWindow";
 import { PairingWindow } from "./PairingWindow";
+import { WelcomeWindow } from "./WelcomeWindow";
 import "./i18n";
 import { plain } from "./testutils";
 
@@ -48,5 +49,21 @@ describe("finestra di pairing", () => {
     expect(html).not.toContain("Scan this code");
     expect(html).not.toContain("Codes match");
     expect(html).not.toContain("The phone channel is off");
+  });
+});
+
+describe("finestra di benvenuto", () => {
+  it("rende il primo passo prima della prima risposta del processo, senza chiedere nulla", () => {
+    const html = plain(renderToString(<WelcomeWindow />));
+
+    // Il primo passo non dipende dal daemon né dalle letture del processo:
+    // il logo, la lingua e «Get started» ci sono subito.
+    expect(html).toContain("All your agents. One place.");
+    expect(html).toContain(">Get started</button>");
+    expect(html).toContain('aria-label="Step 1 of 3"');
+    expect(html).not.toContain("Set up this computer");
+    expect(html).not.toContain("Pair your phone");
+    expect(html).not.toContain("Stopped");
+    expect(html).not.toContain("Only partly set up");
   });
 });

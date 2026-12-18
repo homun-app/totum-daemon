@@ -45,6 +45,17 @@
         "decorations": true,
         "resizable": false,
         "visible": false
+      },
+      {
+        "label": "welcome",
+        "title": "Welcome to Totum",
+        "url": "welcome.html",
+        "width": 420,
+        "height": 600,
+        "center": true,
+        "decorations": true,
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {

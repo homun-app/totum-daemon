@@ -3,6 +3,11 @@
 // scansionare, la conferma locale e l'esito. Mostra soltanto ciò che il
 // processo Rust le dà: il QR è un disegno, mai l'URI.
 //
+// Da DA5 lo stesso componente sta nel terzo passo del benvenuto: lì, col
+// canale spento, il riquadro offre il pulsante che accende l'ascolto con il
+// percorso delle impostazioni (`onEnableChannel`) invece del comando da
+// terminale, e non c'è «Close» — la finestra ha già «Skip for now».
+//
 // In conferma il focus va al titolo, non al pulsante: «Codes match, connect»
 // non si preme per sbaglio con Invio, e «Decline» viene prima nell'ordine di
 // tabulazione.
@@ -38,6 +43,15 @@ export type PairingProps = {
   onNewCode: () => void;
   onClose: () => void;
   onOpenConnections: () => void;
+  /** L'utente vuole accendere l'ascolto del canale: il percorso delle
+   * impostazioni, con la sua conferma. Assente, il riquadro mostra il comando
+   * da terminale come in DA3. */
+  onEnableChannel?: (() => void) | null;
+  /** L'ascolto sta cambiando: il pulsante attende. */
+  channelBusy?: boolean;
+  /** Mostra «Close» dove l'esito non ha un'associazione: la finestra che ha
+   * già un altro modo di uscire lo omette. */
+  closable?: boolean;
 };
 
 /** Porta il focus al titolo quando la conferma si presenta: l'utente deve
@@ -65,6 +79,9 @@ export function Pairing({
   onNewCode,
   onClose,
   onOpenConnections,
+  onEnableChannel = null,
+  channelBusy = false,
+  closable = true,
 }: PairingProps) {
   const { t } = useTranslation();
   const title = useConfirmationTitle(status?.state);
@@ -80,13 +97,20 @@ export function Pairing({
             <button type="button" className="button button--primary" onClick={onNewCode}>
               {t("pairing.outcome.newCode")}
             </button>
-            <button type="button" className="button" onClick={onClose}>
-              {t("pairing.outcome.close")}
-            </button>
+            {closable && (
+              <button type="button" className="button" onClick={onClose}>
+                {t("pairing.outcome.close")}
+              </button>
+            )}
           </Actions>
         </Centered>
       ) : (
-        <Gate daemon={daemon} busy={busy} />
+        <Gate
+          daemon={daemon}
+          busy={busy}
+          onEnableChannel={onEnableChannel}
+          channelBusy={channelBusy}
+        />
       );
   } else {
     switch (status?.state) {
@@ -179,9 +203,11 @@ export function Pairing({
                   <button type="button" className="button button--primary" onClick={onNewCode}>
                     {t("pairing.outcome.newCode")}
                   </button>
-                  <button type="button" className="button" onClick={onClose}>
-                    {t("pairing.outcome.close")}
-                  </button>
+                  {closable && (
+                    <button type="button" className="button" onClick={onClose}>
+                      {t("pairing.outcome.close")}
+                    </button>
+                  )}
                 </>
               )}
             </Actions>
@@ -301,8 +327,19 @@ function Ring({ fraction: left }: { fraction: number }) {
 }
 
 /** Prima dell'apertura: il daemon deve essere in esecuzione col canale del
- * telefono acceso. L'applicazione non lo accende da sola (DA3). */
-function Gate({ daemon, busy }: { daemon: DaemonView | null; busy: boolean }) {
+ * telefono acceso. In DA3 l'applicazione non lo accende da sola e mostra il
+ * comando; nel benvenuto (DA5) lo accende con il percorso delle impostazioni. */
+function Gate({
+  daemon,
+  busy,
+  onEnableChannel,
+  channelBusy,
+}: {
+  daemon: DaemonView | null;
+  busy: boolean;
+  onEnableChannel: (() => void) | null;
+  channelBusy: boolean;
+}) {
   const { t } = useTranslation();
   if (daemon === null || busy) {
     return (
@@ -330,11 +367,24 @@ function Gate({ daemon, busy }: { daemon: DaemonView | null; busy: boolean }) {
       <section className="pairing__box" aria-labelledby="pairing-channel-title">
         <h1 className="pairing__boxTitle" id="pairing-channel-title">
           <DashedCircleIcon className="icon icon--warning" />
-          {t("pairing.channelOff.title")}
+          {onEnableChannel === null ? t("pairing.channelOff.title") : t("settings.channel.network")}
         </h1>
         <p className="pairing__detail">{t("pairing.channelOff.body")}</p>
-        <p className="pairing__detail">{t("pairing.channelOff.command")}</p>
-        <code className="pairing__command">{t("pairing.channelOff.commandLine")}</code>
+        {onEnableChannel === null ? (
+          <>
+            <p className="pairing__detail">{t("pairing.channelOff.command")}</p>
+            <code className="pairing__command">{t("pairing.channelOff.commandLine")}</code>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="button button--primary"
+            disabled={channelBusy}
+            onClick={onEnableChannel}
+          >
+            {t("settings.channel.turnOn")}
+          </button>
+        )}
         <p className="pairing__note">{t("pairing.channelOff.waiting")}</p>
       </section>
     );

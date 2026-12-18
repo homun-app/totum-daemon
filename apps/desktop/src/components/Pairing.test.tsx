@@ -198,6 +198,36 @@ describe("prima dell'apertura", () => {
     expect(html).not.toContain("Scan this code");
   });
 
+  it("con un modo per accendere il canale, il riquadro lo offre al posto del comando", () => {
+    const off = { ...running(), channel: { state: "off" as const } };
+    const html = gate(off, { onEnableChannel: noop });
+
+    // Nel benvenuto (DA5) il riquadro si chiama come nelle impostazioni e ha
+    // il pulsante del percorso di DA4, non il comando da terminale.
+    expect(html).toContain("Let phones connect over the network");
+    expect(html).toContain("Phones reach this computer through the TLS channel, which is off.");
+    expect(html).toContain(">Turn on</button>");
+    expect(html).toContain("Pairing starts by itself here as soon as the channel is on.");
+    expect(html).not.toContain("totum channel enable");
+    expect(html).not.toContain("The phone channel is off");
+    expect(html).not.toContain("Scan this code");
+    // Mentre l'ascolto cambia, il pulsante attende.
+    expect(gate(off, { onEnableChannel: noop, channelBusy: true })).toContain(
+      'class="button button--primary" disabled="">Turn on</button>',
+    );
+  });
+
+  it("senza «Close» quando la finestra ha già un altro modo di uscire", () => {
+    const expired = ended("expired", "expired");
+    const embedded = pair(expired, { closable: false });
+    expect(embedded).toContain(">New code</button>");
+    expect(embedded).not.toContain(">Close</button>");
+    // Il «Done» dell'associazione riuscita resta: è lui a concludere.
+    expect(pair(confirmed, { closable: false })).toContain(">Done</button>");
+    // Di default la finestra di pairing ha il suo «Close».
+    expect(pair(expired)).toContain(">Close</button>");
+  });
+
   it("un rifiuto dell'apertura si legge dal suo motivo", () => {
     const html = gate(running(), {
       error: { kind: "pairing", reason: "alreadyOpen", message: "una finestra di pairing è già viva" },

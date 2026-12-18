@@ -1697,3 +1697,306 @@ body {
   gap: 8px;
   color: var(--color-text-secondary);
 }
+
+/* --- avvio al login: le righe sotto l'interruttore (DA5) ------------------- */
+
+/* Ciò che lo stato letto dal sistema aggiunge alla nota: l'impostazione
+   parziale, l'elemento spento nelle impostazioni di sistema, una diagnosi. */
+.autostart__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--color-attention-text);
+}
+
+.autostart__line--error {
+  color: var(--color-danger);
+}
+
+/* La diagnosi tecnica va sotto, nel colore delle note. */
+.autostart__detail {
+  flex-basis: 100%;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Un'azione dentro una riga di testo: sottolineata, senza cornice. */
+.linkbutton {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.linkbutton:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.linkbutton:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
+/* --- finestra di benvenuto (420×600, DA5) ---------------------------------- */
+
+.welcome {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  background: var(--color-background);
+}
+
+.welcome__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 28px 30px 22px;
+}
+
+.welcome__body--center {
+  align-items: center;
+  text-align: center;
+}
+
+.welcome__mascot {
+  flex: none;
+  width: 96px;
+  height: 96px;
+  margin-top: 26px;
+  color: var(--color-accent);
+}
+
+.welcome__tagline {
+  max-width: 300px;
+  margin: 16px 0 0;
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  text-wrap: balance;
+}
+
+.welcome__lead {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.welcome__body--center .welcome__lead {
+  max-width: 330px;
+}
+
+.welcome__lead--start {
+  margin: 6px 0 14px;
+  text-align: left;
+}
+
+.welcome__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.welcome__head {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 24px 30px 0;
+  text-align: center;
+}
+
+.welcome__footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 16px;
+}
+
+.welcome__footer--pairing {
+  gap: 12px;
+  padding: 10px 30px 18px;
+}
+
+.welcome__primary.button--primary {
+  width: 100%;
+  height: 44px;
+  font-size: 14px;
+}
+
+.welcome__language {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.welcome__language .select {
+  height: 28px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.welcome__dots {
+  display: flex;
+  gap: 6px;
+}
+
+.welcome__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--color-border-strong);
+}
+
+.welcome__dot--active {
+  width: 18px;
+  background: var(--color-accent);
+}
+
+.welcome__skip {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: 500 13px var(--font-family);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.welcome__skip:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
+/* Il secondo passo: una riga per cosa, con il glifo, il testo e il controllo
+   — o lo stato — a destra. */
+.setup {
+  display: flex;
+  flex-direction: column;
+}
+
+.setup__row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.setup__tile {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--color-active);
+  color: var(--color-accent);
+}
+
+.setup__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.setup__label {
+  font-weight: 500;
+}
+
+.setup__note {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.setup__note .linkbutton,
+.setup__result .linkbutton {
+  font-size: 12px;
+}
+
+.setup__control {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: 45%;
+}
+
+.setup__state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  text-align: right;
+}
+
+.setup__state--done {
+  color: var(--color-running);
+}
+
+.setup__state--error {
+  color: var(--color-attention-text);
+}
+
+.setup__result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--color-text-secondary);
+}
+
+.setup__result--done {
+  color: var(--color-running);
+}
+
+.setup__result--error {
+  color: var(--color-attention-text);
+}
+
+/* Il pairing dentro il terzo passo è più stretto: la finestra ha anche il
+   titolo e «Skip for now». */
+.welcome > .pairing {
+  flex: 1;
+  min-height: 0;
+}
+
+.welcome > .pairing .pairing__stack {
+  gap: 10px;
+  padding: 12px 30px 8px;
+}
+
+/* Lo stato con la sua diagnosi: l'etichetta e, sotto, il dettaglio tecnico. */
+.setup__stateText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.setup__detail {
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}

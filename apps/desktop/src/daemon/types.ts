@@ -36,6 +36,8 @@ export type ErrorKind =
   | "adaptersConfig"
   | "marketplace"
   | "pluginCommand"
+  | "autostart"
+  | "autostartForeign"
   | "internal";
 
 export type DaemonView =

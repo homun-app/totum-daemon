@@ -1,5 +1,5 @@
 //! I comandi Tauri della webview: ciò che le finestre possono chiedere al
-//! processo Rust (DA2, DA3, DA4).
+//! processo Rust (DA2, DA3, DA4, DA5).
 //!
 //! `daemon_status`, `pairing_status` e `settings_get` restituiscono l'ultima
 //! vista senza toccare il canale; gli altri comandi parlano con il daemon e
@@ -26,6 +26,12 @@
 //! eseguono i flussi — il plugin di Claude Code, poi la voce in
 //! `adapters.json` con lo schema di DA4. Anche qui la conferma è già stata
 //! data dall'utente nella webview.
+//!
+//! Il primo avvio (DA5) ha l'avvio al login — `autostart_status` legge le due
+//! registrazioni dal sistema, `autostart_set` le accende o le spegne —, il
+//! permesso delle notifiche e i due comandi che chiudono o riaprono il
+//! benvenuto: `onboarding_finish` e `show_welcome` sono gli unici a cambiare
+//! `onboarding`, e lo fanno scrivendo il documento prima.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -33,13 +39,16 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::agents::{self, Agent, AgentsView, Places};
+use crate::autostart::{self, AutostartView};
 use crate::connections;
 use crate::daemon::{
     self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonError,
     DaemonView, Monitor, ResetView,
 };
+use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
-use crate::settings::{SettingsPatch, SettingsView, Store};
+use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
+use crate::welcome;
 
 /// Evento con la vista nuova, emesso soltanto quando la vista cambia.
 pub const STATUS_EVENT: &str = "daemon-status";
@@ -144,7 +153,9 @@ pub async fn settings_set(
 ) -> Result<SettingsView, CommandError> {
     let store = store.inner().clone();
     on_worker(move || {
-        let settings = patch.into_settings();
+        // Il primo avvio non è delle preferenze che la webview cambia: resta
+        // quello che è.
+        let settings = patch.into_settings(store.current().onboarding);
         settings
             .save(store.path())
             .map_err(|error| CommandError::internal(error.to_string()))?;
@@ -190,6 +201,94 @@ pub async fn reset_identity(monitor: State<'_, Arc<Monitor>>) -> Result<ResetVie
         daemon::reset_identity(&monitor, daemon::daemon_binary).map_err(CommandError::from)
     })
     .await
+}
+
+/// Lo stato dell'avvio al login (DA5), letto ora dal sistema: le due
+/// registrazioni — il daemon e l'applicazione — e come le mostra l'interruttore.
+#[tauri::command]
+pub async fn autostart_status() -> Result<AutostartView, CommandError> {
+    on_worker(|| Ok(autostart::Autostart::current(daemon::daemon_binary)?.status())).await
+}
+
+/// Accende o spegne l'avvio al login (DA5). Accendere registra il daemon con le
+/// primitive della libreria di `totum autostart` e l'applicazione con il
+/// meccanismo del sistema, rifacendo ciò che manca; spegnere toglie entrambe e
+/// non ferma il daemon in esecuzione. Al ritorno lo stato riletto; un errore è
+/// tipizzato, mai un codice grezzo.
+#[tauri::command]
+pub async fn autostart_set(enabled: bool) -> Result<AutostartView, CommandError> {
+    on_worker(move || {
+        let autostart = autostart::Autostart::current(daemon::daemon_binary)?;
+        autostart.set(enabled).map_err(DaemonError::Autostart)?;
+        Ok(autostart.status())
+    })
+    .await
+}
+
+/// Apre gli elementi di accesso nelle impostazioni di sistema (DA5): su macOS
+/// è dove l'utente riaccende Totum dopo averlo spento da lì.
+#[tauri::command]
+pub fn autostart_open_login_items() -> Result<(), CommandError> {
+    autostart::open_login_items()
+        .map_err(DaemonError::Autostart)
+        .map_err(CommandError::from)
+}
+
+/// Il permesso delle notifiche come lo riporta il plugin (DA5).
+#[tauri::command]
+pub fn notification_permission(app: AppHandle) -> Result<Permission, CommandError> {
+    notifications::permission(&app).map_err(CommandError::internal)
+}
+
+/// Chiede il permesso delle notifiche al plugin (DA5) e riporta la risposta.
+#[tauri::command]
+pub fn notification_request(app: AppHandle) -> Result<Permission, CommandError> {
+    notifications::request_permission(&app).map_err(CommandError::internal)
+}
+
+/// Il primo avvio è concluso (DA5): «Skip for now» oppure il telefono
+/// associato. Il benvenuto non si apre più all'avvio e la finestra si chiude.
+#[tauri::command]
+pub async fn onboarding_finish(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), CommandError> {
+    let store = store.inner().clone();
+    on_worker(move || {
+        change_onboarding(&app, &store, Onboarding::Done)?;
+        welcome::close(&app);
+        Ok(())
+    })
+    .await
+}
+
+/// «Show the welcome again» (DA5): rimette il primo avvio in attesa e apre la
+/// finestra dal suo primo passo.
+#[tauri::command]
+pub async fn show_welcome(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), CommandError> {
+    let store = store.inner().clone();
+    on_worker(move || {
+        change_onboarding(&app, &store, Onboarding::Pending)?;
+        welcome::show(&app).map_err(|error| CommandError::internal(error.to_string()))
+    })
+    .await
+}
+
+/// Scrive lo stato del primo avvio nel documento e, se riesce, lo cambia e lo
+/// annuncia a tutte le finestre: è l'unico modo per cambiare `onboarding`.
+fn change_onboarding(
+    app: &AppHandle,
+    store: &Store,
+    onboarding: Onboarding,
+) -> Result<SettingsView, CommandError> {
+    let view = store
+        .set_onboarding(onboarding)
+        .map_err(|error| CommandError::internal(error.to_string()))?;
+    crate::settings_changed(app, &view);
+    Ok(view)
 }
 
 /// «Quit Totum», dal popover come dal menu dell'icona: chiude soltanto

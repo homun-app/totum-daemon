@@ -273,6 +273,13 @@ Un solo interruttore, «Start Totum at login» («Keeps your phone in touch afte
 - `windows-sys` (solo Windows) con la feature del registro, alla versione già usata dal daemon.
 - Linux: nessuna, il file `.desktop` è testo.
 
+### Note di revisione
+
+- `tauri-plugin-notification`, sui sistemi desktop, non ha un permesso da chiedere: `request_permission` e `permission_state` rispondono sempre `granted`, come dice la sua documentazione. «Allow…» interpella il plugin e la riga dice «Allowed»; su macOS è il sistema a chiedere alla prima notifica, come già in DA3, e «Turned off in System Settings» resta previsto ma non è prodotto dal plugin. Una domanda e una lettura vere su macOS richiedono `UNUserNotificationCenter` e una decisione del proprietario (AD-055).
+- Una registrazione che c'è ma non funziona — un oggetto estraneo al posto suo, o una registrazione systemd di Totum rimasta incompleta — conta come mancante: l'interruttore è acceso con «Only partly set up», la diagnosi resta in una riga e «Repair» rifà ciò che si può rifare.
+- Nel terzo passo il pairing non ha «Close»: la finestra ha già «Skip for now».
+- Un avvio al login rifiutato lascia il benvenuto sul secondo passo, con l'errore: la scelta è dell'utente, che può cambiarla o riprovare. Un agente che non si collega, invece, non blocca: la riga lo dice e «Continue» va avanti.
+
 ### Prove
 
 - Rust: composizione e proprietà del file `.desktop` su cartella temporanea (scritto, riconosciuto, file estraneo intatto); stato combinato daemon + app (acceso, parziale, spento) con le primitive di `autostart` su un `Layout` temporaneo, mai il profilo reale; `onboarding` letto e scritto, valore mancante → `pending`; macOS fuori da un pacchetto → «not in a bundle» senza chiamare `SMAppService`.

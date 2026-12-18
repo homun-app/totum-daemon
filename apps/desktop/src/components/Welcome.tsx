@@ -1,0 +1,423 @@
+// La finestra di benvenuto (420×600, DA5) nei suoi tre passi: il benvenuto con
+// la lingua, la preparazione del computer — notifiche, avvio al login, daemon
+// e agenti — e il telefono, col pairing di DA3 dentro la finestra. Mostra
+// soltanto ciò che dicono il processo e i comandi: la riga del daemon segue la
+// vista, quella degli agenti il rilevamento e l'avanzamento, e una riga che
+// non riesce lo dice senza fermare il resto. Le scelte si applicano con
+// «Continue»; il terzo passo è il pairing, con «Skip for now».
+
+import type { ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import type { AgentId, AgentRow } from "../agents/types";
+import { connectable, joinNames, notes } from "../autostart/format";
+import type { AutostartView } from "../autostart/types";
+import type { CommandError, DaemonView } from "../daemon/types";
+import { INSTALLED, type InstalledLanguage } from "../i18n";
+import type { NotificationPermission } from "../notifications/types";
+import { selectableLanguage } from "../settings/format";
+import type { Language, SettingsView } from "../settings/types";
+import { AutostartNotes } from "./AutostartNotes";
+import {
+  AgentsIcon,
+  BellIcon,
+  CheckIcon,
+  Mascot,
+  PowerIcon,
+  PulseIcon,
+  StatusDot,
+  WarningIcon,
+} from "./Icons";
+import { ErrorNotice } from "./ErrorNotice";
+import { Switch } from "./Switch";
+import { stateLabel } from "./status";
+
+export type WelcomeStep = 1 | 2 | 3;
+
+/** L'avanzamento del collegamento degli agenti: quale è in corso, quali sono
+ * collegati e quali non si sono collegati. */
+export type AgentProgress = {
+  connecting: AgentId | null;
+  done: AgentId[];
+  failed: AgentId[];
+};
+
+/** Il secondo passo, «Set up this computer». */
+export type SetupProps = {
+  daemon: DaemonView | null;
+  /** L'errore dell'ultimo avvio, se c'è. */
+  daemonError: CommandError | null;
+  onStart: () => void;
+  /** Il permesso delle notifiche; `null` finché il processo non lo ha detto. */
+  permission: NotificationPermission | null;
+  permissionBusy: boolean;
+  onAllow: () => void;
+  /** L'interruttore dell'avvio al login, acceso di default. */
+  login: boolean;
+  onLogin: (on: boolean) => void;
+  /** Lo stato dell'avvio al login, letto dopo «Continue»; `null` prima. */
+  autostart: AutostartView | null;
+  /** Le righe degli agenti; `null` finché il processo non le ha lette. */
+  agents: AgentRow[] | null;
+  connectAgents: boolean;
+  onConnectAgents: (on: boolean) => void;
+  progress: AgentProgress;
+  onShowExact: () => void;
+  onOpenAgents: () => void;
+  onOpenLoginItems: () => void;
+  /** «Continue» sta applicando le scelte. */
+  busy: boolean;
+  error: CommandError | null;
+  onContinue: () => void;
+};
+
+export type WelcomeProps = {
+  step: WelcomeStep;
+  settings: SettingsView;
+  onLanguage: (language: Language) => void;
+  onGetStarted: () => void;
+  /** Un dialogo modale è aperto: la finestra non prende il focus. */
+  dialog?: ReactNode;
+  /** Il secondo passo; assente negli altri. */
+  setup?: SetupProps;
+  /** Il terzo passo, il pairing di DA3; assente negli altri. */
+  pairing?: ReactNode;
+  /** «Skip for now», o «Done» dopo l'associazione. */
+  onSkip: () => void;
+};
+
+export function Welcome({
+  step,
+  settings,
+  onLanguage,
+  onGetStarted,
+  dialog = null,
+  setup,
+  pairing,
+  onSkip,
+}: WelcomeProps) {
+  const { t } = useTranslation();
+
+  let body: ReactNode;
+  if (step === 1) {
+    body = (
+      <main className="welcome__body welcome__body--center">
+        <Mascot className="welcome__mascot" />
+        <h1 className="welcome__tagline">{t("popover.tagline")}</h1>
+        <p className="welcome__lead">{t("welcome.intro")}</p>
+        <div className="welcome__footer">
+          <button
+            type="button"
+            className="button button--primary welcome__primary"
+            onClick={onGetStarted}
+          >
+            {t("welcome.getStarted")}
+          </button>
+          <label className="welcome__language">
+            <span>{t("settings.language.label")}</span>
+            <select
+              className="select welcome__select"
+              value={selectableLanguage(settings)}
+              onChange={(event) => onLanguage(event.target.value as InstalledLanguage)}
+            >
+              {INSTALLED.map((code) => (
+                <option key={code} value={code}>
+                  {t(`settings.language.names.${code}`)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Dots step={1} />
+        </div>
+      </main>
+    );
+  } else if (step === 2) {
+    body = (
+      <main className="welcome__body">
+        <h1 className="welcome__title">{t("welcome.setup.title")}</h1>
+        <p className="welcome__lead welcome__lead--start">{t("welcome.setup.intro")}</p>
+        {setup !== undefined && <Setup {...setup} />}
+      </main>
+    );
+  } else {
+    body = (
+      <>
+        <header className="welcome__head">
+          <h1 className="welcome__title">{t("welcome.pairing.title")}</h1>
+          <p className="welcome__lead">{t("welcome.pairing.intro")}</p>
+        </header>
+        {pairing}
+        <div className="welcome__footer welcome__footer--pairing">
+          <button type="button" className="welcome__skip" onClick={onSkip}>
+            {t("welcome.pairing.skip")}
+          </button>
+          <Dots step={3} />
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="welcome" inert={dialog !== null}>
+        {body}
+      </div>
+      {dialog}
+    </>
+  );
+}
+
+/** I tre puntini del passo: quello corrente più lungo e acceso. */
+function Dots({ step }: { step: WelcomeStep }) {
+  const { t } = useTranslation();
+  return (
+    <div className="welcome__dots" role="img" aria-label={t("welcome.steps", { step, total: 3 })}>
+      {[1, 2, 3].map((index) => (
+        <span
+          key={index}
+          className={`welcome__dot${index === step ? " welcome__dot--active" : ""}`}
+        />
+      ))}
+    </div>
+  );
+}
+
+function Setup(props: SetupProps) {
+  const { t } = useTranslation();
+  const candidates = connectable(props.agents);
+  return (
+    <>
+      {props.error !== null && <ErrorNotice error={props.error} />}
+      <div className="setup">
+        <SetupRow
+          icon={<BellIcon />}
+          label={t("welcome.setup.notifications.label")}
+          note={t("welcome.setup.notifications.note")}
+        >
+          {props.permission === "granted" ? (
+            <State tone="done">
+              <CheckIcon />
+              {t("welcome.setup.notifications.allowed")}
+            </State>
+          ) : props.permission === "denied" ? (
+            <State tone="off">{t("welcome.setup.notifications.denied")}</State>
+          ) : (
+            <button
+              type="button"
+              className="button button--small button--primary"
+              disabled={props.busy || props.permissionBusy}
+              onClick={props.onAllow}
+            >
+              {t("welcome.setup.notifications.allow")}
+            </button>
+          )}
+        </SetupRow>
+
+        <SetupRow
+          icon={<PowerIcon />}
+          label={t("autostart.label")}
+          note={
+            <>
+              {t("autostart.note")}
+              {props.autostart !== null && (
+                <AutostartNotes
+                  notes={notes(props.autostart)}
+                  busy={props.busy}
+                  onOpenLoginItems={props.onOpenLoginItems}
+                />
+              )}
+            </>
+          }
+        >
+          <Switch
+            id="welcome-login"
+            checked={props.login}
+            disabled={props.busy}
+            onChange={props.onLogin}
+          />
+        </SetupRow>
+
+        <SetupRow
+          icon={<PulseIcon />}
+          label={t("welcome.setup.daemon.label")}
+          note={t("welcome.setup.daemon.note")}
+        >
+          <DaemonControl {...props} />
+        </SetupRow>
+
+        {candidates.length > 0 && (
+          <SetupRow
+            icon={<AgentsIcon />}
+            label={t("welcome.setup.agents.label")}
+            note={<AgentsNote {...props} candidates={candidates} />}
+          >
+            <Switch
+              id="welcome-agents"
+              checked={props.connectAgents}
+              disabled={props.busy || attempted(props.progress)}
+              onChange={props.onConnectAgents}
+            />
+          </SetupRow>
+        )}
+      </div>
+      <div className="welcome__footer">
+        <button
+          type="button"
+          className="button button--primary welcome__primary"
+          disabled={props.busy}
+          onClick={props.onContinue}
+        >
+          {t("welcome.setup.continue")}
+        </button>
+        <Dots step={2} />
+      </div>
+    </>
+  );
+}
+
+/** Una riga del secondo passo: il glifo, il testo con la sua nota e il
+ * controllo — o lo stato — a destra. */
+function SetupRow({
+  icon,
+  label,
+  note,
+  children,
+}: {
+  icon: ReactNode;
+  label: string;
+  note?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="setup__row">
+      <span className="setup__tile" aria-hidden="true">
+        {icon}
+      </span>
+      <div className="setup__text">
+        <div className="setup__label">{label}</div>
+        {note !== undefined && <div className="setup__note">{note}</div>}
+      </div>
+      <div className="setup__control">{children}</div>
+    </div>
+  );
+}
+
+function State({ tone, children }: { tone: "done" | "pending" | "off"; children: ReactNode }) {
+  return (
+    <span className={`setup__state setup__state--${tone}`} role="status">
+      {children}
+    </span>
+  );
+}
+
+/** La riga del daemon segue la vista: in avvio, fatto, oppure lo stato — o
+ * l'errore dell'ultimo avvio — con «Try again», lo stesso percorso di DA2. */
+function DaemonControl({ daemon, daemonError, busy, onStart }: SetupProps) {
+  const { t } = useTranslation();
+  if (daemon === null || daemon.state === "starting" || daemon.state === "stopping") {
+    return (
+      <State tone="pending">
+        <StatusDot tone="pending" />
+        {t(`daemon.status.${daemon === null ? "starting" : daemon.state}`)}
+      </State>
+    );
+  }
+  if (daemon.state === "running") {
+    return (
+      <State tone="done">
+        <CheckIcon />
+        {t("pairing.outcome.done")}
+      </State>
+    );
+  }
+  const failure =
+    daemonError ?? (daemon.state === "error" ? { kind: daemon.kind, message: daemon.message } : null);
+  return (
+    <span className="setup__state setup__state--error" role="alert">
+      {failure === null ? <StatusDot tone="stopped" /> : <WarningIcon />}
+      <span className="setup__stateText">
+        {failure === null ? stateLabel(daemon, t) : t(`errors.${failure.kind}`)}
+        {failure !== null && failure.message !== "" && (
+          <span className="setup__detail">{failure.message}</span>
+        )}
+      </span>
+      <button type="button" className="button button--small" disabled={busy} onClick={onStart}>
+        {t("agentsPage.tryAgain")}
+      </button>
+    </span>
+  );
+}
+
+/** Almeno un collegamento è stato tentato: da allora l'interruttore non
+ * cambia più nulla. */
+function attempted(progress: AgentProgress): boolean {
+  return progress.connecting !== null || progress.done.length > 0 || progress.failed.length > 0;
+}
+
+/** La riga degli agenti: quelli trovati, poi l'avanzamento — quale si sta
+ * collegando, quali sono collegati e quali non si sono collegati, con la
+ * via per completarli dagli Agents — e, prima di «Continue», le modifiche
+ * esatte. */
+function AgentsNote({
+  progress,
+  busy,
+  onShowExact,
+  onOpenAgents,
+  candidates,
+}: SetupProps & { candidates: AgentRow[] }) {
+  const { t } = useTranslation();
+  const name = (id: AgentId): string => t(`agentsPage.names.${id}`);
+  const and = t("common.and");
+  return (
+    <>
+      <div>
+        {t("welcome.setup.agents.found", {
+          count: candidates.length,
+          names: joinNames(
+            candidates.map((row) => name(row.id)),
+            and,
+          ),
+        })}
+      </div>
+      {progress.connecting !== null && (
+        <div className="setup__result" role="status">
+          <StatusDot tone="pending" />
+          {t("welcome.setup.agents.connecting", { name: name(progress.connecting) })}
+        </div>
+      )}
+      {progress.done.length > 0 && (
+        <div className="setup__result setup__result--done">
+          <CheckIcon />
+          {t("welcome.setup.agents.done", {
+            count: progress.done.length,
+            names: joinNames(
+              progress.done.map(name),
+              and,
+            ),
+          })}
+        </div>
+      )}
+      {progress.failed.length > 0 && (
+        <div className="setup__result setup__result--error" role="alert">
+          <WarningIcon />
+          <span>
+            {t("welcome.setup.agents.failed", {
+              count: progress.failed.length,
+              names: joinNames(
+                progress.failed.map(name),
+                and,
+              ),
+            })}
+          </span>
+          <button type="button" className="linkbutton" disabled={busy} onClick={onOpenAgents}>
+            {t("welcome.setup.agents.openAgents")}
+          </button>
+        </div>
+      )}
+      {!attempted(progress) && (
+        <button type="button" className="linkbutton" disabled={busy} onClick={onShowExact}>
+          {t("agentsPage.sheet.showExact")}
+        </button>
+      )}
+    </>
+  );
+}

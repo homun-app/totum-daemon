@@ -1,4 +1,4 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b): l'applicazione
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5): l'applicazione
 //! Tauri 2 che vive nella barra dei menu e governa il daemon dal canale
 //! amministrativo.
 //!
@@ -31,6 +31,13 @@
 //!   ufficiali di `claude plugin` e scrive le voci di `adapters.json` con lo
 //!   schema di DA4, fermando e riavviando il daemon; la webview riceve le
 //!   righe e le modifiche esatte.
+//! - Il primo avvio (DA5) è la finestra `welcome`, in tre passi: il benvenuto
+//!   con la lingua, la preparazione del computer — notifiche, avvio al login,
+//!   daemon e agenti — e il telefono. Si apre all'avvio finché `onboarding` è
+//!   in attesa in `settings.json`; chiuderla a metà non lo conclude. Da
+//!   «Show the welcome again» torna. L'avvio al login è un interruttore solo,
+//!   che registra il daemon con le primitive della libreria e l'applicazione
+//!   con il meccanismo del sistema ([`autostart`]).
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -48,6 +55,7 @@
 /// Gli agenti che l'applicazione collega (DA4b): pubblici per le prove di
 /// flusso, che li guidano come i comandi Tauri.
 pub mod agents;
+pub mod autostart;
 mod commands;
 mod connections;
 pub mod daemon;
@@ -57,6 +65,7 @@ pub mod pairing;
 mod popover;
 mod settings;
 mod tray;
+mod welcome;
 
 use std::sync::Arc;
 
@@ -64,7 +73,7 @@ use tauri::{Emitter, Manager, RunEvent};
 
 use crate::daemon::{DaemonView, Monitor};
 use crate::pairing::Watcher;
-use crate::settings::Store;
+use crate::settings::{Onboarding, Store};
 
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
@@ -94,6 +103,13 @@ pub fn run() {
             commands::current_page,
             commands::settings_get,
             commands::settings_set,
+            commands::autostart_status,
+            commands::autostart_set,
+            commands::autostart_open_login_items,
+            commands::notification_permission,
+            commands::notification_request,
+            commands::onboarding_finish,
+            commands::show_welcome,
             commands::channel_config,
             commands::set_channel,
             commands::reset_identity,
@@ -137,6 +153,18 @@ pub fn run() {
             app.manage(tray::Current::default());
             app.manage(Arc::new(Watcher::new(app.handle().clone())));
             tray::refresh(app.handle());
+
+            // Il primo avvio (DA5): finché il benvenuto è in attesa, ogni
+            // avvio lo mostra — anche se la volta prima è stato chiuso a
+            // metà. Un benvenuto che non si mostra non ferma l'applicazione:
+            // l'icona e il popover funzionano sempre.
+            if app
+                .try_state::<Arc<Store>>()
+                .is_some_and(|store| store.current().onboarding == Onboarding::Pending)
+                && let Err(error) = welcome::show(app.handle())
+            {
+                eprintln!("totum-desktop: benvenuto non mostrato: {error}");
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -163,6 +191,14 @@ pub fn run() {
             {
                 api.prevent_close();
                 pairing::window::close(window.app_handle());
+            }
+            // Chiudere il benvenuto non lo conclude: la finestra si nasconde e
+            // riappare al prossimo avvio, finché non è saltato o completato.
+            if window.label() == welcome::LABEL
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                welcome::close(window.app_handle());
             }
         })
         .build(tauri::generate_context!())
@@ -230,6 +266,7 @@ fn settings_changed(app: &tauri::AppHandle, view: &settings::SettingsView) {
             for retitled in [
                 connections::retitle(app, &labels),
                 pairing::window::retitle(app, &labels),
+                welcome::retitle(app, &labels),
             ] {
                 if let Err(error) = retitled {
                     eprintln!("totum-desktop: {error}");

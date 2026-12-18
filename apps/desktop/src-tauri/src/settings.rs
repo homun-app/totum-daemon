@@ -2,11 +2,16 @@
 //! configurazione dell'applicazione, letto all'avvio e scritto in modo atomico.
 //!
 //! Il documento è `{ "schemaVersion": 1, "language": …, "appearance": …,
-//! "notifications": { … } }` e si legge in modo tollerante: un documento di un
-//! altro schema, illeggibile o che non è un oggetto vale come assente — i valori
-//! iniziali, senza errore bloccante — mentre dentro uno schema compreso ogni
-//! campo mancante o non valido prende il proprio valore iniziale e i campi
-//! sconosciuti vengono ignorati.
+//! "notifications": { … }, "onboarding": … }` e si legge in modo tollerante: un
+//! documento di un altro schema, illeggibile o che non è un oggetto vale come
+//! assente — i valori iniziali, senza errore bloccante — mentre dentro uno
+//! schema compreso ogni campo mancante o non valido prende il proprio valore
+//! iniziale e i campi sconosciuti vengono ignorati.
+//!
+//! Da DA5 il documento porta anche lo stato del primo avvio — `onboarding`,
+//! `pending` finché il benvenuto non è completato o saltato — che cambia
+//! soltanto con [`Store::set_onboarding`] e mai da un cambiamento delle altre
+//! preferenze.
 //!
 //! La lingua dell'interfaccia è decisa qui, in un solo posto, perché la webview
 //! e i testi nativi — menu dell'icona, titoli delle finestre, notifiche —
@@ -60,6 +65,24 @@ pub enum Appearance {
     Dark,
 }
 
+/// Il primo avvio (DA5): il benvenuto è `pending` finché l'utente non lo
+/// completa o non lo salta, e allora la finestra si apre a ogni avvio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Onboarding {
+    Pending,
+    Done,
+}
+
+/// Il benvenuto aspetta l'utente: è il valore iniziale e vale per un documento
+/// che non dice nulla — la prima esecuzione, o una preferenza scritta da una
+/// versione che non lo conosceva.
+impl Default for Onboarding {
+    fn default() -> Self {
+        Self::Pending
+    }
+}
+
 /// Le notifiche che l'utente può spegnere. Quella del telefono che aspetta la
 /// conferma non c'è: resta sempre accesa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,9 +110,11 @@ pub struct Settings {
     pub language: Language,
     pub appearance: Appearance,
     pub notifications: NotificationPreferences,
+    pub onboarding: Onboarding,
 }
 
-/// I valori iniziali: inglese, aspetto di sistema, tutto acceso.
+/// I valori iniziali: inglese, aspetto di sistema, tutto acceso, benvenuto in
+/// attesa.
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -97,12 +122,14 @@ impl Default for Settings {
             language: Language::En,
             appearance: Appearance::System,
             notifications: NotificationPreferences::default(),
+            onboarding: Onboarding::Pending,
         }
     }
 }
 
 /// Ciò che la webview manda per cambiare le preferenze: tutto tranne lo
-/// schema, che mette il processo.
+/// schema, che mette il processo, e tranne il primo avvio, che cambia soltanto
+/// dai suoi due comandi — nessuna finestra lo riscrive per sbaglio.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
@@ -112,12 +139,14 @@ pub struct SettingsPatch {
 }
 
 impl SettingsPatch {
-    pub fn into_settings(self) -> Settings {
+    /// Le preferenze dal cambiamento, con lo stato del primo avvio com'è.
+    pub fn into_settings(self, onboarding: Onboarding) -> Settings {
         Settings {
             schema_version: SCHEMA_VERSION,
             language: self.language,
             appearance: self.appearance,
             notifications: self.notifications,
+            onboarding,
         }
     }
 }
@@ -130,6 +159,7 @@ pub struct SettingsView {
     pub language: Language,
     pub appearance: Appearance,
     pub notifications: NotificationPreferences,
+    pub onboarding: Onboarding,
     /// `en` oppure `it`: quella scelta, oppure quella di sistema se è inclusa,
     /// altrimenti l'inglese.
     pub effective_language: String,
@@ -144,6 +174,7 @@ impl SettingsView {
             language: settings.language,
             appearance: settings.appearance,
             notifications: settings.notifications,
+            onboarding: settings.onboarding,
             effective_language: effective_language(settings.language, &system).to_owned(),
             system_languages: system,
         }
@@ -171,6 +202,7 @@ impl Settings {
         let mut settings = Self::default();
         settings.language = known(object, "language").unwrap_or(settings.language);
         settings.appearance = known(object, "appearance").unwrap_or(settings.appearance);
+        settings.onboarding = known(object, "onboarding").unwrap_or(settings.onboarding);
         if let Some(notifications) = object
             .get("notifications")
             .and_then(|value| value.as_object())
@@ -481,6 +513,16 @@ impl Store {
         *locked(&self.settings) = settings;
         view
     }
+
+    /// Cambia lo stato del primo avvio (DA5): il documento è scritto prima, e
+    /// soltanto se la scrittura riesce la preferenza cambia. È l'unico modo
+    /// per farlo: `settings_set` porta sempre avanti quella corrente.
+    pub fn set_onboarding(&self, onboarding: Onboarding) -> io::Result<SettingsView> {
+        let mut settings = self.current();
+        settings.onboarding = onboarding;
+        settings.save(&self.path)?;
+        Ok(self.replace(settings))
+    }
 }
 
 // Le callback dell'interfaccia non hanno un chiamante a cui restituire un
@@ -497,8 +539,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Appearance, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences, Settings,
-        SettingsPatch, SettingsView, Store, effective_language, primary_subtag, system_languages,
+        Appearance, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences,
+        Onboarding, Settings, SettingsPatch, SettingsView, Store, effective_language,
+        primary_subtag, system_languages,
     };
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -535,6 +578,7 @@ mod tests {
         assert_eq!(settings.appearance, Appearance::System);
         assert!(settings.notifications.agent_wont_start);
         assert!(settings.notifications.daemon_stopped);
+        assert_eq!(settings.onboarding, Onboarding::Pending);
     }
 
     #[test]
@@ -547,7 +591,8 @@ mod tests {
                 "schemaVersion": 1,
                 "language": "it",
                 "appearance": "dark",
-                "notifications": { "agentWontStart": false, "daemonStopped": true }
+                "notifications": { "agentWontStart": false, "daemonStopped": true },
+                "onboarding": "pending"
             })
         );
         assert!(italian().to_json().ends_with("}\n"));
@@ -557,11 +602,14 @@ mod tests {
             appearance: Appearance::Light,
             notifications: NotificationPreferences::default(),
         };
-        assert_eq!(patch.into_settings().schema_version, 1);
+        let done = patch.into_settings(Onboarding::Done);
+        assert_eq!(done.schema_version, 1);
+        assert_eq!(done.onboarding, Onboarding::Done);
         let view = SettingsView {
             language: Language::System,
             appearance: Appearance::Light,
             notifications: NotificationPreferences::default(),
+            onboarding: Onboarding::Done,
             effective_language: "it".to_owned(),
             system_languages: vec!["fr".to_owned(), "it-IT".to_owned()],
         };
@@ -571,6 +619,56 @@ mod tests {
         assert_eq!(json["notifications"]["agentWontStart"], true);
         assert_eq!(json["effectiveLanguage"], "it");
         assert_eq!(json["systemLanguages"], json!(["fr", "it-IT"]));
+        assert_eq!(json["onboarding"], "done");
+    }
+
+    #[test]
+    fn onboarding_is_pending_until_it_is_done_and_a_missing_value_is_pending() {
+        // Un documento che non lo dice — di una versione che non lo conosceva
+        // — lascia il benvenuto in attesa: si mostra alla prima esecuzione.
+        for document in [
+            json!({ "schemaVersion": 1 }),
+            json!({ "schemaVersion": 1, "onboarding": null }),
+            json!({ "schemaVersion": 1, "onboarding": "skipped" }),
+            json!({ "schemaVersion": 1, "onboarding": true }),
+            json!({ "schemaVersion": 1, "onboarding": "DONE" }),
+        ] {
+            let settings = Settings::parse(document.to_string().as_bytes());
+            assert_eq!(settings.onboarding, Onboarding::Pending, "{document}");
+        }
+        assert_eq!(
+            Settings::parse(br#"{"schemaVersion":1,"onboarding":"done"}"#).onboarding,
+            Onboarding::Done
+        );
+        assert_eq!(
+            Settings::parse(br#"{"schemaVersion":1,"onboarding":"pending"}"#).onboarding,
+            Onboarding::Pending
+        );
+
+        // Lo stato si scrive e si rilegge dal documento, ed è l'unica via.
+        let directory = scratch();
+        let path = directory.join(FILE);
+        let store = Store::load(path.clone());
+        assert_eq!(store.view().onboarding, Onboarding::Pending);
+        let view = store.set_onboarding(Onboarding::Done).expect("scrittura");
+        assert_eq!(view.onboarding, Onboarding::Done);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("documento"),
+            "{\n  \"schemaVersion\": 1,\n  \"language\": \"en\",\n  \"appearance\": \"system\",\n  \
+             \"notifications\": {\n    \"agentWontStart\": true,\n    \"daemonStopped\": true\n  },\n  \
+             \"onboarding\": \"done\"\n}\n"
+        );
+        assert_eq!(
+            Store::load(path.clone()).view().onboarding,
+            Onboarding::Done
+        );
+        // Rimetterlo in attesa, per «Show the welcome again».
+        let view = store
+            .set_onboarding(Onboarding::Pending)
+            .expect("scrittura");
+        assert_eq!(view.onboarding, Onboarding::Pending);
+        assert_eq!(Store::load(path).view().onboarding, Onboarding::Pending);
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
@@ -643,7 +741,9 @@ mod tests {
         assert_eq!(Settings::load(&path), settings);
         assert_eq!(
             std::fs::read_to_string(&path).expect("documento"),
-            "{\n  \"schemaVersion\": 1,\n  \"language\": \"it\",\n  \"appearance\": \"dark\",\n  \"notifications\": {\n    \"agentWontStart\": false,\n    \"daemonStopped\": true\n  }\n}\n"
+            "{\n  \"schemaVersion\": 1,\n  \"language\": \"it\",\n  \"appearance\": \"dark\",\n  \
+             \"notifications\": {\n    \"agentWontStart\": false,\n    \"daemonStopped\": true\n  },\n  \
+             \"onboarding\": \"pending\"\n}\n"
         );
         // Soltanto il documento resta nella cartella: nessun temporaneo.
         let mut names: Vec<String> = std::fs::read_dir(&directory)

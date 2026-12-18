@@ -95,6 +95,9 @@ pub enum DaemonError {
     /// Un passo del collegamento o dello scollegamento non è riuscito: la
     /// categoria è quella del passo, che la webview nomina nella riga.
     FailedStep { step: Step, refusal: Box<Self> },
+    /// L'avvio al login (DA5) non è stato letto o cambiato: la categoria dice
+    /// se è qualcos'altro a occupare il posto della registrazione di Totum.
+    Autostart(crate::autostart::Error),
 }
 
 impl DaemonError {
@@ -184,6 +187,7 @@ impl DaemonError {
                 error.step = Some(*step);
                 error
             }
+            Self::Autostart(error) => CommandError::new(error.kind(), error.to_string()),
         }
     }
 

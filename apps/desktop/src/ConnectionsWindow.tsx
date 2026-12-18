@@ -7,12 +7,16 @@
 // preferenze si cambiano soltanto passando dal processo, che scrive il
 // documento; l'ascolto del canale, l'azzeramento dell'identità e le voci degli
 // adapter sono lette e cambiate dalle funzioni che fermano e riavviano il
-// daemon.
+// daemon. Da DA5 anche l'avvio al login si legge dal sistema a ogni apertura —
+// e lo si cambia dal suo interruttore — e «Show the welcome again» riapre il
+// benvenuto.
 
 import { useCallback, useEffect, useState } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { connectAgent, disconnectAgent, scanAgents } from "./agents/api";
 import type { AgentId, AgentRow } from "./agents/types";
+import { changeAutostart, fetchAutostart, openLoginItems } from "./autostart/api";
+import type { AutostartView } from "./autostart/types";
 import { Agents, type AgentFailure, type AgentsBusy } from "./components/Agents";
 import { Connections } from "./components/Connections";
 import { Settings, type SettingsBusy } from "./components/Settings";
@@ -21,7 +25,12 @@ import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
 import { fetchPage, showPage, type Page } from "./navigation";
 import { showPairingWindow } from "./pairing/api";
-import { fetchChannelConfig, resetIdentity, setChannel as changeChannel } from "./settings/api";
+import {
+  fetchChannelConfig,
+  resetIdentity,
+  setChannel as changeChannel,
+  showWelcome,
+} from "./settings/api";
 import type {
   Appearance,
   ChannelConfig,
@@ -37,6 +46,8 @@ export function ConnectionsWindow() {
   const settings = useSettings();
   const [page, setPage] = useState<Page>("connections");
   const [channel, setChannel] = useState<ChannelConfig | null>(null);
+  const [autostart, setAutostart] = useState<AutostartView | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [pageError, setPageError] = useState<CommandError | null>(null);
   const [outcome, setOutcome] = useState<ResetOutcome | null>(null);
   const [busy, setBusy] = useState<SettingsBusy>(null);
@@ -76,9 +87,21 @@ export function ConnectionsWindow() {
     }
   }, []);
 
-  // La pagina e l'ascolto si rileggono a ogni apertura: una finestra mostrata
-  // prima del suo caricamento avrebbe perso l'evento, e la pagina può essere
-  // cambiata dal menu dell'icona o dal popover.
+  const readAutostart = useCallback(async () => {
+    try {
+      setAutostart(await fetchAutostart());
+    } catch (failure: unknown) {
+      // Lo stato non si è potuto leggere: l'interruttore resta spento e
+      // inattivo, e la pagina lo dice.
+      setAutostart(null);
+      setPageError(toCommandError(failure));
+    }
+  }, []);
+
+  // La pagina, l'ascolto e l'avvio al login si rileggono a ogni apertura: una
+  // finestra mostrata prima del suo caricamento avrebbe perso l'evento, la
+  // pagina può essere cambiata dal menu dell'icona o dal popover, e le
+  // registrazioni possono essere cambiate da fuori.
   useEffect(() => {
     let disposed = false;
     const unlistens: UnlistenFn[] = [];
@@ -95,6 +118,7 @@ export function ConnectionsWindow() {
         .catch(failed);
       void readChannel();
       void readAgents();
+      void readAutostart();
     };
     onWindowShown(shown).then(keep, failed);
     shown();
@@ -104,7 +128,7 @@ export function ConnectionsWindow() {
         unlisten();
       }
     };
-  }, [failed, readChannel, readAgents]);
+  }, [failed, readChannel, readAgents, readAutostart]);
 
   // La barra laterale mostra la pagina subito e lo dice al processo, che ne
   // cambia il titolo nativo; la rilettura all'apertura conferma.
@@ -161,6 +185,31 @@ export function ConnectionsWindow() {
       await readChannel();
       setBusy(null);
     }
+  };
+
+  // L'interruttore mostra subito la scelta; all'esito lo stato è riletto dal
+  // sistema, così dice ciò che è stato davvero registrato.
+  const applyAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    setPageError(null);
+    setAutostart((previous) => (previous === null ? previous : { ...previous, enabled }));
+    try {
+      setAutostart(await changeAutostart(enabled));
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    } finally {
+      await readAutostart();
+      setAutostartBusy(false);
+    }
+  };
+
+  const loginItems = () => {
+    void openLoginItems().catch((failure: unknown) => setPageError(toCommandError(failure)));
+  };
+
+  const replayWelcome = () => {
+    setPageError(null);
+    void showWelcome().catch((failure: unknown) => setPageError(toCommandError(failure)));
   };
 
   const reset = async () => {
@@ -222,6 +271,11 @@ export function ConnectionsWindow() {
         onLanguage={(language: Language) => void change({ language })}
         onAppearance={(appearance: Appearance) => void change({ appearance })}
         onNotifications={(notifications: NotificationPreferences) => void change({ notifications })}
+        autostart={autostart}
+        autostartBusy={autostartBusy}
+        onAutostart={(enabled) => void applyAutostart(enabled)}
+        onOpenLoginItems={loginItems}
+        onShowWelcome={replayWelcome}
         onChannel={(enabled) => void applyChannel(enabled)}
         onRestart={() => void daemon.restart()}
         onReset={() => void reset()}

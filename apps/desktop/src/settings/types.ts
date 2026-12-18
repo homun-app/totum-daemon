@@ -1,5 +1,7 @@
 // Specchio dei tipi serializzabili del processo Rust (`src-tauri/src/settings`
 // e `daemon::offline`): la stessa forma in camelCase, tenuta a mano allineata.
+// Il primo avvio (`onboarding`, DA5) si legge nella vista ma non si manda con
+// `SettingsPatch`: cambia soltanto dai suoi due comandi.
 
 /** La lingua dell'interfaccia: una di quelle incluse, oppure quella di sistema
  * quando è inclusa. */
@@ -22,10 +24,15 @@ export type SettingsPatch = {
   notifications: NotificationPreferences;
 };
 
+/** Il primo avvio (DA5): il benvenuto è in attesa finché non è completato o
+ * saltato, e allora la finestra si apre a ogni avvio. */
+export type Onboarding = "pending" | "done";
+
 export type SettingsView = SettingsPatch & {
   /** `en` oppure `it`: quella scelta, oppure quella di sistema se è inclusa,
    * altrimenti l'inglese. */
   effectiveLanguage: string;
+  onboarding: Onboarding;
   /** Le lingue preferite sul sistema, già ridotte al sottotag primario. */
   systemLanguages: string[];
 };

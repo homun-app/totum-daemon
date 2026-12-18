@@ -18,6 +18,10 @@ export const fetchChannelConfig = () => call<ChannelConfig>("channel_config");
 export const setChannel = (enabled: boolean) => call<DaemonView>("set_channel", { enabled });
 /** Azzera l'identità: la conferma è già stata scritta dall'utente. */
 export const resetIdentity = () => call<ResetOutcome>("reset_identity");
+/** Il primo avvio è concluso (DA5): il benvenuto non si apre più e la finestra si chiude. */
+export const finishOnboarding = () => call<void>("onboarding_finish");
+/** «Show the welcome again» (DA5): rimette il primo avvio in attesa e apre il benvenuto. */
+export const showWelcome = () => call<void>("show_welcome");
 
 export function onSettingsChanged(handler: (view: SettingsView) => void): Promise<UnlistenFn> {
   return listen<SettingsView>(SETTINGS_EVENT, (event) => handler(event.payload));

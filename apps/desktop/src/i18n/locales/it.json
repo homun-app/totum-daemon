@@ -8,7 +8,8 @@
     "connections": "Connessioni",
     "agents": "Agenti",
     "settings": "Impostazioni",
-    "pairing": "Associa un telefono"
+    "pairing": "Associa un telefono",
+    "welcome": "Benvenuto in Totum"
   },
   "connections": {
     "title": "Connessioni"
@@ -366,6 +367,10 @@
         "dark": "Scuro"
       }
     },
+    "welcome": {
+      "label": "Benvenuto",
+      "show": "Mostra di nuovo il benvenuto"
+    },
     "notifications": {
       "label": "Notifiche",
       "phoneWaiting": "Un telefono vuole collegarsi",
@@ -440,11 +445,61 @@
     "adaptersConfig": "Le impostazioni degli adapter non sono utilizzabili",
     "marketplace": "La cartella locale del plugin non si è potuta preparare",
     "pluginCommand": "Claude Code non ha completato il comando",
+    "autostart": "Impossibile impostare l'avvio all'accesso",
+    "autostartForeign": "Qualcos'altro usa già la voce di avvio di Totum",
     "internal": "Qualcosa è andato storto"
   },
   "common": {
     "empty": "—",
     "cancel": "Annulla",
-    "pages": "Pagine"
+    "pages": "Pagine",
+    "and": "e"
+  },
+  "autostart": {
+    "label": "Avvia Totum all'accesso",
+    "note": "Mantiene il telefono in contatto dopo un riavvio",
+    "partial": "Impostato solo in parte",
+    "repair": "Ripara",
+    "notInBundle": "Disponibile nell'app installata",
+    "requiresApproval": "Disattivato in Impostazioni di Sistema › Elementi login",
+    "openLoginItems": "Apri Elementi login",
+    "incompatible": "Non riconosciuto come impostato da Totum"
+  },
+  "welcome": {
+    "intro": "Totum vive nella barra dei menu e fa sì che il tuo telefono segua i tuoi agenti di programmazione e risponda quando hanno bisogno di te.",
+    "getStarted": "Inizia",
+    "steps": "Passo {{step}} di {{total}}",
+    "setup": {
+      "title": "Configura questo computer",
+      "intro": "Tre cose, poi il tuo telefono.",
+      "notifications": {
+        "label": "Consenti le notifiche",
+        "note": "Per sapere quando un telefono vuole collegarsi",
+        "allow": "Consenti…",
+        "allowed": "Consentite",
+        "denied": "Disattivate nelle Impostazioni di Sistema"
+      },
+      "daemon": {
+        "label": "Avvia il daemon",
+        "note": "In esecuzione su questo computer"
+      },
+      "agents": {
+        "label": "Collega gli agenti",
+        "found_one": "Trovato {{names}}. Totum aggiunge i suoi hook; puoi rimuoverli quando vuoi.",
+        "found_other": "Trovati {{names}}. Totum aggiunge i suoi hook; puoi rimuoverli quando vuoi.",
+        "connecting": "Collego {{name}}…",
+        "done_one": "Collegato {{names}}.",
+        "done_other": "Collegati {{names}}.",
+        "failed_one": "{{names}} non si è collegato. Completalo dalla pagina Agenti.",
+        "failed_other": "{{names}} non si sono collegati. Completali dalla pagina Agenti.",
+        "openAgents": "Apri Agenti"
+      },
+      "continue": "Continua"
+    },
+    "pairing": {
+      "title": "Associa il telefono",
+      "intro": "Apri Totum sul telefono e scansiona questo codice.",
+      "skip": "Salta per ora"
+    }
   }
 }

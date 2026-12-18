@@ -1,7 +1,8 @@
 //! La finestra Connections (DA2) e quella di pairing (DA3) con decorazioni:
 //! nascoste all'avvio, dichiarate in `tauri.conf.json` e aperte dal popover e
 //! dal menu. Connections è 980×680 e ridimensionabile, con l'etichetta
-//! [`LABEL`]; il pairing è in [`crate::pairing::window`].
+//! [`LABEL`]; il pairing è in [`crate::pairing::window`] e, da DA5, il
+//! benvenuto in [`crate::welcome`].
 //!
 //! Da DA4 la finestra Connections ha pagine, con la navigazione nella barra
 //! laterale: Connections e le impostazioni, e da DA4b anche Agents. La pagina
@@ -12,8 +13,8 @@
 //!
 //! Chiuderla non distrugge nulla: la finestra si nasconde e resta pronta per la
 //! volta successiva. Su macOS l'applicazione vive senza icona nel Dock
-//! (`Accessory`): finché una delle due è visibile la politica passa a `Regular`
-//! e torna com'era quando entrambe sono nascoste.
+//! (`Accessory`): finché una di esse è visibile la politica passa a `Regular`
+//! e torna com'era quando sono tutte nascoste.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -136,13 +137,15 @@ pub(crate) fn activate<R: Runtime>(app: &AppHandle<R>, regular: bool) -> tauri::
 }
 
 /// La politica che spetta allo stato delle finestre: `Regular` finché
-/// Connections oppure la finestra di pairing è visibile, altrimenti
-/// `Accessory`. Si chiama dopo averne nascosta una.
+/// Connections, la finestra di pairing o quella di benvenuto è visibile,
+/// altrimenti `Accessory`. Si chiama dopo averne nascosta una.
 pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let visible = [LABEL, crate::pairing::LABEL].into_iter().any(|label| {
-        app.get_webview_window(label)
-            .is_some_and(|window| window.is_visible().unwrap_or(false))
-    });
+    let visible = [LABEL, crate::pairing::LABEL, crate::welcome::LABEL]
+        .into_iter()
+        .any(|label| {
+            app.get_webview_window(label)
+                .is_some_and(|window| window.is_visible().unwrap_or(false))
+        });
     activate(app, visible)
 }
 
