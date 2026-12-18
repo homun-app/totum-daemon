@@ -3,6 +3,7 @@
 
 import { Connections } from "./components/Connections";
 import { useDaemon } from "./daemon/useDaemon";
+import { showPairingWindow } from "./pairing/api";
 
 export function ConnectionsWindow() {
   const daemon = useDaemon();
@@ -16,6 +17,7 @@ export function ConnectionsWindow() {
       onStart={() => void daemon.start()}
       onStop={() => void daemon.stop()}
       onRestart={() => void daemon.restart()}
+      onPair={() => void showPairingWindow()}
       onRevoke={daemon.revoke}
       onDismissError={daemon.dismissError}
     />

@@ -1,6 +1,8 @@
 // Specchio dei tipi serializzabili del processo Rust (`src-tauri/src/daemon`):
 // la stessa forma in camelCase, tenuta a mano allineata a `daemon::view`.
 
+import type { PairingReason } from "../pairing/types";
+
 /** Categoria di un errore: l'interfaccia la traduce in un'etichetta. */
 export type ErrorKind =
   | "stateAbsent"
@@ -19,6 +21,7 @@ export type ErrorKind =
   | "unknownController"
   | "unsupportedController"
   | "unavailable"
+  | "pairing"
   | "internal";
 
 export type DaemonView =
@@ -101,8 +104,10 @@ export type ControllerRevoked = {
   grantRevision: number;
 };
 
-/** Errore tipizzato di un comando: l'etichetta viene da `kind`, il messaggio è un dettaglio tecnico. */
+/** Errore tipizzato di un comando: l'etichetta viene da `kind` — per un
+ * rifiuto del pairing dal suo `reason` — e il messaggio è un dettaglio tecnico. */
 export type CommandError = {
   kind: ErrorKind;
   message: string;
+  reason?: PairingReason | null;
 };

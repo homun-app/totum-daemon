@@ -61,6 +61,9 @@ pub enum ErrorKind {
     UnsupportedController,
     /// Il processo non serve la richiesta.
     Unavailable,
+    /// Il daemon ha rifiutato una richiesta della finestra di pairing: il
+    /// motivo viaggia accanto all'errore.
+    Pairing,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }
@@ -336,6 +339,17 @@ pub struct ControllerRevokedView {
     /// Falso quando la voce era già revocata.
     pub changed: bool,
     pub grant_revision: u64,
+}
+
+/// Quante sessioni aspettano una decisione dell'utente: approvazioni e
+/// domande. È ciò che accende l'attesa nell'icona della barra.
+pub fn waiting(sessions: &SessionCountsView) -> u64 {
+    sessions
+        .by_state
+        .iter()
+        .filter(|entry| matches!(entry.state, SessionState::Approval | SessionState::Input))
+        .map(|entry| entry.count)
+        .sum()
 }
 
 /// Nome breve della fase di una vista, per i registri e le prove.

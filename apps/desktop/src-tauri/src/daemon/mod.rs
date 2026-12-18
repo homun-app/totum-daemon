@@ -13,8 +13,8 @@
 //! - [`monitor`]: la vista condivisa, il thread di osservazione e i flussi;
 //! - [`error`]: gli errori tipizzati dei comandi.
 
-mod channel;
-mod error;
+pub(crate) mod channel;
+pub(crate) mod error;
 mod monitor;
 mod view;
 
@@ -29,7 +29,7 @@ pub use monitor::{
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,
     ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState, HubView, IdentityView,
-    SessionCountsView, SessionStateCountView, phase,
+    SessionCountsView, SessionStateCountView, phase, waiting,
 };
 
 /// Variabile che, in sviluppo, punta al binario del daemon da avviare.

@@ -16,6 +16,7 @@ const handlers = {
   onStart: noop,
   onStop: noop,
   onRestart: noop,
+  onPair: noop,
   onRevoke: async () => true,
   onDismissError: noop,
 };
@@ -114,6 +115,10 @@ describe("Connections", () => {
     expect(html).toContain(">Stop daemon</button>");
     expect(html).toContain(">Restart</button>");
     expect(html).not.toContain(">Start daemon</button>");
+    // «Pair a phone» sta nell'intestazione, accanto al titolo.
+    expect(html.match(/>Pair a phone<\/button>/g)).toHaveLength(1);
+    expect(html.indexOf(">Pair a phone</button>")).toBeGreaterThan(html.indexOf('class="content__title"'));
+    expect(html.indexOf(">Pair a phone</button>")).toBeLessThan(html.indexOf('id="card-daemon"'));
     // Gli agenti: avvii e note.
     expect(html).toContain("No recent failures");
     expect(html).toContain("3 failures in a row");
@@ -155,6 +160,8 @@ describe("Connections", () => {
     expect(html).toContain("Start the daemon to see the agents.");
     expect(html.match(/>Start daemon<\/button>/g)).toHaveLength(1);
     expect(html).not.toContain(">Stop daemon</button>");
+    // Senza daemon niente pairing.
+    expect(html).not.toContain("Pair a phone");
     expect(html).not.toContain("Listening");
     expect(html).not.toContain("TLS on port");
     expect(html).not.toContain("open ·");
@@ -194,6 +201,7 @@ describe("Connections", () => {
     expect(html).toContain("Tutto l'hub · approvazioni, risposte");
     expect(html).toContain("Aperte: 5 · concluse: 1");
     expect(html).toContain(">Arresta daemon</button>");
+    expect(html).toContain(">Associa un telefono</button>");
     expect(html).not.toContain("Revoke");
   });
 

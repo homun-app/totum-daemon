@@ -379,12 +379,19 @@ body {
 .popover__footer {
   display: flex;
   flex: none;
+  flex-direction: column;
   gap: 6px;
   padding: 14px 12px 12px;
   border-top: 1px solid var(--color-border);
 }
 
-.popover__footer .button {
+/* Sotto «Pair a phone», le due azioni di sempre, affiancate. */
+.popover__footerRow {
+  display: flex;
+  gap: 6px;
+}
+
+.popover__footerRow .button {
   flex: 1;
 }
 
@@ -863,4 +870,226 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 18px;
+}
+
+/* --- finestra di pairing (420×560) ---------------------------------------- */
+
+.pairing {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  overflow-y: auto;
+  background: var(--color-background);
+}
+
+.pairing__stack {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px 30px;
+}
+
+.pairing__stack--center {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.pairing__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+/* In conferma il focus va al titolo, non al pulsante: nessun contorno, così
+   resta chiaro che a essere pronto non è «Codes match, connect». */
+.pairing__title:focus {
+  outline: none;
+}
+
+.pairing__head {
+  text-align: center;
+}
+
+.pairing__detail {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.45;
+}
+
+.pairing__detail--center {
+  text-align: center;
+}
+
+.pairing__note {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pairing__mono {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+}
+
+/* Il QR porta la sua quiete bianca nel disegno: il riquadro è il suo fondo. */
+.pairing__qr {
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 12px;
+  border-radius: 14px;
+  background: #fff;
+}
+
+.pairing__qr img {
+  display: block;
+  width: 204px;
+  height: 204px;
+}
+
+.pairing__expires {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pairing__ring {
+  color: var(--color-accent);
+}
+
+.pairing__manual {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+}
+
+.pairing__code {
+  font-family: var(--font-mono);
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1.1;
+}
+
+.pairing__phone {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.pairing__tile {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--color-active);
+  color: var(--color-accent);
+}
+
+.pairing__tile .icon {
+  width: 26px;
+  height: 26px;
+}
+
+.pairing__phoneText {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pairing__box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 22px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface);
+  text-align: center;
+}
+
+.pairing__boxTitle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.pairing__boxTitle .icon--warning {
+  color: var(--color-text-muted);
+}
+
+.pairing__verify {
+  font-family: var(--font-mono);
+  font-size: 44px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.1;
+}
+
+/* Il comando da copiare si seleziona, a differenza del resto della finestra. */
+.pairing__command {
+  align-self: center;
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: var(--color-active);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  user-select: text;
+}
+
+.pairing__actions {
+  display: flex;
+  gap: 10px;
+}
+
+.pairing__actions .button,
+.pairing__actions .button--primary {
+  flex: 1;
+  height: 44px;
+}
+
+.pairing__mascot {
+  width: 72px;
+  height: 72px;
+  color: var(--color-accent);
+}
+
+.pairing__dashed {
+  width: 40px;
+  height: 40px;
+  color: var(--color-text-muted);
+}
+
+.pairing__status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.pairing__preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-secondary);
 }

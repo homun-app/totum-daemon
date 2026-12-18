@@ -1,0 +1,363 @@
+// La finestra di pairing (420×560), nei suoi stati: l'attesa che il daemon
+// sia pronto — fermo, o col canale del telefono spento —, il codice da
+// scansionare, la conferma locale e l'esito. Mostra soltanto ciò che il
+// processo Rust le dà: il QR è un disegno, mai l'URI.
+//
+// In conferma il focus va al titolo, non al pulsante: «Codes match, connect»
+// non si preme per sbaglio con Invio, e «Decline» viene prima nell'ordine di
+// tabulazione.
+
+import { useEffect, useRef, type ReactNode } from "react";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import { groupHex } from "../daemon/format";
+import type { CommandError, DaemonView } from "../daemon/types";
+import { countdown, fraction, groupShortCode, outcomeOf, qrSource, remainingMs } from "../pairing/format";
+import type { Outcome } from "../pairing/format";
+import type { PairingOpenedView, PairingView } from "../pairing/types";
+import { ErrorNotice } from "./ErrorNotice";
+import { DashedCircleIcon, Mascot, PhoneIcon, StatusDot } from "./Icons";
+import { stateLabel, toneOf } from "./status";
+
+export type PairingProps = {
+  /** La vista del daemon: decide se il pairing può aprirsi. */
+  daemon: DaemonView | null;
+  /** La finestra aperta; `null` finché il processo non l'ha aperta. */
+  opened: PairingOpenedView | null;
+  /** L'ultima vista della finestra, dal thread che la segue. */
+  status: PairingView | null;
+  /** Una decisione è in corso, o è stata data e la finestra non l'ha ancora registrata. */
+  busy: boolean;
+  error: CommandError | null;
+  /** Millisecondi dall'epoca; nelle prove è fissato. */
+  now?: number;
+  /** Quanto durava la finestra all'apertura: l'anello del conto alla rovescia. */
+  totalMs?: number;
+  onAccept: () => void;
+  onDecline: () => void;
+  onNewCode: () => void;
+  onClose: () => void;
+  onOpenConnections: () => void;
+};
+
+/** Porta il focus al titolo quando la conferma si presenta: l'utente deve
+ * guardare i codici, non avere il pulsante già sotto mano. */
+function useConfirmationTitle(state: PairingView["state"] | undefined) {
+  const title = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (state === "awaitingConfirmation") {
+      title.current?.focus();
+    }
+  }, [state]);
+  return title;
+}
+
+export function Pairing({
+  daemon,
+  opened,
+  status,
+  busy,
+  error,
+  now = Date.now(),
+  totalMs = 0,
+  onAccept,
+  onDecline,
+  onNewCode,
+  onClose,
+  onOpenConnections,
+}: PairingProps) {
+  const { t } = useTranslation();
+  const title = useConfirmationTitle(status?.state);
+
+  let body: ReactNode;
+  if (opened === null) {
+    // Senza finestra aperta: un rifiuto da mostrare, oppure l'attesa che il
+    // daemon sia pronto.
+    body =
+      error !== null ? (
+        <Centered>
+          <Actions>
+            <button type="button" className="button button--primary" onClick={onNewCode}>
+              {t("pairing.outcome.newCode")}
+            </button>
+            <button type="button" className="button" onClick={onClose}>
+              {t("pairing.outcome.close")}
+            </button>
+          </Actions>
+        </Centered>
+      ) : (
+        <Gate daemon={daemon} busy={busy} />
+      );
+  } else {
+    switch (status?.state) {
+      case "awaitingConfirmation":
+      case "committing": {
+        const pending = status.state === "awaitingConfirmation" ? status.pending : null;
+        const name = pending?.name ?? (status.state === "committing" ? status.name : null) ?? "";
+        const expiresAtMs = status.state === "awaitingConfirmation" ? status.expiresAtMs : null;
+        // In scrittura la decisione è già presa: i pulsanti restano spenti.
+        const locked = busy || status.state === "committing";
+        body = (
+          <Stack>
+            <header className="pairing__phone">
+              <span className="pairing__tile">
+                <PhoneIcon />
+              </span>
+              <div className="pairing__phoneText">
+                <h1 className="pairing__title pairing__title--phone" ref={title} tabIndex={-1}>
+                  {t("pairing.confirm.title", { name })}
+                </h1>
+                {pending !== null && (
+                  <div className="pairing__detail">
+                    {t("pairing.confirm.fingerprint")}{" "}
+                    <span className="pairing__mono">{groupHex(pending.fingerprint)}</span>
+                  </div>
+                )}
+              </div>
+            </header>
+            {pending !== null && (
+              <section className="pairing__box" aria-label={t("pairing.confirm.code")}>
+                <div className="pairing__detail">{t("pairing.confirm.code")}</div>
+                <div className="pairing__verify">{groupHex(pending.code)}</div>
+                <div className="pairing__detail pairing__detail--center">
+                  {t("pairing.confirm.codeHint")}
+                  <br />
+                  {t("pairing.confirm.codeHintDecline")}
+                </div>
+              </section>
+            )}
+            <p className="pairing__detail">{t("pairing.confirm.permissions")}</p>
+            {status.state === "committing" && (
+              <p className="pairing__note" role="status">
+                {t("pairing.confirm.connecting")}
+              </p>
+            )}
+            <Actions>
+              <button type="button" className="button" disabled={locked} onClick={onDecline}>
+                {t("pairing.confirm.decline")}
+              </button>
+              <button type="button" className="button button--primary" disabled={locked} onClick={onAccept}>
+                {t("pairing.confirm.accept")}
+              </button>
+            </Actions>
+            {expiresAtMs !== null && (
+              <div className="pairing__detail pairing__detail--center">
+                {t("pairing.confirm.expiresIn", { time: countdown(expiresAtMs, now) })}
+              </div>
+            )}
+          </Stack>
+        );
+        break;
+      }
+      case "confirmed":
+      case "ended": {
+        // L'esito: l'associazione è scritta, oppure la finestra si è chiusa e
+        // il motivo si legge in parole.
+        const outcome = outcomeOf(status);
+        const connected = outcome.key === "connected";
+        body = (
+          <Centered>
+            {connected ? (
+              <Mascot className="pairing__mascot" />
+            ) : (
+              <DashedCircleIcon className="pairing__dashed" />
+            )}
+            <h1 className="pairing__title pairing__title--center">{outcomeTitle(t, outcome)}</h1>
+            <p className="pairing__detail pairing__detail--center">{outcomeText(t, outcome)}</p>
+            <Actions>
+              {connected ? (
+                <>
+                  <button type="button" className="button" onClick={onOpenConnections}>
+                    {t("pairing.outcome.openConnections")}
+                  </button>
+                  <button type="button" className="button button--primary" onClick={onClose}>
+                    {t("pairing.outcome.done")}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="button button--primary" onClick={onNewCode}>
+                    {t("pairing.outcome.newCode")}
+                  </button>
+                  <button type="button" className="button" onClick={onClose}>
+                    {t("pairing.outcome.close")}
+                  </button>
+                </>
+              )}
+            </Actions>
+          </Centered>
+        );
+        break;
+      }
+      default: {
+        // In ascolto: il QR, il conto alla rovescia e il codice breve.
+        const expiresAtMs = status?.state === "listening" ? status.expiresAtMs : opened.expiresAtMs;
+        const left = remainingMs(expiresAtMs, now);
+        body = (
+          <Stack>
+            <header className="pairing__head">
+              <h1 className="pairing__title">{t("pairing.scan.title")}</h1>
+              <p className="pairing__detail pairing__detail--center">{t("pairing.scan.hint")}</p>
+            </header>
+            <div className="pairing__qr">
+              <img src={qrSource(opened.qrSvg)} alt={t("pairing.scan.qrAlt")} width={204} height={204} />
+            </div>
+            <div className="pairing__expires" role="status">
+              <Ring fraction={fraction(left, totalMs)} />
+              <span>{t("pairing.scan.expiresIn", { time: countdown(expiresAtMs, now) })}</span>
+            </div>
+            <div className="pairing__manual">
+              <div className="pairing__detail">{t("pairing.scan.manual")}</div>
+              <div className="pairing__code">{groupShortCode(opened.shortCode)}</div>
+              {opened.channelPort !== null && (
+                <div className="pairing__note">{t("pairing.scan.tlsChannel", { port: opened.channelPort })}</div>
+              )}
+            </div>
+          </Stack>
+        );
+      }
+    }
+  }
+
+  return (
+    <main className="pairing">
+      {error !== null && <ErrorNotice error={error} />}
+      {body}
+    </main>
+  );
+}
+
+/** Il titolo dell'esito: col nome del telefono quando la finestra lo ha visto. */
+export function outcomeTitle(t: TFunction, outcome: Outcome): string {
+  const name = outcome.name;
+  switch (outcome.key) {
+    case "connected":
+      return name === null
+        ? t("pairing.outcome.connected.titleNoName")
+        : t("pairing.outcome.connected.title", { name });
+    case "declined":
+      return name === null
+        ? t("pairing.outcome.declined.titleNoName")
+        : t("pairing.outcome.declined.title", { name });
+    case "cancelled":
+      return name === null
+        ? t("pairing.outcome.cancelled.titleNoName")
+        : t("pairing.outcome.cancelled.title", { name });
+    case "expired":
+      return t("pairing.outcome.expired.title");
+    case "attempts":
+      return t("pairing.outcome.attempts.title");
+    case "linkLost":
+      return t("pairing.outcome.linkLost.title");
+    case "failed":
+      return t("pairing.outcome.failed.title");
+    default:
+      return t("pairing.outcome.interrupted.title");
+  }
+}
+
+/** Il testo dell'esito, in parole. */
+export function outcomeText(t: TFunction, outcome: Outcome): string {
+  switch (outcome.key) {
+    case "connected":
+      return t("pairing.outcome.connected.body");
+    case "declined":
+      return t("pairing.outcome.declined.body");
+    case "cancelled":
+      return t("pairing.outcome.cancelled.body");
+    case "expired":
+      return t("pairing.outcome.expired.body");
+    case "attempts":
+      return t("pairing.outcome.attempts.body");
+    case "linkLost":
+      return t("pairing.outcome.linkLost.body");
+    case "failed":
+      return t("pairing.outcome.failed.body");
+    default:
+      return t("pairing.outcome.interrupted.body");
+  }
+}
+
+/** L'anello del conto alla rovescia: si svuota con la finestra. */
+function Ring({ fraction: left }: { fraction: number }) {
+  const radius = 9;
+  const circumference = 2 * Math.PI * radius;
+  return (
+    <svg className="pairing__ring" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true" focusable="false">
+      <circle cx="11" cy="11" r={radius} fill="none" stroke="var(--color-border-strong)" strokeWidth="2.5" />
+      <circle
+        cx="11"
+        cy="11"
+        r={radius}
+        fill="none"
+        stroke="var(--color-accent)"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeDasharray={`${circumference * left} ${circumference}`}
+        transform="rotate(-90 11 11)"
+      />
+    </svg>
+  );
+}
+
+/** Prima dell'apertura: il daemon deve essere in esecuzione col canale del
+ * telefono acceso. L'applicazione non lo accende da sola (DA3). */
+function Gate({ daemon, busy }: { daemon: DaemonView | null; busy: boolean }) {
+  const { t } = useTranslation();
+  if (daemon === null || busy) {
+    return (
+      <Centered>
+        <span className="pairing__preparing" role="status">
+          <StatusDot tone="pending" />
+          {t("pairing.preparing")}
+        </span>
+      </Centered>
+    );
+  }
+  if (daemon.state !== "running") {
+    return (
+      <Centered>
+        <div className="pairing__status">
+          <StatusDot tone={toneOf(daemon)} />
+          {stateLabel(daemon, t)}
+        </div>
+        <p className="pairing__detail pairing__detail--center">{t("pairing.daemonOff.body")}</p>
+      </Centered>
+    );
+  }
+  if (daemon.channel?.state === "off") {
+    return (
+      <section className="pairing__box" aria-labelledby="pairing-channel-title">
+        <h1 className="pairing__boxTitle" id="pairing-channel-title">
+          <DashedCircleIcon className="icon icon--warning" />
+          {t("pairing.channelOff.title")}
+        </h1>
+        <p className="pairing__detail">{t("pairing.channelOff.body")}</p>
+        <p className="pairing__detail">{t("pairing.channelOff.command")}</p>
+        <code className="pairing__command">{t("pairing.channelOff.commandLine")}</code>
+        <p className="pairing__note">{t("pairing.channelOff.waiting")}</p>
+      </section>
+    );
+  }
+  // In esecuzione col canale acceso: l'apertura sta per partire.
+  return (
+    <Centered>
+      <span className="pairing__preparing" role="status">
+        <StatusDot tone="pending" />
+        {t("pairing.preparing")}
+      </span>
+    </Centered>
+  );
+}
+
+function Stack({ children }: { children: ReactNode }) {
+  return <div className="pairing__stack">{children}</div>;
+}
+
+function Centered({ children }: { children: ReactNode }) {
+  return <div className="pairing__stack pairing__stack--center">{children}</div>;
+}
+
+function Actions({ children }: { children: ReactNode }) {
+  return <div className="pairing__actions">{children}</div>;
+}
