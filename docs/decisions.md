@@ -1607,3 +1607,17 @@ D10 richiede di modificare grant e policy e di mostrare lo stato con una CLI, se
 **Alternative scartate.** Un repository privato separato: proposto, scartato dal proprietario per tenere un unico repository. Applicazione e daemon nello stesso processo: il daemon deve girare ad applicazione chiusa e un difetto della webview non deve raggiungere chiavi e journal. Interfacce interamente in Rust (Slint, egui): più spartane e senza continuità visiva con il design web. Lingue scaricabili a parte: un file di traduzione pesa pochi KB, mentre il download richiede server, firma e versioni allineate. Il crate dell'applicazione come membro del workspace della radice: porterebbe webkit2gtk e l'albero di Tauri in ogni job del daemon.
 
 **Conseguenze.** L'interfaccia è pubblica. Il prototipo React privato resta privato: l'applicazione segue la bozza approvata e non ne copia sorgenti, asset, design system o screenshot. Installer, firma del codice e server degli aggiornamenti arrivano nel passo DA7 e richiederanno chiavi fuori da Git.
+
+## AD-053 — Adapter di Claude Code e ZCode nel repository pubblico
+
+**Data:** 18 dicembre 2026. **Stato:** autorizzata dal proprietario lo stesso giorno, in attuazione. **Ambito:** `crates/totum-adapter-claude-code`, `crates/totum-adapter-zcode`, `Cargo.toml` e `Cargo.lock` della radice.
+
+**Contesto.** L'applicazione desktop (AD-052) deve collegare gli agenti dalla schermata Agents, cioè installare il plugin di Claude Code e abilitare l'adapter di ZCode. Fino a oggi i due adapter vivevano nel monorepo privato (`adapters/claude-code`, `adapters/zcode`), dipendenti da `totum-contract` per commit: l'applicazione pubblica non avrebbe potuto costruirli né distribuirli senza un secondo percorso di build e rilascio.
+
+**Decisione.** I due adapter passano in questo repository come membri del workspace, con `totum-contract` per percorso, e il monorepo smette di contenerli. Il codice arriva come copia senza la cronologia privata. Gli adapter restano eseguibili separati dal daemon (ADR-012 del monorepo); un solo workspace, una sola CI e un solo installer.
+
+**Dipendenze.** Entra `sha2` (già usata dagli adapter nel monorepo, ADR-026) come dipendenza normale dei due crate degli adapter, non del daemon.
+
+**Alternative scartate.** Adapter privati con i soli binari nell'installer: due build, un passaggio di rilascio in più e codice chiuso dentro gli agenti dell'utente, senza vantaggi di riservatezza (gli adapter traducono eventi in protocollo).
+
+**Conseguenze.** I job Rust della CI compilano e provano anche gli adapter su Linux, Windows e macOS: dove un adapter non è supportato deve compilare con le sue parti escluse. Le prove dal vivo restano ignorate in CI.

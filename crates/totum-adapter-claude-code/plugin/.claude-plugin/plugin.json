@@ -1,0 +1,5 @@
+{
+  "name": "totum",
+  "version": "0.1.0",
+  "description": "Totum: osservazione delle sessioni di Claude Code (M4) e decisioni di approvazione (M5). L'unico hook sincrono è PermissionRequest: inoltra la richiesta a Totum e ne restituisce la decisione; gli altri hook sono asincroni e non decidono nulla."
+}
