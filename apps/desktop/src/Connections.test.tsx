@@ -168,11 +168,12 @@ describe("Connections", () => {
     expect(html).not.toContain("open ·");
   });
 
-  it("la barra laterale ha le quattro pagine della finestra, con Connections in rilievo", () => {
+  it("la barra laterale ha le cinque pagine della finestra, con Connections in rilievo", () => {
     const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
 
     expect(html).toContain(">Connections</button>");
     expect(html).toContain(">Agents</button>");
+    expect(html).toContain(">What's new</button>");
     expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
@@ -223,6 +224,7 @@ describe("Connections", () => {
     expect(html).toContain(">Arresta daemon</button>");
     expect(html).toContain(">Associa un telefono</button>");
     expect(html).toContain(">Connessioni</button>");
+    expect(html).toContain(">Novità</button>");
     expect(html).toContain(">Impostazioni</button>");
     expect(html).not.toContain("Revoke");
     expect(html).not.toContain(">Settings</button>");

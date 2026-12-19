@@ -6,17 +6,22 @@
 //
 // - il `.deb` contiene l'applicazione e i cinque sidecar, eseguibili, in
 //   `usr/bin`, e nessun file al di fuori di quelli: soltanto il file
-//   `.desktop`, le icone e il plugin di GStreamer, che il bundler scrive da sé;
+//   `.desktop`, le icone e il plugin di GStreamer, che il bundler scrive da
+//   sé, e le note di rilascio;
 // - l'AppImage, estratta, ha gli stessi sei in `usr/bin` e nient'altro lì,
 //   lo scheletro che il bundler, linuxdeploy e appimagetool le danno nella
 //   radice e sotto `usr`, e fuori da lì soltanto ciò che quegli strumenti vi
 //   mettono: si rifiuta ciò che è di Totum e non è fra le regole — un file
-//   nella radice, un altro eseguibile, una cartella sotto `usr`, una risorsa —,
-//   non le librerie della macchina che ha costruito l'immagine;
+//   nella radice, un altro eseguibile, una cartella sotto `usr`, una risorsa
+//   fuori dalle note di rilascio —, non le librerie della macchina che ha
+//   costruito l'immagine;
 // - `Totum.app` ha gli stessi sei in `Contents/MacOS` e la versione in
 //   `Info.plist`;
 // - la cartella d'installazione di Windows ha gli stessi sei con `.exe`,
 //   `uninstall.exe` del modello di Tauri e nient'altro.
+//
+// In ognuno, dove `resource_dir()` di Tauri le cerca su quel sistema, ci sono
+// le note di rilascio (DA7c): una per lingua inclusa, e nient'altro accanto.
 //
 // Le regole vengono dal sorgente di `tauri-bundler` 2.11.1 — quello della CLI
 // 2.13.1 —, di linuxdeploy `07333c6` con il plugin GTK che il bundler
@@ -26,11 +31,17 @@ import { SIDECAR_NAMES } from "./sidecars.mjs";
 
 // Il nome del prodotto, `productName` di `tauri.conf.json`: dà il nome
 // all'archivio Debian, al file `.desktop` e alla cartella del plugin e delle
-// risorse nel `.deb`.
+// risorse nel `.deb` — che è anche dove `resource_dir()` le cerca su Linux.
 export const PRODUCT_NAME = "Totum";
 
 // L'eseguibile dell'applicazione nel pacchetto: il nome del crate.
 export const APP_BINARY = "totum-desktop";
+
+// Le note di rilascio (DA7c): una per lingua inclusa, nella cartella delle
+// risorse — accanto all'eseguibile su Windows e in sviluppo,
+// `Contents/Resources` su macOS, `usr/lib/<prodotto>` su Linux.
+export const RELEASE_NOTES = ["en.json", "it.json"];
+export const RELEASE_NOTES_DIRECTORY = "release-notes";
 
 // I sei eseguibili del pacchetto: l'applicazione e i sidecar, col suffisso
 // del sistema.
@@ -40,8 +51,9 @@ export function executables(suffix = "") {
 
 // Controlla una cartella del pacchetto — oppure la radice dell'elenco, con
 // `directory` null: deve contenere esattamente `names`, tutti file regolari
-// eseguibili.
-export function checkExecutables(entries, { directory, names }) {
+// eseguibili. `folders` sono le sottocartelle ammesse, il cui contenuto si
+// controlla a parte.
+export function checkExecutables(entries, { directory, names, folders = [] }) {
   const problems = [];
   const prefix = directory === null ? "" : `${directory}/`;
   const where = directory === null ? "nella cartella" : `sotto ${directory}`;
@@ -49,6 +61,9 @@ export function checkExecutables(entries, { directory, names }) {
   for (const entry of entries) {
     if (directory !== null && !entry.path.startsWith(prefix)) continue;
     const name = entry.path.slice(prefix.length);
+    if (folders.includes(name) && entry.kind === "dir") {
+      continue;
+    }
     if (name.includes("/")) {
       problems.push(`inaspettato ${where}: ${entry.path} (${entry.kind})`);
     } else {
@@ -82,9 +97,8 @@ export function checkExecutables(entries, { directory, names }) {
 export const DEB_PLUGIN = `usr/lib/${PRODUCT_NAME}/gstreamer-1.0/libgsttauriasset.so`;
 
 // Ciò che il bundler scrive nel `.deb` oltre agli eseguibili: file regolari
-// con un percorso esatto (`path`) oppure con un prefisso e un suffisso. Una
-// risorsa futura — le note di rilascio di DA7c — si aggiunge qui, con la sua
-// prova.
+// con un percorso esatto (`path`) oppure con un prefisso e un suffisso. Le
+// note di rilascio stanno a parte, in `DEB_NOTES`, con il loro controllo.
 const DEB_ALLOWED = [
   { path: DEB_PLUGIN },
   { prefix: "usr/share/applications/", suffix: ".desktop" },
@@ -95,6 +109,22 @@ const DEB_ALLOWED = [
 function admitted(entry, rule) {
   if (rule.path !== undefined) return entry.path === rule.path;
   return entry.path.startsWith(rule.prefix) && entry.path.endsWith(rule.suffix);
+}
+
+// Dove il bundler mette le risorse nel `.deb` — e nell'AppImage, che nasce
+// dallo stesso albero —, e dove `resource_dir()` le cerca.
+const DEB_NOTES = `usr/lib/${PRODUCT_NAME}/${RELEASE_NOTES_DIRECTORY}/`;
+// La stessa cartella senza la barra finale: è così che i messaggi la nominano.
+const NOTES_FOLDER = DEB_NOTES.slice(0, -1);
+
+// I problemi delle note di rilascio in un elenco completo — le voci di
+// `data.tar` nel `.deb`, l'albero dell'AppImage —: nella cartella delle
+// risorse ci devono essere le lingue incluse, e nient'altro accanto.
+function releaseNotesProblems(entries) {
+  const notes = entries
+    .filter((entry) => entry.kind !== "dir" && entry.path.startsWith(DEB_NOTES))
+    .map((entry) => ({ ...entry, path: entry.path.slice(DEB_NOTES.length) }));
+  return checkReleaseNotes(notes, { directory: NOTES_FOLDER });
 }
 
 // Il nome dell'archivio Debian: il bundler lo scrive con il nome del
@@ -109,9 +139,12 @@ export function debName(version) {
 export function checkDeb(entries, { version, control }) {
   const names = executables();
   const problems = checkExecutables(entries, { directory: "usr/bin", names });
+  problems.push(...releaseNotesProblems(entries));
   const unexpected = entries.filter((entry) => {
-    // Ciò che sta sotto `usr/bin` l'ha già detto il controllo di quella cartella.
+    // Ciò che sta sotto `usr/bin` l'ha già detto il controllo di quella cartella,
+    // e le note di rilascio il loro — una volta sola.
     if (entry.kind === "dir" || entry.path.startsWith("usr/bin/")) return false;
+    if (entry.path.startsWith(DEB_NOTES)) return false;
     return entry.kind !== "file" || !DEB_ALLOWED.some((rule) => admitted(entry, rule));
   });
   for (const entry of unexpected) {
@@ -192,8 +225,9 @@ const APPIMAGE_TOOLS = [
 
 // Le cartelle che il bundler riempie soltanto con ciò che Totum dichiara: le
 // risorse in `usr/lib/<prodotto>/` e il changelog in
-// `usr/share/doc/<prodotto>/`. Totum non ne dichiara, quindi un file lì è
-// inaspettato, come lo è nel `.deb`.
+// `usr/share/doc/<prodotto>/`. Totum dichiara soltanto le note di rilascio,
+// che hanno il loro controllo: un altro file lì è inaspettato, come lo è nel
+// `.deb`.
 const TOTUM_FOLDERS = new RegExp(`^usr/(?:lib|share(?:/doc)?)/${PRODUCT_NAME}/`);
 
 // Il tipo come lo dicono i messaggi.
@@ -228,11 +262,13 @@ function directlyUnder(prefix, path) {
 }
 
 // L'albero di un'AppImage estratta con `--appimage-extract`: i sei in
-// `usr/bin`, lo scheletro nella radice e sotto `usr`, e fuori dalle regole
-// soltanto ciò che gli strumenti di pacchettizzazione vi mettono.
+// `usr/bin`, le note di rilascio nella cartella delle risorse — lo stesso
+// albero del `.deb` —, lo scheletro nella radice e sotto `usr`, e fuori dalle
+// regole soltanto ciò che gli strumenti di pacchettizzazione vi mettono.
 export function checkAppDir(entries) {
   const sorted = [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const problems = checkExecutables(sorted, { directory: "usr/bin", names: executables() });
+  problems.push(...releaseNotesProblems(sorted));
   const present = new Map(sorted.map((entry) => [entry.path, entry]));
   const root = new Map(
     sorted.filter((entry) => !entry.path.includes("/")).map((entry) => [entry.path, entry]),
@@ -269,7 +305,8 @@ export function checkAppDir(entries) {
   }
   if (!present.has(DESKTOP_PATH)) problems.push(`manca ${DESKTOP_PATH}`);
   // Tutto il resto: soltanto ciò che gli strumenti mettono nelle loro
-  // cartelle, e mai in quelle di Totum.
+  // cartelle, e mai in quelle di Totum. Le note di rilascio le ha già dette
+  // il loro controllo, una volta sola.
   for (const entry of sorted) {
     const { path } = entry;
     if (
@@ -277,6 +314,7 @@ export function checkAppDir(entries) {
       !path.includes("/") ||
       path.startsWith("usr/bin/") ||
       path.startsWith("usr/share/applications/") ||
+      path.startsWith(DEB_NOTES) ||
       directlyUnder("usr/", path)
     ) {
       continue;
@@ -296,9 +334,32 @@ export function plistVersion(text) {
   return match === null ? null : match[1];
 }
 
-// `Contents/MacOS` di `Totum.app`, con il testo di `Contents/Info.plist`.
-export function checkAppBundle(entries, { version, plist }) {
+// La cartella delle note di rilascio di un pacchetto: esattamente i file
+// delle lingue incluse, tutti file regolari. `directory` nomina la cartella nei
+// messaggi.
+export function checkReleaseNotes(entries, { directory = RELEASE_NOTES_DIRECTORY } = {}) {
+  const problems = [];
+  const present = new Set();
+  for (const entry of entries) {
+    if (entry.kind !== "file") {
+      problems.push(`inaspettato in ${directory}: ${entry.path} (${entry.kind})`);
+    } else if (!RELEASE_NOTES.includes(entry.path)) {
+      problems.push(`inaspettato in ${directory}: ${entry.path}`);
+    } else {
+      present.add(entry.path);
+    }
+  }
+  for (const name of RELEASE_NOTES) {
+    if (!present.has(name)) problems.push(`manca ${directory}/${name}`);
+  }
+  return problems;
+}
+
+// `Contents/MacOS` di `Totum.app`, con il testo di `Contents/Info.plist` e
+// l'elenco di `Contents/Resources/release-notes`.
+export function checkAppBundle(entries, { version, plist, notes }) {
   const problems = checkExecutables(entries, { directory: null, names: executables() });
+  problems.push(...checkReleaseNotes(notes).map((problem) => `${RELEASE_NOTES_DIRECTORY}: ${problem}`));
   const found = plistVersion(plist);
   if (found === null) {
     problems.push("Info.plist non dice la versione (CFBundleShortVersionString)");
@@ -308,12 +369,18 @@ export function checkAppBundle(entries, { version, plist }) {
   return problems;
 }
 
-// La cartella d'installazione di Windows: `%LOCALAPPDATA%\Totum`.
-export function checkInstallDir(entries) {
-  return checkExecutables(entries, {
-    directory: null,
-    names: [...executables(".exe"), "uninstall.exe"],
-  });
+// La cartella d'installazione di Windows: `%LOCALAPPDATA%\Totum`, con
+// l'elenco della sua sottocartella delle note — le risorse stanno accanto
+// all'eseguibile, ed è lì che `resource_dir()` le cerca.
+export function checkInstallDir(entries, notes) {
+  return [
+    ...checkExecutables(entries, {
+      directory: null,
+      names: [...executables(".exe"), "uninstall.exe"],
+      folders: [RELEASE_NOTES_DIRECTORY],
+    }),
+    ...checkReleaseNotes(notes),
+  ];
 }
 
 // Le voci di `readTar` in quelle dei controlli: un file è eseguibile se il

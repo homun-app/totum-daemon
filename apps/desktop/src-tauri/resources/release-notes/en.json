@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "releases": [
+    {
+      "version": "0.1.0",
+      "date": "2026-12-19",
+      "summary": "Totum on the desktop: an app in the menu bar that keeps your phone in touch with the coding agents on this computer.",
+      "items": [
+        {
+          "kind": "integration",
+          "title": "Claude Code",
+          "text": "Totum installs its plugin in Claude Code, so your phone follows Claude Code sessions and can answer their requests.",
+          "agent": "claude-code"
+        },
+        {
+          "kind": "integration",
+          "title": "ZCode",
+          "text": "Totum enables the ZCode adapter, so your phone follows ZCode sessions and can answer its requests.",
+          "agent": "zcode"
+        },
+        {
+          "kind": "feature",
+          "title": "Pair a phone from the menu bar",
+          "text": "Scan a QR code from the popover and confirm the code on this computer. The phone starts with no permissions until you grant them here."
+        },
+        {
+          "kind": "feature",
+          "title": "Agents, connected their own way",
+          "text": "The Agents page finds Claude Code and ZCode on this computer and connects them through their own extension systems. Disconnecting removes what Totum added."
+        },
+        {
+          "kind": "feature",
+          "title": "Diagnostics you can share",
+          "text": "Health checks, the daemon's log and a report to attach to a problem, with no prompts, transcripts, file paths or keys in it."
+        },
+        {
+          "kind": "feature",
+          "title": "Start at login",
+          "text": "Totum and its daemon can start at login, for your account only and without administrator privileges."
+        },
+        {
+          "kind": "feature",
+          "title": "Uninstall from the app",
+          "text": "Uninstall Totum, in Settings, removes the login item, the hooks, the paired phones, the identity and the logs, one step at a time."
+        }
+      ]
+    }
+  ]
+}

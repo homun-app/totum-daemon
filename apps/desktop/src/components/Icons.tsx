@@ -226,6 +226,24 @@ export function PulseIcon() {
   );
 }
 
+/** Il glifo delle novità: uno scintillio a otto raggi. */
+export function SparkleIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 3v5M12 16v5M3 12h5M16 12h5M6 6l3 3M15 15l3 3M6 18l3-3M15 9l3-3" />
+    </svg>
+  );
+}
+
 /** Il punto di uno stato: colore e animazione vengono dal modificatore. */
 export function StatusDot({ tone }: { tone: "running" | "stopped" | "pending" | "error" | "off" }) {
   return <span className={`dot dot--${tone}`} aria-hidden="true" />;

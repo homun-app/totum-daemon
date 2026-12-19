@@ -1,12 +1,14 @@
 // Prove della parte pura di `check-package.mjs` (DA7a): un elenco di `.deb`
-// completo — con il plugin di GStreamer che il bundler scrive da sé —, uno a
-// cui manca un sidecar e uno con un file estraneo; poi l'AppImage estratta,
-// com'è la compongono il bundler, linuxdeploy e appimagetool e con ciò che
-// non ci deve essere; `Totum.app` e la cartella d'installazione di Windows;
-// poi il lettore del `.deb` — archivio `ar` e tar — su pacchetti che la prova
-// stessa scrive, nei tre stili di `ar` e con le compressioni che Node legge;
-// poi l'elenco di una cartella su un albero vero e la configurazione di Tauri,
-// da cui le regole nascono.
+// completo — col plugin di GStreamer che il bundler scrive da sé e con le
+// note di rilascio (DA7c) —, uno a cui manca un sidecar e uno con un file
+// estraneo; poi l'AppImage estratta, com'è la compongono il bundler,
+// linuxdeploy e appimagetool, con le note di rilascio e con ciò che non ci
+// deve essere; `Totum.app` e la cartella d'installazione di Windows — e in
+// ciascuno le note di rilascio, dove `resource_dir()` le cerca; poi il
+// lettore del `.deb` — archivio `ar` e tar — su pacchetti che la prova stessa
+// scrive, nei tre stili di `ar` e con le compressioni che Node legge; poi
+// l'elenco di una cartella su un albero vero e la configurazione di Tauri, da
+// cui le regole nascono.
 
 import assert from "node:assert/strict";
 import {
@@ -30,11 +32,14 @@ import {
   APP_BINARY,
   DEB_PLUGIN,
   PRODUCT_NAME,
+  RELEASE_NOTES,
+  RELEASE_NOTES_DIRECTORY,
   checkAppDir,
   checkAppBundle,
   checkDeb,
   checkExecutables,
   checkInstallDir,
+  checkReleaseNotes,
   debName,
   executables,
   fromArchive,
@@ -53,8 +58,16 @@ const without = (listing, ...paths) => listing.filter((entry) => !paths.includes
 // L'elenco con una voce al posto di quella con lo stesso percorso.
 const replaced = (listing, entry) => listing.map((old) => (old.path === entry.path ? entry : old));
 
+// Dove il bundler mette le note di rilascio nel `.deb` e nell'AppImage:
+// `usr/lib/<prodotto>/release-notes/`.
+const NOTES = `usr/lib/${PRODUCT_NAME}/${RELEASE_NOTES_DIRECTORY}`;
+
+// Le note di rilascio come le elenca una cartella: i file delle lingue incluse.
+const notes = () => RELEASE_NOTES.map((name) => file(name));
+
 // L'elenco di un `.deb` completo: i sei eseguibili in `usr/bin`, il file
-// `.desktop`, un'icona e il plugin di GStreamer, che il bundler scrive da sé.
+// `.desktop`, un'icona e il plugin di GStreamer, che il bundler scrive da sé,
+// e le note di rilascio.
 function complete() {
   return [
     directory("usr"),
@@ -65,6 +78,8 @@ function complete() {
     directory("usr/lib/Totum"),
     directory("usr/lib/Totum/gstreamer-1.0"),
     file(DEB_PLUGIN),
+    directory(NOTES),
+    ...RELEASE_NOTES.map((name) => file(`${NOTES}/${name}`)),
     directory("usr/share"),
     directory("usr/share/applications"),
     file("usr/share/applications/Totum.desktop"),
@@ -76,8 +91,9 @@ function complete() {
 
 // L'albero di un'AppImage estratta com'è la compongono `tauri-bundler` 2.11.1,
 // linuxdeploy `07333c6` col suo plugin GTK e `appimagetool`, per Totum — che
-// non accende `bundleMediaFramework` —. Le librerie sono quelle della macchina
-// che costruisce l'immagine: qui poche e a campione.
+// non accende `bundleMediaFramework` e ha per risorsa le sole note di rilascio
+// (DA7c), dove il `.deb` le mette. Le librerie sono quelle della macchina che
+// costruisce l'immagine: qui poche e a campione.
 const ICONS = "usr/share/icons/hicolor";
 // Le icone di Totum: `32x32.png`, `128x128.png` e `128x128@2x.png`, che ha
 // 256 pixel, con il nome dell'eseguibile dell'applicazione.
@@ -100,6 +116,10 @@ function appImage() {
     directory("usr/bin"),
     ...executables().map((name) => file(`usr/bin/${name}`, true)),
     directory("usr/lib"),
+    // La cartella delle risorse, com'è nel `.deb` da cui l'AppImage nasce.
+    directory(`usr/lib/${PRODUCT_NAME}`),
+    directory(NOTES),
+    ...RELEASE_NOTES.map((name) => file(`${NOTES}/${name}`)),
     file("usr/lib/libgtk-3.so.0.2409.4"),
     symlink("usr/lib/libgtk-3.so.0", "libgtk-3.so.0.2409.4"),
     symlink("usr/lib/imwayland.so", "gtk-3.0/3.0.0/immodules/imwayland.so"),
@@ -154,15 +174,12 @@ test("un .deb completo, col plugin di GStreamer del bundler, non ha problemi", (
 
 test("il plugin di GStreamer nel .deb lo mette il bundler: il controllo lo ammette, non lo pretende", () => {
   // Senza il plugin — un target per cui il bundler non ne ha uno precompilato —
-  // il pacchetto è come atteso: con le sue cartelle e senza il file.
+  // il pacchetto è come atteso: con le sue cartelle e senza il file. Le note di
+  // rilascio restano: sono una risorsa di Totum, non del bundler.
+  const withoutPlugin = (listing) =>
+    listing.filter((entry) => !entry.path.startsWith(`usr/lib/Totum/gstreamer-1.0`));
   assert.deepEqual(checkDeb(without(complete(), DEB_PLUGIN), { version: VERSION }), []);
-  assert.deepEqual(
-    checkDeb(
-      complete().filter((entry) => !entry.path.startsWith("usr/lib")),
-      { version: VERSION },
-    ),
-    [],
-  );
+  assert.deepEqual(checkDeb(withoutPlugin(complete()), { version: VERSION }), []);
 });
 
 test("nel .deb il plugin è ammesso soltanto nel suo percorso, come file: usr/lib non è ammesso", () => {
@@ -218,6 +235,55 @@ test("un file estraneo nel .deb è un problema, dentro e fuori usr/bin", () => {
   assert.deepEqual(
     checkDeb([...complete(), file("usr/share/applications/other.sh")], { version: VERSION }),
     ["inaspettato nel pacchetto: usr/share/applications/other.sh (file)"],
+  );
+});
+
+test("al .deb mancano le note di rilascio, o c'è un file estraneo accanto, lo dice", () => {
+  assert.equal(NOTES, "usr/lib/Totum/release-notes");
+  // La cartella del prodotto: è con il nome del prodotto che il bundler la
+  // scrive e che `resource_dir()` la cerca.
+  const withoutEnglish = complete().filter((entry) => entry.path !== `${NOTES}/en.json`);
+  assert.deepEqual(checkDeb(withoutEnglish, { version: VERSION }), [
+    `manca ${NOTES}/en.json`,
+  ]);
+  const withoutFolder = complete().filter((entry) => !entry.path.startsWith(NOTES));
+  assert.deepEqual(checkDeb(withoutFolder, { version: VERSION }), [
+    `manca ${NOTES}/en.json`,
+    `manca ${NOTES}/it.json`,
+  ]);
+  const foreign = [...complete(), file(`${NOTES}/fr.json`), directory(`${NOTES}/old`)];
+  assert.deepEqual(checkDeb(foreign, { version: VERSION }), [
+    `inaspettato in ${NOTES}: fr.json`,
+  ]);
+  // Un collegamento al posto di un file non è il file: lo dice una volta.
+  const link = complete().map((entry) =>
+    entry.path === `${NOTES}/en.json` ? { ...entry, kind: "symlink" } : entry,
+  );
+  assert.deepEqual(checkDeb(link, { version: VERSION }), [
+    `inaspettato in ${NOTES}: en.json (symlink)`,
+    `manca ${NOTES}/en.json`,
+  ]);
+  // Fuori dalla loro cartella, nella cartella del prodotto, non sono le note.
+  assert.deepEqual(
+    checkDeb([...complete(), file("usr/lib/Totum/en.json")], { version: VERSION }),
+    ["inaspettato nel pacchetto: usr/lib/Totum/en.json (file)"],
+  );
+});
+
+test("la cartella delle note di rilascio: le lingue incluse, e nient'altro", () => {
+  assert.deepEqual(RELEASE_NOTES, ["en.json", "it.json"]);
+  assert.deepEqual(checkReleaseNotes(notes()), []);
+  assert.deepEqual(checkReleaseNotes(notes().slice(1)), ["manca release-notes/en.json"]);
+  assert.deepEqual(checkReleaseNotes([]), ["manca release-notes/en.json", "manca release-notes/it.json"]);
+  assert.deepEqual(checkReleaseNotes([...notes(), file("README.md")]), [
+    "inaspettato in release-notes: README.md",
+  ]);
+  assert.deepEqual(checkReleaseNotes([...notes(), directory("old")]), [
+    "inaspettato in release-notes: old (dir)",
+  ]);
+  assert.deepEqual(
+    checkReleaseNotes([{ path: "en.json", kind: "symlink", executable: false }], { directory: "risorse" }),
+    ["inaspettato in risorse: en.json (symlink)", "manca risorse/en.json", "manca risorse/it.json"],
   );
 });
 
@@ -442,10 +508,10 @@ test("in usr/bin e in usr/share/applications dell'AppImage ci sono soltanto quel
 });
 
 test("in un'AppImage è inaspettato ciò che è di Totum e non sta nelle regole, non le librerie", () => {
+  // `usr/lib/Totum/` c'è già: è la cartella delle risorse, con le note.
   assert.deepEqual(
     checkAppDir([
       ...appImage(),
-      directory("usr/lib/Totum"),
       file("usr/lib/Totum/notes.md"),
       directory("usr/share/Totum"),
       file("usr/share/Totum/leftover"),
@@ -465,7 +531,37 @@ test("in un'AppImage è inaspettato ciò che è di Totum e non sta nelle regole,
   );
 });
 
-test("Totum.app ha i sei in Contents/MacOS e la versione in Info.plist", () => {
+test("nell'AppImage estratta ci sono le note di rilascio, e nient'altro accanto", () => {
+  // L'AppImage nasce dall'albero del `.deb`: le risorse stanno dove le mette
+  // il bundler per il `.deb`, ed è lì che `resource_dir()` le cerca.
+  const english = `${NOTES}/en.json`;
+  const italian = `${NOTES}/it.json`;
+  assert.deepEqual(checkAppDir(without(appImage(), english)), [`manca ${english}`]);
+  const withoutNotes = appImage().filter((entry) => !entry.path.startsWith(NOTES));
+  assert.deepEqual(checkAppDir(withoutNotes), [`manca ${english}`, `manca ${italian}`]);
+  assert.deepEqual(checkAppDir([...appImage(), file(`${NOTES}/fr.json`)]), [
+    `inaspettato in ${NOTES}: fr.json`,
+  ]);
+  // Un collegamento al posto di un file non è il file: lo dice una volta.
+  const link = replaced(appImage(), symlink(english, italian));
+  assert.deepEqual(checkAppDir(link), [
+    `inaspettato in ${NOTES}: en.json (symlink)`,
+    `manca ${english}`,
+  ]);
+  // Un file delle note fuori dalla loro cartella è una risorsa come le altre.
+  assert.deepEqual(
+    checkAppDir([...appImage(), file(`usr/lib/${PRODUCT_NAME}/en.json`)]),
+    [`inaspettato nell'AppImage: usr/lib/${PRODUCT_NAME}/en.json (file)`],
+  );
+  // I problemi delle note stanno dopo quelli degli eseguibili e prima dello
+  // scheletro della radice.
+  assert.deepEqual(
+    checkAppDir(without(appImage(), english, "usr/bin/totum", "AppRun")),
+    ["manca usr/bin/totum", `manca ${english}`, "manca AppRun"],
+  );
+});
+
+test("Totum.app ha i sei in Contents/MacOS, la versione in Info.plist e le note in Resources", () => {
   const PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -482,32 +578,55 @@ test("Totum.app ha i sei in Contents/MacOS e la versione in Info.plist", () => {
   const macos = executables().map((name) => file(name, true));
   assert.equal(plistVersion(PLIST), VERSION);
   assert.equal(plistVersion("<plist version=\"1.0\"/>"), null);
-  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST }), []);
-  assert.deepEqual(checkAppBundle(macos, { version: "9.9.9", plist: PLIST }), [
+  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: notes() }), []);
+  assert.deepEqual(checkAppBundle(macos, { version: "9.9.9", plist: PLIST, notes: notes() }), [
     'la versione in Info.plist è "0.1.0", non "9.9.9"',
   ]);
-  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: "<plist/>" }), [
+  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: "<plist/>", notes: notes() }), [
     "Info.plist non dice la versione (CFBundleShortVersionString)",
   ]);
   const withoutHook = macos.filter((entry) => entry.path !== "totum-claude-hook");
-  assert.deepEqual(checkAppBundle(withoutHook, { version: VERSION, plist: PLIST }), [
+  assert.deepEqual(checkAppBundle(withoutHook, { version: VERSION, plist: PLIST, notes: notes() }), [
     "manca totum-claude-hook",
   ]);
-});
-
-test("la cartella d'installazione di Windows: i sei con .exe, uninstall.exe e nient'altro", () => {
-  const installed = () => [...executables(".exe"), "uninstall.exe"].map((name) => file(name, true));
-  assert.deepEqual(checkInstallDir(installed()), []);
-  assert.deepEqual(checkInstallDir([...installed(), file("leftover.dll", true)]), [
-    "inaspettato: leftover.dll",
+  // Le note di rilascio in `Contents/Resources/release-notes`: si cercano
+  // da `resource_dir()`, che sul pacchetto è `Contents/Resources`.
+  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: [] }), [
+    "release-notes: manca release-notes/en.json",
+    "release-notes: manca release-notes/it.json",
   ]);
   assert.deepEqual(
-    checkInstallDir([...installed(), { path: "runtime", kind: "dir", executable: false }]),
-    ["inaspettato: runtime"],
+    checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: [file("en.json"), file("de.json")] }),
+    ["release-notes: inaspettato in release-notes: de.json", "release-notes: manca release-notes/it.json"],
   );
+});
+
+test("la cartella d'installazione di Windows: i sei con .exe, uninstall.exe e le note accanto", () => {
+  const installed = () => [
+    ...[...executables(".exe"), "uninstall.exe"].map((name) => file(name, true)),
+    directory(RELEASE_NOTES_DIRECTORY),
+  ];
+  // Le risorse stanno accanto all'eseguibile: è lì che `resource_dir()` le cerca.
+  assert.deepEqual(checkInstallDir(installed(), notes()), []);
+  assert.deepEqual(checkInstallDir([...installed(), file("leftover.dll", true)], notes()), [
+    "inaspettato: leftover.dll",
+  ]);
+  assert.deepEqual(checkInstallDir([...installed(), directory("runtime")], notes()), [
+    "inaspettato: runtime",
+  ]);
+  assert.deepEqual(checkInstallDir(installed().filter((entry) => entry.path !== "totum.exe"), notes()), [
+    "manca totum.exe",
+  ]);
+  // Senza le note, o con qualcosa che non è una cartella al posto della loro.
+  // Che la cartella ci sia lo dice chi la elenca: qui si controlla il contenuto.
+  const withoutFolder = () => installed().filter((entry) => entry.path !== RELEASE_NOTES_DIRECTORY);
+  assert.deepEqual(checkInstallDir(withoutFolder(), []), [
+    "manca release-notes/en.json",
+    "manca release-notes/it.json",
+  ]);
   assert.deepEqual(
-    checkInstallDir(installed().filter((entry) => entry.path !== "totum.exe")),
-    ["manca totum.exe"],
+    checkInstallDir([...withoutFolder(), file(RELEASE_NOTES_DIRECTORY, true)], notes()),
+    [`inaspettato: ${RELEASE_NOTES_DIRECTORY}`],
   );
 });
 
@@ -647,6 +766,12 @@ const dataEntries = () => [
   },
   // Il plugin di GStreamer, come lo scrive il bundler: senza il bit di esecuzione.
   { path: "usr/lib/Totum/gstreamer-1.0/libgsttauriasset.so", data: Buffer.from("plugin") },
+  // Le note di rilascio (DA7c), con le cartelle che le contengono.
+  { path: "usr/lib", type: "5", mode: 0o755 },
+  { path: "usr/lib/Totum", type: "5", mode: 0o755 },
+  { path: "usr/lib/Totum/release-notes", type: "5", mode: 0o755 },
+  { path: "usr/lib/Totum/release-notes/en.json", data: Buffer.from("{}") },
+  { path: "usr/lib/Totum/release-notes/it.json", data: Buffer.from("{}") },
 ];
 
 const PATHS = [
@@ -659,6 +784,11 @@ const PATHS = [
   PAX_PATH,
   "usr/share/icons/hicolor/32x32/apps/totum-desktop.png",
   DEB_PLUGIN,
+  "usr/lib",
+  "usr/lib/Totum",
+  NOTES,
+  `${NOTES}/en.json`,
+  `${NOTES}/it.json`,
 ];
 
 function debBytes({ style = "gnu", extension = "", compress = (data) => data } = {}) {
@@ -692,9 +822,10 @@ for (const style of ["gnu", "gnu-long", "bsd"]) {
       ]);
       const { entries, control } = readDeb(path);
       assert.deepEqual(entries.map((entry) => entry.path), PATHS);
+      // Le cartelle sono quelle dichiarate come tali nell'archivio.
       assert.deepEqual(
         entries.map((entry) => entry.kind),
-        ["dir", "dir", ...Array(PATHS.length - 2).fill("file")],
+        dataEntries().map((entry) => (entry.type === "5" ? "dir" : "file")),
       );
       assert.deepEqual(control, {
         Package: "totum",
@@ -842,12 +973,19 @@ test("la configurazione di Tauri è quella da cui nascono le regole", () => {
   const base = read(join(tauriDir, "tauri.conf.json"));
   const overlay = read(join(appDir, packageConfig));
   assert.equal(base.productName, PRODUCT_NAME);
-  // Né risorse né file personalizzati né changelog: il bundler scrive nel
-  // pacchetto soltanto gli eseguibili, il file `.desktop`, le icone e il
-  // plugin, e `check-package.mjs` rifiuta il resto. Chi ne aggiunge uno
-  // aggiunge là la regola, e la prova sta qui a dirlo.
+  // L'unica risorsa è la cartella delle note di rilascio (DA7c), nella forma a
+  // mappa che la mette in `release-notes/` della cartella delle risorse: il
+  // controllo dei pacchetti le pretende lì. Né altre risorse né file
+  // personalizzati né changelog: il bundler scrive nel pacchetto soltanto gli
+  // eseguibili, il file `.desktop`, le icone, il plugin e le note, e
+  // `check-package.mjs` rifiuta il resto. Chi ne aggiunge uno aggiunge là la
+  // regola, e la prova sta qui a dirlo.
+  assert.deepEqual(base.bundle.resources, {
+    [`resources/${RELEASE_NOTES_DIRECTORY}`]: RELEASE_NOTES_DIRECTORY,
+  });
+  // L'overlay non la copre: nel pacchetto valgono le risorse della base.
+  assert.equal(overlay.bundle.resources, undefined);
   for (const { bundle } of [base, overlay]) {
-    assert.equal(bundle.resources, undefined);
     assert.equal(bundle.resourcesMap, undefined);
     assert.equal(bundle.linux?.deb?.files, undefined);
     assert.equal(bundle.linux?.deb?.changelog, undefined);

@@ -13,6 +13,13 @@
 //! soltanto con [`Store::set_onboarding`] e mai da un cambiamento delle altre
 //! preferenze.
 //!
+//! Da DA7c porta ciò che la pagina «What's new» ricorda: `knownVersion`, la
+//! versione le cui note sono state viste l'ultima volta, e `installedVersion`
+//! con `installedAtMs`, la versione avviata su questo account e quando lo è
+//! stata la prima volta. Cambiano soltanto con [`Store::observe_version`], a
+//! ogni avvio, e [`Store::set_known_version`], quando la pagina si apre: mai
+//! da un cambiamento delle altre preferenze.
+//!
 //! La lingua dell'interfaccia è decisa qui, in un solo posto, perché la webview
 //! e i testi nativi — menu dell'icona, titoli delle finestre, notifiche —
 //! devono dire la stessa cosa: con `system` si usa la prima lingua preferita
@@ -111,10 +118,22 @@ pub struct Settings {
     pub appearance: Appearance,
     pub notifications: NotificationPreferences,
     pub onboarding: Onboarding,
+    /// La versione le cui note sono state viste l'ultima volta (DA7c); `None`
+    /// alla prima esecuzione in assoluto. Finché differisce da quella in
+    /// esecuzione la pagina «What's new» non è ancora stata vista.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_version: Option<String>,
+    /// La versione avviata su questo account (DA7c) e quando lo è stata la
+    /// prima volta, in millisecondi dall'epoca: è la data mostrata come
+    /// «installed» e dice se questo è il primo avvio della versione.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_at_ms: Option<u64>,
 }
 
 /// I valori iniziali: inglese, aspetto di sistema, tutto acceso, benvenuto in
-/// attesa.
+/// attesa, nessuna versione nota.
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -123,13 +142,18 @@ impl Default for Settings {
             appearance: Appearance::System,
             notifications: NotificationPreferences::default(),
             onboarding: Onboarding::Pending,
+            known_version: None,
+            installed_version: None,
+            installed_at_ms: None,
         }
     }
 }
 
 /// Ciò che la webview manda per cambiare le preferenze: tutto tranne lo
-/// schema, che mette il processo, e tranne il primo avvio, che cambia soltanto
-/// dai suoi due comandi — nessuna finestra lo riscrive per sbaglio.
+/// schema, che mette il processo, e tranne ciò che cambia soltanto dai
+/// comandi suoi — il primo avvio e ciò che la pagina «What's new» ricorda —,
+/// che nessuna finestra riscrive per sbaglio: [`Self::into_settings`] li
+/// porta avanti da `kept`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
@@ -139,20 +163,25 @@ pub struct SettingsPatch {
 }
 
 impl SettingsPatch {
-    /// Le preferenze dal cambiamento, con lo stato del primo avvio com'è.
-    pub fn into_settings(self, onboarding: Onboarding) -> Settings {
+    /// Le preferenze dal cambiamento, con lo stato del primo avvio e la
+    /// versione nota e installata come sono in `kept`.
+    pub fn into_settings(self, kept: &Settings) -> Settings {
         Settings {
             schema_version: SCHEMA_VERSION,
             language: self.language,
             appearance: self.appearance,
             notifications: self.notifications,
-            onboarding,
+            onboarding: kept.onboarding,
+            known_version: kept.known_version.clone(),
+            installed_version: kept.installed_version.clone(),
+            installed_at_ms: kept.installed_at_ms,
         }
     }
 }
 
 /// Le preferenze come le vede la webview: quelle persistite, la lingua davvero
-/// in uso e le lingue preferite dal sistema.
+/// in uso, le lingue preferite dal sistema e, da DA7c, se la pagina «What's
+/// new» aspetta di essere vista per la versione in esecuzione.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsView {
@@ -165,6 +194,9 @@ pub struct SettingsView {
     pub effective_language: String,
     /// Le lingue preferite sul sistema, ridotte al sottotag primario.
     pub system_languages: Vec<String>,
+    /// La versione le cui note sono state viste non è quella in esecuzione:
+    /// la voce «What's new» porta il puntino.
+    pub whats_new_unseen: bool,
 }
 
 impl SettingsView {
@@ -177,11 +209,21 @@ impl SettingsView {
             onboarding: settings.onboarding,
             effective_language: effective_language(settings.language, &system).to_owned(),
             system_languages: system,
+            whats_new_unseen: settings.whats_new_pending(crate::VERSION),
         }
     }
 }
 
 impl Settings {
+    /// La pagina «What's new» non è ancora stata vista per la versione in
+    /// esecuzione: c'è una versione nota e non è questa. Alla prima esecuzione
+    /// in assoluto non c'è nulla da segnalare.
+    pub fn whats_new_pending(&self, running: &str) -> bool {
+        self.known_version
+            .as_deref()
+            .is_some_and(|known| known != running)
+    }
+
     /// Legge il documento in modo tollerante: ciò che non si comprende vale
     /// come assente e non è mai un errore.
     pub fn parse(document: &[u8]) -> Self {
@@ -203,6 +245,14 @@ impl Settings {
         settings.language = known(object, "language").unwrap_or(settings.language);
         settings.appearance = known(object, "appearance").unwrap_or(settings.appearance);
         settings.onboarding = known(object, "onboarding").unwrap_or(settings.onboarding);
+        // DA7c: ciò che la pagina «What's new» ricorda. Un campo che manca o
+        // non è nella sua forma vale come assente: il prossimo avvio o la
+        // prossima apertura della pagina lo riscrive.
+        settings.known_version = text(object, "knownVersion");
+        settings.installed_version = text(object, "installedVersion");
+        settings.installed_at_ms = object
+            .get("installedAtMs")
+            .and_then(serde_json::Value::as_u64);
         if let Some(notifications) = object
             .get("notifications")
             .and_then(|value| value.as_object())
@@ -301,6 +351,16 @@ fn known<T: for<'de> Deserialize<'de>>(
 /// Un campo booleano del documento; `None` se manca o non è un booleano.
 fn flag(object: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<bool> {
     object.get(name).and_then(serde_json::Value::as_bool)
+}
+
+/// Un campo di testo del documento: `None` se manca, non è una stringa o è
+/// vuoto.
+fn text(object: &serde_json::Map<String, serde_json::Value>, name: &str) -> Option<String> {
+    object
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// La lingua davvero in uso: quella scelta, oppure la prima fra le preferite
@@ -523,6 +583,77 @@ impl Store {
         settings.save(&self.path)?;
         Ok(self.replace(settings))
     }
+
+    /// Il confronto di ogni avvio fra la versione in esecuzione e quella nota
+    /// (DA7c), con `now_ms` l'istante dell'orologio. La prima esecuzione di
+    /// una versione scrive quando è stata avviata la prima volta; la prima
+    /// esecuzione in assoluto scrive anche la versione nota, senza nulla da
+    /// segnalare. Il documento è scritto prima e, soltanto se la scrittura
+    /// riesce, le preferenze cambiano; la decisione — che cosa c'è da
+    /// annunciare — vale comunque per questa esecuzione, e l'eventuale errore
+    /// della scrittura torna al chiamante.
+    pub fn observe_version(&self, running: &str, now_ms: u64) -> (Observed, io::Result<()>) {
+        let mut settings = self.current();
+        let known = settings.known_version.clone();
+        let first_launch = settings.installed_version.as_deref() != Some(running);
+        let observed = match &known {
+            None => Observed::FirstRun,
+            Some(known) if first_launch && known != running => Observed::Updated,
+            Some(_) => Observed::Current,
+        };
+        // Nulla da scrivere: la versione è nota e la sua installazione è
+        // già ricordata.
+        if !first_launch && known.is_some() {
+            return (observed, Ok(()));
+        }
+        if first_launch {
+            settings.installed_version = Some(running.to_owned());
+            settings.installed_at_ms = Some(now_ms);
+        }
+        if known.is_none() {
+            settings.known_version = Some(running.to_owned());
+        }
+        let saved = settings.save(&self.path);
+        if saved.is_ok() {
+            self.replace(settings);
+        }
+        (observed, saved)
+    }
+
+    /// La pagina «What's new» è stata aperta (DA7c): la versione in esecuzione
+    /// diventa quella nota, e il puntino sparisce. `None` se lo era già:
+    /// niente da scrivere e niente da annunciare.
+    pub fn set_known_version(&self, version: &str) -> io::Result<Option<SettingsView>> {
+        if self.current().known_version.as_deref() == Some(version) {
+            return Ok(None);
+        }
+        let mut settings = self.current();
+        settings.known_version = Some(version.to_owned());
+        settings.save(&self.path)?;
+        Ok(Some(self.replace(settings)))
+    }
+}
+
+/// Che cosa l'avvio ha trovato confrontando la versione in esecuzione con
+/// quella nota (DA7c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// La prima esecuzione in assoluto: la versione è scritta, senza nulla da
+    /// segnalare.
+    FirstRun,
+    /// La prima esecuzione di una versione diversa da quella nota — un
+    /// aggiornamento, o un ritorno a una versione precedente.
+    Updated,
+    /// Nulla di nuovo: la versione era già nota, oppure era già stata avviata.
+    Current,
+}
+
+impl Observed {
+    /// Se l'avvio ha da annunciare una versione installata: una volta per
+    /// versione, alla sua prima esecuzione, e mai alla prima in assoluto.
+    pub fn announce(self) -> bool {
+        self == Self::Updated
+    }
 }
 
 // Le callback dell'interfaccia non hanno un chiamante a cui restituire un
@@ -539,7 +670,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Appearance, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences,
+        Appearance, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences, Observed,
         Onboarding, Settings, SettingsPatch, SettingsView, Store, effective_language,
         primary_subtag, system_languages,
     };
@@ -570,6 +701,13 @@ mod tests {
         }
     }
 
+    /// La decisione dell'avvio, con la scrittura riuscita: l'errore di I/O
+    /// non si confronta, ma non deve esserci.
+    fn decision(result: (Observed, std::io::Result<()>)) -> Observed {
+        assert!(result.1.is_ok(), "{:?}", result.1);
+        result.0
+    }
+
     #[test]
     fn the_initial_values_are_english_system_appearance_and_everything_on() {
         let settings = Settings::default();
@@ -596,15 +734,26 @@ mod tests {
             })
         );
         assert!(italian().to_json().ends_with("}\n"));
-        // La webview riceve gli stessi nomi, più ciò che serve a mostrarli.
+        // La webview riceve gli stessi nomi, più ciò che serve a mostrarli. Il
+        // primo avvio e ciò che «What's new» ricorda restano quelli che sono.
         let patch = SettingsPatch {
             language: Language::System,
             appearance: Appearance::Light,
             notifications: NotificationPreferences::default(),
         };
-        let done = patch.into_settings(Onboarding::Done);
+        let done = patch.into_settings(&Settings {
+            onboarding: Onboarding::Done,
+            known_version: Some("0.1.0".to_owned()),
+            installed_version: Some("0.1.0".to_owned()),
+            installed_at_ms: Some(5),
+            ..Settings::default()
+        });
         assert_eq!(done.schema_version, 1);
         assert_eq!(done.onboarding, Onboarding::Done);
+        assert_eq!(done.known_version.as_deref(), Some("0.1.0"));
+        assert_eq!(done.installed_version.as_deref(), Some("0.1.0"));
+        assert_eq!(done.installed_at_ms, Some(5));
+        assert_eq!(done.language, Language::System);
         let view = SettingsView {
             language: Language::System,
             appearance: Appearance::Light,
@@ -612,6 +761,7 @@ mod tests {
             onboarding: Onboarding::Done,
             effective_language: "it".to_owned(),
             system_languages: vec!["fr".to_owned(), "it-IT".to_owned()],
+            whats_new_unseen: false,
         };
         let json = serde_json::to_value(&view).expect("serializzabile");
         assert_eq!(json["language"], "system");
@@ -620,6 +770,223 @@ mod tests {
         assert_eq!(json["effectiveLanguage"], "it");
         assert_eq!(json["systemLanguages"], json!(["fr", "it-IT"]));
         assert_eq!(json["onboarding"], "done");
+        assert_eq!(json["whatsNewUnseen"], false);
+        // Ciò che DA7c ricorda entra nel documento soltanto quando c'è.
+        let known = Settings {
+            known_version: Some("0.1.0".to_owned()),
+            installed_version: Some("0.1.0".to_owned()),
+            installed_at_ms: Some(1_766_090_000_000),
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&known).expect("serializzabile");
+        assert_eq!(json["knownVersion"], "0.1.0");
+        assert_eq!(json["installedVersion"], "0.1.0");
+        assert_eq!(json["installedAtMs"], 1_766_090_000_000_u64);
+        assert!(!SettingsView::of(&known).whats_new_unseen);
+    }
+
+    #[test]
+    fn the_known_version_is_read_tolerantly_and_the_page_is_unseen_until_it_matches() {
+        // Un documento che non dice nulla — di una versione che non lo
+        // conosceva — non ha nessuna versione nota.
+        let settings = Settings::parse(br#"{"schemaVersion":1}"#);
+        assert_eq!(settings.known_version, None);
+        assert_eq!(settings.installed_version, None);
+        assert_eq!(settings.installed_at_ms, None);
+        assert!(!settings.whats_new_pending(crate::VERSION));
+        // Un campo che manca o non è nella sua forma vale come assente.
+        for document in [
+            json!({ "schemaVersion": 1, "knownVersion": null }),
+            json!({ "schemaVersion": 1, "knownVersion": 7 }),
+            json!({ "schemaVersion": 1, "knownVersion": "  " }),
+            json!({ "schemaVersion": 1, "knownVersion": ["0.1.0"] }),
+        ] {
+            assert_eq!(
+                Settings::parse(document.to_string().as_bytes()).known_version,
+                None,
+                "{document}"
+            );
+        }
+        for document in [
+            json!({ "schemaVersion": 1, "installedAtMs": null }),
+            json!({ "schemaVersion": 1, "installedAtMs": "domani" }),
+            json!({ "schemaVersion": 1, "installedAtMs": -5 }),
+            json!({ "schemaVersion": 1, "installedAtMs": 1.5 }),
+        ] {
+            assert_eq!(
+                Settings::parse(document.to_string().as_bytes()).installed_at_ms,
+                None,
+                "{document}"
+            );
+        }
+        // Una versione nota diversa da quella in esecuzione: la pagina non è
+        // ancora stata vista.
+        let settings = Settings::parse(
+            br#"{"schemaVersion":1,"knownVersion":"999.0.0","installedVersion":"0.1.0","installedAtMs":42}"#,
+        );
+        assert_eq!(settings.known_version.as_deref(), Some("999.0.0"));
+        assert_eq!(settings.installed_version.as_deref(), Some("0.1.0"));
+        assert_eq!(settings.installed_at_ms, Some(42));
+        assert!(settings.whats_new_pending(crate::VERSION));
+        assert!(SettingsView::of(&settings).whats_new_unseen);
+        // Quella in esecuzione: vista.
+        let seen = Settings::parse(
+            format!(
+                r#"{{"schemaVersion":1,"knownVersion":"{0}"}}"#,
+                crate::VERSION
+            )
+            .as_bytes(),
+        );
+        assert!(!seen.whats_new_pending(crate::VERSION));
+        assert!(!SettingsView::of(&seen).whats_new_unseen);
+    }
+
+    #[test]
+    fn the_known_version_is_written_at_the_first_launch_and_a_new_one_is_announced_once() {
+        // La versione nuova è quella in esecuzione: è con lei che la vista
+        // dice se la pagina aspetta di essere vista.
+        const FIRST: &str = "0.0.1";
+        const NEXT: &str = crate::VERSION;
+        const DAY: u64 = 86_400_000;
+        let directory = scratch();
+        let path = directory.join(FILE);
+
+        // La prima esecuzione in assoluto scrive la versione e quando è stata
+        // avviata, senza nulla da annunciare.
+        let store = Store::load(path.clone());
+        assert_eq!(
+            decision(store.observe_version(FIRST, 10 * DAY)),
+            Observed::FirstRun
+        );
+        let written = Store::load(path.clone()).current();
+        assert_eq!(written.known_version.as_deref(), Some(FIRST));
+        assert_eq!(written.installed_version.as_deref(), Some(FIRST));
+        assert_eq!(written.installed_at_ms, Some(10 * DAY));
+        // Nel documento, con i nomi del file e dopo le altre preferenze.
+        let document = std::fs::read_to_string(&path).expect("documento");
+        assert!(
+            document.contains(r#""onboarding": "pending""#),
+            "{document}"
+        );
+        assert!(
+            document.contains(&format!(r#""knownVersion": "{FIRST}""#)),
+            "{document}"
+        );
+        assert!(
+            document.contains(&format!(r#""installedVersion": "{FIRST}""#)),
+            "{document}"
+        );
+        assert!(
+            document.contains(r#""installedAtMs": 864000000"#),
+            "{document}"
+        );
+        assert!(!store.current().whats_new_pending(FIRST));
+        // Le altre preferenze restano intatte.
+        assert_eq!(store.current().language, written.language);
+
+        // Un avvio della stessa versione non scrive nulla: la data resta quella
+        // della prima volta.
+        std::fs::write(&path, "rovinato").expect("documento rovinato");
+        assert_eq!(
+            decision(store.observe_version(FIRST, 11 * DAY)),
+            Observed::Current
+        );
+        assert_eq!(store.current().installed_at_ms, Some(10 * DAY));
+        assert_eq!(std::fs::read_to_string(&path).expect("intatto"), "rovinato");
+
+        // Aggiornamento: la prima esecuzione della versione nuova scrive la sua
+        // installazione, lascia nota quella precedente — così la pagina conta
+        // da lì e porta il puntino — e ha da annunciare.
+        assert_eq!(
+            decision(store.observe_version(NEXT, 20 * DAY)),
+            Observed::Updated
+        );
+        let updated = store.current();
+        assert_eq!(updated.known_version.as_deref(), Some(FIRST));
+        assert_eq!(updated.installed_version.as_deref(), Some(NEXT));
+        assert_eq!(updated.installed_at_ms, Some(20 * DAY));
+        assert!(updated.whats_new_pending(NEXT));
+        assert!(store.view().whats_new_unseen);
+        assert_eq!(Store::load(path.clone()).current(), updated);
+
+        // Il secondo avvio della stessa versione non scrive nulla e non ha da
+        // annunciare: una volta per versione.
+        std::fs::write(&path, "rovinato di nuovo").expect("documento rovinato");
+        assert_eq!(
+            decision(store.observe_version(NEXT, 21 * DAY)),
+            Observed::Current
+        );
+        assert_eq!(store.current(), updated);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("intatto"),
+            "rovinato di nuovo"
+        );
+        assert!(!Observed::FirstRun.announce());
+        assert!(!Observed::Current.announce());
+        assert!(Observed::Updated.announce());
+
+        // Aperta la pagina, la versione nuova diventa quella nota: il puntino
+        // sparisce; la data dell'installazione resta. Una seconda apertura non
+        // ha nulla da scrivere.
+        let view = store
+            .set_known_version(NEXT)
+            .expect("scrittura")
+            .expect("vista");
+        assert!(!view.whats_new_unseen);
+        assert!(!store.current().whats_new_pending(NEXT));
+        assert_eq!(store.current().installed_at_ms, Some(20 * DAY));
+        assert_eq!(store.set_known_version(NEXT).expect("scrittura"), None);
+        assert_eq!(
+            Store::load(path.clone()).current().known_version.as_deref(),
+            Some(NEXT)
+        );
+        assert_eq!(
+            decision(store.observe_version(NEXT, 22 * DAY)),
+            Observed::Current
+        );
+
+        // Riportata indietro: è la prima esecuzione di una versione diversa da
+        // quella nota, e si annuncia anche questa.
+        assert_eq!(
+            decision(store.observe_version(FIRST, 30 * DAY)),
+            Observed::Updated
+        );
+        assert!(store.current().whats_new_pending(FIRST));
+
+        // Un documento scritto da una versione che conosceva `knownVersion`
+        // ma non l'installazione: la versione è nota, l'installazione si
+        // scrive senza annunciare.
+        let mut partial = updated.clone();
+        partial.installed_version = None;
+        partial.installed_at_ms = None;
+        partial.known_version = Some(FIRST.to_owned());
+        partial.save(&path).expect("documento parziale");
+        let store = Store::load(path.clone());
+        assert_eq!(
+            decision(store.observe_version(FIRST, 40 * DAY)),
+            Observed::Current
+        );
+        assert_eq!(store.current().installed_at_ms, Some(40 * DAY));
+        assert_eq!(store.current().known_version.as_deref(), Some(FIRST));
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_written_does_not_change_the_preferences() {
+        // Il documento non si può scrivere — la cartella è un file —: la
+        // decisione dell'avvio vale lo stesso, ma le preferenze restano quelle.
+        let directory = scratch();
+        let blocked = directory.join("config");
+        std::fs::write(&blocked, b"non una cartella").expect("file al posto della cartella");
+        let store = Store::load(blocked.join(FILE));
+        let (observed, saved) = store.observe_version("1.0.0", 1);
+        assert_eq!(observed, Observed::FirstRun);
+        assert!(saved.is_err());
+        assert_eq!(store.current(), Settings::default());
+        assert!(store.set_known_version("1.0.0").is_err());
+        assert_eq!(store.current(), Settings::default());
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]

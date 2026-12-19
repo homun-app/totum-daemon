@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // I controlli sui pacchetti (DA7a), per la CI: in ogni pacchetto ci sono
 // l'applicazione e i cinque sidecar, eseguibili, e nient'altro dove Totum li
-// mette. La riga di comando, con una o più opzioni:
+// mette; e, dove `resource_dir()` li cerca su quel sistema, le note di rilascio
+// (DA7c). La riga di comando, con una o più opzioni:
 //
 //   node scripts/check-package.mjs --deb src-tauri/target/release/bundle/deb/Totum_0.1.0_amd64.deb
 //   node scripts/check-package.mjs --appdir squashfs-root
@@ -9,16 +10,17 @@
 //   node scripts/check-package.mjs --installdir "$LOCALAPPDATA/Totum"
 //
 // `--appdir` è l'AppImage estratta con `--appimage-extract`, senza FUSE: la
-// si elenca per intero e si controllano i sei eseguibili, lo scheletro della
-// radice e di `usr` e che fuori dalle regole stia soltanto ciò che il bundler
-// e linuxdeploy vi mettono. Sul `.deb` si controllano il nome, i campi di
-// `control` e il contenuto di `data.tar`: gli eseguibili e soltanto ciò che
-// il bundler scrive da sé — il file `.desktop`, le icone e il plugin di
-// GStreamer. Su `Totum.app` anche la versione di `Info.plist`: la versione è
-// quella dei quattro posti che `check-versions.mjs` confronta. Uscita 0 se
-// ogni pacchetto è come atteso, 1 altrimenti, 2 per uso scorretto. Con più
-// pacchetti i problemi si dicono tutti, di tutti. Le regole sono pure, in
-// `lib/package-check.mjs`, e provate da `check-package.test.mjs`.
+// si elenca per intero e si controllano i sei eseguibili, le note di rilascio,
+// lo scheletro della radice e di `usr` e che fuori dalle regole stia soltanto
+// ciò che il bundler e linuxdeploy vi mettono. Sul `.deb` si controllano il
+// nome, i campi di `control` e il contenuto di `data.tar`: gli eseguibili, le
+// note di rilascio e soltanto ciò che il bundler scrive da sé — il file
+// `.desktop`, le icone e il plugin di GStreamer. Su `Totum.app` anche la
+// versione di `Info.plist`: la versione è quella dei quattro posti che
+// `check-versions.mjs` confronta. Uscita 0 se ogni pacchetto è come atteso, 1
+// altrimenti, 2 per uso scorretto. Con più pacchetti i problemi si dicono
+// tutti, di tutti. Le regole sono pure, in `lib/package-check.mjs`, e provate
+// da `check-package.test.mjs`.
 
 import { basename, join } from "node:path";
 
@@ -26,6 +28,7 @@ import { Failure, parseArguments, runScript, showUsage } from "./lib/cli.mjs";
 import { readDeb } from "./lib/deb.mjs";
 import { listDirectory, listTree, readText } from "./lib/listing.mjs";
 import {
+  RELEASE_NOTES_DIRECTORY,
   checkAppDir,
   checkAppBundle,
   checkDeb,
@@ -80,20 +83,29 @@ function main(argv, usage) {
     }
   }
   for (const directory of options.appdir) {
+    // L'albero intero: le risorse stanno dove il `.deb` le mette, ed è da lì
+    // che l'AppImage gira — il controllo delle note è dentro `checkAppDir`.
     for (const problem of checkAppDir(listTree(directory))) {
       problems.push(`${directory}: ${problem}`);
     }
   }
   for (const bundle of options.app) {
     const macos = join(bundle, "Contents", "MacOS");
+    const notes = join(bundle, "Contents", "Resources", RELEASE_NOTES_DIRECTORY);
     const plist = readText(join(bundle, "Contents", "Info.plist"));
-    const checked = checkAppBundle(listDirectory(macos), { version, plist });
+    const checked = checkAppBundle(listDirectory(macos), {
+      version,
+      plist,
+      notes: listDirectory(notes),
+    });
     for (const problem of checked) problems.push(`${bundle}: ${problem}`);
   }
   for (const directory of options.installdir) {
-    for (const problem of checkInstallDir(listDirectory(directory))) {
-      problems.push(`${directory}: ${problem}`);
-    }
+    const checked = checkInstallDir(
+      listDirectory(directory),
+      listDirectory(join(directory, RELEASE_NOTES_DIRECTORY)),
+    );
+    for (const problem of checked) problems.push(`${directory}: ${problem}`);
   }
   for (const problem of problems) console.error(`check-package: ${problem}`);
   if (problems.length > 0) {

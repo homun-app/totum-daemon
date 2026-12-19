@@ -492,12 +492,25 @@ test("gli argomenti della riga di comando", () => {
   assert.deepEqual(parseArguments(["--deb", "a", "--deb=b"], spec).deb, ["a", "b"]);
   assert.equal(parseArguments(["--help", "--target", "x"], spec).help, true);
   // pnpm anteponde `--` agli argomenti dello script: non separa `rest` quando
-  // lo segue un'opzione dello script, `--` oppure `--help`.
+  // lo segue un'opzione dello script, `--` oppure `--help` — altrimenti le
+  // opzioni andrebbero a `tauri build`, e `--target` due volte lo ferma.
   assert.equal(parseArguments(["--", "--target=y"], spec).target, "y");
   assert.equal(parseArguments(["--", "--help"], spec).help, true);
   assert.deepEqual(parseArguments(["--", "--deb", "a"], spec).deb, ["a"]);
   assert.deepEqual(parseArguments(["--", "--", "--no-bundle"], spec).rest, ["--no-bundle"]);
-  assert.deepEqual(parseArguments(["--"], spec).rest, []);
+  assert.deepEqual(
+    parseArguments(["--", "--target", "x", "--debug", "--", "--no-bundle"], spec),
+    { help: false, rest: ["--no-bundle"], target: "x", debug: true, deb: [] },
+  );
+  // Un `--` iniziale che non è quello di pnpm — subito dopo non c'è un'opzione
+  // di questo script — separa `rest`.
+  assert.deepEqual(parseArguments(["--"], spec), {
+    help: false,
+    rest: [],
+    target: undefined,
+    debug: undefined,
+    deb: [],
+  });
   assert.deepEqual(
     parseArguments(["--", "--no-bundle"], spec),
     { help: false, rest: ["--no-bundle"], target: undefined, debug: undefined, deb: [] },

@@ -41,6 +41,13 @@
 //! `uninstall-progress`; `reveal_in_finder`, che mostra il pacchetto di Totum
 //! nel Finder. Nessuno di questi prende un percorso dalla webview: il report
 //! ha il solo nome del file, e il nome è quello dell'applicazione con la data.
+//!
+//! La pagina «What's new» (DA7c) ha due comandi: `whats_new_view`, che legge
+//! le note di rilascio dalle risorse del pacchetto nella lingua dell'interfaccia
+//! e ne dà la vista tipizzata — il file non raggiunge la webview —, e
+//! `whats_new_seen`, che segna la versione in esecuzione come vista. Per
+//! «Connect…» riusa `agents_connect` e il suo foglio: la pagina non ha altri
+//! permessi.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -58,6 +65,7 @@ use crate::daemon::{
 use crate::diagnostics::{self, DiagnosticsView, LogFilter, LogView};
 use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
+use crate::release_notes::{self, ReleaseNotes, WhatsNewView};
 use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
 use crate::uninstall::{self, Choices, Plan, Progress, UninstallStep};
 use crate::welcome;
@@ -141,6 +149,7 @@ pub fn current_page(app: AppHandle) -> &'static str {
     match connections::current_page(&app) {
         connections::Page::Connections => "connections",
         connections::Page::Agents => "agents",
+        connections::Page::WhatsNew => "whatsNew",
         connections::Page::Diagnostics => "diagnostics",
         connections::Page::Settings => "settings",
     }
@@ -163,9 +172,9 @@ pub async fn settings_set(
 ) -> Result<SettingsView, CommandError> {
     let store = store.inner().clone();
     on_worker(move || {
-        // Il primo avvio non è delle preferenze che la webview cambia: resta
-        // quello che è.
-        let settings = patch.into_settings(store.current().onboarding);
+        // Il primo avvio e ciò che «What's new» ricorda non sono delle
+        // preferenze che la webview cambia: restano quelli che sono.
+        let settings = patch.into_settings(&store.current());
         settings
             .save(store.path())
             .map_err(|error| CommandError::internal(error.to_string()))?;
@@ -545,6 +554,71 @@ pub async fn uninstall_run(
 #[tauri::command]
 pub async fn reveal_in_finder() -> Result<(), CommandError> {
     on_worker(|| uninstall::reveal().map_err(CommandError::from)).await
+}
+
+/// La pagina «What's new» (DA7c): le note della versione installata e delle
+/// precedenti, lette dalle risorse del pacchetto nella lingua dell'interfaccia,
+/// e le novità contate dalla versione vista la volta prima. Le note che non
+/// si leggono non sono un errore del comando: la vista lo dice alla pagina.
+#[tauri::command]
+pub async fn whats_new_view(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+) -> Result<WhatsNewView, CommandError> {
+    let store = store.inner().clone();
+    on_worker(move || {
+        let current = store.current();
+        let language = store.view().effective_language;
+        let notes = release_notes_of(&app, &language);
+        Ok(release_notes::view(
+            notes.as_ref(),
+            crate::VERSION,
+            current.known_version.as_deref(),
+            current.installed_at_ms,
+        ))
+    })
+    .await
+}
+
+/// La pagina «What's new» è stata aperta (DA7c): la versione in esecuzione
+/// diventa quella nota, il puntino della barra laterale sparisce in ogni
+/// finestra, e le preferenze sono annunciate come per ogni loro cambiamento.
+#[tauri::command]
+pub async fn whats_new_seen(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+) -> Result<(), CommandError> {
+    let store = store.inner().clone();
+    on_worker(move || {
+        let changed = store
+            .set_known_version(crate::VERSION)
+            .map_err(|error| CommandError::internal(crate::io_detail(&error)))?;
+        if let Some(view) = changed {
+            crate::settings_changed(&app, &view);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Le note di rilascio del pacchetto, nella lingua data: dalla cartella delle
+/// risorse, dove il bundler le mette e, in sviluppo, il build script le copia
+/// accanto al binario. Che non si leggino — la cartella non c'è, un file
+/// manca o non vale — lo dice sullo standard error e vale come assenti: la
+/// pagina ha una frase anche per questo.
+pub(crate) fn release_notes_of(app: &AppHandle, language: &str) -> Option<ReleaseNotes> {
+    let read = app
+        .path()
+        .resource_dir()
+        .map_err(|error| release_notes::Unavailable::Unreadable(error.to_string()))
+        .and_then(|directory| release_notes::read(&directory, language));
+    match read {
+        Ok(notes) => Some(notes),
+        Err(unavailable) => {
+            eprintln!("totum-desktop: what's new: note di rilascio non lette: {unavailable}");
+            None
+        }
+    }
 }
 
 /// Esegue un lavoro bloccante su un thread di lavoro, lontano dal thread

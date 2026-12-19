@@ -77,11 +77,11 @@ describe("pagina Diagnostics", () => {
     expect(html).toContain(">Copy summary</button>");
     expect(html).toContain(">Export report…</button>");
     expect(html.indexOf(">Copy summary</button>")).toBeLessThan(html.indexOf(">Export report…</button>"));
-    // Connections, Agents, Diagnostics, Settings: What's new arriva con DA7.
+    // Connections, Agents, What's new (DA7c), Diagnostics, Settings.
     expect(html.indexOf(">Connections</button>")).toBeLessThan(html.indexOf(">Agents</button>"));
-    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">Diagnostics</button>"));
+    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">What's new</button>"));
+    expect(html.indexOf(">What's new</button>")).toBeLessThan(html.indexOf(">Diagnostics</button>"));
     expect(html.indexOf(">Diagnostics</button>")).toBeLessThan(html.indexOf(">Settings</button>"));
-    expect(html).not.toContain(">What's new</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html.indexOf('aria-current="page"')).toBeLessThan(html.indexOf(">Diagnostics</button>"));
     expect(html).toContain("Hub running");

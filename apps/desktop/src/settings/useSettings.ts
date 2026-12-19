@@ -20,6 +20,7 @@ export const INITIAL_SETTINGS: SettingsView = {
   effectiveLanguage: "en",
   systemLanguages: [],
   onboarding: "pending",
+  whatsNewUnseen: false,
 };
 
 let current: SettingsView = INITIAL_SETTINGS;

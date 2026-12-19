@@ -64,6 +64,29 @@ pub struct Current(Mutex<Option<Aspect>>);
 #[derive(Default)]
 pub struct Optional(Mutex<bool>);
 
+/// La pagina che apre il prossimo clic su una notifica (DA7c): la imposta chi
+/// mostra «Totum <v> is installed» e la consuma l'attivazione che ne segue,
+/// una volta sola — il clic sull'icona nel Dock e le altre notifiche aprono
+/// Connections come sempre. Esiste soltanto su macOS, dove l'attivazione
+/// dell'applicazione arriva come `RunEvent::Reopen`: sugli altri sistemi
+/// nessuno la leggerebbe.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub struct FollowUp(Mutex<Option<connections::Page>>);
+
+#[cfg(target_os = "macos")]
+impl FollowUp {
+    /// La prossima attivazione dell'applicazione apre questa pagina.
+    pub fn set(&self, page: connections::Page) {
+        *locked(&self.0) = Some(page);
+    }
+
+    /// La pagina da aprire, se l'attivazione la aspetta: la lettura la consuma.
+    pub fn take(&self) -> Option<connections::Page> {
+        locked(&self.0).take()
+    }
+}
+
 /// Il thread che segue il tasto Opzione finché il puntatore resta sull'icona.
 #[derive(Default)]
 pub struct Hovering(Mutex<Option<Watch>>);

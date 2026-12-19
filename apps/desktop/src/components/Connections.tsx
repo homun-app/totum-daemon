@@ -35,6 +35,9 @@ export type ConnectionsProps = {
   /** La barra laterale passa a un'altra pagina della finestra. */
   onNavigate: (page: Page) => void;
   onDismissError: () => void;
+  /** La pagina «What's new» aspetta di essere vista (DA7c): la sua voce
+   * della barra laterale porta il puntino. */
+  unseen?: boolean;
 };
 
 export function Connections({
@@ -50,6 +53,7 @@ export function Connections({
   onRevoke,
   onNavigate,
   onDismissError,
+  unseen = false,
 }: ConnectionsProps) {
   const { t } = useTranslation();
   // La revoca attende la conferma inline, una riga alla volta.
@@ -112,6 +116,7 @@ export function Connections({
     <Shell
       page="connections"
       view={view}
+      unseen={unseen}
       modal={askingStop}
       dialog={
         askingStop ? <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} /> : null

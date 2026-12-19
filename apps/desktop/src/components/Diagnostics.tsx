@@ -65,6 +65,9 @@ export type DiagnosticsProps = {
   onStart: () => void;
   onDismissError: () => void;
   onDismissNotice: () => void;
+  /** La pagina «What's new» aspetta di essere vista (DA7c): la sua voce
+   * della barra laterale porta il puntino. */
+  unseen?: boolean;
 };
 
 export function Diagnostics({
@@ -84,11 +87,12 @@ export function Diagnostics({
   onStart,
   onDismissError,
   onDismissNotice,
+  unseen = false,
 }: DiagnosticsProps) {
   const { t } = useTranslation();
   const waiting = diagnostics === null;
   return (
-    <Shell page="diagnostics" view={daemon} onNavigate={onNavigate}>
+    <Shell page="diagnostics" view={daemon} unseen={unseen} onNavigate={onNavigate}>
       <main className="content">
         <div className="content__head">
           <h1 className="content__title">{t("diagnosticsPage.title")}</h1>
