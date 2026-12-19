@@ -6,10 +6,11 @@ use serde_json::Value;
 use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{
-    AdminShutdown, ControllerError, ControllerList, ControllerRevoked, GetHubIdentity, GetStatus,
-    HubIdentityReport, ListControllers, LogError, LogRecords, OpenPairing, PairingConfirm,
-    PairingDecision, PairingError, PairingOpened, PairingStatus, PairingStatusReport, ReadLog,
-    RevokeController, ShutdownAccepted, StatusReport,
+    AddProject, AdminShutdown, ControllerError, ControllerList, ControllerRevoked, GetHubIdentity,
+    GetStatus, HubIdentityReport, ListControllers, ListLocalProjects, LocalProjectList, LogError,
+    LogRecords, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
+    PairingStatus, PairingStatusReport, ProjectAdded, ProjectError, ProjectRemoved, ReadLog,
+    RemoveProject, RevokeController, ShutdownAccepted, StatusReport,
 };
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, ListProjects,
@@ -42,6 +43,17 @@ pub enum AdminMessage {
     RevokeController(RevokeController),
     ControllerRevoked(ControllerRevoked),
     ControllerError(ControllerError),
+    /// Elenco locale, aggiunta e rimozione dei progetti consentiti con il
+    /// daemon acceso (N7, AD-059): `listLocalProjects` risponde
+    /// `localProjectList` — con i percorsi, che restano sul computer — e il
+    /// rifiuto è `projectError`.
+    ListLocalProjects(ListLocalProjects),
+    LocalProjectList(LocalProjectList),
+    AddProject(AddProject),
+    ProjectAdded(ProjectAdded),
+    RemoveProject(RemoveProject),
+    ProjectRemoved(ProjectRemoved),
+    ProjectError(ProjectError),
     /// Arresto ordinato del daemon residente (D15).
     AdminShutdown(AdminShutdown),
     ShutdownAccepted(ShutdownAccepted),
@@ -72,6 +84,13 @@ impl AdminMessage {
             Self::RevokeController(_) => MessageType::RevokeController,
             Self::ControllerRevoked(_) => MessageType::ControllerRevoked,
             Self::ControllerError(_) => MessageType::ControllerError,
+            Self::ListLocalProjects(_) => MessageType::ListLocalProjects,
+            Self::LocalProjectList(_) => MessageType::LocalProjectList,
+            Self::AddProject(_) => MessageType::AddProject,
+            Self::ProjectAdded(_) => MessageType::ProjectAdded,
+            Self::RemoveProject(_) => MessageType::RemoveProject,
+            Self::ProjectRemoved(_) => MessageType::ProjectRemoved,
+            Self::ProjectError(_) => MessageType::ProjectError,
             Self::AdminShutdown(_) => MessageType::AdminShutdown,
             Self::ShutdownAccepted(_) => MessageType::ShutdownAccepted,
             Self::ReadLog(_) => MessageType::ReadLog,
@@ -129,6 +148,25 @@ impl AdminMessage {
             MessageType::ControllerError => Ok(Self::ControllerError(
                 ControllerError::from_payload(reader)?,
             )),
+            MessageType::ListLocalProjects => Ok(Self::ListLocalProjects(
+                ListLocalProjects::from_payload(reader)?,
+            )),
+            MessageType::LocalProjectList => Ok(Self::LocalProjectList(
+                LocalProjectList::from_payload(reader)?,
+            )),
+            MessageType::AddProject => Ok(Self::AddProject(AddProject::from_payload(reader)?)),
+            MessageType::ProjectAdded => {
+                Ok(Self::ProjectAdded(ProjectAdded::from_payload(reader)?))
+            }
+            MessageType::RemoveProject => {
+                Ok(Self::RemoveProject(RemoveProject::from_payload(reader)?))
+            }
+            MessageType::ProjectRemoved => {
+                Ok(Self::ProjectRemoved(ProjectRemoved::from_payload(reader)?))
+            }
+            MessageType::ProjectError => {
+                Ok(Self::ProjectError(ProjectError::from_payload(reader)?))
+            }
             MessageType::AdminShutdown => {
                 Ok(Self::AdminShutdown(AdminShutdown::from_payload(reader)?))
             }
@@ -164,6 +202,13 @@ impl AdminMessage {
             Self::RevokeController(body) => body.validate(),
             Self::ControllerRevoked(body) => body.validate(),
             Self::ControllerError(body) => body.validate(),
+            Self::ListLocalProjects(body) => body.validate(),
+            Self::LocalProjectList(body) => body.validate(),
+            Self::AddProject(body) => body.validate(),
+            Self::ProjectAdded(body) => body.validate(),
+            Self::RemoveProject(body) => body.validate(),
+            Self::ProjectRemoved(body) => body.validate(),
+            Self::ProjectError(body) => body.validate(),
             Self::AdminShutdown(body) => body.validate(),
             Self::ShutdownAccepted(body) => body.validate(),
             Self::ReadLog(body) => body.validate(),
@@ -190,6 +235,13 @@ impl AdminMessage {
             Self::RevokeController(body) => to_value(body),
             Self::ControllerRevoked(body) => to_value(body),
             Self::ControllerError(body) => to_value(body),
+            Self::ListLocalProjects(body) => to_value(body),
+            Self::LocalProjectList(body) => to_value(body),
+            Self::AddProject(body) => to_value(body),
+            Self::ProjectAdded(body) => to_value(body),
+            Self::RemoveProject(body) => to_value(body),
+            Self::ProjectRemoved(body) => to_value(body),
+            Self::ProjectError(body) => to_value(body),
             Self::AdminShutdown(body) => to_value(body),
             Self::ShutdownAccepted(body) => to_value(body),
             Self::ReadLog(body) => to_value(body),

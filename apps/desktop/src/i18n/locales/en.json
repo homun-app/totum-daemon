@@ -272,8 +272,7 @@
     "list": "Allowed folders",
     "column": {
       "name": "Project",
-      "folder": "Folder",
-      "actions": "Actions"
+      "folder": "Folder"
     },
     "none": "No projects yet.",
     "noneHint": "Add a folder to let phones start an agent in it.",

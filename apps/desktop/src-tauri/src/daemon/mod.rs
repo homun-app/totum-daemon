@@ -36,8 +36,9 @@ use std::path::{Path, PathBuf};
 pub use channel::Presence;
 pub use error::{CommandError, DaemonError, Step};
 pub use monitor::{
-    Binary, Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome,
-    list_controllers, presence, restart, revoke, shutdown, start, start_with, stop,
+    Binary, Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome, add_project,
+    list_controllers, list_projects, presence, remove_project, restart, revoke, shutdown, start,
+    start_with, stop,
 };
 pub(crate) use offline::LOCK_PATIENCE;
 pub use offline::{
@@ -48,7 +49,8 @@ pub use offline::{
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,
     ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState, HubView, IdentityView,
-    SessionCountsView, SessionStateCountView, phase, waiting,
+    LocalProjectView, LocalProjectsView, ProjectChangedView, SessionCountsView,
+    SessionStateCountView, phase, waiting,
 };
 
 /// Variabile che, in sviluppo, punta al binario del daemon da avviare.

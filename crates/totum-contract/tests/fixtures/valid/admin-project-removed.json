@@ -1,0 +1,10 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-project-removed",
+  "correlationId": "fixture-remove-project",
+  "type": "projectRemoved",
+  "projectId": "prj.0b1c2d3e4f506172",
+  "changed": true,
+  "revision": 5
+}

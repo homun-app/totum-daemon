@@ -25,7 +25,10 @@
 //! richiede `--confirm` —, l'elenco dei controller le mostra, e `projects`
 //! governa l'elenco locale delle cartelle in cui un telefono può avviare un
 //! agente: `list` non acquisisce il lock, `add` richiede `--confirm`, `remove`
-//! no, e ogni modifica vale dal prossimo avvio del daemon.
+//! no. Da N7 (AD-059) i tre comandi passano dal daemon quando risponde —
+//! `listLocalProjects`, `addProject` e `removeProject` sul canale
+//! amministrativo, serviti dal thread dell'hub con effetto subito — e dal
+//! file su disco quando è fermo, dove la modifica vale dal prossimo avvio.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -75,6 +78,7 @@ Comandi:
   controllers local-test disable
   projects [list]               elenca le cartelle in cui un telefono può avviare un agente
   projects add <percorso> [--label <testo>] [--confirm]
+                                con il daemon in esecuzione ha effetto subito
   projects remove <projectId>   toglie una cartella; non richiede conferma
   watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux, Windows)
   decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]
@@ -105,7 +109,7 @@ Comandi:
   --version
 
 Le modifiche richiedono che il daemon non sia in esecuzione; fanno eccezione
-controllers list e controllers revoke, serviti dal daemon quando è attivo.
+controllers list, controllers revoke e projects, serviti dal daemon quando è attivo.
 Le modifiche applicate a daemon fermo sono scritte nel log del daemon.
 daemon start avvia soltanto totum-daemon accanto a questo eseguibile, senza PATH
 né variabili d'ambiente; autostart install registra lo stesso binario.
@@ -114,7 +118,8 @@ channel enable richiede --confirm: configura l'ascolto del canale sulla rete loc
 --actions concede a un controller azioni che non sono decisioni su una richiesta
 (oggi il solo startSession): è un ampliamento e richiede --confirm.
 projects add richiede --confirm: da quella cartella un telefono con l'azione
-startSession può avviare un agente. L'elenco vale dal prossimo avvio del daemon.
+startSession può avviare un agente. A daemon fermo l'elenco vale dal prossimo
+avvio del daemon.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
 e un daemon in esecuzione. pair parla il canale di prova su stdin/stdout e
 chiede la conferma locale sul terminale: senza terminale l'associazione è
@@ -1179,16 +1184,21 @@ fn agents_disable(words: &[String]) -> ExitCode {
 /// cartelle in cui un telefono con l'azione `startSession` può avviare un
 /// agente.
 ///
+/// Da N7 (AD-059) i tre comandi passano dal daemon quando risponde — sul
+/// canale amministrativo, serviti dal thread dell'hub con effetto subito — e
+/// dal file su disco quando è fermo, come `totum controllers` (D14).
+///
 /// Gli argomenti sono decisi prima di qualunque accesso allo stato; la
 /// cartella — assoluta ed esistente — è verificata dall'amministrazione prima
 /// di scrivere, come il programma di un adapter. `list` è una lettura: non
 /// acquisisce il lock, non crea nulla e funziona anche con il daemon in
-/// esecuzione. `add` e `remove` seguono la regola di D10, con la radice libera
-/// dal daemon, e valgono dal prossimo avvio. Aggiungere è un ampliamento — da
-/// quella cartella un telefono può avviare un agente — e richiede `--confirm`:
-/// senza, l'uscita è 1 e nulla è scritto. La cartella è salvata col percorso
-/// canonico. Togliere non richiede conferma e un identificativo assente non è
-/// un errore; uno fuori formato è un uso non valido.
+/// esecuzione. `add` e `remove` a daemon fermo seguono la regola di D10, con
+/// la radice libera dal daemon, e valgono dal prossimo avvio. Aggiungere è un
+/// ampliamento — da quella cartella un telefono può avviare un agente — e
+/// richiede `--confirm`: senza, l'uscita è 1 e nulla è scritto. La cartella è
+/// salvata col percorso canonico. Togliere non richiede conferma e un
+/// identificativo assente non è un errore; uno fuori formato è un uso non
+/// valido.
 fn projects(rest: &[OsString]) -> ExitCode {
     let words: Vec<String> = rest
         .iter()
@@ -1208,6 +1218,10 @@ fn projects(rest: &[OsString]) -> ExitCode {
             let label = options.value("label").map(String::as_str);
             let confirmation = Confirmation::from_flag(options.flag("confirm"));
             let path = path.clone();
+            // Con il daemon in esecuzione l'aggiunta ha effetto subito.
+            if let Some(code) = daemon_add_project(&path, label, confirmation) {
+                return code;
+            }
             mutate(move |shared| {
                 let (mut journal, _) =
                     Journal::open(shared.clone()).map_err(|error| error.to_string())?;
@@ -1226,6 +1240,10 @@ fn projects(rest: &[OsString]) -> ExitCode {
                 ));
             }
             let id = id.clone();
+            // Con il daemon in esecuzione la rimozione ha effetto subito.
+            if let Some(code) = daemon_remove_project(&id) {
+                return code;
+            }
             mutate(move |shared| {
                 let (mut journal, _) =
                     Journal::open(shared.clone()).map_err(|error| error.to_string())?;
@@ -1247,8 +1265,152 @@ fn projects(rest: &[OsString]) -> ExitCode {
     }
 }
 
-/// L'elenco dei progetti, in sola lettura e senza creare la radice.
+/// L'elenco dei progetti: dal daemon in esecuzione quando risponde (N7),
+/// altrimenti dal file su disco, senza lock e senza creare nulla.
 fn list_projects() -> ExitCode {
+    match daemon_projects() {
+        Some(code) => code,
+        None => list_projects_offline(),
+    }
+}
+
+/// `projects list` servito dal daemon; `None` quando il daemon non è in
+/// esecuzione e la lettura passa al file su disco.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_projects() -> Option<ExitCode> {
+    use totum_daemon::admin::{self, AdminError, AdminMessage, ListLocalProjects};
+
+    match admin::admin_exchange(AdminMessage::ListLocalProjects(ListLocalProjects {})) {
+        Ok(AdminMessage::LocalProjectList(list)) => {
+            if list.projects.is_empty() {
+                println!("Nessun progetto configurato.");
+            }
+            for project in &list.projects {
+                println!(
+                    "{} label={} path={}",
+                    project.project_id, project.label, project.path
+                );
+            }
+            if list.truncated {
+                println!("Elenco accorciato: l'elenco contiene altre voci.");
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ProjectError(error)) => Some(fail(format!(
+            "elenco rifiutato dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per listLocalProjects")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_projects() -> Option<ExitCode> {
+    None
+}
+
+/// `projects add` servito dal daemon, con effetto subito (N7); `None` quando
+/// il daemon non è in esecuzione e la modifica passa al file su disco.
+///
+/// La cartella è verificata dalla libreria prima di chiedere al daemon, con
+/// lo stesso rifiuto di `totum projects add` a daemon fermo: il contratto non
+/// porta un percorso che non sia assoluto, e il daemon riceve la cartella già
+/// canonica e la controlla di nuovo.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_add_project(
+    path: &str,
+    label: Option<&str>,
+    confirmation: Confirmation,
+) -> Option<ExitCode> {
+    use administration::ProjectChangeKind;
+    use totum_daemon::admin::{self, AddProject, AdminError, AdminMessage};
+
+    let project = match administration::resolve_directory(path, label) {
+        Ok(project) => project,
+        Err(error) => return Some(fail(error.to_string())),
+    };
+    let request = AdminMessage::AddProject(AddProject {
+        path: project.path,
+        label: project.label,
+        confirmed: !confirmation.is_missing(),
+    });
+    match admin::admin_exchange(request) {
+        Ok(AdminMessage::ProjectAdded(added)) => {
+            report_change(
+                ProjectChangeKind::Added,
+                added.changed,
+                &added.project_id,
+                added.revision,
+                true,
+            );
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ProjectError(error)) => Some(fail(format!(
+            "aggiunta rifiutata dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per addProject")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_add_project(
+    _path: &str,
+    _label: Option<&str>,
+    _confirmation: Confirmation,
+) -> Option<ExitCode> {
+    None
+}
+
+/// `projects remove` servito dal daemon, con effetto subito (N7); `None`
+/// quando il daemon non è in esecuzione.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn daemon_remove_project(project_id: &str) -> Option<ExitCode> {
+    use administration::ProjectChangeKind;
+    use totum_daemon::admin::{self, AdminError, AdminMessage, RemoveProject};
+
+    let request = AdminMessage::RemoveProject(RemoveProject {
+        project_id: project_id.to_owned(),
+    });
+    match admin::admin_exchange(request) {
+        Ok(AdminMessage::ProjectRemoved(removed)) => {
+            report_change(
+                ProjectChangeKind::Removed,
+                removed.changed,
+                &removed.project_id,
+                removed.revision,
+                true,
+            );
+            Some(ExitCode::SUCCESS)
+        }
+        Ok(AdminMessage::ProjectError(error)) => Some(fail(format!(
+            "rimozione rifiutata dal daemon ({:?}): {}",
+            error.code, error.detail
+        ))),
+        Ok(_) => Some(fail("risposta inattesa per removeProject")),
+        Err(AdminError::StateAbsent { .. } | AdminError::EndpointAbsent { .. }) => None,
+        Err(error) => Some(fail(format!(
+            "canale amministrativo non disponibile: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn daemon_remove_project(_project_id: &str) -> Option<ExitCode> {
+    None
+}
+
+/// L'elenco dei progetti dal file su disco, in sola lettura e senza creare la
+/// radice.
+fn list_projects_offline() -> ExitCode {
     let nominal = match platform::state_root() {
         Ok(path) => path,
         Err(error) => return fail(error),
@@ -1282,25 +1444,45 @@ fn list_projects() -> ExitCode {
 }
 
 fn report_project(applied: &administration::ProjectApplied) {
+    report_change(
+        applied.change.kind,
+        applied.change.changed,
+        &applied.change.project_id,
+        applied.change.revision,
+        false,
+    );
+    if applied.durability == Some(administration::Durability::Unknown) {
+        println!("Durabilità della voce di directory non confermata.");
+    }
+}
+
+/// L'esito di una modifica all'elenco: `live` dice se ha effetto subito —
+/// l'ha applicata il daemon in esecuzione — o vale dal prossimo avvio.
+fn report_change(
+    kind: administration::ProjectChangeKind,
+    changed: bool,
+    id: &str,
+    revision: u64,
+    live: bool,
+) {
     use administration::ProjectChangeKind;
 
-    let id = &applied.change.project_id;
-    match (applied.change.kind, applied.change.changed) {
-        (ProjectChangeKind::Added, true) => println!(
-            "Progetto {id} aggiunto, revisione {}; vale dal prossimo avvio del daemon.",
-            applied.change.revision
-        ),
+    let effect = if live {
+        "ha effetto subito"
+    } else {
+        "vale dal prossimo avvio del daemon"
+    };
+    match (kind, changed) {
+        (ProjectChangeKind::Added, true) => {
+            println!("Progetto {id} aggiunto, revisione {revision}; {effect}.")
+        }
         (ProjectChangeKind::Added, false) => println!("Progetto {id} già presente."),
-        (ProjectChangeKind::Removed, true) => println!(
-            "Progetto {id} rimosso, revisione {}; vale dal prossimo avvio del daemon.",
-            applied.change.revision
-        ),
+        (ProjectChangeKind::Removed, true) => {
+            println!("Progetto {id} rimosso, revisione {revision}; {effect}.")
+        }
         (ProjectChangeKind::Removed, false) => {
             println!("Progetto {id} non era configurato.")
         }
-    }
-    if applied.durability == Some(administration::Durability::Unknown) {
-        println!("Durabilità della voce di directory non confermata.");
     }
 }
 

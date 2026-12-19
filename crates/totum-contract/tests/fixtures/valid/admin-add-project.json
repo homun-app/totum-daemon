@@ -1,0 +1,9 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-add-project",
+  "type": "addProject",
+  "path": "/Users/x/notes",
+  "label": "Note",
+  "confirmed": true
+}

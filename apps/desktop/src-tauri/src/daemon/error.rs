@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
-use totum_contract::surface_a::{ControllerErrorCode, PairingError, PairingReason};
+use totum_contract::surface_a::{
+    ControllerErrorCode, PairingError, PairingReason, ProjectErrorCode,
+};
 use totum_daemon::administration;
 use totum_daemon::channel::ChannelError;
 use totum_daemon::identity::ResetError;
@@ -41,6 +43,12 @@ pub enum DaemonError {
     /// Il daemon ha rifiutato una richiesta sui controller.
     Controller {
         code: ControllerErrorCode,
+        detail: String,
+    },
+    /// Il daemon ha rifiutato una richiesta sui progetti consentiti, con il
+    /// daemon acceso (N7).
+    Project {
+        code: ProjectErrorCode,
         detail: String,
     },
     /// Il daemon ha rifiutato una richiesta della finestra di pairing (D12).
@@ -134,6 +142,9 @@ impl DaemonError {
             }
             Self::Controller { code, detail } => {
                 CommandError::new(controller_kind(*code), detail.clone())
+            }
+            Self::Project { code, detail } => {
+                CommandError::new(project_kind(*code), detail.clone())
             }
             Self::Pairing { reason, detail } => CommandError {
                 kind: ErrorKind::Pairing,
@@ -321,6 +332,21 @@ fn controller_kind(code: ControllerErrorCode) -> ErrorKind {
     }
 }
 
+/// Categoria di un rifiuto tipizzato del daemon sui progetti consentiti
+/// (N7): la cartella o l'elenco rifiutati hanno la categoria che la modifica
+/// a daemon fermo dà allo stesso rifiuto della libreria — il dettaglio è il
+/// testo della libreria —; il resto come per i controller.
+fn project_kind(code: ProjectErrorCode) -> ErrorKind {
+    match code {
+        ProjectErrorCode::ConfirmationRequired
+        | ProjectErrorCode::InvalidPayload
+        | ProjectErrorCode::Internal => ErrorKind::ProjectsConfig,
+        ProjectErrorCode::Unavailable => ErrorKind::Unavailable,
+        // L'esito non è noto: va verificato con un nuovo elenco.
+        ProjectErrorCode::Timeout => ErrorKind::Timeout,
+    }
+}
+
 /// Legge una risposta del canale che non è il rifiuto atteso: quella che
 /// `take` riconosce, altrimenti un errore interno — una risposta valida ma di
 /// un tipo che non era quello della richiesta.
@@ -380,6 +406,25 @@ pub fn revoked_view(
         }),
         _ => None,
     })
+}
+
+/// Legge la risposta a una richiesta sui progetti consentiti (N7): il
+/// rifiuto tipizzato del daemon è un errore, la risposta attesa è quella che
+/// `take` riconosce e qualunque altra risposta valida è un errore interno del
+/// canale.
+pub(crate) fn project_reply<T>(
+    reply: totum_contract::AdminMessage,
+    take: impl FnOnce(totum_contract::AdminMessage) -> Option<T>,
+) -> Result<T, DaemonError> {
+    use totum_contract::AdminMessage;
+
+    match reply {
+        AdminMessage::ProjectError(error) => Err(DaemonError::Project {
+            code: error.code,
+            detail: error.detail,
+        }),
+        other => unexpected(other, take),
+    }
 }
 
 #[cfg(all(
@@ -608,6 +653,81 @@ mod tests {
             })
             .expect("elenco accettato"),
             0
+        );
+    }
+
+    /// N7: un rifiuto sui progetti ha per categoria quella che la modifica a
+    /// daemon fermo dà allo stesso rifiuto della libreria, col suo testo.
+    #[test]
+    fn a_project_refusal_keeps_the_library_category_and_detail() {
+        use super::project_reply;
+        use crate::daemon::{LocalProjectsView, ProjectChangedView};
+        use totum_contract::surface_a::{
+            LocalProject, LocalProjectList, ProjectAdded, ProjectError, ProjectErrorCode,
+        };
+
+        for (code, kind) in [
+            (
+                ProjectErrorCode::ConfirmationRequired,
+                ErrorKind::ProjectsConfig,
+            ),
+            (ProjectErrorCode::InvalidPayload, ErrorKind::ProjectsConfig),
+            (ProjectErrorCode::Unavailable, ErrorKind::Unavailable),
+            (ProjectErrorCode::Timeout, ErrorKind::Timeout),
+            (ProjectErrorCode::Internal, ErrorKind::ProjectsConfig),
+        ] {
+            let reply = AdminMessage::ProjectError(ProjectError {
+                code,
+                detail: "dettaglio".to_owned(),
+            });
+            let error = project_reply(reply, |_| Some(())).expect_err("un rifiuto è un errore");
+            let error = CommandError::from(error);
+            assert_eq!(error.kind, kind, "{code:?}");
+            assert_eq!(error.message, "dettaglio");
+        }
+
+        let added = AdminMessage::ProjectAdded(ProjectAdded {
+            project_id: "prj.0b1c2d3e4f506172".to_owned(),
+            changed: true,
+            revision: 2,
+        });
+        let view = project_reply(added, |reply| match reply {
+            AdminMessage::ProjectAdded(added) => Some(ProjectChangedView::from(&added)),
+            _ => None,
+        })
+        .expect("esito dell'aggiunta");
+        assert!(view.changed);
+        assert_eq!(view.revision, 2);
+
+        let list = AdminMessage::LocalProjectList(LocalProjectList {
+            revision: 1,
+            projects: vec![LocalProject {
+                project_id: "prj.5e1d9c4b7a3028f6".to_owned(),
+                label: "totum-daemon".to_owned(),
+                path: "/Users/x/totum-daemon".to_owned(),
+            }],
+            truncated: false,
+        });
+        let view = project_reply(list, |reply| match reply {
+            AdminMessage::LocalProjectList(list) => Some(LocalProjectsView::from(&list)),
+            _ => None,
+        })
+        .expect("elenco accettato");
+        assert_eq!(view.projects.len(), 1);
+
+        let error = project_reply(
+            AdminMessage::ControllerError(ControllerError {
+                code: ControllerErrorCode::Internal,
+                detail: "x".to_owned(),
+            }),
+            |reply| match reply {
+                AdminMessage::LocalProjectList(_) => Some(()),
+                _ => None,
+            },
+        )
+        .expect_err("un controllerError non risponde ai progetti");
+        assert!(
+            matches!(error, DaemonError::UnexpectedReply { ref found } if found == "controllerError")
         );
     }
 

@@ -2,13 +2,14 @@
 //! `totum-daemon` del workspace e la vera libreria di `totum projects`.
 //!
 //! Aggiungere una cartella scrive `projects.json` con le funzioni di
-//! `administration` — il daemon è fermato se risponde, la modifica è scritta
-//! sotto lock e il daemon è riavviato se era in esecuzione —, nella stessa
-//! forma canonica della CLI; toglierla fa l'inverso, senza conferma. La stessa
-//! cartella due volte non cambia nulla e non tocca il daemon; un percorso
-//! rifiutato dalla libreria lo è prima di fermare chiunque. L'avviso per una
-//! cartella fuori dalla radice osservata nasce da `adapters.json`: una voce
-//! con `--observe-root` dice da dove quell'agente non può partire. Nella
+//! `administration` — con il daemon fermo la modifica è scritta sotto lock e
+//! vale dal prossimo avvio; con il daemon in esecuzione, da N7 (AD-059), la
+//! scrive il thread dell'hub sul canale amministrativo, con effetto subito e
+//! senza riavvio —, nella stessa forma canonica della CLI; toglierla fa
+//! l'inverso, senza conferma. La stessa cartella due volte non cambia nulla; un
+//! percorso rifiutato dalla libreria lo è prima di toccare chiunque. L'avviso
+//! per una cartella fuori dalla radice osservata nasce da `adapters.json`: una
+//! voce con `--observe-root` dice da dove quell'agente non può partire. Nella
 //! tabella dei telefoni, concedere a un telefono l'azione `startSession` è un
 //! ampliamento dei grant: si scrive a daemon fermo, sotto lock, e riavvia.
 //!
@@ -123,8 +124,9 @@ fn projects_are_added_listed_and_removed_with_the_real_library_and_the_daemon_re
         });
         position += found + line.len();
     }
-    // Il daemon è stato fermato e riavviato dall'aggiunta, dalla concessione
-    // dell'azione e dalla rimozione a daemon acceso.
+    // Il daemon è stato fermato e riavviato soltanto dalla concessione
+    // dell'azione: dall'N7 le modifiche all'elenco a daemon acceso passano
+    // dal canale amministrativo, senza riavvio.
     for pair in ["(\"running\", \"stopping\")", "(\"stopped\", \"starting\")"] {
         assert!(
             stdout.contains(pair),
@@ -233,16 +235,17 @@ fn child() {
     );
     assert!(view.projects.is_empty());
 
-    // 4. Aggiungere con il daemon in esecuzione: lo ferma, scrive con la
-    //    libreria e lo riavvia — una volta sola.
+    // 4. Aggiungere con il daemon in esecuzione: da N7 la voce è scritta dal
+    //    thread dell'hub sul canale amministrativo — con effetto subito — e il
+    //    daemon non si ferma e non riparte.
     let before_add = restarts();
     let view = projects::add(&monitor, &inside_text, binary_of).expect("aggiunta");
     println!("add inside with the daemon running: {}", phase(&view));
     assert!(matches!(view, DaemonView::Running { .. }));
     assert_eq!(
         restarts(),
-        before_add + 1,
-        "l'aggiunta ha fermato il daemon una volta"
+        before_add,
+        "l'aggiunta a daemon acceso non ferma il daemon"
     );
     let document = projects_document();
     println!(
@@ -317,8 +320,8 @@ fn child() {
     assert_eq!(projects_document()["revision"], 1);
     assert_eq!(
         restarts(),
-        before_add + 1,
-        "la stessa cartella non ha fermato il daemon una seconda volta"
+        before_add,
+        "la stessa cartella non tocca il daemon"
     );
 
     // 6. A daemon fermo l'aggiunta lo lascia fermo.
@@ -546,8 +549,8 @@ fn child() {
     assert_eq!(listed.controllers.len(), 1);
     assert!(listed.controllers[0].actions.is_empty());
 
-    // 12. Togliere con il daemon in esecuzione lo riavvia; togliere ciò che
-    //     non c'è non lo tocca.
+    // 12. Togliere con il daemon in esecuzione, da N7, passa dal canale
+    //     amministrativo senza fermarlo; togliere ciò che non c'è nemmeno.
     let outside_id = project_id_for(
         &outside
             .canonicalize()
@@ -580,8 +583,8 @@ fn child() {
     assert!(matches!(view, DaemonView::Running { .. }));
     assert_eq!(
         restarts(),
-        before + 1,
-        "soltanto la rimozione vera lo ha fermato"
+        before,
+        "la modifica dell'elenco a daemon acceso non ha fermato il daemon"
     );
 
     // La vista si aggiorna da sé entro un giro di osservazione: la prova la

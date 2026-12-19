@@ -290,8 +290,10 @@ export function ConnectionsWindow() {
     }
   };
 
-  // Aggiungere e togliere passano dallo schema di DA4: la conferma è già stata
-  // data — nel foglio, sulla riga — e all'esito l'elenco è riletto.
+  // Aggiungere e togliere: con il daemon in esecuzione la modifica passa dal
+  // canale amministrativo e ha effetto subito (N7); da fermo segue lo schema di
+  // DA4 — la conferma è già stata data, nel foglio o sulla riga — e all'esito
+  // l'elenco è riletto.
   const addFolder = async (path: string) => {
     setPicked(null);
     setProjectsNotice(null);

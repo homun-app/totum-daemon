@@ -18,11 +18,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use totum_contract::{AdminMessage, ListControllers, RevokeController};
+use totum_contract::{
+    AddProject, AdminMessage, ListControllers, ListLocalProjects, RemoveProject, RevokeController,
+};
 
 use super::channel::{self, Presence, launch};
 use super::error::{self, DaemonError};
-use super::view::{ControllerListView, ControllerRevokedView, DaemonView, ErrorKind, reconcile};
+use super::view::{
+    ControllerListView, ControllerRevokedView, DaemonView, ErrorKind, LocalProjectsView,
+    ProjectChangedView, reconcile,
+};
 
 /// Quanto passa fra due osservazioni del thread.
 pub const POLL: Duration = Duration::from_secs(2);
@@ -326,6 +331,47 @@ pub fn revoke(controller_id: &str) -> Result<ControllerRevokedView, DaemonError>
     }))
     .map_err(DaemonError::Admin)?;
     error::revoked_view(reply)
+}
+
+/// Elenco locale dei progetti consentiti dal daemon in esecuzione (N7): lo
+/// stesso che `totum projects` stampa, con i percorsi.
+pub fn list_projects() -> Result<LocalProjectsView, DaemonError> {
+    let reply = channel::admin_exchange(AdminMessage::ListLocalProjects(ListLocalProjects {}))
+        .map_err(DaemonError::Admin)?;
+    error::project_reply(reply, |reply| match reply {
+        AdminMessage::LocalProjectList(list) => Some(LocalProjectsView::from(&list)),
+        _ => None,
+    })
+}
+
+/// Aggiunge una cartella ai progetti consentiti con il daemon acceso (N7):
+/// il thread dell'hub la scrive con la libreria di `totum projects` e ha
+/// effetto subito, senza riavvio. La conferma — che aggiungere richiede — è
+/// già stata data dall'utente nella webview.
+pub fn add_project(path: &str, label: Option<&str>) -> Result<ProjectChangedView, DaemonError> {
+    let reply = channel::admin_exchange(AdminMessage::AddProject(AddProject {
+        path: path.to_owned(),
+        label: label.map(str::to_owned),
+        confirmed: true,
+    }))
+    .map_err(DaemonError::Admin)?;
+    error::project_reply(reply, |reply| match reply {
+        AdminMessage::ProjectAdded(added) => Some(ProjectChangedView::from(&added)),
+        _ => None,
+    })
+}
+
+/// Toglie una cartella dai progetti consentiti con il daemon acceso (N7), con
+/// effetto subito: non richiede conferma, perché toglie capacità.
+pub fn remove_project(project_id: &str) -> Result<ProjectChangedView, DaemonError> {
+    let reply = channel::admin_exchange(AdminMessage::RemoveProject(RemoveProject {
+        project_id: project_id.to_owned(),
+    }))
+    .map_err(DaemonError::Admin)?;
+    error::project_reply(reply, |reply| match reply {
+        AdminMessage::ProjectRemoved(removed) => Some(ProjectChangedView::from(&removed)),
+        _ => None,
+    })
 }
 
 #[cfg(all(

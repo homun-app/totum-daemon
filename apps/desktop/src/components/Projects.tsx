@@ -7,7 +7,9 @@
 // dell'utente, al telefono arrivano soltanto identificativo ed etichetta. Una
 // cartella fuori dalla radice osservata di un adapter porta l'avviso: da lì
 // quell'agente non potrà essere avviato. L'elenco si legge anche a daemon
-// fermo, e da fermo si può cambiare: vale dal prossimo avvio.
+// fermo. Da N7, con il daemon in esecuzione le modifiche passano dal canale
+// amministrativo e hanno effetto subito; da fermo valgono dal prossimo avvio,
+// e il foglio e la riga lo dicono soltanto allora.
 //
 // `unseen` dice se la pagina «What's new» aspetta di essere vista (DA7c): lo
 // mostra il puntino sulla sua voce della barra laterale.
@@ -74,8 +76,11 @@ export function Projects({
   const [confirming, setConfirming] = useState<string | null>(null);
   const startable = canStart(view);
   const blocked = unaddable(view, projects);
-  // Qualunque azione in corso spegne «Add…»: una rimozione può fermare il daemon.
+  // Qualunque azione in corso spegne «Add…».
   const working = busy !== null;
+  // Con il daemon in esecuzione una modifica ha effetto subito: non c'è
+  // nulla da dire sul riavvio.
+  const running = view?.state === "running";
 
   let dialog = null;
   if (picked !== null) {
@@ -83,7 +88,7 @@ export function Projects({
     dialog = (
       <ProjectDialog
         picked={chosen}
-        running={view?.state === "running"}
+        running={running}
         busy={working || daemonBusy}
         onConfirm={() => onConfirmAdd(chosen.path)}
         onCancel={onCancelAdd}
@@ -139,36 +144,43 @@ export function Projects({
         {blocked === "unset" && <p className="block__note">{t("projectsPage.unset")}</p>}
         {blocked === "full" && <p className="block__note">{t("projectsPage.full")}</p>}
 
-        <section className="agents" aria-labelledby="projects-on-this-computer">
-          <h2 className="agents__caption" id="projects-on-this-computer">
-            {t("projectsPage.list")}
-          </h2>
-          {projects === null ? (
-            <div className="agents__waiting">
-              {error === null ? t("projectsPage.reading") : t("projectsPage.unavailableNow")}
-            </div>
-          ) : projects.projects.length === 0 ? (
-            <div className="agents__waiting">
-              {t("projectsPage.none")} {t("projectsPage.noneHint")}
-            </div>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th scope="col">{t("projectsPage.column.name")}</th>
-                  <th scope="col">{t("projectsPage.column.folder")}</th>
-                  <th scope="col">
-                    <span className="visually-hidden">{t("projectsPage.column.actions")}</span>
-                  </th>
+        <section className="block" aria-labelledby="projects-on-this-computer">
+          <div className="block__head">
+            <h2 className="block__title" id="projects-on-this-computer">
+              {t("projectsPage.list")}
+            </h2>
+            <span className="block__note">{t("projectsPage.pathNote")}</span>
+          </div>
+          <table className="table">
+            <thead>
+              <tr>
+                <th scope="col">{t("projectsPage.column.name")}</th>
+                <th scope="col">{t("projectsPage.column.folder")}</th>
+                <th scope="col">
+                  <span className="visually-hidden">{t("projectsPage.remove")}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {projects === null ? (
+                <tr className="table__row table__row--muted">
+                  <td colSpan={3}>
+                    {error === null ? t("projectsPage.reading") : t("projectsPage.unavailableNow")}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {projects.projects.map((project) => (
+              ) : projects.projects.length === 0 ? (
+                <tr className="table__row table__row--muted">
+                  <td colSpan={3}>
+                    {t("projectsPage.none")} {t("projectsPage.noneHint")}
+                  </td>
+                </tr>
+              ) : (
+                projects.projects.map((project) => (
                   <ProjectRow
                     key={project.projectId}
                     project={project}
                     confirming={confirming === project.projectId}
-                    running={view?.state === "running"}
+                    running={running}
                     pending={busy?.action === "remove" && busy.projectId === project.projectId}
                     busy={working}
                     onRemove={() => setConfirming(project.projectId)}
@@ -178,13 +190,10 @@ export function Projects({
                     }}
                     onCancel={() => setConfirming(null)}
                   />
-                ))}
-              </tbody>
-            </table>
-          )}
-          {projects !== null && projects.projects.length > 0 && (
-            <p className="block__note">{t("projectsPage.pathNote")}</p>
-          )}
+                ))
+              )}
+            </tbody>
+          </table>
         </section>
       </main>
     </Shell>
@@ -195,7 +204,7 @@ export type ProjectRowProps = {
   project: ProjectView;
   /** La rimozione di questo progetto attende la conferma. */
   confirming: boolean;
-  /** Il daemon è in esecuzione: togliere il progetto lo riavvia. */
+  /** Il daemon è in esecuzione: la modifica ha effetto subito. */
   running: boolean;
   /** La rimozione di questo progetto è in corso. */
   pending?: boolean;
@@ -207,8 +216,8 @@ export type ProjectRowProps = {
 };
 
 /** Una riga dell'elenco: l'etichetta, il percorso con gli avvisi e «Remove».
- * Mentre la rimozione attende la conferma, la riga dice che il daemon
- * riparte — o che la modifica vale dal prossimo avvio. */
+ * Mentre la rimozione attende la conferma, con il daemon fermo la riga dice
+ * che la modifica vale dal prossimo avvio. */
 export function ProjectRow({
   project,
   confirming,
@@ -233,12 +242,8 @@ export function ProjectRow({
             <span>{note}</span>
           </div>
         ))}
-        {confirming && (
-          <div className="table__note">
-            {running
-              ? t("settings.channel.confirmRestart")
-              : t("settings.channel.confirmNextStart")}
-          </div>
+        {confirming && !running && (
+          <div className="table__note">{t("settings.channel.confirmNextStart")}</div>
         )}
       </td>
       <td className="table__actions">

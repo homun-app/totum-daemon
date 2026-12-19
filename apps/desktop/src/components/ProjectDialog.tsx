@@ -1,8 +1,10 @@
 // Il foglio di conferma di un'aggiunta alla pagina Projects (N6): la cartella
-// scelta col selettore di sistema, con il suo percorso esatto, l'avviso per gli
-// agenti che da lì non possono partire e la riga sul daemon — riparte, se era
-// in esecuzione, oppure la modifica vale dal prossimo avvio. Aggiungere è un
-// ampliamento: la conferma esplicita che la libreria pretenderrebbe è questa.
+// scelta col selettore di sistema, con il suo percorso esatto e l'avviso per
+// gli agenti che da lì non possono partire. Aggiungere è un ampliamento: la
+// conferma esplicita che la libreria pretenderebbe è questa.
+//
+// Da N7, con il daemon in esecuzione la modifica ha effetto subito e il foglio
+// non ha nulla da dire sul riavvio; da fermo dice che vale dal prossimo avvio.
 
 import { useTranslation } from "react-i18next";
 import { outsideNotes } from "../projects/format";
@@ -11,7 +13,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 
 export type ProjectDialogProps = {
   picked: PickedProject;
-  /** Il daemon è in esecuzione: la modifica lo riavvia. */
+  /** Il daemon è in esecuzione: la modifica ha effetto subito. */
   running: boolean;
   /** L'aggiunta è in corso, oppure un'altra azione sul daemon: i pulsanti attendono. */
   busy: boolean;
@@ -22,9 +24,6 @@ export type ProjectDialogProps = {
 export function ProjectDialog({ picked, running, busy, onConfirm, onCancel }: ProjectDialogProps) {
   const { t } = useTranslation();
   const notes = outsideNotes(picked.outside, t);
-  const daemon = running
-    ? t("settings.channel.confirmRestart")
-    : t("settings.channel.confirmNextStart");
 
   return (
     <ConfirmDialog
@@ -54,14 +53,16 @@ export function ProjectDialog({ picked, running, busy, onConfirm, onCancel }: Pr
             </ul>
           </>
         )}
-        <ul className="sheet__changes">
-          <li className="sheet__line">
-            <span className="sheet__marker sheet__marker--daemon" aria-hidden="true">
-              ↺
-            </span>
-            <span>{daemon}</span>
-          </li>
-        </ul>
+        {!running && (
+          <ul className="sheet__changes">
+            <li className="sheet__line">
+              <span className="sheet__marker sheet__marker--daemon" aria-hidden="true">
+                ↺
+              </span>
+              <span>{t("settings.channel.confirmNextStart")}</span>
+            </li>
+          </ul>
+        )}
       </div>
     </ConfirmDialog>
   );

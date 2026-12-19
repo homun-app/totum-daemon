@@ -3,10 +3,10 @@
 //! contratto di lavoro.
 //!
 //! Le viste nascono dai documenti della superficie A — [`DaemonView`] da uno
-//! `statusReport`, [`ControllerListView`] da un `controllerList` — e portano
-//! soltanto ciò che il daemon espone: niente è inventato e un campo che il
-//! rapporto non ha resta assente (`null`), invece di diventare uno zero o uno
-//! stato presunto.
+//! `statusReport`, [`ControllerListView`] da un `controllerList` e, da N7,
+//! [`LocalProjectsView`] da un `localProjectList` — e portano soltanto ciò che
+//! il daemon espone: niente è inventato e un campo che il rapporto non ha resta
+//! assente (`null`), invece di diventare uno zero o uno stato presunto.
 //!
 //! [`reconcile`] decide se un'osservazione sostituisce la vista corrente: è
 //! la funzione pura con cui il thread di osservazione emette soltanto sui
@@ -16,7 +16,7 @@
 use serde::Serialize;
 use totum_contract::surface_a::{
     AdapterSummary, ChannelSummary, ControllerList, ControllerView, ControllerViewState,
-    HubSummary, SessionCounts, StatusReport,
+    HubSummary, LocalProjectList, ProjectAdded, ProjectRemoved, SessionCounts, StatusReport,
 };
 use totum_contract::surface_b::ControllerAction;
 use totum_contract::surface_c::SessionState;
@@ -400,6 +400,82 @@ pub struct ControllerRevokedView {
     pub grant_revision: u64,
 }
 
+/// Elenco locale dei progetti consentiti, come lo dà il daemon in esecuzione
+/// (N7, AD-059): l'identificativo, l'etichetta che il telefono vede e il
+/// percorso, che resta nell'applicazione. È ciò che `totum projects` stampa.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectsView {
+    /// Quante modifiche sono state applicate all'elenco; zero finché non
+    /// esiste.
+    pub revision: u64,
+    pub projects: Vec<LocalProjectView>,
+    /// L'elenco conteneva voci che non sono state elencate.
+    pub truncated: bool,
+}
+
+/// Una cartella dell'elenco locale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectView {
+    pub project_id: String,
+    pub label: String,
+    /// Il percorso canonico, che resta sul computer dell'utente.
+    pub path: String,
+}
+
+impl From<&LocalProjectList> for LocalProjectsView {
+    fn from(list: &LocalProjectList) -> Self {
+        Self {
+            revision: list.revision,
+            projects: list
+                .projects
+                .iter()
+                .map(|project| LocalProjectView {
+                    project_id: project.project_id.clone(),
+                    label: project.label.clone(),
+                    path: project.path.clone(),
+                })
+                .collect(),
+            truncated: list.truncated,
+        }
+    }
+}
+
+/// Esito di un'aggiunta o di una rimozione con il daemon acceso (N7): la
+/// modifica ha effetto subito — l'ha applicata il thread dell'hub — e
+/// `changed` è falso se non c'era nulla da fare.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectChangedView {
+    pub project_id: String,
+    /// Falso quando la cartella era già in elenco, o non c'era: nulla è stato
+    /// scritto.
+    pub changed: bool,
+    /// Revisione dell'elenco dopo la richiesta.
+    pub revision: u64,
+}
+
+impl From<&ProjectAdded> for ProjectChangedView {
+    fn from(added: &ProjectAdded) -> Self {
+        Self {
+            project_id: added.project_id.clone(),
+            changed: added.changed,
+            revision: added.revision,
+        }
+    }
+}
+
+impl From<&ProjectRemoved> for ProjectChangedView {
+    fn from(removed: &ProjectRemoved) -> Self {
+        Self {
+            project_id: removed.project_id.clone(),
+            changed: removed.changed,
+            revision: removed.revision,
+        }
+    }
+}
+
 /// Quante sessioni aspettano una decisione dell'utente: approvazioni e
 /// domande. È ciò che accende l'attesa nell'icona della barra.
 pub fn waiting(sessions: &SessionCountsView) -> u64 {
@@ -710,6 +786,44 @@ mod tests {
         assert_eq!(
             json["controllers"][2]["fingerprint"],
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn a_local_project_list_becomes_the_view_with_the_paths() {
+        use totum_contract::surface_a::{LocalProject, LocalProjectList, ProjectAdded};
+
+        // N7: l'elenco del daemon porta i percorsi, che restano
+        // nell'applicazione, e la revisione dell'elenco.
+        let list = LocalProjectList {
+            revision: 3,
+            projects: vec![LocalProject {
+                project_id: "prj.5e1d9c4b7a3028f6".to_owned(),
+                label: "totum-daemon".to_owned(),
+                path: "/Users/x/totum-daemon".to_owned(),
+            }],
+            truncated: false,
+        };
+        let view = super::LocalProjectsView::from(&list);
+        assert_eq!(view.revision, 3);
+        assert!(!view.truncated);
+        assert_eq!(view.projects.len(), 1);
+        assert_eq!(view.projects[0].label, "totum-daemon");
+        assert_eq!(view.projects[0].path, "/Users/x/totum-daemon");
+        let json = serde_json::to_value(&view).expect("serializzabile");
+        assert_eq!(json["projects"][0]["projectId"], "prj.5e1d9c4b7a3028f6");
+        assert_eq!(json["projects"][0]["path"], "/Users/x/totum-daemon");
+
+        let added = ProjectAdded {
+            project_id: "prj.0b1c2d3e4f506172".to_owned(),
+            changed: true,
+            revision: 4,
+        };
+        let json =
+            serde_json::to_value(super::ProjectChangedView::from(&added)).expect("serializzabile");
+        assert_eq!(
+            json,
+            serde_json::json!({ "projectId": "prj.0b1c2d3e4f506172", "changed": true, "revision": 4 })
         );
     }
 
