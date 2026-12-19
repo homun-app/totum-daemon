@@ -178,8 +178,11 @@ voce:
 
 - I nomi ammessi sono `reference` (prodotto `reference`, superficie
   `synthetic`, nessun argomento), `claude-code` (prodotto `claude-code`,
-  superficie `cli`) e, da AD-049, `zcode` (prodotto `zcode`, superficie
-  `app-server`). Prodotto e superficie di una voce devono coincidere con
+  superficie `cli`), da AD-049 `zcode` (prodotto `zcode`, superficie
+  `app-server`) e, da N4 (AD-059), `gemini-cli` (prodotto `gemini-cli`,
+  superficie `acp`): l'adapter ACP di AD-056, che avvia sessioni per conto
+  di un controller. L'elenco è `administration::admitted_names()`. Prodotto e
+  superficie di una voce devono coincidere con
   quelli che l'adapter dichiara nell'`adapterHello`: l'host li confronta
   all'avvio e un adapter incoerente non diventa pronto.
 - `program` deve essere un percorso assoluto, senza `..` e di al massimo 4096

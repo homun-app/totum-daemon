@@ -26,7 +26,7 @@
 | `totum projects add <percorso> [--label <testo>] [--confirm]` | aggiunge una cartella assoluta ed esistente, salvata col percorso canonico; è un ampliamento e richiede `--confirm`; vale dal prossimo avvio (N2) | 0 se applicato o già presente; 1 se rifiutato (conferma, lock occupato, cartella o etichetta non valide); 2 per uso non valido |
 | `totum projects remove <projectId>` | toglie una cartella dall'elenco senza conferma; un identificativo assente non è un errore (N2) | 0 se applicato o assente; 1 se rifiutato; 2 per uso non valido |
 | `totum policy [...]` | mostra la policy oppure ne cambia un'azione o un minimo; l'allentamento richiede `--confirm` | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
-| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code` o `zcode` (schema 2, `agents enable`) con `--confirm`; `agents disable <nome>` toglie una voce senza conferma (AD-054) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
+| `totum agents [...]` | elenca gli adapter configurati oppure abilita `reference` (schema 1) oppure `claude-code`, `zcode` o `gemini-cli` (schema 2, `agents enable`) con `--confirm`; `agents disable <nome>` toglie una voce senza conferma (AD-054) | 0 se applicato o invariato; 1 se rifiutato; 2 per uso non valido |
 | `totum autostart [status|install|remove]` | stato, registrazione o rimozione dell'avvio automatico per account, senza attivare la sessione; `install` registra `totum-daemon` dalla stessa directory della CLI (D15) | 0; 1 se rifiutato oppure se `totum-daemon` manca accanto alla CLI; 2 per uso non valido |
 | `totum doctor` | controlli locali in sola lettura; non crea, non applica retention e non cancella nulla | 0 se nessun controllo è in errore; 1 se almeno un controllo è in errore |
 | `totum log [--limit <n>] [--level info\|warn\|error] [--json]` | legge il log del daemon (D16): dal canale amministrativo con `readLog` quando il daemon risponde, altrimenti dalla radice di stato sotto il lock esclusivo | 0 se il log è letto, anche vuoto; 1 se il log non è disponibile o leggibile, se il daemon risponde senza una risposta valida o se il lock è occupato; 2 per uso non valido |
@@ -57,7 +57,7 @@ Nessun documento viene letto o scritto prima dei controlli di percorso, elevazio
 
 ### Supervisione degli adapter
 
-Gli adapter avviati dal daemon sono quelli elencati in `adapters.json` con un nome ammesso: `reference`, l'adapter sintetico di D6, dal M7.1 (schema 2) `claude-code` e da AD-049 `zcode`, i cui sorgenti restano privati. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
+Gli adapter avviati dal daemon sono quelli elencati in `adapters.json` con un nome ammesso: `reference`, l'adapter sintetico di D6, dal M7.1 (schema 2) `claude-code` e da AD-049 `zcode`, i cui sorgenti restano privati, e dal N4 (AD-059) `gemini-cli`, l'adapter ACP di AD-056 che avvia sessioni per conto di un controller. Il thread dell'hub è l'unico proprietario dell'hub (AD-029): legge gli adapter, li riavvia a attesa crescente — subito al primo tentativo, poi 1, 2, 4, 8, 16, 32 secondi e 60 secondi da sette fallimenti in poi — rifà la discovery ogni 30 secondi e azzera i fallimenti di un adapter pronto da 60 secondi. Un adapter che termina, o che tradisce il contratto, viene perso: le sue sessioni non concluse passano a `unknown` finché non ridichiara il loro stato. Se una scrittura sul journal fallisce, l'hub si blocca: gli adapter vengono fermati, il thread termina e `totum status` riporta `Hub: bloccato`, mentre il daemon continua a rispondere. Il dettaglio è in [m2-hub.md](m2-hub.md) e in [AD-030](decisions.md).
 
 ## Output
 
@@ -413,7 +413,7 @@ linked e controllable non sono disponibili in D10.
 ```
 
 Prodotto e superficie sono impliciti nel nome (`reference` dichiara
-`reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`, `zcode` dichiara `zcode`/`app-server`); se
+`reference`/`synthetic`, `claude-code` dichiara `claude-code`/`cli`, `zcode` dichiara `zcode`/`app-server`, `gemini-cli` dichiara `gemini-cli`/`acp`); se
 indicati devono coincidere, altrimenti il comando esce con 2. Gli argomenti
 sono ripetuti con `--arg` e passano al programma verbatim, virgole comprese.
 

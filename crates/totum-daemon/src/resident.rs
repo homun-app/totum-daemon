@@ -183,10 +183,12 @@ pub fn backoff_delay(consecutive_failures: u32) -> Duration {
 /// un errore che nomina il file.
 ///
 /// I nomi ammessi sono quelli di [`administration::declared_identity`]:
-/// `reference`, l'adapter sintetico di D6, `claude-code`, l'adapter di
-/// prodotto privato (M7.1), e `zcode`, l'adapter di prodotto privato
-/// (AD-049). Prodotto e superficie attesi sono quelli dichiarati dalla tabella e quindi quelli che l'adapter deve dichiarare nell'hello: una
-/// discrepanza ferma la generazione. Gli argomenti della voce sono passati
+/// `reference`, l'adapter sintetico di D6, `claude-code` e `zcode`, gli
+/// adapter di prodotto privati (M7.1, AD-049), e `gemini-cli`, l'adapter ACP
+/// di AD-056 che dal N4 (AD-059) avvia sessioni. Prodotto e superficie attesi
+/// sono quelli dichiarati dalla tabella e quindi quelli che l'adapter deve
+/// dichiarare nell'hello: una discrepanza ferma la generazione. Gli argomenti
+/// della voce sono passati
 /// verbatim. Il nome è verificato anche qui, voce per voce, e non soltanto dal
 /// lettore di D10: se un incremento futuro ammettesse nel file altri adapter,
 /// l'hub residente continuerebbe a rifiutarli finché non sarà collegato
@@ -244,7 +246,8 @@ pub enum ResidentError {
     /// Un identificatore della configurazione non ha il formato del contratto.
     InvalidIdentifier(totum_contract::ids::InvalidValue),
     /// Una voce di `adapters.json` nomina un adapter che l'hub residente non
-    /// avvia: oggi soltanto `reference`, `claude-code` e `zcode` sono ammessi.
+    /// avvia: oggi sono ammessi soltanto quelli di
+    /// [`administration::declared_identity`].
     UnsupportedAdapter {
         /// Nome dell'adapter non ammesso.
         name: String,
@@ -302,11 +305,9 @@ impl fmt::Display for ResidentError {
             }
             Self::UnsupportedAdapter { name } => write!(
                 formatter,
-                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto `{}`, `{}` e `{}`",
+                "{}: adapter {name:?} non ammesso, l'hub residente avvia soltanto {}",
                 administration::ADAPTERS_FILE,
-                administration::REFERENCE_ADAPTER,
-                administration::CLAUDE_CODE_ADAPTER,
-                administration::ZCODE_ADAPTER
+                administration::admitted_names()
             ),
             Self::AlreadyStarted => {
                 formatter.write_str("l'hub residente è già stato avviato su questo stato")
@@ -2598,6 +2599,10 @@ mod tests {
             message.contains(administration::ZCODE_ADAPTER),
             "il messaggio nomina i nomi ammessi: {message}"
         );
+        assert!(
+            message.contains(administration::GEMINI_CLI_ADAPTER),
+            "il messaggio nomina i nomi ammessi: {message}"
+        );
 
         // La voce di riferimento è ammessa con il programma della voce e senza
         // quarantena: la politica di riavvio appartiene al supervisore. Il
@@ -2713,6 +2718,64 @@ mod tests {
             "cli",
             "la superficie attesa è quella dichiarata dall'adapter"
         );
+        assert_eq!(
+            adapter.host.arguments,
+            arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            "gli argomenti passano verbatim, spazi compresi"
+        );
+    }
+
+    #[test]
+    fn a_schema_2_file_starts_the_acp_adapter_of_gemini_cli() {
+        // Dal N4 (AD-059) `gemini-cli` è ammesso: l'hub residente lo avvia
+        // con prodotto `gemini-cli` e superficie `acp`, come dichiara l'hello.
+        if platform::is_elevated().expect("elevazione") {
+            eprintln!("prova saltata: esecuzione elevata");
+            return;
+        }
+        let scratch = Scratch::new();
+        let root = platform::prepare_root(&scratch.root()).expect("radice verificata");
+        let program = std::env::current_exe().expect("eseguibile della prova");
+        let arguments = [
+            "--profile".to_owned(),
+            "gemini".to_owned(),
+            "--agent".to_owned(),
+            std::env::temp_dir()
+                .join("gemini")
+                .to_string_lossy()
+                .into_owned(),
+            "--observe-root".to_owned(),
+            std::env::temp_dir()
+                .join("progetto con uno spazio")
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let document = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "adapters": [{
+                "name": "gemini-cli",
+                "program": program.to_string_lossy(),
+                "product": "gemini-cli",
+                "surface": "acp",
+                "arguments": arguments,
+                "revision": 1
+            }]
+        }))
+        .expect("documento JSON");
+        let mut file = root
+            .create_file(OsStr::new(administration::ADAPTERS_FILE))
+            .expect("adapters.json creato");
+        file.write_all(&document).expect("documento scritto");
+        drop(file);
+
+        let adapters = configured_adapters(&root).expect("schema 2 valido");
+        assert_eq!(adapters.len(), 1);
+        let adapter = &adapters[0];
+        assert_eq!(adapter.name, administration::GEMINI_CLI_ADAPTER);
+        assert!(!adapter.host.quarantine, "nessuna quarantena nel daemon");
+        assert_eq!(adapter.host.executable, program);
+        assert_eq!(adapter.host.product_id.to_string(), "gemini-cli");
+        assert_eq!(adapter.host.technical_surface_id.to_string(), "acp");
         assert_eq!(
             adapter.host.arguments,
             arguments.iter().map(OsString::from).collect::<Vec<_>>(),

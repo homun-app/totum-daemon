@@ -6,10 +6,15 @@
 //! registro dell'agente per verificare ciò che l'adapter gli ha scritto. Non
 //! c'è rete e nessun agente reale: la prova dal vivo è in `live.rs` ed è
 //! ignorata.
+//!
+//! Le prove dell'avvio di una sessione (N4, AD-059) sono in coda al file: il
+//! `cwd` di un `sessionStart` è una cartella sotto la radice osservata il cui
+//! nome sceglie la scena di `session/new` dell'agente finto, e una parola
+//! chiave nel testo di un prompt (`turn:…`) sceglie il comportamento del turno.
 
 use std::fs;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -21,15 +26,17 @@ use serde_json::Value;
 use totum_contract::envelope::{ApiSurface, Envelope};
 use totum_contract::error::{ErrorCode, ProtocolError};
 use totum_contract::frame::write_frame;
-use totum_contract::ids::{CapabilityId, DiscoveryId, MessageId, OperationId, SessionId};
+use totum_contract::ids::{
+    CapabilityId, DiscoveryId, MessageId, OperationId, ProjectId, SessionId,
+};
 use totum_contract::limits::MAX_REPLY_TEXT_CHARS;
 use totum_contract::message::{AdapterMessage, Body, Message};
 use totum_contract::surface_b::{RequestKind, RiskClass};
 use totum_contract::surface_c::{
     AdapterHello, Attach, Discover, DiscoveryResult, Health, HealthState, Operation, OperationBody,
     OperationOutcome, RequestRaised, RequestResolution, RuntimeState, SessionDescriptor,
-    SessionEventKind, SessionMode, SessionState, Shutdown, ShutdownReason,
-    UnavailableCapabilityReason, UnknownOutcomeReason,
+    SessionEventKind, SessionMode, SessionStart, SessionStartOutcome, SessionStartResult,
+    SessionState, Shutdown, ShutdownReason, UnavailableCapabilityReason, UnknownOutcomeReason,
 };
 use totum_contract::version::{ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION};
 
@@ -56,10 +63,11 @@ const LISTED: [&str; 10] = [
 
 /// Parole che l'agente finto mette nei titoli delle sessioni, nei messaggi,
 /// nei pensieri, nelle opzioni, nei comandi, nel contenuto e nelle posizioni
-/// delle chiamate di strumento: non devono mai arrivare all'hub. Il `title`
-/// della chiamata di strumento, invece, arriva: è l'unico testo dell'agente
-/// che l'adapter mostra a chi approva, neutralizzato.
-const SECRETS: [&str; 7] = [
+/// delle chiamate di strumento, e nel primo prompt di un avvio (N4): non
+/// devono mai arrivare all'hub. Il `title` della chiamata di strumento,
+/// invece, arriva: è l'unico testo dell'agente che l'adapter mostra a chi
+/// approva, neutralizzato.
+const SECRETS: [&str; 8] = [
     "TITLE-SECRET",
     "CHUNK-SECRET",
     "SECRET-CMD",
@@ -67,9 +75,24 @@ const SECRETS: [&str; 7] = [
     "NAME-SECRET",
     "CONTENT-SECRET",
     "LOCATION-SECRET",
+    "PROMPT-SECRET",
 ];
 
-const ADAPTER_CAPABILITIES: [&str; 7] = [
+/// Il primo prompt di un avvio e il testo delle risposte: una parola
+/// riconoscibile che non deve mai comparire verso l'hub.
+const PROMPT: &str = "PROMPT-SECRET spiega cosa cambia in questa branch";
+
+/// Il progetto dell'elenco locale che un avvio nomina (N4, AD-059): la
+/// sessione nata lo riporta nel descrittore al posto di quello ricavato dal
+/// percorso.
+const PROJECT: &str = "prj.0123456789abcdef";
+
+/// Attesa di un esito d'avvio che arriva a una scadenza dell'adapter: dieci
+/// secondi per `session/new` senza risposta o per un turno senza segni, più
+/// il margine di una macchina carica.
+const WAIT_START: Duration = Duration::from_secs(25);
+
+const ADAPTER_CAPABILITIES: [&str; 8] = [
     "discoverSessions",
     "readStatus",
     "receiveApproval",
@@ -77,10 +100,11 @@ const ADAPTER_CAPABILITIES: [&str; 7] = [
     "receiveInput",
     "reply",
     "stop",
+    "startTask",
 ];
 
 /// Le capacità di una sessione collegata all'agente: quelle dell'adapter
-/// senza `discoverSessions`.
+/// senza `discoverSessions` e senza `startTask`, che è del runtime.
 const SESSION_CAPABILITIES: [&str; 6] = [
     "readStatus",
     "receiveApproval",
@@ -90,11 +114,23 @@ const SESSION_CAPABILITIES: [&str; 6] = [
     "stop",
 ];
 
-const NOT_IMPLEMENTED: [&str; 7] = [
+/// Le capacità del runtime di un agente pronto che non annuncia
+/// `session/list`: quelle dell'adapter senza `discoverSessions`. `startTask`
+/// c'è, perché l'agente è pronto a creare sessioni.
+const RUNTIME_WITHOUT_LIST: [&str; 7] = [
+    "readStatus",
+    "receiveApproval",
+    "decideApproval",
+    "receiveInput",
+    "reply",
+    "stop",
+    "startTask",
+];
+
+const NOT_IMPLEMENTED: [&str; 6] = [
     "readTimeline",
     "readFiles",
     "readDiff",
-    "startTask",
     "pause",
     "resume",
     "retry",
@@ -1399,7 +1435,7 @@ fn an_agent_without_list_declares_discover_sessions_absent() {
     assert!(result.sessions.is_empty() && result.projects.is_empty());
     assert_eq!(
         strings(&runtime.declared_capabilities),
-        SESSION_CAPABILITIES
+        RUNTIME_WITHOUT_LIST
     );
     assert_eq!(runtime.state, RuntimeState::Available);
     assert!(fake_requests(h, "session/list").is_empty());
@@ -1679,4 +1715,892 @@ fn usage_and_startup_errors_exit_with_two_and_one() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// --- Avvio di una sessione (N4, AD-059) --------------------------------------
+
+/// Una cartella di progetto sotto la radice osservata: è il `cwd` di un
+/// `sessionStart` e, dal suo nome, la scena di `session/new` dell'agente finto.
+fn project(observe: &Path, folder: &str) -> PathBuf {
+    let path = observe.join(folder);
+    fs::create_dir_all(&path).expect("cartella del progetto");
+    path
+}
+
+/// Il descrittore con cui la discovery dichiara `key`, se lo dichiara.
+fn declared<'a>(result: &'a DiscoveryResult, key: &str) -> Option<&'a SessionDescriptor> {
+    result
+        .sessions
+        .iter()
+        .find(|session| session.session_id.as_str() == format!("acp:{key}"))
+}
+
+fn not_implemented() -> Vec<(&'static str, UnavailableCapabilityReason)> {
+    NOT_IMPLEMENTED
+        .iter()
+        .map(|capability| (*capability, UnavailableCapabilityReason::NotImplemented))
+        .collect()
+}
+
+fn start_message(
+    label: &str,
+    cwd: &Path,
+    prompt: &str,
+    expires_at_unix_ms: Option<u64>,
+) -> SessionStart {
+    SessionStart {
+        operation_id: OperationId::new(format!("totum.op.cmd-{label}")).expect("id"),
+        project_id: ProjectId::new(PROJECT).expect("id"),
+        cwd: cwd.to_string_lossy().into_owned(),
+        prompt: prompt.to_owned(),
+        expires_at_unix_ms,
+    }
+}
+
+#[derive(Debug)]
+enum Start {
+    Rejected(ProtocolError),
+    Done(SessionStartResult),
+}
+
+/// Invia un `sessionStart` e attende l'accettazione o il rifiuto e, dopo
+/// l'accettazione, l'esito.
+fn start_session(h: &mut Harness, label: &str, cwd: &Path, prompt: &str) -> Start {
+    let message = start_message(label, cwd, prompt, None);
+    let operation_id = message.operation_id.clone();
+    h.send(AdapterMessage::SessionStart(message));
+    finish_start(h, label, operation_id)
+}
+
+fn finish_start(h: &mut Harness, label: &str, operation_id: OperationId) -> Start {
+    let is_about = |message: &AdapterMessage| match message {
+        AdapterMessage::OperationAccepted(accepted) => accepted.operation_id == operation_id,
+        AdapterMessage::OperationRejected(rejected) => rejected.operation_id == operation_id,
+        AdapterMessage::SessionStartResult(result) => result.operation_id == operation_id,
+        _ => false,
+    };
+    match h.expect(&format!("avvio {label}"), WAIT, is_about) {
+        AdapterMessage::OperationRejected(rejected) => Start::Rejected(rejected.error),
+        AdapterMessage::OperationAccepted(_) => {
+            let message = h.expect(
+                &format!("esito dell'avvio {label}"),
+                WAIT_START,
+                |message| {
+                    matches!(message, AdapterMessage::SessionStartResult(result) if result.operation_id == operation_id)
+                },
+            );
+            let AdapterMessage::SessionStartResult(result) = message else {
+                unreachable!("esito dell'avvio")
+            };
+            Start::Done(result)
+        }
+        other => panic!("esito dell'avvio prima dell'accettazione: {other:?}"),
+    }
+}
+
+/// L'esito di un avvio riuscito: il descrittore della sessione nata.
+fn born(start: Start) -> SessionDescriptor {
+    match start {
+        Start::Done(SessionStartResult {
+            outcome: SessionStartOutcome::Started,
+            session: Some(session),
+            ..
+        }) => *session,
+        other => panic!("avvio non riuscito: {other:?}"),
+    }
+}
+
+/// L'esito di un avvio concluso senza successo: l'esito e la sessione
+/// dichiarata, se l'agente l'aveva creata.
+fn unresolved(start: Start) -> (SessionStartOutcome, Option<SessionDescriptor>) {
+    match start {
+        Start::Done(SessionStartResult {
+            outcome, session, ..
+        }) if !matches!(outcome, SessionStartOutcome::Started) => {
+            (outcome, session.map(|session| *session))
+        }
+        other => panic!("avvio non concluso: {other:?}"),
+    }
+}
+
+/// La posizione, nel registro dell'agente finto, della prima riga di `kind`
+/// che contiene `needle`.
+fn position_in_log(h: &Harness, kind: &str, needle: &str) -> usize {
+    h.fake_log()
+        .iter()
+        .position(|(entry, text)| entry == kind && text.contains(needle))
+        .unwrap_or_else(|| panic!("{kind} con {needle} mancante"))
+}
+
+/// Vero se l'adapter ha parlato di `session` all'hub: un evento, una
+/// richiesta alzata o una chiusura.
+fn talks_about(h: &Harness, session: &SessionId) -> bool {
+    h.history.iter().any(|message| match message {
+        AdapterMessage::SessionEvent(event) => &event.session_id == session,
+        AdapterMessage::RequestRaised(raised) => &raised.session_id == session,
+        AdapterMessage::RequestResolved(resolved) => &resolved.session_id == session,
+        _ => false,
+    })
+}
+
+/// Il prompt dell'avvio, le risposte e il percorso dell'operazione non
+/// raggiungono mai l'hub: né nei documenti verso l'hub né nello standard
+/// error dell'adapter. Il titolo della sessione nata, che l'agente finto
+/// elenca, nemmeno.
+fn assert_no_prompt_nor_path(h: &Harness, cwd: &Path) {
+    assert_no_secrets(h);
+    assert!(
+        !h.stderr().contains("PROMPT-SECRET") && !h.stderr().contains("TITLE-SECRET"),
+        "{}",
+        h.stderr()
+    );
+    let transcript = h.transcript();
+    assert!(
+        !transcript.contains(&cwd.to_string_lossy().into_owned()),
+        "il percorso dell'operazione è arrivato all'hub:\n{transcript}"
+    );
+}
+
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("orologio")
+        .as_millis() as u64
+}
+
+#[test]
+fn a_session_start_creates_the_session_and_starts_the_first_prompt() {
+    // La scadenza delle decisioni è corta: un permesso trattenuto fino al
+    // collegamento, se la sua scadenza corresse da prima, scadrebbe.
+    let mut scene = start("start-ok", &["--decision-timeout-ms", "2000"], &[]);
+    let h = &mut scene.harness;
+    let hello = handshake(h);
+    // L'hello dichiara `startTask` da sempre: precede l'handshake con l'agente.
+    assert_eq!(strings(&hello.declared_capabilities), ADAPTER_CAPABILITIES);
+    let result = discover_sessions(h, "one");
+    assert_eq!(
+        strings(&result.runtimes[0].declared_capabilities),
+        ADAPTER_CAPABILITIES,
+        "con l'agente pronto il runtime dichiara startTask"
+    );
+    // Una sessione non elenca più `startTask` fra le assenti: restano le sei
+    // letture e i tre controlli del turno non implementati.
+    for key in LISTED {
+        assert_eq!(
+            unavailable(session_of(&result, key)),
+            not_implemented(),
+            "{key}"
+        );
+    }
+
+    // `session/new` con il `cwd` ricevuto e `mcpServers: []`, poi
+    // `session/prompt` con un solo blocco di testo.
+    let cwd = project(&scene.observe, "created");
+    let descriptor = born(start_session(h, "one", &cwd, PROMPT));
+    let session_id = descriptor.session_id.clone();
+    assert_eq!(session_id.as_str(), "acp:n_created_1");
+    assert_eq!(descriptor.project_id.as_str(), PROJECT);
+    assert_eq!(descriptor.runtime_id.as_str(), "gemini-cli.acp");
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    // Il primo aggiornamento del turno è la prova che il prompt è preso.
+    assert_eq!(descriptor.state, SessionState::Working);
+    assert_eq!(
+        strings(&descriptor.declared_capabilities),
+        SESSION_CAPABILITIES
+    );
+    assert_eq!(unavailable(&descriptor), not_implemented());
+    let news = fake_requests(h, "session/new");
+    assert_eq!(news.len(), 1);
+    assert_eq!(
+        news[0]["cwd"].as_str().map(str::to_owned),
+        Some(cwd.to_string_lossy().into_owned())
+    );
+    assert_eq!(news[0]["mcpServers"], serde_json::json!([]));
+    let prompts = fake_requests(h, "session/prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["sessionId"], "n_created_1");
+    assert_eq!(
+        prompts[0]["prompt"],
+        serde_json::json!([{"type": "text", "text": PROMPT}])
+    );
+    assert!(
+        position_in_log(h, "IN", "\"method\":\"session/new\"")
+            < position_in_log(h, "IN", "\"method\":\"session/prompt\""),
+        "la sessione nasce prima del prompt"
+    );
+    // Un avviso rende la sessione visibile subito.
+    let hinted = h.expect("avviso di discovery", WAIT, |message| {
+        matches!(message, AdapterMessage::DiscoveryHint(hint) if hint.session_ids.contains(&session_id))
+    });
+    assert!(matches!(hinted, AdapterMessage::DiscoveryHint(_)));
+
+    // Prima dell'`attach` l'adapter non parla della sessione: l'agente ha già
+    // chiesto un permesso, che resta trattenuto — oltre la scadenza delle
+    // decisioni — finché l'hub non collega la sessione.
+    wait_log(
+        h,
+        "richiesta di permesso dell'agente",
+        |h| fake_count(h, "OUT", "\"method\":\"session/request_permission\""),
+        1,
+    );
+    let _ = h.wait_for(Duration::from_millis(3_000), |_| false);
+    assert!(
+        !talks_about(h, &session_id),
+        "prima del collegamento: {:?}",
+        h.history
+    );
+    assert!(
+        fake_events(h, "permission n_created_1 ").is_empty(),
+        "il permesso è trattenuto, non rifiutato"
+    );
+
+    // La discovery la dichiara col progetto dell'operazione, in modalità
+    // `managed`, nello stato corrente; l'agente la elenca col suo titolo.
+    let result = discover(h, "two");
+    let declared = session_of(&result, "n_created_1");
+    assert_eq!(declared.project_id.as_str(), PROJECT);
+    assert_eq!(declared.mode, SessionMode::Managed);
+    assert_eq!(declared.state, SessionState::Approval);
+    assert_eq!(
+        strings(&declared.declared_capabilities),
+        SESSION_CAPABILITIES
+    );
+    assert!(
+        result
+            .projects
+            .iter()
+            .find(|project| project.project_id.as_str() == PROJECT)
+            .is_some_and(|project| project.label.is_none()),
+        "il progetto nato da un avvio non porta etichetta"
+    );
+
+    // Al collegamento l'evento con lo stato corrente, poi il permesso con
+    // la scadenza intera.
+    let session = attach(h, "n_created_1");
+    wait_state(
+        h,
+        "della sessione nata in approvazione",
+        &session,
+        SessionState::Approval,
+    );
+    let approval = wait_request(
+        h,
+        "approvazione sulla sessione nuova",
+        &session,
+        RequestKind::Approval,
+    );
+    assert_eq!(approval.reported_risk, Some(RiskClass::High));
+    assert!(
+        approval
+            .expires_at_unix_ms
+            .is_some_and(|value| value > unix_ms_now() + 1_000)
+    );
+    assert_eq!(
+        done(operate(
+            h,
+            "approve-born",
+            &session,
+            OperationBody::Approve {
+                request_id: approval.request_id.clone(),
+                request_revision: 1,
+            }
+        )),
+        OperationOutcome::Succeeded { summary: None }
+    );
+    wait_resolved(
+        h,
+        "approvazione sulla sessione nuova",
+        &approval,
+        RequestResolution::Applied,
+    );
+    wait_state(
+        h,
+        "sessione nuova al lavoro",
+        &session,
+        SessionState::Working,
+    );
+    wait_state(
+        h,
+        "sessione nuova a fine turno",
+        &session,
+        SessionState::Input,
+    );
+    let input = wait_request(
+        h,
+        "input sulla sessione nuova",
+        &session,
+        RequestKind::Input,
+    );
+
+    // `reply` e `stop` valgono come sulle altre sessioni.
+    assert_eq!(
+        done(reply(
+            h,
+            "born",
+            &session,
+            &input,
+            "PROMPT-SECRET turn:stop"
+        )),
+        OperationOutcome::OutcomeUnknown {
+            reason: UnknownOutcomeReason::RuntimeUnobservable
+        }
+    );
+    wait_state(
+        h,
+        "sessione nuova di nuovo al lavoro",
+        &session,
+        SessionState::Working,
+    );
+    wait_log(
+        h,
+        "secondo prompt",
+        |h| fake_requests(h, "session/prompt").len(),
+        2,
+    );
+    assert_eq!(
+        fake_requests(h, "session/prompt")[1]["prompt"],
+        serde_json::json!([{"type": "text", "text": "PROMPT-SECRET turn:stop"}])
+    );
+    assert_eq!(
+        done(stop(h, "stop-born", &session)),
+        OperationOutcome::Succeeded { summary: None }
+    );
+    wait_state(h, "sessione nuova in pausa", &session, SessionState::Paused);
+
+    // La sessione resta dichiarata dalle discovery successive, finché vive.
+    let result = discover(h, "three");
+    let declared = session_of(&result, "n_created_1");
+    assert_eq!(declared.state, SessionState::Paused);
+    assert_eq!(declared.mode, SessionMode::Managed);
+    assert_eq!(declared.project_id.as_str(), PROJECT);
+
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_born_session_is_declared_even_without_session_list() {
+    // Gemini CLI oggi non annuncia `session/list`: la sessione nata da un
+    // avvio è dichiarata lo stesso, finché vive.
+    let mut scene = start("start-nolist", &[], &["--no-list"]);
+    let h = &mut scene.harness;
+    handshake(h);
+    wait_health(
+        h,
+        "dell'agente senza session/list",
+        HealthState::Healthy,
+        Some("session/list"),
+    );
+    let result = discover(h, "one");
+    assert!(result.sessions.is_empty());
+    assert_eq!(
+        strings(&result.runtimes[0].declared_capabilities),
+        RUNTIME_WITHOUT_LIST
+    );
+    let cwd = project(&scene.observe, "created");
+    let descriptor = born(start_session(h, "one", &cwd, "PROMPT-SECRET turn:plain"));
+    assert_eq!(descriptor.project_id.as_str(), PROJECT);
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    // Un turno che finisce subito: la sessione attende un prompt.
+    let session = attach(h, "n_created_1");
+    wait_state(h, "sessione nata in attesa", &session, SessionState::Input);
+    wait_request(h, "input sulla sessione nata", &session, RequestKind::Input);
+    for label in ["two", "three"] {
+        let result = discover(h, label);
+        assert_eq!(result.sessions.len(), 1, "soltanto la sessione nata");
+        let declared = &result.sessions[0];
+        assert_eq!(declared.session_id, session);
+        assert_eq!(declared.project_id.as_str(), PROJECT);
+        assert_eq!(declared.mode, SessionMode::Managed);
+        assert_eq!(declared.state, SessionState::Input);
+        assert_eq!(
+            strings(&declared.declared_capabilities),
+            SESSION_CAPABILITIES
+        );
+        assert_eq!(unavailable(declared), not_implemented());
+        assert!(result.projects.len() == 1 && result.projects[0].label.is_none());
+    }
+    assert!(fake_requests(h, "session/list").is_empty());
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_session_start_is_refused_before_creating_anything() {
+    let mut scene = start("start-refused", &[], &[]);
+    let outside = scene._root.0.join("outside");
+    fs::create_dir_all(&outside).expect("cartella fuori radice");
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "created");
+
+    // `cwd` fuori dalla radice osservata: il dettaglio non nomina il percorso.
+    let error = match start_session(h, "outside", &outside, PROMPT) {
+        Start::Rejected(error) => error,
+        Start::Done(result) => panic!("avvio non rifiutato: {result:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::InvalidPayload);
+    let detail = error.detail.expect("dettaglio del rifiuto");
+    let path = outside.to_string_lossy().into_owned();
+    assert!(
+        !detail.contains(&path),
+        "il dettaglio nomina il percorso: {detail}"
+    );
+
+    // Operazione già scaduta.
+    let message = start_message("expired", &cwd, PROMPT, Some(unix_ms_now() - 60_000));
+    h.send(AdapterMessage::SessionStart(message));
+    assert!(matches!(
+        finish_start(h, "expired", OperationId::new("totum.op.cmd-expired").expect("id")),
+        Start::Rejected(error) if error.code == ErrorCode::RequestExpired
+    ));
+
+    // Un prompt di soli spazi passa la decodifica e non è un prompt.
+    assert!(matches!(
+        start_session(h, "spaces", &cwd, " \n\t "),
+        Start::Rejected(error) if error.code == ErrorCode::InvalidPayload
+    ));
+
+    // Un prompt oltre il limite del contratto non passa la decodifica: riceve
+    // comunque un rifiuto esplicito, invece della caduta del canale.
+    let document = serde_json::to_vec(&serde_json::json!({
+        "surface": "adapter",
+        "version": {"major": 1, "minor": 0},
+        "id": "raw-1",
+        "type": "sessionStart",
+        "operationId": "totum.op.cmd-raw",
+        "projectId": PROJECT,
+        "cwd": cwd.to_string_lossy().into_owned(),
+        "prompt": "a".repeat(MAX_REPLY_TEXT_CHARS + 1)
+    }))
+    .expect("documento JSON");
+    write_frame(&mut h.stdin, &document).expect("frame grezzo");
+    let message = h.expect(
+        "rifiuto dell'avvio fuori contratto",
+        WAIT,
+        |message| matches!(message, AdapterMessage::OperationRejected(rejected) if rejected.operation_id.as_str() == "totum.op.cmd-raw"),
+    );
+    let AdapterMessage::OperationRejected(rejected) = message else {
+        unreachable!("rifiuto")
+    };
+    assert_eq!(rejected.error.code, ErrorCode::InvalidPayload);
+
+    // Nulla è stato chiesto all'agente, e il canale è integro.
+    assert!(fake_requests(h, "session/new").is_empty());
+    assert!(fake_requests(h, "session/prompt").is_empty());
+    ping(h);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_session_start_needs_a_ready_agent() {
+    // Agente assente: il figlio è terminato prima dell'handshake.
+    let mut scene = start("start-noagent", &[], &["--exit-at-start"]);
+    let h = &mut scene.harness;
+    handshake(h);
+    wait_health(
+        h,
+        "dell'agente assente",
+        HealthState::Unavailable,
+        Some("exited"),
+    );
+    let cwd = project(&scene.observe, "created");
+    assert!(matches!(
+        start_session(h, "absent", &cwd, PROMPT),
+        Start::Rejected(error) if error.code == ErrorCode::TargetUnavailable
+    ));
+    assert!(fake_requests(h, "session/new").is_empty());
+    ping(h);
+    assert!(shutdown(h).success());
+
+    // Agente che non ha ancora risposto a `initialize`: il runtime non
+    // dichiara `startTask`, lo dice nella salute e rifiuta l'avvio. Cinque
+    // secondi di ritardo lasciano alla discovery di riserva — che risponde in
+    // 1,2 s — un margine largo anche su una macchina carica.
+    let mut scene = start("start-slow", &[], &["--slow-init-ms", "5000"]);
+    let h = &mut scene.harness;
+    handshake(h);
+    let result = discover(h, "one");
+    assert!(result.sessions.is_empty());
+    assert_eq!(result.runtimes[0].state, RuntimeState::Available);
+    assert!(
+        !strings(&result.runtimes[0].declared_capabilities).contains(&"startTask"),
+        "{:?}",
+        strings(&result.runtimes[0].declared_capabilities)
+    );
+    wait_health(
+        h,
+        "dell'agente che non ha risposto",
+        HealthState::Healthy,
+        Some("initialize"),
+    );
+    let cwd = project(&scene.observe, "created");
+    assert!(matches!(
+        start_session(h, "early", &cwd, PROMPT),
+        Start::Rejected(error) if error.code == ErrorCode::TargetUnavailable
+    ));
+    assert!(fake_requests(h, "session/new").is_empty());
+
+    // Appena l'agente è pronto la capacità compare e l'avvio passa.
+    wait_health(h, "dell'agente pronto", HealthState::Healthy, None);
+    let result = discover_sessions(h, "two");
+    assert_eq!(
+        strings(&result.runtimes[0].declared_capabilities),
+        ADAPTER_CAPABILITIES
+    );
+    assert_eq!(
+        born(start_session(h, "ready", &cwd, PROMPT)).mode,
+        SessionMode::Managed
+    );
+    assert_eq!(fake_requests(h, "session/new").len(), 1);
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_refused_session_new_fails_the_start_without_a_session() {
+    let mut scene = start("start-refused-by-agent", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+
+    // Un errore generico, un identificativo vuoto e l'identificativo di una
+    // sessione già nota: l'avvio fallisce e nessuna sessione nasce.
+    for (label, folder) in [
+        ("generic", "refused"),
+        ("empty", "bad-id"),
+        ("known", "known-id"),
+    ] {
+        let cwd = project(&scene.observe, folder);
+        let (outcome, session) = unresolved(start_session(h, label, &cwd, PROMPT));
+        assert!(
+            matches!(outcome, SessionStartOutcome::Failed { .. }),
+            "{label}: {outcome:?}"
+        );
+        assert!(session.is_none(), "{label}");
+    }
+    assert!(fake_requests(h, "session/prompt").is_empty());
+    let result = discover(h, "two");
+    assert_eq!(
+        result.sessions.len(),
+        LISTED.len(),
+        "nessuna seconda rappresentazione"
+    );
+
+    // `auth_required`: l'avvio fallisce senza sessione, il runtime si degrada
+    // — e `startTask` scompare — e un avvio successivo è rifiutato, perché
+    // l'adapter non autentica mai l'agente.
+    let cwd = project(&scene.observe, "auth");
+    let (outcome, session) = unresolved(start_session(h, "auth", &cwd, PROMPT));
+    let error = match outcome {
+        SessionStartOutcome::Failed { error } => error,
+        other => panic!("esito inatteso: {other:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::AdapterFailure);
+    assert!(
+        error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("authentication")),
+        "{error}"
+    );
+    assert!(session.is_none());
+    wait_health(
+        h,
+        "con autenticazione richiesta",
+        HealthState::Degraded,
+        Some("authentication"),
+    );
+    let result = discover(h, "three");
+    assert_eq!(result.runtimes[0].state, RuntimeState::Degraded);
+    assert!(!strings(&result.runtimes[0].declared_capabilities).contains(&"startTask"));
+    assert_eq!(fake_count(h, "IN", "\"method\":\"authenticate\""), 0);
+    assert!(fake_requests(h, "session/prompt").is_empty());
+    let again = project(&scene.observe, "created");
+    assert!(matches!(
+        start_session(h, "again", &again, PROMPT),
+        Start::Rejected(error) if error.code == ErrorCode::TargetUnavailable
+    ));
+    assert_eq!(fake_requests(h, "session/new").len(), 4);
+    assert_no_prompt_nor_path(h, &cwd);
+    ping(h);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_session_new_without_an_answer_is_outcome_unknown_without_a_session() {
+    let mut scene = start("start-silent", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "silent");
+    let began = Instant::now();
+    let (outcome, session) = unresolved(start_session(h, "silent", &cwd, PROMPT));
+    assert_eq!(
+        outcome,
+        SessionStartOutcome::OutcomeUnknown {
+            reason: UnknownOutcomeReason::NoAcknowledgement
+        }
+    );
+    assert!(session.is_none());
+    // L'esito arriva alla scadenza di `session/new`, dieci secondi, e non prima.
+    assert!(
+        began.elapsed() >= Duration::from_secs(9),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(fake_requests(h, "session/new").len(), 1);
+    assert!(fake_requests(h, "session/prompt").is_empty());
+
+    // L'adapter non è rimasto bloccato: risponde, non dichiara nulla di nuovo
+    // e un avvio successivo procede.
+    ping(h);
+    let result = discover(h, "two");
+    assert_eq!(result.sessions.len(), LISTED.len());
+    assert_eq!(result.runtimes[0].state, RuntimeState::Available);
+    let ok = project(&scene.observe, "created");
+    assert_eq!(
+        born(start_session(h, "ok", &ok, PROMPT)).state,
+        SessionState::Working
+    );
+    assert_no_prompt_nor_path(h, &ok);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_first_prompt_without_any_sign_is_outcome_unknown_with_the_session() {
+    let mut scene = start("start-mute", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "created");
+    let began = Instant::now();
+    let (outcome, session) = unresolved(start_session(h, "mute", &cwd, "PROMPT-SECRET turn:mute"));
+    assert_eq!(
+        outcome,
+        SessionStartOutcome::OutcomeUnknown {
+            reason: UnknownOutcomeReason::RuntimeUnobservable
+        }
+    );
+    let descriptor = session.expect("l'agente ha creato la sessione");
+    assert_eq!(descriptor.state, SessionState::Unknown);
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    assert_eq!(descriptor.project_id.as_str(), PROJECT);
+    assert!(
+        began.elapsed() >= Duration::from_secs(9),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        fake_requests(h, "session/prompt")[0]["prompt"],
+        serde_json::json!([{"type": "text", "text": "PROMPT-SECRET turn:mute"}])
+    );
+
+    // La sessione vive come le altre: si collega e la discovery la dichiara.
+    let session = attach(h, "n_created_1");
+    wait_state(h, "sessione senza segni", &session, SessionState::Unknown);
+    let result = discover(h, "two");
+    let declared = session_of(&result, "n_created_1");
+    assert_eq!(declared.state, SessionState::Unknown);
+    assert_eq!(declared.mode, SessionMode::Managed);
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_rejected_first_prompt_fails_the_start_with_the_session_in_error() {
+    let mut scene = start("start-prompt-error", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "created");
+    let (outcome, session) = unresolved(start_session(
+        h,
+        "rejected",
+        &cwd,
+        "PROMPT-SECRET turn:error",
+    ));
+    let error = match outcome {
+        SessionStartOutcome::Failed { error } => error,
+        other => panic!("esito inatteso: {other:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::AdapterFailure);
+    assert!(
+        !error
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("PROMPT-SECRET")),
+        "{error}"
+    );
+    let descriptor = session.expect("l'agente aveva creato la sessione");
+    assert_eq!(descriptor.state, SessionState::Error);
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    // Il turno è fallito, non l'agente: il runtime resta disponibile e la
+    // sessione è dichiarata dalle discovery.
+    wait_health(h, "agente ancora disponibile", HealthState::Healthy, None);
+    let session = attach(h, "n_created_1");
+    wait_state(h, "sessione nata in errore", &session, SessionState::Error);
+    h.settle();
+    assert!(
+        !h.history
+            .iter()
+            .any(|message| matches!(message, AdapterMessage::RequestRaised(_))),
+        "una sessione in errore non chiede un input"
+    );
+    let result = discover(h, "two");
+    assert_eq!(
+        session_of(&result, "n_created_1").state,
+        SessionState::Error
+    );
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
+}
+
+/// La scrittura del primo prompt fallisce: l'agente, dopo aver creato la
+/// sessione, esce prima che l'adapter possa scrivergli. Per rendere la cosa
+/// deterministica l'agente finto manda la risposta senza il suo a capo, così
+/// l'adapter la legge soltanto alla fine dello stream, a processo già uscito.
+#[test]
+fn a_failed_prompt_write_fails_the_start_with_the_session_in_error() {
+    let mut scene = start("start-broken-pipe", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "broken-pipe");
+    let began = Instant::now();
+    let (outcome, session) = unresolved(start_session(h, "broken", &cwd, PROMPT));
+    let error = match outcome {
+        SessionStartOutcome::Failed { error } => error,
+        other => panic!("esito inatteso: {other:?}"),
+    };
+    assert_eq!(error.code, ErrorCode::AdapterFailure);
+    let descriptor = session.expect("l'agente aveva creato la sessione");
+    assert_eq!(descriptor.state, SessionState::Error);
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "l'esito non attende la scadenza: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(fake_requests(h, "session/new").len(), 1);
+    assert!(
+        fake_requests(h, "session/prompt").is_empty(),
+        "il prompt non è mai arrivato all'agente"
+    );
+    // Il figlio è perso e la sessione nata, che viveva con lui, non è più
+    // dichiarata: il catalogo la porta a `offline`.
+    wait_health(
+        h,
+        "dell'agente perso",
+        HealthState::Unavailable,
+        Some("exited"),
+    );
+    let session = attach(h, "n_broken-pipe_1");
+    wait_state(h, "sessione nata in errore", &session, SessionState::Error);
+    let result = discover(h, "two");
+    assert!(declared(&result, "n_broken-pipe_1").is_none());
+    assert_eq!(result.runtimes[0].state, RuntimeState::Unavailable);
+    ping(h);
+    assert!(shutdown(h).success());
+}
+
+#[test]
+fn a_lost_agent_ends_the_start_and_takes_the_born_session_offline() {
+    // Durante l'avvio: il prompt è scritto e il figlio termina prima di ogni
+    // segno del turno. L'esito è incerto e la sessione, che l'agente aveva
+    // creata, è dichiarata.
+    let mut scene = start("start-lost", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "created");
+    let began = Instant::now();
+    let (outcome, session) = unresolved(start_session(h, "lost", &cwd, "PROMPT-SECRET turn:exit"));
+    assert_eq!(
+        outcome,
+        SessionStartOutcome::OutcomeUnknown {
+            reason: UnknownOutcomeReason::ConnectionLost
+        }
+    );
+    let descriptor = session.expect("l'agente aveva creato la sessione");
+    assert_eq!(descriptor.state, SessionState::Unknown);
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "l'esito non attende la scadenza: {:?}",
+        began.elapsed()
+    );
+    wait_health(
+        h,
+        "dell'agente perso",
+        HealthState::Unavailable,
+        Some("exited"),
+    );
+    assert_eq!(
+        fake_count(h, "IN", "turn:exit"),
+        1,
+        "il prompt è stato scritto prima della perdita"
+    );
+    let result = discover(h, "two");
+    assert!(
+        declared(&result, "n_created_1").is_none(),
+        "non più dichiarata: il catalogo la porta a offline"
+    );
+    assert_eq!(result.sessions.len(), LISTED.len());
+    assert_eq!(result.runtimes[0].state, RuntimeState::Unavailable);
+    assert!(matches!(
+        start_session(h, "again", &cwd, PROMPT),
+        Start::Rejected(error) if error.code == ErrorCode::TargetUnavailable
+    ));
+    assert_eq!(fake_requests(h, "session/new").len(), 1);
+    ping(h);
+    assert!(shutdown(h).success());
+
+    // Dopo l'avvio: la sessione è nata, collegata e governata, poi il figlio
+    // si perde. Passa a `unknown` e, non più dichiarata, a `offline`.
+    let mut scene = start("lost-after-start", &[], &[]);
+    let h = &mut scene.harness;
+    handshake(h);
+    discover_sessions(h, "one");
+    let cwd = project(&scene.observe, "created");
+    let descriptor = born(start_session(h, "born", &cwd, PROMPT));
+    let session = attach(h, "n_created_1");
+    wait_state(h, "in approvazione", &session, SessionState::Approval);
+    let approval = wait_request(h, "approvazione", &session, RequestKind::Approval);
+    done(operate(
+        h,
+        "approve",
+        &session,
+        OperationBody::Approve {
+            request_id: approval.request_id,
+            request_revision: 1,
+        },
+    ));
+    wait_state(h, "al lavoro", &session, SessionState::Working);
+    wait_state(h, "a fine turno", &session, SessionState::Input);
+    let input = wait_request(h, "input", &session, RequestKind::Input);
+    done(reply(
+        h,
+        "exit",
+        &session,
+        &input,
+        "PROMPT-SECRET turn:exit",
+    ));
+    wait_state(h, "senza agente", &session, SessionState::Unknown);
+    wait_health(
+        h,
+        "dell'agente perso",
+        HealthState::Unavailable,
+        Some("exited"),
+    );
+    let result = discover(h, "two");
+    assert!(
+        declared(&result, "n_created_1").is_none(),
+        "non più dichiarata: il catalogo la porta a offline"
+    );
+    assert_eq!(result.sessions.len(), LISTED.len());
+    assert_eq!(descriptor.mode, SessionMode::Managed);
+    assert_no_prompt_nor_path(h, &cwd);
+    assert!(shutdown(h).success());
 }

@@ -31,6 +31,15 @@
 //! di salute — e dichiara le sole sessioni osservate. Senza il socket degli
 //! hook nulla cambia: un agente che non parte è un errore operativo e uno che
 //! si perde lascia il runtime `unavailable`.
+//!
+//! L'avvio di una sessione (N4, AD-059) è l'operazione `sessionStart`:
+//! [`Adapter::handle_session_start`] verifica `cwd`, prompt e agente pronto e
+//! risponde entro i due secondi dell'host; poi crea la sessione con
+//! `session/new`, la rende visibile con un `discoveryHint` e le manda il
+//! primo prompt. La sessione nasce già collegata all'agente, in modalità
+//! `managed`, col progetto dell'operazione, e vive come le altre — approvazioni,
+//! input, `reply` e `stop` — ma all'hub non se ne parla finché non la collega.
+//! Il prompt resta in memoria e non arriva mai all'hub né allo standard error.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, BufReader, Read, Write};
@@ -60,16 +69,18 @@ use totum_contract::surface_c::{
     Health, HealthState, Operation, OperationAccepted, OperationBody, OperationOutcome,
     OperationRejected, OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
     RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
-    SessionEventKind, SessionMode, SessionState, Shutdown, UnavailableCapability,
-    UnavailableCapabilityReason, UnknownOutcomeReason,
+    SessionEventKind, SessionMode, SessionStart, SessionStartOutcome, SessionStartResult,
+    SessionState, Shutdown, UnavailableCapability, UnavailableCapabilityReason,
+    UnknownOutcomeReason,
 };
 use totum_contract::version::{ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION};
 
 use crate::acp::{
     self, AgentCapabilities, Inbound, InitializeParams, InitializeResult, ListSessionsParams,
-    ListSessionsResult, Malformed, PermissionOption, PermissionOutcome, PromptParams, PromptResult,
-    RequestId as AgentRequestId, RequestPermissionParams, RequestPermissionResult, RpcError,
-    SessionInfo, SessionNotification, SessionSetupParams, StopReason, ToolCall,
+    ListSessionsResult, Malformed, NewSessionParams, NewSessionResult, PermissionOption,
+    PermissionOutcome, PromptParams, PromptResult, RequestId as AgentRequestId,
+    RequestPermissionParams, RequestPermissionResult, RpcError, SessionInfo, SessionNotification,
+    SessionSetupParams, StopReason, ToolCall,
 };
 use crate::args::{Config, SURFACE};
 use crate::child;
@@ -83,9 +94,13 @@ use crate::native;
 use crate::root::ObserveRoot;
 use crate::{action, ids};
 
+/// La capacità del runtime di avviare una sessione (N4, AD-059).
+const START_TASK: &str = "startTask";
+
 /// Capacità dichiarate nell'handshake con l'hub. Sono fisse perché l'hello
 /// precede l'handshake con l'agente; la discovery le restringe al runtime e
-/// alla sessione in base a ciò che l'agente annuncia.
+/// alla sessione in base a ciò che l'agente annuncia. `discoverSessions` è la
+/// prima: senza `session/list` il runtime la dichiara assente.
 const ADAPTER_CAPABILITIES: &[&str] = &[
     "discoverSessions",
     "readStatus",
@@ -94,9 +109,11 @@ const ADAPTER_CAPABILITIES: &[&str] = &[
     "receiveInput",
     "reply",
     "stop",
+    "startTask",
 ];
 
-/// Capacità di una sessione che l'adapter sa collegare all'agente.
+/// Capacità di una sessione che l'adapter sa collegare all'agente. `startTask`
+/// non c'è: è una capacità del runtime, non della sessione.
 const SESSION_CAPABILITIES: &[&str] = &[
     "readStatus",
     "receiveApproval",
@@ -124,12 +141,11 @@ const OPERATION_CAPABILITIES: &[&str] = &[
     "stop",
 ];
 
-/// Capacità che questo incremento non implementa.
+/// Capacità che questo adapter non implementa.
 const UNAVAILABLE_CAPABILITIES: &[&str] = &[
     "readTimeline",
     "readFiles",
     "readDiff",
-    "startTask",
     "pause",
     "resume",
     "retry",
@@ -146,6 +162,15 @@ const BACKGROUND_LIST_BUDGET: Duration = Duration::from_secs(5);
 
 /// Tempo concesso all'agente per rispondere a `initialize`.
 const AGENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tempo concesso a `session/new` per rispondere (N4, AD-059). Senza risposta
+/// l'avvio è incerto, senza sessione.
+const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tempo concesso al primo prompt di un avvio per dare un segno del turno
+/// (N4, AD-059): il primo `session/update`, una richiesta di permesso o la
+/// risposta del prompt.
+const START_SIGN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tempo concesso a `session/prompt` per rispondere `cancelled` dopo un
 /// `stop`: come per la discovery, sta sotto l'attesa dell'hub.
@@ -175,6 +200,8 @@ const MAX_OBSERVED_SESSIONS: usize = MAX_DISCOVERED_SESSIONS;
 
 const AUTH_REQUIRED_DETAIL: &str = "the agent requires authentication: sign in to the agent \
     from a terminal, because the adapter never sends authenticate";
+const INITIALIZING_DETAIL: &str = "the agent has not answered initialize yet: it cannot start \
+    sessions until it is ready";
 const NO_LIST_DETAIL: &str = "the agent does not advertise session/list: discovery stays empty \
     until the agent supports it";
 const NO_LIST_WITH_HOOKS_DETAIL: &str = "the agent does not advertise session/list: discovery \
@@ -184,6 +211,20 @@ const AGENT_NOT_STARTED_DETAIL: &str = "the agent could not be started: ACP sess
 const AGENT_NOT_STARTED_NOTE: &str = "the agent could not be started: ACP sessions are \
     unavailable, the sessions observed from the terminal stay observed";
 const INPUT_DESCRIPTION: &str = "Scrivi un messaggio a questa sessione";
+
+// Dettagli, fissi e redatti, dei rifiuti e dei fallimenti di un avvio (N4):
+// mai il percorso dell'operazione, mai il suo prompt, mai il testo dell'agente.
+const CONTRACT_DETAIL: &str = "the operation does not respect the contract";
+const START_EXPIRED_DETAIL: &str = "the operation has expired";
+const START_NOT_READY_DETAIL: &str = "the agent is not ready to create sessions";
+const START_CWD_DETAIL: &str = "cwd is outside the observed root";
+const START_DUPLICATE_DETAIL: &str = "a start with this operationId is already in course";
+const START_REFUSED_DETAIL: &str = "the agent refused to create the session";
+const START_AUTH_DETAIL: &str = "the agent requires authentication to create a session: sign in \
+    to the agent from a terminal, because the adapter never sends authenticate";
+const START_UNEXPECTED_DETAIL: &str = "the agent answered session/new with an unexpected document";
+const START_PROMPT_REFUSED_DETAIL: &str = "the agent rejected the first prompt";
+const START_PROMPT_WRITE_DETAIL: &str = "the first prompt could not be written to the agent";
 
 #[derive(Clone, Debug)]
 pub struct Exit {
@@ -322,13 +363,17 @@ enum ChildEvent {
     Closed,
 }
 
-/// Riconosce in un documento che il contratto rifiuta un'operazione a cui
-/// rispondere. Serve ai casi in cui è proprio il corpo a non passare la
-/// validazione — per esempio una risposta con il testo vuoto — perché l'hub
+/// Riconosce in un documento che il contratto rifiuta un'operazione, o un
+/// avvio di sessione (N4), a cui rispondere. Serve ai casi in cui è proprio il
+/// corpo a non passare la validazione — per esempio una risposta con il testo
+/// vuoto, o un `sessionStart` col prompt oltre il limite — perché l'hub
 /// comunque attende un rifiuto o un'accettazione.
 fn invalid_operation(document: &[u8]) -> Option<OperationId> {
     let value: Value = serde_json::from_slice(document).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("operation") {
+    if !matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("operation") | Some("sessionStart")
+    ) {
         return None;
     }
     let id = value.get("operationId").and_then(Value::as_str)?;
@@ -490,6 +535,30 @@ struct PendingStop {
     deadline: Instant,
 }
 
+/// Dove sta un avvio di sessione in corso (N4, AD-059).
+#[derive(Clone, Debug)]
+enum StartPhase {
+    /// `session/new` è scritto e non ancora risposta: non esiste alcuna
+    /// sessione.
+    Creating,
+    /// La sessione è nata e il primo prompt è scritto: si attende il primo
+    /// segno del turno. `key` è la chiave della sessione.
+    Prompting { key: String },
+}
+
+#[derive(Clone, Debug)]
+struct StartInProgress {
+    project_id: ProjectId,
+    /// La directory di lavoro dell'operazione: resta in memoria e non torna
+    /// mai all'hub.
+    cwd: String,
+    /// Il primo prompt dell'operazione: resta in memoria finché la sessione
+    /// non è nata e non arriva mai all'hub né allo standard error.
+    prompt: String,
+    phase: StartPhase,
+    deadline: Instant,
+}
+
 /// Osservazione di una sessione dal terminale, tramite gli hook di Gemini
 /// CLI (AD-057). Il processo vive nel terminale: Totum ne legge lo stato e
 /// nulla più.
@@ -501,6 +570,7 @@ struct Observed {
     pid: u32,
 }
 
+/// Una sessione di Totum e il suo legame con la sessione dell'agente.
 #[derive(Clone, Debug)]
 struct SessionEntry {
     acp_id: String,
@@ -514,9 +584,16 @@ struct SessionEntry {
     /// fino a `SessionEnd` o alla morte del processo.
     observed: Option<Observed>,
     attached: bool,
+    /// Vero dopo che l'hub l'ha collegata una prima volta.
+    ever_attached: bool,
     link: Link,
     /// Vero durante `session/load`: gli aggiornamenti replicati si ignorano.
     replaying: bool,
+    /// Il progetto dell'operazione, per una sessione nata da un avvio (N4,
+    /// AD-059): è quello dell'elenco locale che il controller ha scelto, al
+    /// posto di quello ricavato dal percorso. La sessione vive finché vive
+    /// il figlio che l'ha creata e l'adapter non la ricarica dopo un riavvio.
+    managed: Option<ProjectId>,
     state: SessionState,
     revision: u64,
     prompt: Option<PendingPrompt>,
@@ -525,13 +602,22 @@ struct SessionEntry {
 
 impl SessionEntry {
     fn mode(&self) -> SessionMode {
-        // Una sessione osservata dal terminale non è mai preparata, qualunque
-        // collegamento abbia avuto dall'agente.
-        if self.link == Link::Linked && self.observed.is_none() {
+        if self.managed.is_some() {
+            SessionMode::Managed
+        } else if self.link == Link::Linked && self.observed.is_none() {
+            // Una sessione osservata dal terminale non è mai preparata,
+            // qualunque collegamento abbia avuto dall'agente.
             SessionMode::Prepared
         } else {
             SessionMode::Observed
         }
+    }
+
+    /// Vero per una sessione nata da un avvio che l'hub non ha ancora
+    /// collegata (N4): ciò che l'agente chiede resta in sospeso, senza che la
+    /// scadenza delle decisioni corra, finché il collegamento non arriva.
+    fn awaits_attach(&self) -> bool {
+        self.managed.is_some() && !self.ever_attached
     }
 }
 
@@ -585,8 +671,10 @@ struct Interaction {
     expires_at_unix_ms: u64,
     /// Per un permesso: la scadenza della decisione. Per un input a cui si
     /// è già risposto: il tempo concesso alla prova che il prompt è stato
-    /// preso.
-    deadline: Instant,
+    /// preso. `None` finché la richiesta è trattenuta: una sessione nata da
+    /// un avvio (N4) aspetta il collegamento dell'hub senza che il tempo
+    /// delle decisioni corra.
+    deadline: Option<Instant>,
     raised: bool,
     /// Identificatore JSON-RPC della richiesta `session/request_permission`.
     server_id: Option<AgentRequestId>,
@@ -597,9 +685,19 @@ struct Interaction {
 
 enum CallKind {
     Initialize,
-    List { generation: u64 },
-    Setup { key: String },
-    Prompt { key: String },
+    List {
+        generation: u64,
+    },
+    Setup {
+        key: String,
+    },
+    /// `session/new` di un avvio (N4), riconosciuto dall'operazione.
+    NewSession {
+        operation_id: OperationId,
+    },
+    Prompt {
+        key: String,
+    },
 }
 
 /// Elenco di `session/list` in corso, per una o più discovery in attesa.
@@ -633,6 +731,8 @@ struct Adapter {
     auth_required: bool,
     sessions: BTreeMap<String, SessionEntry>,
     interactions: BTreeMap<String, Interaction>,
+    /// Gli avvii in corso (N4), per operazione.
+    starts: BTreeMap<OperationId, StartInProgress>,
     calls: BTreeMap<u64, CallKind>,
     listing: Option<Listing>,
     listing_generation: u64,
@@ -689,6 +789,7 @@ impl Adapter {
             auth_required: false,
             sessions: BTreeMap::new(),
             interactions: BTreeMap::new(),
+            starts: BTreeMap::new(),
             calls: BTreeMap::new(),
             listing: None,
             listing_generation: 0,
@@ -775,12 +876,25 @@ impl Adapter {
         self.cfg.hook_socket.is_some() && matches!(self.agent, Agent::Unavailable { .. })
     }
 
+    /// Vero se l'agente è pronto a creare sessioni (N4, AD-059): ha risposto
+    /// a `initialize` — e `Agent::Ready` vale soltanto finché il figlio vive,
+    /// perché alla sua perdita l'adapter lo porta altrove — e non richiede
+    /// un'autenticazione.
+    fn can_start(&self) -> bool {
+        matches!(self.agent, Agent::Ready { .. }) && !self.auth_required
+    }
+
     /// Vero se `session` rientra nell'elenco che una discovery dichiara:
     /// elencata dall'agente — finché l'adapter può dichiarare le sessioni
     /// dell'agente — oppure osservata dal terminale, che non dipende da lui.
     /// Una che non è più nessuna delle due non si dichiara, e il catalogo la
-    /// porta a `offline`.
+    /// porta a `offline`. Una sessione nata da un avvio (N4) si dichiara
+    /// finché vive il figlio che l'ha creata, anche quando l'agente non
+    /// annuncia `session/list`; persa quella, passa da `unknown` a `offline`.
     fn is_declared(&self, session: &SessionEntry, listed: bool) -> bool {
+        if session.managed.is_some() {
+            return self.child.is_some() || session.observed.is_some();
+        }
         (listed && !self.observing_without_agent()) || session.observed.is_some()
     }
 
@@ -807,16 +921,22 @@ impl Adapter {
         if self.observing_without_agent() {
             return capability_list(OBSERVATION_CAPABILITIES);
         }
-        match self.agent_capabilities() {
-            // Senza una risposta di `initialize` non si sa cosa l'agente
-            // supporti: restano le capacità dell'adapter.
-            None => capability_list(ADAPTER_CAPABILITIES),
-            Some(capabilities) if capabilities.supports_list() => {
-                capability_list(ADAPTER_CAPABILITIES)
-            }
-            // La capacità `discoverSessions` è dichiarata assente.
-            Some(_) => capability_list(&ADAPTER_CAPABILITIES[1..]),
-        }
+        let lists = self
+            .agent_capabilities()
+            .is_none_or(|capabilities| capabilities.supports_list());
+        // `startTask` (N4) la dichiara il runtime soltanto con l'agente pronto
+        // a creare sessioni; senza `session/list`, `discoverSessions` è
+        // dichiarata assente. Per il resto valgono le capacità dell'adapter,
+        // anche prima della risposta di `initialize`, quando non si sa ancora
+        // cosa l'agente supporti.
+        let names: Vec<&str> = ADAPTER_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|name| {
+                (*name != "discoverSessions" || lists) && (*name != START_TASK || self.can_start())
+            })
+            .collect();
+        capability_list(&names)
     }
 
     fn runtime_version(&self) -> String {
@@ -894,6 +1014,11 @@ impl Adapter {
         }
         if let Some(fault) = self.protocol_fault {
             return Some(fault.detail().to_string());
+        }
+        // `initialize` senza risposta: fra l'altro il runtime non può avviare
+        // sessioni (N4), e il motivo lo dice.
+        if matches!(self.agent, Agent::Initializing { .. }) {
+            return Some(INITIALIZING_DETAIL.to_string());
         }
         if self
             .agent_capabilities()
@@ -1006,6 +1131,17 @@ impl Adapter {
     ) -> Result<Interaction, Exit> {
         self.next_request += 1;
         let request_id = ids::request_ref(self.next_request);
+        // La scadenza corre da subito, salvo per una sessione nata da un
+        // avvio che aspetta il collegamento dell'hub (N4): la farà correre
+        // `raise_interaction` quando l'hub potrà decidere.
+        let (expires_at_unix_ms, deadline) = if session.awaits_attach() {
+            (0, None)
+        } else {
+            (
+                unix_ms_after(self.cfg.decision_timeout),
+                Some(Instant::now() + self.cfg.decision_timeout),
+            )
+        };
         Ok(Interaction {
             request_id_value: RequestId::new(request_id.clone())
                 .map_err(|_| Exit::internal("request id"))?,
@@ -1016,8 +1152,8 @@ impl Adapter {
             description: action.description,
             digest: action.digest,
             reported_risk: action.reported_risk,
-            expires_at_unix_ms: unix_ms_after(self.cfg.decision_timeout),
-            deadline: Instant::now() + self.cfg.decision_timeout,
+            expires_at_unix_ms,
+            deadline,
             raised: false,
             server_id,
             options,
@@ -1072,6 +1208,12 @@ impl Adapter {
             return Ok(());
         }
         interaction.raised = true;
+        // Una richiesta trattenuta fino al collegamento nasce con il suo
+        // tempo intero.
+        if interaction.deadline.is_none() {
+            interaction.expires_at_unix_ms = unix_ms_after(self.cfg.decision_timeout);
+            interaction.deadline = Some(Instant::now() + self.cfg.decision_timeout);
+        }
         let raised = RequestRaised {
             session_id: interaction.session_id.clone(),
             session_revision: session.revision,
@@ -1260,8 +1402,9 @@ impl Adapter {
             Some(session) => {
                 session.listed = true;
                 // Una sessione osservata dal terminale tiene la directory dei
-                // suoi segnali: è quella del processo, non l'elenco.
-                if session.observed.is_none() {
+                // suoi segnali — è quella del processo, non l'elenco — e una
+                // nata da un avvio (N4) quella dell'operazione.
+                if session.observed.is_none() && session.managed.is_none() {
                     session.cwd = info.cwd.clone();
                 }
             }
@@ -1301,8 +1444,10 @@ impl Adapter {
                 listed,
                 observed,
                 attached,
+                ever_attached: false,
                 link: Link::None,
                 replaying: false,
+                managed: None,
                 state: SessionState::Unknown,
                 revision: 0,
                 prompt: None,
@@ -1414,7 +1559,7 @@ impl Adapter {
             if !self.is_declared(session, listed) || descriptors.len() >= MAX_DISCOVERED_SESSIONS {
                 continue;
             }
-            let project_id = project_id_for(&session.cwd)?;
+            let (project_id, label) = self.project_of(session)?;
             if !projects.contains_key(project_id.as_str())
                 && projects.len() >= MAX_DISCOVERED_PROJECTS
             {
@@ -1424,25 +1569,9 @@ impl Adapter {
                 .entry(project_id.as_str().to_owned())
                 .or_insert_with(|| ProjectDescriptor {
                     project_id: project_id.clone(),
-                    label: Some(ids::project_label(Path::new(&session.cwd))),
+                    label,
                 });
-            let (declared_capabilities, unavailable_capabilities) =
-                self.session_capabilities(session)?;
-            descriptors.push(SessionDescriptor {
-                session_id: session.totum_id.clone(),
-                project_id: project_id.clone(),
-                runtime_id: runtime.runtime_id.clone(),
-                mode: session.mode(),
-                state: session.state,
-                conversation: ConversationRef {
-                    conversation_id: session.conversation_id.clone(),
-                },
-                execution: ExecutionRef {
-                    execution_id: session.execution_id.clone(),
-                },
-                declared_capabilities,
-                unavailable_capabilities,
-            });
+            descriptors.push(self.session_descriptor(session, &runtime)?);
         }
         let projects: Vec<ProjectDescriptor> = projects.into_values().collect();
         for discovery_id in waiting {
@@ -1460,6 +1589,49 @@ impl Adapter {
             self.report_health()?;
         }
         Ok(())
+    }
+
+    /// Il progetto di una sessione e la sua etichetta in una discovery. Per
+    /// una sessione nata da un avvio (N4) è quello dell'operazione, senza
+    /// etichetta: quella che il telefono vede viene dall'elenco locale, non
+    /// dal catalogo, così la discovery che ridichiara la sessione e il suo
+    /// progetto non cambia nulla (N3). Per le altre è quello ricavato dal
+    /// percorso, col nome della cartella.
+    fn project_of(&self, session: &SessionEntry) -> Result<(ProjectId, Option<String>), Exit> {
+        match &session.managed {
+            Some(project_id) => Ok((project_id.clone(), None)),
+            None => Ok((
+                project_id_for(&session.cwd)?,
+                Some(ids::project_label(Path::new(&session.cwd))),
+            )),
+        }
+    }
+
+    /// Il descrittore con cui l'adapter dichiara una sessione all'hub, nella
+    /// discovery come nell'esito di un avvio (N4).
+    fn session_descriptor(
+        &self,
+        session: &SessionEntry,
+        runtime: &RuntimeInstance,
+    ) -> Result<SessionDescriptor, Exit> {
+        let (project_id, _) = self.project_of(session)?;
+        let (declared_capabilities, unavailable_capabilities) =
+            self.session_capabilities(session)?;
+        Ok(SessionDescriptor {
+            session_id: session.totum_id.clone(),
+            project_id,
+            runtime_id: runtime.runtime_id.clone(),
+            mode: session.mode(),
+            state: session.state,
+            conversation: ConversationRef {
+                conversation_id: session.conversation_id.clone(),
+            },
+            execution: ExecutionRef {
+                execution_id: session.execution_id.clone(),
+            },
+            declared_capabilities,
+            unavailable_capabilities,
+        })
     }
 
     // --- Collegamento -------------------------------------------------------
@@ -1480,6 +1652,7 @@ impl Adapter {
             return Ok(());
         }
         session.attached = true;
+        session.ever_attached = true;
         session.revision += 1;
         // Un nuovo collegamento è l'occasione per ritentare una sessione che
         // l'agente aveva rifiutato.
@@ -1488,16 +1661,18 @@ impl Adapter {
         }
         let snapshot = session.clone();
         self.send_event(&snapshot, snapshot.state)?;
-        // Una sessione osservata dal terminale non si collega all'agente
-        // (AD-057): l'agente non deve caricare una conversazione che un
-        // processo dell'utente ha aperta, e Totum non le offre operazioni.
-        if snapshot.observed.is_none() && self.agent_linkable() {
-            self.link_session(&key)?;
-        } else if snapshot.observed.is_none()
-            && let Some(session) = self.sessions.get_mut(&key)
-        {
-            // L'attach è rifiutato: l'agente non ha un modo di collegarla.
-            session.link = Link::Unsupported;
+        // Una sessione nata da un avvio (N4) è già collegata all'agente —
+        // l'ha creata `session/new` — e non si carica né si riprende. Una
+        // osservata dal terminale non si collega affatto (AD-057): l'agente
+        // non deve caricare una conversazione che un processo dell'utente ha
+        // aperta, e Totum non le offre operazioni.
+        if snapshot.managed.is_none() && snapshot.observed.is_none() {
+            if self.agent_linkable() {
+                self.link_session(&key)?;
+            } else if let Some(session) = self.sessions.get_mut(&key) {
+                // L'attach è rifiutato: l'agente non ha un modo di collegarla.
+                session.link = Link::Unsupported;
+            }
         }
         let pending: Vec<String> = self
             .interactions
@@ -1818,7 +1993,7 @@ impl Adapter {
         let request_id = interaction.request_id.clone();
         if let Some(interaction) = self.interactions.get_mut(&request_id) {
             interaction.decided = true;
-            interaction.deadline = Instant::now() + self.cfg.decision_timeout;
+            interaction.deadline = Some(Instant::now() + self.cfg.decision_timeout);
         }
         if let Some(session) = self.sessions.get_mut(&key) {
             session.prompt = Some(PendingPrompt {
@@ -1932,6 +2107,260 @@ impl Adapter {
         self.settle_after_approval(key)
     }
 
+    // --- Avvio di una sessione (N4, AD-059) ---------------------------------
+
+    /// Serve un `sessionStart`. Entro i due secondi dell'hub risponde
+    /// `operationRejected` — nulla è stato creato — oppure `operationAccepted`:
+    /// ha verificato la scadenza, l'agente pronto, `cwd` sotto la radice
+    /// osservata e il prompt nei limiti. Poi chiede la sessione all'agente con
+    /// `session/new`; l'esito arriva più tardi, con `sessionStartResult`, e
+    /// l'hub non lo attende.
+    fn handle_session_start(&mut self, start: SessionStart) -> Result<(), Exit> {
+        let SessionStart {
+            operation_id,
+            project_id,
+            cwd,
+            prompt,
+            expires_at_unix_ms,
+        } = start;
+        if expires_at_unix_ms.is_some_and(|expires_at| expires_at <= unix_ms_now()) {
+            return self.reject_operation(
+                operation_id,
+                ErrorCode::RequestExpired,
+                START_EXPIRED_DETAIL,
+            );
+        }
+        if !self.can_start() {
+            return self.reject_operation(
+                operation_id,
+                ErrorCode::TargetUnavailable,
+                START_NOT_READY_DETAIL,
+            );
+        }
+        if !self.root.admits(Path::new(&cwd)) {
+            return self.reject_operation(
+                operation_id,
+                ErrorCode::InvalidPayload,
+                START_CWD_DETAIL,
+            );
+        }
+        if let Err(reason) = validate_reply_text(&prompt) {
+            return self.reject_operation(operation_id, ErrorCode::InvalidPayload, reason);
+        }
+        if self.starts.contains_key(&operation_id) {
+            return self.reject_operation(
+                operation_id,
+                ErrorCode::InvalidPayload,
+                START_DUPLICATE_DETAIL,
+            );
+        }
+        self.peer
+            .send(AdapterMessage::OperationAccepted(OperationAccepted {
+                operation_id: operation_id.clone(),
+            }))?;
+        // Il prompt e il percorso restano qui, in memoria.
+        let params = NewSessionParams::new(&cwd);
+        self.starts.insert(
+            operation_id.clone(),
+            StartInProgress {
+                project_id,
+                cwd,
+                prompt,
+                phase: StartPhase::Creating,
+                deadline: Instant::now() + SESSION_NEW_TIMEOUT,
+            },
+        );
+        match self.send_child_request(acp::SESSION_NEW, &params) {
+            Ok(call) => {
+                self.calls
+                    .insert(call, CallKind::NewSession { operation_id });
+                Ok(())
+            }
+            // L'agente è perso: `agent_lost` chiude l'avvio come incerto, senza
+            // sessione.
+            Err(_) => self.handle_child_lost(),
+        }
+    }
+
+    /// La risposta dell'agente a `session/new` (N4, AD-059). Una sessione che
+    /// nasce è già collegata all'agente, in modalità `managed`, col progetto
+    /// dell'operazione e in stato `unknown`: un avviso la rende visibile e il
+    /// primo prompt parte subito. Una risposta d'errore, o un documento che non
+    /// nomina una sessione rappresentabile, è un fallimento senza sessione.
+    fn handle_new_session_response(
+        &mut self,
+        operation_id: &OperationId,
+        result: Option<&Value>,
+        error: Option<&RpcError>,
+    ) -> Result<(), Exit> {
+        let Some(start) = self.starts.remove(operation_id) else {
+            // L'avvio è già concluso, per esempio alla scadenza: una risposta
+            // tardiva non crea nulla.
+            return Ok(());
+        };
+        let StartInProgress {
+            project_id,
+            cwd,
+            prompt,
+            ..
+        } = start;
+        let operation_id = operation_id.clone();
+        if let Some(error) = error {
+            // `auth_required` degrada il runtime, che da qui non avvia più
+            // sessioni. Il testo dell'errore dell'agente non si inoltra: il
+            // dettaglio è fisso.
+            let detail = if error.code == acp::AUTH_REQUIRED {
+                self.note_auth_required()?;
+                START_AUTH_DETAIL
+            } else {
+                START_REFUSED_DETAIL
+            };
+            return self.send_start_result(operation_id, start_failed(detail), None);
+        }
+        let born = result
+            .and_then(|value| serde_json::from_value::<NewSessionResult>(value.clone()).ok())
+            .filter(|born| self.representable(&born.session_id));
+        let Some(born) = born else {
+            self.note_protocol_fault(Malformed::InvalidParams)?;
+            return self.send_start_result(
+                operation_id,
+                start_failed(START_UNEXPECTED_DETAIL),
+                None,
+            );
+        };
+        let key = born.session_id;
+        self.insert_session(&key, cwd.clone(), false, None)?;
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.link = Link::Linked;
+            session.managed = Some(project_id.clone());
+        }
+        // Da qui la sessione esiste per l'hub: una discovery la dichiara.
+        self.send_discovery_hint()?;
+        self.starts.insert(
+            operation_id.clone(),
+            StartInProgress {
+                project_id,
+                cwd,
+                prompt: prompt.clone(),
+                phase: StartPhase::Prompting { key: key.clone() },
+                deadline: Instant::now() + START_SIGN_TIMEOUT,
+            },
+        );
+        let params = PromptParams::text(&key, &prompt);
+        match self.send_child_request(acp::SESSION_PROMPT, &params) {
+            Ok(call) => {
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    session.prompt = Some(PendingPrompt {
+                        call,
+                        input_request: None,
+                    });
+                }
+                self.calls.insert(call, CallKind::Prompt { key });
+                Ok(())
+            }
+            Err(_) => {
+                // La scrittura è fallita e l'agente è perso: l'avvio fallisce
+                // con la sessione dichiarata in `error`.
+                self.starts.remove(&operation_id);
+                self.handle_child_lost()?;
+                self.set_state(&key, SessionState::Error)?;
+                let descriptor = self.born_descriptor(&key)?;
+                self.send_start_result(
+                    operation_id,
+                    start_failed(START_PROMPT_WRITE_DETAIL),
+                    Some(descriptor),
+                )
+            }
+        }
+    }
+
+    /// Vero se una sessione che l'agente nomina in risposta a `session/new`
+    /// può essere rappresentata: l'identificativo è entro i limiti e non è
+    /// quello di una sessione che l'adapter conosce già, direttamente o per
+    /// l'identificativo di Totum che ne deriverebbe.
+    fn representable(&self, acp_id: &str) -> bool {
+        !acp_id.is_empty()
+            && acp_id.len() <= MAX_AGENT_SESSION_ID_BYTES
+            && !self.sessions.contains_key(acp_id)
+            && !self.totum_id_taken(acp_id)
+    }
+
+    /// L'operazione dell'avvio che attende il primo segno del turno di
+    /// `key`, se c'è.
+    fn start_in_prompt(&self, key: &str) -> Option<OperationId> {
+        self.starts
+            .iter()
+            .find(|(_, start)| matches!(&start.phase, StartPhase::Prompting { key: found } if found == key))
+            .map(|(operation_id, _)| operation_id.clone())
+    }
+
+    /// Il primo segno del turno di una sessione nata da un avvio (N4): il
+    /// prompt è stato preso e l'esito è `started`, col descrittore della
+    /// sessione nello stato corrente.
+    fn note_start_sign(&mut self, key: &str) -> Result<(), Exit> {
+        let Some(operation_id) = self.start_in_prompt(key) else {
+            return Ok(());
+        };
+        self.starts.remove(&operation_id);
+        let descriptor = self.born_descriptor(key)?;
+        self.send_start_result(operation_id, SessionStartOutcome::Started, Some(descriptor))
+    }
+
+    /// Un avvio che non ha dato esito entro la propria scadenza (N4). Senza
+    /// risposta di `session/new` è incerto e senza sessione; senza segni del
+    /// primo prompt è incerto con la sessione dichiarata, perché ACP non ha
+    /// una ricevuta d'accettazione di un prompt — il turno può anche andare
+    /// avanti, e da qui la sessione vive come le altre.
+    fn start_expired(&mut self, operation_id: &OperationId) -> Result<(), Exit> {
+        let Some(start) = self.starts.remove(operation_id) else {
+            return Ok(());
+        };
+        match start.phase {
+            StartPhase::Creating => self.send_start_result(
+                operation_id.clone(),
+                SessionStartOutcome::OutcomeUnknown {
+                    reason: UnknownOutcomeReason::NoAcknowledgement,
+                },
+                None,
+            ),
+            StartPhase::Prompting { key } => {
+                let descriptor = self.born_descriptor(&key)?;
+                self.send_start_result(
+                    operation_id.clone(),
+                    SessionStartOutcome::OutcomeUnknown {
+                        reason: UnknownOutcomeReason::RuntimeUnobservable,
+                    },
+                    Some(descriptor),
+                )
+            }
+        }
+    }
+
+    /// Il descrittore della sessione nata da un avvio `key`, come lo
+    /// dichiarerebbe una discovery.
+    fn born_descriptor(&self, key: &str) -> Result<SessionDescriptor, Exit> {
+        let runtime = self.runtime_instance()?;
+        let session = self
+            .sessions
+            .get(key)
+            .ok_or_else(|| Exit::internal("a born session is not represented"))?;
+        self.session_descriptor(session, &runtime)
+    }
+
+    fn send_start_result(
+        &mut self,
+        operation_id: OperationId,
+        outcome: SessionStartOutcome,
+        session: Option<SessionDescriptor>,
+    ) -> Result<(), Exit> {
+        self.peer
+            .send(AdapterMessage::SessionStartResult(SessionStartResult {
+                operation_id,
+                outcome,
+                session: session.map(Box::new),
+            }))
+    }
+
     // --- Messaggi dell'agente -----------------------------------------------
 
     fn handle_child_event(&mut self, event: ChildEvent) -> Result<(), Exit> {
@@ -1970,6 +2399,9 @@ impl Adapter {
                 self.handle_list_response(generation, result, error)
             }
             Some(CallKind::Setup { key }) => self.handle_setup_response(&key, error.is_none()),
+            Some(CallKind::NewSession { operation_id }) => {
+                self.handle_new_session_response(&operation_id, result, error)
+            }
             Some(CallKind::Prompt { key }) => {
                 self.handle_prompt_response(call, &key, result, error)
             }
@@ -2088,6 +2520,18 @@ impl Adapter {
         };
         let failed = error.is_some();
         self.set_state(key, state_after_turn(failed, stop_reason))?;
+        // La risposta del primo prompt chiude l'avvio (N4): `started` se il
+        // turno è andato, `failed` se l'agente l'ha respinto.
+        if let Some(operation_id) = self.start_in_prompt(key) {
+            self.starts.remove(&operation_id);
+            let descriptor = self.born_descriptor(key)?;
+            let outcome = if failed {
+                start_failed(START_PROMPT_REFUSED_DETAIL)
+            } else {
+                SessionStartOutcome::Started
+            };
+            self.send_start_result(operation_id, outcome, Some(descriptor))?;
+        }
         for stop in stops {
             self.send_result(stop.operation_id, stop_outcome(failed, stop_reason))?;
         }
@@ -2152,6 +2596,9 @@ impl Adapter {
             self.close_interaction(Some(&input), RequestResolution::OutcomeUnknown)?;
         }
         self.set_state(&key, SessionState::Approval)?;
+        // Una richiesta di permesso dice che il primo prompt di un avvio è
+        // stato preso, come un aggiornamento del turno.
+        self.note_start_sign(&key)?;
         self.raise_interaction(&request_id)
     }
 
@@ -2171,25 +2618,43 @@ impl Adapter {
         let Ok(notification) = serde_json::from_value::<SessionNotification>(params) else {
             return self.note_protocol_fault(Malformed::InvalidParams);
         };
+        let key = notification.session_id.clone();
+        // Il primo `session/update` di una sessione nata da un avvio (N4) dice
+        // che il primo prompt è stato preso, anche quando non è attività.
+        let starting = self.start_in_prompt(&key).is_some();
         // La replica della storia di `session/load` non è attività.
         let Some(session) = self.sessions.get_mut(&notification.session_id) else {
             return Ok(());
         };
-        if session.replaying || !notification.update.is_activity() {
+        if session.replaying {
             return Ok(());
+        }
+        if !notification.update.is_activity() {
+            return if starting {
+                self.note_start_sign(&key)
+            } else {
+                Ok(())
+            };
         }
         // È la prova che un prompt è stato preso.
         let evidence = session
             .prompt
             .as_mut()
             .and_then(|prompt| prompt.input_request.take());
-        let key = notification.session_id.clone();
         self.close_interaction(evidence.as_deref(), RequestResolution::Applied)?;
         // Con un permesso ancora aperto la sessione resta in approvazione.
         if self.has_open_approval(&key) {
-            return Ok(());
+            return if starting {
+                self.note_start_sign(&key)
+            } else {
+                Ok(())
+            };
         }
-        self.set_state(&key, SessionState::Working)
+        self.set_state(&key, SessionState::Working)?;
+        if starting {
+            self.note_start_sign(&key)?;
+        }
+        Ok(())
     }
 
     // --- Perdita dell'agente ------------------------------------------------
@@ -2262,6 +2727,22 @@ impl Adapter {
         for snapshot in snapshots {
             self.send_event(&snapshot, SessionState::Unknown)?;
         }
+        // Gli avvii in corso (N4) non avranno mai un esito dall'agente: restano
+        // incerti per la perdita, senza inventarne uno, con la sessione solo
+        // se l'agente l'aveva creata.
+        for (operation_id, start) in std::mem::take(&mut self.starts) {
+            let session = match start.phase {
+                StartPhase::Creating => None,
+                StartPhase::Prompting { key } => Some(self.born_descriptor(&key)?),
+            };
+            self.send_start_result(
+                operation_id,
+                SessionStartOutcome::OutcomeUnknown {
+                    reason: UnknownOutcomeReason::ConnectionLost,
+                },
+                session,
+            )?;
+        }
         // Con il socket degli hook la perdita cambia l'elenco che la discovery
         // dichiara — ne escono le sessioni dell'agente e restano le
         // osservate —: l'hub lo apprende con una discovery, che un avviso
@@ -2284,6 +2765,7 @@ impl Adapter {
                 Ok(())
             }
             AdapterMessage::Operation(operation) => self.handle_operation(operation),
+            AdapterMessage::SessionStart(start) => self.handle_session_start(start),
             AdapterMessage::Ping(ping) => self
                 .peer
                 .send(AdapterMessage::Pong(Pong { nonce: ping.nonce })),
@@ -2309,11 +2791,24 @@ impl Adapter {
             self.shutdown_child();
             return self.agent_lost("the agent did not answer initialize in time");
         }
+        let overdue: Vec<OperationId> = self
+            .starts
+            .iter()
+            .filter(|(_, start)| now >= start.deadline)
+            .map(|(operation_id, _)| operation_id.clone())
+            .collect();
+        for operation_id in overdue {
+            self.start_expired(&operation_id)?;
+        }
         self.settle_overdue_listing(now)?;
         let mut expired = Vec::new();
         let mut unanswered = Vec::new();
         for interaction in self.interactions.values_mut() {
-            if now < interaction.deadline {
+            // Una richiesta trattenuta che aspetta il collegamento non scade.
+            let Some(deadline) = interaction.deadline else {
+                continue;
+            };
+            if now < deadline {
                 continue;
             }
             if interaction.decided {
@@ -2712,7 +3207,7 @@ impl Adapter {
                     self.reject_operation(
                         operation_id,
                         ErrorCode::InvalidPayload,
-                        "the operation does not respect the contract",
+                        CONTRACT_DETAIL,
                     )?;
                 }
                 Ok(MainEvent::Child(event)) => self.handle_child_event(event)?,
@@ -2812,11 +3307,22 @@ fn project_id_for(cwd: &str) -> Result<ProjectId, Exit> {
     ProjectId::new(format!("acp.p.{}", ids::fnv16(cwd))).map_err(|_| Exit::internal("project id"))
 }
 
-fn unix_ms_after(duration: Duration) -> u64 {
+/// Fallimento certo di un avvio (N4), con un dettaglio fisso e redatto.
+fn start_failed(detail: &'static str) -> SessionStartOutcome {
+    SessionStartOutcome::Failed {
+        error: ProtocolError::new(ErrorCode::AdapterFailure, false).with_detail(detail),
+    }
+}
+
+fn unix_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64 + duration.as_millis() as u64)
+        .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn unix_ms_after(duration: Duration) -> u64 {
+    unix_ms_now() + duration.as_millis() as u64
 }
 
 fn note(message: &str) {
@@ -2936,8 +3442,10 @@ mod tests {
             listed: true,
             observed: None,
             attached: false,
+            ever_attached: false,
             link,
             replaying: false,
+            managed: None,
             state: SessionState::Unknown,
             revision: 0,
             prompt: None,
@@ -3002,6 +3510,30 @@ mod tests {
         assert!(invalid_operation(br#"{"type":"operation","operationId":"non valido"}"#).is_none());
         assert!(invalid_operation(b"not json").is_none());
         assert!(invalid_operation(b"").is_none());
+        // Un `sessionStart` (N4) che il contratto rifiuta — per esempio col
+        // prompt di soli spazi — ha diritto allo stesso rifiuto esplicito.
+        let document = serde_json::to_vec(&json!({
+            "surface": "adapter",
+            "version": {"major": 1, "minor": 0},
+            "id": "hub-2",
+            "type": "sessionStart",
+            "operationId": "totum.op.cmd-7",
+            "projectId": "prj.0123456789abcdef",
+            "cwd": "/tmp/work",
+            "prompt": "   "
+        }))
+        .expect("json");
+        assert_eq!(
+            invalid_operation(&document).map(|id| id.to_string()),
+            Some("totum.op.cmd-7".to_string())
+        );
+        // Senza identificativo, o in un messaggio dell'adapter, non c'è
+        // nulla da rifiutare.
+        assert!(invalid_operation(br#"{"type":"sessionStart"}"#).is_none());
+        assert!(
+            invalid_operation(br#"{"type":"sessionStartResult","operationId":"totum.op.cmd-7"}"#)
+                .is_none()
+        );
     }
 
     #[test]
@@ -3015,9 +3547,10 @@ mod tests {
                 .map(|capability| capability.as_str().to_string())
                 .collect::<Vec<_>>()
         };
-        // Prima della risposta dell'agente valgono le capacità dell'adapter e
-        // il runtime non è disponibile.
-        assert_eq!(names(&adapter), ADAPTER_CAPABILITIES);
+        // Prima della risposta dell'agente valgono le capacità dell'adapter,
+        // salvo `startTask` che esige l'agente pronto (N4), e il runtime non
+        // è disponibile.
+        assert_eq!(names(&adapter), without_start());
         assert_eq!(adapter.runtime_state(), RuntimeState::Unavailable);
         assert_eq!(adapter.runtime_version(), "unknown");
 
@@ -3076,7 +3609,7 @@ mod tests {
                 .map(|(_, reason)| *reason)
         };
 
-        // Collegabile: tutte le capacità di sessione e le sette assenti fisse.
+        // Collegabile: tutte le capacità di sessione e le sei assenti fisse.
         for link in [Link::None, Link::Pending, Link::Linked] {
             let (declared, unavailable) = describe(&adapter, link);
             assert_eq!(declared, strings(SESSION_CAPABILITIES), "{link:?}");
@@ -3228,9 +3761,10 @@ mod tests {
         let mut plain = adapter();
         plain.agent_not_started();
         assert_eq!(plain.runtime_state(), RuntimeState::Unavailable);
+        // Senza l'agente il runtime non sa avviare sessioni (N4).
         assert_eq!(
             names(&plain.runtime_capabilities().expect("capability")),
-            ADAPTER_CAPABILITIES
+            without_start()
         );
         assert_eq!(
             plain.health_detail().as_deref(),
@@ -3459,7 +3993,7 @@ mod tests {
                 digest: action::action_digest(&["acp", "x", "y"]),
                 reported_risk: None,
                 expires_at_unix_ms: 0,
-                deadline: Instant::now(),
+                deadline: Some(Instant::now()),
                 raised: false,
                 server_id: None,
                 options: Vec::new(),
@@ -3714,5 +4248,351 @@ mod tests {
             .check_observed(before + LIVENESS_INTERVAL + Duration::from_millis(500))
             .expect("controllo");
         assert!(adapter.sessions["g-dead-2"].observed.is_some());
+    }
+
+    // --- Avvio di una sessione (N4, AD-059) -----------------------------------
+
+    /// Le capacità dell'adapter senza `startTask`, che il runtime dichiara
+    /// soltanto con l'agente pronto.
+    fn without_start() -> Vec<&'static str> {
+        ADAPTER_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|name| *name != START_TASK)
+            .collect()
+    }
+
+    /// Una sessione nata da un avvio: già collegata all'agente, in modalità
+    /// `managed` e col progetto dell'operazione.
+    fn born(key: &str) -> SessionEntry {
+        SessionEntry {
+            totum_id: SessionId::new(format!("acp:{key}")).expect("id"),
+            conversation_id: ConversationId::new(format!("acp.c.{key}")).expect("id"),
+            execution_id: ExecutionId::new(format!("acp.e.1.{key}")).expect("id"),
+            acp_id: key.to_owned(),
+            link: Link::Linked,
+            managed: Some(ProjectId::new("prj.0123456789abcdef").expect("id")),
+            ..session(Link::Linked)
+        }
+    }
+
+    fn start_in_course(phase: StartPhase, deadline: Instant) -> StartInProgress {
+        StartInProgress {
+            project_id: ProjectId::new("prj.0123456789abcdef").expect("id"),
+            cwd: "/tmp/work/proj".into(),
+            prompt: "spiega".into(),
+            phase,
+            deadline,
+        }
+    }
+
+    fn operation(label: &str) -> OperationId {
+        OperationId::new(format!("totum.op.cmd-{label}")).expect("id")
+    }
+
+    #[test]
+    fn start_task_follows_the_readiness_of_the_agent() {
+        let mut adapter = adapter();
+        // L'hello dichiara `startTask` da sempre, perché precede l'handshake
+        // con l'agente; il runtime soltanto con l'agente pronto.
+        assert_eq!(
+            names(&adapter.hello.declared_capabilities),
+            ADAPTER_CAPABILITIES
+        );
+        assert!(!adapter.can_start());
+        // `initialize` senza risposta: le capacità dell'adapter senza
+        // `startTask`, e il motivo nella salute.
+        adapter.agent = Agent::Initializing {
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert_eq!(
+            names(&adapter.runtime_capabilities().expect("capability")),
+            without_start()
+        );
+        assert!(!adapter.can_start());
+        assert_eq!(
+            adapter.health_detail().as_deref(),
+            Some(INITIALIZING_DETAIL)
+        );
+        assert!(
+            !INITIALIZING_DETAIL.contains("session/list"),
+            "un dettaglio non si confonde con l'altro"
+        );
+
+        becomes_ready(
+            &mut adapter,
+            json!({"loadSession": true, "sessionCapabilities": {"list": {}}}),
+            "1.0",
+        );
+        assert_eq!(
+            names(&adapter.runtime_capabilities().expect("capability")),
+            ADAPTER_CAPABILITIES
+        );
+        assert!(adapter.can_start());
+        assert_eq!(adapter.health_detail(), None);
+
+        // Con l'autenticazione richiesta l'agente non è pronto a creare
+        // sessioni, e la salute lo dice.
+        adapter.note_auth_required().expect("salute");
+        assert!(!adapter.can_start());
+        assert_eq!(
+            names(&adapter.runtime_capabilities().expect("capability")),
+            without_start()
+        );
+        assert_eq!(
+            adapter.health_detail().as_deref(),
+            Some(AUTH_REQUIRED_DETAIL)
+        );
+
+        // Perso l'agente, nemmeno.
+        adapter.auth_required = false;
+        adapter.agent = Agent::Unavailable {
+            reason: "the agent process has exited",
+        };
+        assert!(!adapter.can_start());
+        assert_eq!(
+            names(&adapter.runtime_capabilities().expect("capability")),
+            without_start()
+        );
+    }
+
+    #[test]
+    fn a_born_session_is_managed_and_lives_with_its_child() {
+        let mut adapter = adapter();
+        adapter.sessions.insert("n-1".into(), born("n-1"));
+        let entry = &adapter.sessions["n-1"];
+        assert_eq!(entry.mode(), SessionMode::Managed);
+        assert!(entry.awaits_attach());
+        // Il progetto è quello dell'operazione, senza etichetta, e non
+        // quello che il percorso darebbe.
+        let (project, label) = adapter.project_of(entry).expect("progetto");
+        assert_eq!(project.as_str(), "prj.0123456789abcdef");
+        assert!(label.is_none());
+        let (other, other_label) = adapter.project_of(&session(Link::None)).expect("progetto");
+        assert!(other.as_str().starts_with("acp.p.") && other_label.is_some());
+        // Senza il figlio che l'ha creata non si dichiara, elencata o no.
+        assert!(!adapter.is_declared(entry, true));
+        adapter.sessions.insert("s".into(), session(Link::None));
+        assert!(adapter.is_declared(&adapter.sessions["s"], true));
+        // E non viene tolta: l'hub può ancora ritennerla collegata.
+        adapter.prune_undeclared();
+        assert!(adapter.sessions.contains_key("n-1"));
+
+        // Il collegamento non la carica né la riprende, anche con un agente
+        // che non sa collegare le sessioni: è già collegata.
+        adapter.agent = ready(json!({}));
+        adapter
+            .handle_attach(Attach {
+                session_id: SessionId::new("acp:n-1").expect("id"),
+            })
+            .expect("attach");
+        let entry = &adapter.sessions["n-1"];
+        assert!(entry.attached && entry.ever_attached && !entry.awaits_attach());
+        assert_eq!(entry.link, Link::Linked);
+        assert_eq!(entry.revision, 1);
+        assert!(adapter.calls.is_empty());
+        assert_eq!(entry.mode(), SessionMode::Managed);
+    }
+
+    #[test]
+    fn a_held_request_waits_for_the_attach_without_running_its_deadline() {
+        let mut adapter = adapter();
+        adapter.sessions.insert("n-1".into(), born("n-1"));
+        let permission = |session: &str| {
+            json!({
+                "sessionId": session,
+                "toolCall": {"toolCallId": "t", "title": "T", "kind": "read", "status": "pending"},
+                "options": [
+                    {"optionId": "allow", "kind": "allow_once"},
+                    {"optionId": "no", "kind": "reject_once"}
+                ]
+            })
+        };
+        let request = AgentRequestId::String("req-1".into());
+        adapter
+            .handle_agent_request(
+                request.clone(),
+                acp::SESSION_REQUEST_PERMISSION,
+                permission("n-1"),
+            )
+            .expect("permesso");
+        let held = adapter
+            .interactions
+            .values()
+            .next()
+            .expect("richiesta trattenuta")
+            .clone();
+        assert!(!held.raised && held.deadline.is_none() && held.expires_at_unix_ms == 0);
+        assert_eq!(adapter.sessions["n-1"].state, SessionState::Approval);
+        // Il tempo passa: la richiesta non scade e resta trattenuta.
+        adapter.tick().expect("scadenze");
+        assert!(adapter.interactions.contains_key(&held.request_id));
+
+        // Al collegamento nasce con la scadenza intera.
+        adapter
+            .handle_attach(Attach {
+                session_id: SessionId::new("acp:n-1").expect("id"),
+            })
+            .expect("attach");
+        let raised = &adapter.interactions[&held.request_id];
+        assert!(raised.raised);
+        assert!(raised.deadline.is_some());
+        assert!(raised.expires_at_unix_ms > unix_ms_now());
+
+        // Per una sessione qualunque la scadenza corre da subito, anche se
+        // l'hub non l'ha collegata: un agente non aspetta per sempre.
+        adapter.sessions.insert("s".into(), session(Link::Linked));
+        adapter
+            .handle_agent_request(
+                AgentRequestId::String("req-2".into()),
+                acp::SESSION_REQUEST_PERMISSION,
+                permission("s"),
+            )
+            .expect("permesso");
+        let plain = adapter
+            .interactions
+            .values()
+            .find(|interaction| interaction.session_key == "s")
+            .expect("richiesta");
+        assert!(plain.deadline.is_some() && !plain.raised);
+    }
+
+    #[test]
+    fn an_overdue_start_is_outcome_unknown_and_a_late_answer_creates_nothing() {
+        let mut adapter = adapter();
+        let overdue = Instant::now() - Duration::from_secs(1);
+        let creating = operation("1");
+        adapter.starts.insert(
+            creating.clone(),
+            start_in_course(StartPhase::Creating, overdue),
+        );
+        let prompting = operation("2");
+        adapter.starts.insert(
+            prompting.clone(),
+            start_in_course(StartPhase::Prompting { key: "n-1".into() }, overdue),
+        );
+        let fresh = operation("3");
+        adapter.starts.insert(
+            fresh.clone(),
+            start_in_course(StartPhase::Creating, overdue + Duration::from_secs(2)),
+        );
+        adapter.sessions.insert("n-1".into(), born("n-1"));
+        adapter.tick().expect("scadenze");
+        assert_eq!(
+            adapter.starts.keys().cloned().collect::<Vec<_>>(),
+            vec![fresh.clone()]
+        );
+        assert_eq!(adapter.sessions["n-1"].state, SessionState::Unknown);
+
+        // La risposta tardiva di `session/new` non crea alcuna sessione.
+        adapter
+            .handle_new_session_response(&creating, Some(&json!({"sessionId": "n-late"})), None)
+            .expect("risposta tardiva");
+        assert!(!adapter.sessions.contains_key("n-late"));
+        assert!(adapter.starts.contains_key(&fresh));
+    }
+
+    #[test]
+    fn a_session_new_answer_names_a_representable_session_or_fails() {
+        let mut adapter = adapter();
+        adapter
+            .sessions
+            .insert("s-alpha".into(), session(Link::None));
+        assert!(adapter.representable("n-1"));
+        assert!(adapter.representable(&"x".repeat(MAX_AGENT_SESSION_ID_BYTES)));
+        for id in [
+            String::new(),
+            "x".repeat(MAX_AGENT_SESSION_ID_BYTES + 1),
+            "s-alpha".to_owned(),
+        ] {
+            assert!(!adapter.representable(&id), "{id:?}");
+        }
+        // Due sessioni dell'agente non condividono l'identificativo di Totum,
+        // nemmeno quando la prima è rappresentata con un'altra chiave.
+        adapter.sessions.insert(
+            "other".into(),
+            SessionEntry {
+                totum_id: SessionId::new("acp:n-2").expect("id"),
+                ..session(Link::None)
+            },
+        );
+        assert!(!adapter.representable("n-2"));
+    }
+
+    #[test]
+    fn a_session_start_is_refused_before_creating_anything() {
+        let mut adapter = adapter();
+        let message = |cwd: &str, prompt: &str, expires_at_unix_ms: Option<u64>| SessionStart {
+            operation_id: operation("9"),
+            project_id: ProjectId::new("prj.0123456789abcdef").expect("id"),
+            cwd: cwd.to_owned(),
+            prompt: prompt.to_owned(),
+            expires_at_unix_ms,
+        };
+        let refused = |adapter: &mut Adapter, start: SessionStart, code: ErrorCode| {
+            adapter.handle_session_start(start).expect("avvio");
+            assert!(
+                adapter.starts.is_empty() && adapter.calls.is_empty(),
+                "nulla è stato creato: {code:?}"
+            );
+        };
+        // Senza un agente pronto l'avvio non parte, già scaduto o no.
+        refused(
+            &mut adapter,
+            message("/tmp/work/proj", "ciao", None),
+            ErrorCode::TargetUnavailable,
+        );
+        refused(
+            &mut adapter,
+            message("/tmp/work/proj", "ciao", Some(1)),
+            ErrorCode::TargetUnavailable,
+        );
+        becomes_ready(&mut adapter, json!({"loadSession": true}), "1.0");
+        // Con l'agente pronto restano fuori la scadenza, `cwd` fuori dalla
+        // radice e il prompt di soli spazi.
+        refused(
+            &mut adapter,
+            message("/tmp/work/proj", "ciao", Some(1)),
+            ErrorCode::RequestExpired,
+        );
+        refused(
+            &mut adapter,
+            message("/tmp/work-evil/proj", "ciao", None),
+            ErrorCode::InvalidPayload,
+        );
+        refused(
+            &mut adapter,
+            message("/tmp", "ciao", None),
+            ErrorCode::InvalidPayload,
+        );
+        refused(
+            &mut adapter,
+            message("/tmp/work/proj", " \n\t ", None),
+            ErrorCode::InvalidPayload,
+        );
+        assert!(adapter.sessions.is_empty());
+    }
+
+    #[test]
+    fn losing_the_agent_closes_the_starts_as_uncertain() {
+        let mut adapter = adapter();
+        adapter.sessions.insert("n-1".into(), born("n-1"));
+        let live = Instant::now() + Duration::from_secs(5);
+        adapter
+            .starts
+            .insert(operation("1"), start_in_course(StartPhase::Creating, live));
+        adapter.starts.insert(
+            operation("2"),
+            start_in_course(StartPhase::Prompting { key: "n-1".into() }, live),
+        );
+        adapter
+            .agent_lost("the agent process has exited")
+            .expect("perdita");
+        assert!(adapter.starts.is_empty());
+        // La sessione nata passa a `unknown` e resta in modalità `managed`.
+        assert_eq!(adapter.sessions["n-1"].state, SessionState::Unknown);
+        assert_eq!(adapter.sessions["n-1"].mode(), SessionMode::Managed);
+        assert_eq!(adapter.sessions["n-1"].revision, 1);
+        assert!(!adapter.is_declared(&adapter.sessions["n-1"], true));
     }
 }

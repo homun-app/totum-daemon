@@ -1090,10 +1090,8 @@ fn agents_enable(words: &[String]) -> ExitCode {
     }
     let Some((product, surface)) = administration::declared_identity(&name) else {
         return usage_error(format!(
-            "adapter {name} non ammesso: esistono soltanto {}, {} e {}",
-            administration::REFERENCE_ADAPTER,
-            administration::CLAUDE_CODE_ADAPTER,
-            administration::ZCODE_ADAPTER
+            "adapter {name} non ammesso: esistono soltanto {}",
+            administration::admitted_names()
         ));
     };
     if let Some(given) = options.value("product")
@@ -1152,10 +1150,8 @@ fn agents_disable(words: &[String]) -> ExitCode {
     }
     if administration::declared_identity(&name).is_none() {
         return usage_error(format!(
-            "adapter {name} non ammesso: esistono soltanto {}, {} e {}",
-            administration::REFERENCE_ADAPTER,
-            administration::CLAUDE_CODE_ADAPTER,
-            administration::ZCODE_ADAPTER
+            "adapter {name} non ammesso: esistono soltanto {}",
+            administration::admitted_names()
         ));
     }
     mutate(move |shared| {

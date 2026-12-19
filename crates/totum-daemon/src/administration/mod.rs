@@ -82,9 +82,10 @@ mod projects;
 pub use crate::controller_registry::ControllerGrants;
 
 pub use adapters::{
-    ADAPTERS_FILE, ADAPTERS_SCHEMA_VERSION, ADAPTERS_SCHEMA_VERSION_PRODUCT, AdapterChange,
-    AdapterEntry, Adapters, AgentStatus, CLAUDE_CODE_ADAPTER, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS,
-    MAX_PROGRAM_CHARS, REFERENCE_ADAPTER, ZCODE_ADAPTER, agents, declared_identity,
+    ADAPTERS_FILE, ADAPTERS_SCHEMA_VERSION, ADAPTERS_SCHEMA_VERSION_PRODUCT, ADMITTED_ADAPTERS,
+    AdapterChange, AdapterEntry, Adapters, AgentStatus, CLAUDE_CODE_ADAPTER, GEMINI_CLI_ADAPTER,
+    MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_PROGRAM_CHARS, REFERENCE_ADAPTER, ZCODE_ADAPTER,
+    admitted_names, agents, declared_identity,
 };
 pub use policy::{
     AdminPolicy, POLICY_FILE, POLICY_SCHEMA_VERSION, parse_request_kind, parse_risk_class,

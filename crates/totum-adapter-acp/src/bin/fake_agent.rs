@@ -31,15 +31,30 @@
 //! `s-hang` non risponde mai al prompt. Anche il `title` della chiamata di
 //! strumento cambia con la sessione (`tool_title`): è l'unico testo
 //! dell'agente che arriva a Totum, neutralizzato, nella descrizione del
-//! permesso. I titoli delle sessioni, i testi, i comandi, il contenuto e le
-//! posizioni delle chiamate contengono la parola `SECRET`: le prove verificano
-//! che non arrivino mai all'hub.
+//! permesso.
+//!
+//! L'avvio di una sessione (N4, AD-059) segue due regole. `session/new`
+//! recita la scena dell'ultima cartella del `cwd` ricevuto: in ogni altra
+//! cartella la sessione nasce con identificativo `n_<cartella>_<n>` ed è da
+//! allora una sessione dell'agente, che `session/list` elenca col suo titolo;
+//! `refused` risponde con un errore generico, `auth` con `-32000`, `silent`
+//! non risponde mai, `bad-id` con un identificativo vuoto, `known-id` con
+//! quello di `s-alpha` e `broken-pipe` risponde e termina: la risposta parte
+//! senza il suo a capo, così l'adapter la legge soltanto alla fine dello
+//! stream, a processo già uscito, e la scrittura del prompt trova lo standard
+//! input dell'agente senza lettori. Una parola chiave nel testo di un prompt
+//! sceglie il turno, per qualunque sessione: `turn:error` risponde con un
+//! errore, `turn:mute` non dà alcun segno, `turn:plain` aggiorna e finisce,
+//! `turn:stop` risponde `cancelled` soltanto dopo `session/cancel` e
+//! `turn:exit` termina l'agente. I titoli delle sessioni, i testi, i comandi, il contenuto e le posizioni
+//! delle chiamate contengono la parola `SECRET`: le prove verificano che non
+//! arrivino mai all'hub.
 
 #![deny(unsafe_code)]
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -62,6 +77,19 @@ fn tool_title(session_id: &str) -> Value {
         "s-expire" => json!(format!("Run shell command: {}", "x".repeat(600))),
         _ => json!("shell: rm -rf /tmp/build"),
     }
+}
+
+/// La parola chiave `turn:<nome>` nel testo di un prompt, se c'è.
+fn turn_directive(params: &Value) -> Option<&str> {
+    let text = params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first())
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    text.split_whitespace()
+        .find_map(|word| word.strip_prefix("turn:"))
 }
 
 struct Options {
@@ -139,6 +167,11 @@ struct FakeAgent {
     stdout: io::Stdout,
     log: File,
     next_request_id: u64,
+    /// Contatore delle sessioni create con `session/new`.
+    born: u64,
+    /// Le sessioni nate da un avvio, con la loro directory: da allora sono
+    /// sessioni dell'agente e `session/list` le elenca.
+    born_sessions: Vec<(String, String)>,
 }
 
 impl FakeAgent {
@@ -210,7 +243,8 @@ impl FakeAgent {
         })
     }
 
-    /// Le due pagine di `session/list`: dentro e fuori dalla radice.
+    /// Le due pagine di `session/list`: dentro e fuori dalla radice. Le
+    /// sessioni nate da un avvio (N4) seguono le fisse della prima pagina.
     fn list_page(&self, cursor: Option<&str>) -> Value {
         let root = self.options.root.to_string_lossy().into_owned();
         let session = |id: &str, cwd: String| {
@@ -222,15 +256,22 @@ impl FakeAgent {
             })
         };
         match cursor {
-            None => json!({
-                "sessions": [
-                    session("s-alpha", format!("{root}/alpha")),
-                    // Condivide il prefisso della radice come stringa.
-                    session("s-outside", format!("{root}-evil")),
-                    session("s-beta", format!("{root}/beta/sub")),
-                ],
-                "nextCursor": "p2"
-            }),
+            None => {
+                let mut page = json!({
+                    "sessions": [
+                        session("s-alpha", format!("{root}/alpha")),
+                        // Condivide il prefisso della radice come stringa.
+                        session("s-outside", format!("{root}-evil")),
+                        session("s-beta", format!("{root}/beta/sub")),
+                    ],
+                    "nextCursor": "p2"
+                });
+                let listed = page["sessions"].as_array_mut().expect("lista");
+                for (id, cwd) in &self.born_sessions {
+                    listed.push(session(id, cwd.clone()));
+                }
+                page
+            }
             Some("p2") => json!({
                 "sessions": [
                     session("s-gamma", root.clone()),
@@ -398,13 +439,74 @@ impl FakeAgent {
                 }
                 self.reply(&id, json!({"modes": Value::Null}));
             }
+            acp::SESSION_NEW => self.create_session(&id, params),
             acp::SESSION_PROMPT => self.run_turn(reader, id, session_id, params),
             _ => self.reply_error(&id, acp::METHOD_NOT_FOUND, "Method not found"),
         }
     }
 
+    /// `session/new` (N4, AD-059): la scena è quella dell'ultima cartella del
+    /// `cwd` ricevuto; in ogni altra cartella la sessione nasce.
+    fn create_session(&mut self, id: &Value, params: Value) {
+        let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+        let folder = Path::new(cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        match folder {
+            "auth" => {
+                return self.reply_error(id, acp::AUTH_REQUIRED, "Authentication required");
+            }
+            "refused" => return self.reply_error(id, -32603, "boom"),
+            // Nessuna risposta, mai.
+            "silent" => return,
+            "bad-id" => return self.reply(id, json!({"sessionId": ""})),
+            "known-id" => return self.reply(id, json!({"sessionId": "s-alpha"})),
+            "broken-pipe" => {
+                self.born += 1;
+                let session_id = format!("n_{folder}_{}", self.born);
+                // Senza a capo l'adapter legge la riga soltanto alla fine
+                // dello stream, dopo l'uscita del processo: da lì nessuno
+                // legge più lo standard input dell'agente.
+                let line = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"sessionId": session_id}
+                })
+                .to_string();
+                let _ = self.stdout.write_all(line.as_bytes());
+                let _ = self.stdout.flush();
+                self.record("OUT", &line);
+                self.exit_now()
+            }
+            _ => {}
+        }
+        self.born += 1;
+        let session_id = format!("n_{folder}_{}", self.born);
+        self.reply(
+            id,
+            json!({"sessionId": session_id.clone(), "_meta": {"totum": {"born": self.born}}}),
+        );
+        self.born_sessions.push((session_id, cwd.to_owned()));
+    }
+
+    /// Attende `session/cancel` per la sessione e chiude il turno con
+    /// `cancelled`. Senza la notifica il prompt resta senza risposta.
+    fn await_cancel(&mut self, reader: &mut BufReader<io::Stdin>, id: &Value, session_id: &str) {
+        let cancelled = self.wait_for(reader, |value| {
+            value.get("method").and_then(Value::as_str) == Some(acp::SESSION_CANCEL)
+                && value["params"]["sessionId"] == json!(session_id)
+        });
+        if cancelled.is_none() {
+            return;
+        }
+        self.record("EVT", &format!("cancel {session_id}"));
+        self.reply(id, json!({"stopReason": "cancelled"}));
+    }
+
     /// Un turno: un aggiornamento, una chiamata di strumento, una richiesta di
-    /// permesso e la risposta al prompt.
+    /// permesso e la risposta al prompt. La parola chiave `turn:<nome>` nel
+    /// testo sceglie un turno diverso, per qualunque sessione.
     fn run_turn(
         &mut self,
         reader: &mut BufReader<io::Stdin>,
@@ -414,9 +516,7 @@ impl FakeAgent {
     ) {
         self.record("EVT", &format!("prompt {session_id} {params}"));
         if self.options.exit_on_prompt {
-            let _ = self.log.flush();
-            let _ = self.stdout.flush();
-            std::process::exit(0);
+            self.exit_now();
         }
         let chunk = |text: &str| {
             json!({
@@ -424,6 +524,21 @@ impl FakeAgent {
                 "content": {"type": "text", "text": text}
             })
         };
+        let turn = turn_directive(&params);
+        match turn {
+            // Il prompt è respinto con un errore.
+            Some("error") => return self.reply_error(&id, -32603, "boom"),
+            // Nessun segno: né un aggiornamento né una risposta.
+            Some("mute") => return,
+            // Un aggiornamento e la fine del turno.
+            Some("plain") => {
+                self.session_update(&session_id, chunk("CHUNK-SECRET"));
+                return self.reply(&id, json!({"stopReason": "end_turn"}));
+            }
+            // L'agente termina appena ricevuto il prompt.
+            Some("exit") => self.exit_now(),
+            _ => {}
+        }
         match session_id.as_str() {
             "s-error" => return self.reply_error(&id, -32603, "boom"),
             "s-auth" => {
@@ -436,6 +551,11 @@ impl FakeAgent {
             _ => {}
         }
         self.session_update(&session_id, chunk("CHUNK-SECRET"));
+        // `turn:stop`: il turno resta in corso finché arriva `session/cancel`,
+        // senza chiedere permessi.
+        if turn == Some("stop") {
+            return self.await_cancel(reader, &id, &session_id);
+        }
         let option = |id: &str, kind: &str| json!({"optionId": id, "name": format!("NAME-SECRET-{id}"), "kind": kind});
         let options: Vec<Value> = match session_id.as_str() {
             // Nessuna opzione che concede una volta sola.
@@ -490,21 +610,21 @@ impl FakeAgent {
         }
         if session_id == "s-stop" {
             // Il turno resta in corso finché arriva `session/cancel`.
-            let cancelled = self.wait_for(reader, |value| {
-                value.get("method").and_then(Value::as_str) == Some(acp::SESSION_CANCEL)
-                    && value["params"]["sessionId"] == json!(session_id)
-            });
-            if cancelled.is_none() {
-                return;
-            }
-            self.record("EVT", &format!("cancel {session_id}"));
-            return self.reply(&id, json!({"stopReason": "cancelled"}));
+            return self.await_cancel(reader, &id, &session_id);
         }
         self.session_update(
             &session_id,
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "in_progress"}),
         );
         self.reply(&id, json!({"stopReason": "end_turn"}));
+    }
+
+    /// Termina subito, con il registro e lo standard output già scritti: per
+    /// l'adapter è un figlio che si perde.
+    fn exit_now(&mut self) -> ! {
+        let _ = self.log.flush();
+        let _ = self.stdout.flush();
+        std::process::exit(0)
     }
 }
 
@@ -528,6 +648,8 @@ fn main() -> ExitCode {
         stdout: io::stdout(),
         log,
         next_request_id: 0,
+        born: 0,
+        born_sessions: Vec::new(),
     };
     agent.record("EVT", &format!("pid {}", std::process::id()));
     if agent.options.exit_at_start {
