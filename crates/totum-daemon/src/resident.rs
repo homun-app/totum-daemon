@@ -1187,7 +1187,11 @@ impl PairingWorker {
 /// Lavori dell'amministrazione dei controller serviti dal thread dell'hub
 /// (D14): la revoca scrive il registro e pubblica l'evento nel journal, che ha
 /// un solo proprietario (AD-029). Dal D16 (AD-058) una revoca che ha cambiato
-/// il registro è scritta nel log come `controller.revoked`.
+/// il registro è scritta nel log come `controller.revoked`. Dal N7 (AD-059) lo
+/// stesso thread serve le modifiche all'elenco dei progetti consentiti, con
+/// le stesse funzioni della libreria di `totum projects`: l'hub prende in
+/// carico l'elenco com'è rimasto scritto, e la traccia `admin.changed` la
+/// lascia l'amministrazione nel log del processo.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ManageWorker {
     jobs: mpsc::Receiver<crate::admin::manage::Job>,
@@ -1230,6 +1234,40 @@ impl ManageWorker {
                     ) && let Some(log) = &self.log
                     {
                         log.record(Event::ControllerRevoked(controller_id));
+                    }
+                    let _ = reply.send(result);
+                }
+                // N7: la modifica scrive l'elenco sul journal dell'hub, e
+                // l'hub prende in carico quello com'è rimasto: da qui
+                // `listProjects` e `startSession` lo vedono senza riavvio.
+                crate::admin::manage::Job::AddProject {
+                    path,
+                    label,
+                    confirmed,
+                    reply,
+                } => {
+                    let result = crate::admin::projects::serve_add_project(
+                        &self.shared,
+                        hub.journal_mut(),
+                        self.log.as_ref(),
+                        &path,
+                        label.as_deref(),
+                        confirmed,
+                    );
+                    if let Ok((_, projects)) = &result {
+                        hub.replace_projects(projects.clone());
+                    }
+                    let _ = reply.send(result);
+                }
+                crate::admin::manage::Job::RemoveProject { project_id, reply } => {
+                    let result = crate::admin::projects::serve_remove_project(
+                        &self.shared,
+                        hub.journal_mut(),
+                        self.log.as_ref(),
+                        &project_id,
+                    );
+                    if let Ok((_, projects)) = &result {
+                        hub.replace_projects(projects.clone());
                     }
                     let _ = reply.send(result);
                 }

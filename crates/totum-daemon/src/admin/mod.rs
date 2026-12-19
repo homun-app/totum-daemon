@@ -26,7 +26,10 @@
 //!   l'amministrazione dei controller e dal D15 `shutdown`, con cui il canale
 //!   stesso chiede l'arresto ordinato del processo (AD-051); dal D16 `readLog`
 //!   legge i log della radice e lo `statusReport` porta lo stato del log
-//!   (AD-058);
+//!   (AD-058); dal N7 (AD-059) l'elenco locale dei progetti consentiti si
+//!   legge e si cambia con il daemon acceso — `listLocalProjects` dal thread
+//!   della connessione, `addProject` e `removeProject` dal thread dell'hub
+//!   come la revoca di D14 —;
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
@@ -61,6 +64,7 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod launch;
 pub(crate) mod manage;
+pub(crate) mod projects;
 mod protocol;
 mod status;
 
@@ -124,12 +128,14 @@ pub use error::AdminError;
 pub use server::Listener;
 pub use status::Status;
 pub use totum_contract::surface_a::{
-    AdapterSummary, AdapterSummaryState, ChannelSummary, ControllerError, ControllerErrorCode,
-    ControllerList, ControllerRevoked, ControllerView, ControllerViewState, HubSummary,
-    HubSummaryState, ListControllers, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord,
-    LogRecords, LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError,
-    PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
-    ReadLog, RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted,
+    AdapterSummary, AdapterSummaryState, AddProject, ChannelSummary, ControllerError,
+    ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView, ControllerViewState,
+    HubSummary, HubSummaryState, ListControllers, ListLocalProjects, LocalProject,
+    LocalProjectList, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord, LogRecords,
+    LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
+    PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport, ProjectAdded,
+    ProjectError, ProjectErrorCode, ProjectRemoved, ReadLog, RemoveProject, RevokeController,
+    SessionCounts, SessionStateCount, ShutdownAccepted,
 };
 pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
@@ -262,8 +268,9 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONNECTIONS: usize = 8;
 
 /// Servizi del processo residente collegati al canale amministrativo: la
-/// finestra di pairing (D12 P6), l'amministrazione dei controller (D14), la
-/// richiesta di arresto ordinato (D15) e il log del daemon (D16).
+/// finestra di pairing (D12 P6), l'amministrazione dei controller (D14) e,
+/// dal N7, dei progetti consentiti, la richiesta di arresto ordinato (D15) e
+/// il log del daemon (D16).
 ///
 /// Il listener le crea vuote e il binario o il thread dell'hub vi collega i
 /// servizi all'avvio, prima che il canale serva connessioni. Una richiesta
@@ -298,7 +305,8 @@ impl ResidentHandle {
         *self.pairing.lock().unwrap_or_else(PoisonError::into_inner) = Some(service);
     }
 
-    /// Collega l'amministrazione dei controller e lo stato del canale (D14).
+    /// Collega l'amministrazione dei controller (D14) e, dal N7, dei progetti
+    /// consentiti, con lo stato del canale.
     pub(crate) fn attach_manage(&self, link: manage::Link) {
         *self.manage.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
     }
@@ -431,6 +439,53 @@ pub(crate) fn respond(
                     Err(refusal) => manage::refusal_message(refusal),
                 },
                 None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        // N7: l'elenco locale dei progetti si legge come quello dei
+        // controller — senza attendere il thread dell'hub —, e le modifiche
+        // gli sono affidate come la revoca. È l'unico documento del canale
+        // che porta i percorsi delle cartelle: resta nell'account.
+        AdminMessage::ListLocalProjects(_) => {
+            let body = match pairing.manage() {
+                Some(link) => match projects::list_projects(&link.shared) {
+                    Ok(list) => AdminMessage::LocalProjectList(list),
+                    Err(refusal) => projects::refusal_message(refusal),
+                },
+                None => projects::refusal_message(projects::unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        AdminMessage::AddProject(add) => {
+            let body = match pairing.manage() {
+                Some(link) => match projects::request_add_project(
+                    &link,
+                    &add.path,
+                    add.label.as_deref(),
+                    add.confirmed,
+                ) {
+                    Ok(change) => AdminMessage::ProjectAdded(ProjectAdded {
+                        project_id: change.project_id,
+                        changed: change.changed,
+                        revision: change.revision,
+                    }),
+                    Err(refusal) => projects::refusal_message(refusal),
+                },
+                None => projects::refusal_message(projects::unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        AdminMessage::RemoveProject(remove) => {
+            let body = match pairing.manage() {
+                Some(link) => match projects::request_remove_project(&link, &remove.project_id) {
+                    Ok(change) => AdminMessage::ProjectRemoved(ProjectRemoved {
+                        project_id: change.project_id,
+                        changed: change.changed,
+                        revision: change.revision,
+                    }),
+                    Err(refusal) => projects::refusal_message(refusal),
+                },
+                None => projects::refusal_message(projects::unmanaged()),
             };
             reply(&envelope, body)
         }

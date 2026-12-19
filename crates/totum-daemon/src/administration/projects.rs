@@ -1,11 +1,12 @@
 //! Progetti consentiti, schema 1 (N2, AD-059).
 //!
 //! `projects.json` è l'elenco locale delle cartelle in cui un telefono può
-//! avviare un agente. Lo scrive soltanto l'amministrazione locale, a daemon
-//! fermo e sotto lock ([`super::Administration::add_project`]); il residente
-//! lo legge all'avvio con [`super::load_projects`] — un documento presente ma
-//! inutilizzabile, o di schema futuro, ferma l'avvio — e da N3 l'hub ne è
-//! l'unico proprietario.
+//! avviare un agente. Lo scrive soltanto l'amministrazione locale — a daemon
+//! fermo e sotto lock ([`super::Administration::add_project`]), e da N7 anche
+//! il thread dell'hub del residente, con le stesse funzioni, mentre il daemon
+//! gira —; il residente lo legge all'avvio con [`super::load_projects`] — un
+//! documento presente ma inutilizzabile, o di schema futuro, ferma l'avvio — e
+//! da N3 l'hub ne è l'unico proprietario, che dal N7 aggiorna senza riavvio.
 //!
 //! - `projectId` è `prj.` più i primi 8 byte di `SHA-256` dei byte del percorso
 //!   canonico, in esadecimali minuscoli: deterministico e indipendente

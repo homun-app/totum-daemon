@@ -18,6 +18,12 @@
 //!
 //! Dal N2 (AD-059) ogni voce di `controllerList` porta le azioni concesse del
 //! controller (`actions`), soltanto quando non sono vuote.
+//!
+//! Dal N7 (AD-059) la superficie governa con il daemon acceso l'elenco locale
+//! dei progetti consentiti: `listLocalProjects`/`localProjectList` — che, a
+//! differenza del `projectList` del controller, porta i percorsi —,
+//! `addProject`/`projectAdded`, `removeProject`/`projectRemoved` e il rifiuto
+//! `projectError`.
 
 use std::fmt;
 
@@ -922,6 +928,278 @@ pub enum ControllerErrorCode {
     Timeout,
     /// Guasto interno nella lettura o nella scrittura del registro.
     Internal,
+}
+
+/// Richiesta dell'elenco locale dei progetti consentiti, con il daemon in
+/// esecuzione (N7, AD-059). Non ha campi, e un campo sconosciuto è rifiutato.
+///
+/// Non si chiama `listProjects` come la richiesta del controller (N1) perché
+/// è un altro documento: il controller riceve il `projectList` senza percorsi,
+/// l'amministrazione locale riceve [`LocalProjectList`] con i percorsi, che
+/// restano sul computer. La prova di accettazione di N1 fissa che
+/// `listProjects` non esiste su questa superficie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ListLocalProjects {}
+
+impl ListLocalProjects {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
+/// Elenco locale dei progetti consentiti (N7): ciò che `totum projects`
+/// mostra, letto dal daemon in esecuzione — identificativo, etichetta e
+/// percorso della cartella.
+///
+/// È l'unico documento dell'amministrazione locale che porta i percorsi, che
+/// restano sul computer: al telefono va il `projectList` della superficie B.
+/// Le voci sono in ordine di identificativo e al più
+/// [`limits::MAX_LISTED_PROJECTS`], e rifiutano ogni campo sconosciuto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectList {
+    /// Revisione dell'elenco: quante modifiche sono state applicate; zero
+    /// finché nessun documento esiste.
+    pub revision: u64,
+    pub projects: Vec<LocalProject>,
+    /// Vero quando l'elenco conteneva voci che non sono state elencate.
+    pub truncated: bool,
+}
+
+impl LocalProjectList {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let list = Self {
+            revision: reader.take("revision")?,
+            projects: reader.take("projects")?,
+            truncated: reader.take("truncated")?,
+        };
+        reader.ensure_empty()?;
+        Ok(list)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        const FIELD: &str = "projects";
+        limits::check_len(FIELD, self.projects.len(), limits::MAX_LISTED_PROJECTS)?;
+        let mut previous: Option<&str> = None;
+        for project in &self.projects {
+            limits::validate_identifier("projects.projectId", &project.project_id)?;
+            limits::validate_short_text("projects.label", &project.label)?;
+            limits::validate_cwd("projects.path", &project.path)?;
+            if previous.is_some_and(|id| id >= project.project_id.as_str()) {
+                return Err(ValidationError::invalid(
+                    FIELD,
+                    "must list distinct project identifiers in ascending order",
+                ));
+            }
+            previous = Some(project.project_id.as_str());
+        }
+        Ok(())
+    }
+}
+
+/// Voce di [`LocalProjectList`]: una cartella dell'elenco locale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalProject {
+    /// `prj.` più 16 esadecimali minuscoli, come nell'elenco locale.
+    pub project_id: String,
+    /// L'etichetta che il telefono vede, da 1 a 256 caratteri senza controlli.
+    pub label: String,
+    /// Il percorso canonico della cartella: assoluto, al più 4096 byte e senza
+    /// NUL. Sta solo qui, verso l'amministrazione locale.
+    pub path: String,
+}
+
+/// Aggiunta di una cartella ai progetti consentiti, con il daemon in
+/// esecuzione (N7, AD-059): ciò che `totum projects add` scrive a daemon
+/// fermo. Un campo sconosciuto è rifiutato.
+///
+/// È servita a qualunque peer che superi la verifica dell'account già valida
+/// per il canale: non introduce un'autorizzazione nuova. Il daemon risolve la
+/// cartella come fa la libreria — canonica, esistente — e applica la modifica
+/// subito, senza riavviarsi.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProject {
+    /// La cartella da aggiungere: assoluta, al più 4096 byte e senza NUL. Il
+    /// daemon la risolve in forma canonica e rifiuta una cartella che non c'è.
+    pub path: String,
+    /// Etichetta facoltativa, da 1 a 256 caratteri senza controlli; senza, vale
+    /// il nome della cartella.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// La conferma esplicita: aggiungere è un ampliamento — da quella cartella
+    /// un telefono può avviare un agente — e senza conferma nulla è scritto.
+    pub confirmed: bool,
+}
+
+impl AddProject {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let add = Self {
+            path: reader.take("path")?,
+            label: reader.take_optional("label")?,
+            confirmed: reader.take("confirmed")?,
+        };
+        reader.ensure_empty()?;
+        Ok(add)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_cwd("path", &self.path)?;
+        if let Some(label) = &self.label {
+            limits::validate_short_text("label", label)?;
+        }
+        Ok(())
+    }
+}
+
+/// Aggiunta applicata, oppure già in vigore quando `changed` è falso (N7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAdded {
+    pub project_id: String,
+    /// Falso quando la cartella era già in elenco: nulla è stato scritto.
+    pub changed: bool,
+    /// Revisione dell'elenco dopo la richiesta.
+    pub revision: u64,
+}
+
+impl ProjectAdded {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let added = Self {
+            project_id: reader.take("projectId")?,
+            changed: reader.take("changed")?,
+            revision: reader.take("revision")?,
+        };
+        reader.ensure_empty()?;
+        Ok(added)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        validate_change(&self.project_id, self.changed, self.revision)
+    }
+}
+
+/// Rimozione di una cartella dai progetti consentiti, con il daemon in
+/// esecuzione (N7): ciò che `totum projects remove` scrive a daemon fermo.
+/// Non richiede conferma, perché toglie capacità.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveProject {
+    pub project_id: String,
+}
+
+impl RemoveProject {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let remove = Self {
+            project_id: reader.take("projectId")?,
+        };
+        reader.ensure_empty()?;
+        Ok(remove)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("projectId", &self.project_id)
+    }
+}
+
+/// Rimozione applicata, oppure nulla da togliere quando `changed` è falso.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRemoved {
+    pub project_id: String,
+    /// Falso quando il progetto non era in elenco: nulla è stato scritto.
+    pub changed: bool,
+    /// Revisione dell'elenco dopo la richiesta.
+    pub revision: u64,
+}
+
+impl ProjectRemoved {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let removed = Self {
+            project_id: reader.take("projectId")?,
+            changed: reader.take("changed")?,
+            revision: reader.take("revision")?,
+        };
+        reader.ensure_empty()?;
+        Ok(removed)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        validate_change(&self.project_id, self.changed, self.revision)
+    }
+}
+
+/// Una modifica applicata avanza la revisione, che non è mai nulla.
+fn validate_change(project_id: &str, changed: bool, revision: u64) -> Result<(), ValidationError> {
+    limits::validate_identifier("projectId", project_id)?;
+    if changed && revision == 0 {
+        return Err(ValidationError::invalid(
+            "revision",
+            "a change that was applied advances the revision",
+        ));
+    }
+    Ok(())
+}
+
+/// Rifiuto di una richiesta sui progetti consentiti (N7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectError {
+    pub code: ProjectErrorCode,
+    pub detail: String,
+}
+
+impl ProjectError {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let error = Self {
+            code: reader.take("code")?,
+            detail: reader.take("detail")?,
+        };
+        reader.ensure_empty()?;
+        Ok(error)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_detail("detail", &self.detail)
+    }
+}
+
+/// Motivo di un rifiuto sui progetti consentiti.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectErrorCode {
+    /// `addProject` senza conferma: nulla è scritto.
+    ConfirmationRequired,
+    /// La cartella o l'etichetta non sono state accettate — non assoluta, che
+    /// non c'è, fuori forma — oppure l'elenco è pieno.
+    InvalidPayload,
+    /// Il processo non amministra i progetti, oppure il thread dell'hub è
+    /// terminato.
+    Unavailable,
+    /// L'hub non ha risposto entro lo scambio: l'esito non è noto e va
+    /// verificato con un nuovo elenco.
+    Timeout,
+    /// Lettura o scrittura dell'elenco fallita.
+    Internal,
+}
+
+impl ProjectErrorCode {
+    /// Nome wire del codice, come compare in `projectError`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ConfirmationRequired => "confirmationRequired",
+            Self::InvalidPayload => "invalidPayload",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal",
+        }
+    }
 }
 
 /// Richiesta di arresto ordinato del daemon residente (D15, AD-051). Non ha

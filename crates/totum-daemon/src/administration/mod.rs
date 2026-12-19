@@ -52,6 +52,12 @@
 //! porta nello schema 4 del registro l'insieme `actions` dei grant, che si
 //! concede con `totum controllers grants --actions`: è un ampliamento e
 //! richiede la conferma come gli altri.
+//!
+//! N7 (AD-059) porta le stesse due funzioni nel daemon acceso: il thread
+//! dell'hub le chiama sotto il lock di processo [`exclusive`], con
+//! [`Administration::with_log`] — il log del processo residente, che è l'unico
+//! a scrivere la radice —, e [`ProjectApplied::projects`] gli consegna l'elenco
+//! com'è rimasto scritto, senza rileggere il file.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -68,7 +74,7 @@ use totum_contract::surface_b::ControllerAction;
 use crate::controller_registry::{
     self, Change, ControllerState, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
 };
-use crate::diagnostics::events::{self, Change as AdminChange, Event};
+use crate::diagnostics::events::{self, Change as AdminChange, Event, EventLog};
 use crate::journal::{Journal, JournalError};
 use crate::platform::{
     self, Consumer, DirectorySync, PlatformError, RootClaim, SharedRoot, VerifiedRoot,
@@ -97,13 +103,15 @@ pub use projects::{
     project_id_for, resolve_directory,
 };
 
-/// Serializza nel processo le scritture del registro dei controller.
+/// Serializza nel processo le scritture del registro dei controller e, da N7
+/// (AD-059), dell'elenco dei progetti.
 ///
 /// Lo slot [`Consumer::Administration`] esclude due amministrazioni aperte
 /// insieme, ma un secondo tentativo fallirebbe con [`AdminError::AlreadyOpen`]
 /// invece di attendere. Nel daemon residente scrivono il registro la prima
 /// consegna del canale (D13 P3), il commit del pairing (D12 P6) e la revoca dal
-/// canale amministrativo (D14): ciascuno prende questo lock prima di aprire
+/// canale amministrativo (D14), e dall'N7 il thread dell'hub cambia l'elenco
+/// dei progetti: ciascuno prende questo lock prima di aprire
 /// l'amministrazione, così si attendono a vicenda. Il lock è tenuto soltanto
 /// per la durata della scrittura e mai durante un'attesa di rete.
 pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
@@ -238,6 +246,11 @@ pub struct ProjectApplied {
     pub durability: Option<Durability>,
     /// Sequenza dell'evento pubblicato nel journal.
     pub event_seq: Option<u64>,
+    /// L'elenco com'è rimasto scritto (N7): è quello che la modifica ha
+    /// serializzato, o quello già in vigore per una richiesta identica. Il
+    /// residente lo consegna all'hub, che ne è l'unico proprietario, senza
+    /// rileggere il file.
+    pub projects: Projects,
 }
 
 /// Errore dell'amministrazione locale.
@@ -392,6 +405,11 @@ pub struct Administration {
     /// per scriverla (D16), sotto lo stesso lock.
     shared: SharedRoot,
     claim: RootClaim,
+    /// Il log del processo residente (N7): quando c'è, la modifica applicata è
+    /// affidata al suo thread — l'oggetto del log è suo e non si può aprire
+    /// una seconda volta —; quando manca, come dalla CLI e dall'applicazione a
+    /// daemon fermo, si apre e si chiude qui sotto lo stesso lock.
+    log: Option<EventLog>,
 }
 
 impl Administration {
@@ -404,7 +422,25 @@ impl Administration {
         Ok(Self {
             shared: root.clone(),
             claim,
+            log: None,
         })
+    }
+
+    /// Scrive la traccia nel log del processo residente (N7), invece di aprire
+    /// il log della radice: è per il daemon acceso, il cui thread dell'hub è
+    /// l'unico a scrivere l'elenco dei progetti.
+    pub fn with_log(mut self, log: EventLog) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// La traccia di una modifica applicata (D16): al thread del log del
+    /// processo, se c'è, altrimenti al log della radice sotto lo stesso lock.
+    fn note(&self, event: Event) {
+        match &self.log {
+            Some(log) => log.record(event),
+            None => events::note_here(&self.shared, &event),
+        }
     }
 
     /// Radice ancorata su cui opera l'amministrazione.
@@ -800,7 +836,9 @@ impl Administration {
     /// cartella già in elenco non cambia nulla e non chiede conferma; senza
     /// conferma nulla è scritto, nemmeno il file. La modifica applicata
     /// pubblica `projectChanged` con `added` — destinazione il progetto, mai
-    /// il percorso — ed è scritta nel log (D16) col solo identificativo.
+    /// il percorso — ed è scritta nel log (D16) col solo identificativo. A
+    /// daemon fermo vale dal prossimo avvio; chiamata dal thread dell'hub del
+    /// residente (N7), vale subito.
     pub fn add_project(
         &self,
         path: &str,
@@ -816,6 +854,7 @@ impl Administration {
                 change,
                 durability: None,
                 event_seq: None,
+                projects,
             });
         }
         if confirmation.is_missing() {
@@ -832,8 +871,9 @@ impl Administration {
     /// Non richiede conferma: toglie capacità, non la aggiunge. Un
     /// identificativo assente non è un errore e non pubblica alcun evento;
     /// uno fuori formato è un rifiuto. La rimozione applicata pubblica
-    /// `projectChanged` con `removed` ed è scritta nel log (D16). Vale dal
-    /// riavvio, come per gli adapter.
+    /// `projectChanged` con `removed` ed è scritta nel log (D16). A daemon
+    /// fermo vale dal prossimo avvio, come per gli adapter; dal residente
+    /// (N7) vale subito.
     pub fn remove_project(
         &self,
         project_id: &str,
@@ -846,6 +886,7 @@ impl Administration {
                 change,
                 durability: None,
                 event_seq: None,
+                projects,
             });
         }
         self.commit_projects(projects, change, journal)
@@ -862,14 +903,14 @@ impl Administration {
         let bytes = projects::serialize(&projects)?;
         let durability = write_document(self.root(), PROJECTS_FILE, &bytes)?;
         let event_seq = publish_project_change(journal, &change)?;
-        events::note_here(
-            &self.shared,
-            &Event::AdminChanged(AdminChange::Project(change.project_id.clone())),
-        );
+        self.note(Event::AdminChanged(AdminChange::Project(
+            change.project_id.clone(),
+        )));
         Ok(ProjectApplied {
             change,
             durability: Some(durability),
             event_seq: Some(event_seq),
+            projects,
         })
     }
 

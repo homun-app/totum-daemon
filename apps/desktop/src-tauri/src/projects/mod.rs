@@ -1,18 +1,24 @@
 //! La pagina Projects (N6, AD-059): le cartelle da cui un telefono può avviare
 //! un agente.
 //!
-//! `projects.json` è l'elenco locale che la CLI scrive con `totum projects`:
-//! qui le stesse funzioni della libreria lo leggono — [`list`], senza lock e
-//! senza creare nulla — e lo cambiano — [`add`] e [`remove`] — con lo schema di
-//! DA4: il daemon è fermato se risponde, la modifica è scritta sotto il lock
-//! esclusivo della radice e il daemon è riavviato se era in esecuzione.
+//! `projects.json` è l'elenco locale che la CLI scrive con `totum projects`.
+//! Qui le stesse funzioni della libreria lo leggono — [`list`], senza lock e
+//! senza creare nulla — e lo cambiano — [`add`] e [`remove`] — in due modi:
+//!
+//! - con il daemon in esecuzione, da N7 (AD-059), sul canale amministrativo —
+//!   `listLocalProjects`, `addProject` e `removeProject` —, serviti dal thread
+//!   dell'hub con le stesse funzioni della libreria: la modifica ha effetto
+//!   subito, senza riavvio, e i telefoni la vedono dalla stessa connessione;
+//! - con il daemon fermo, con lo schema di DA4: la modifica è scritta sotto il
+//!   lock esclusivo della radice e vale dal prossimo avvio.
+//!
 //! L'applicazione non riscrive mai il file e non crea la radice di stato.
 //!
 //! Aggiungere è un ampliamento — da quella cartella un telefono può avviare un
 //! agente — e la libreria pretende la conferma esplicita: qui è già stata data
 //! dall'utente nella webview, dopo il foglio che mostra il percorso e l'avviso.
 //! Togliere non la richiede. La stessa cartella già in elenco, o un progetto
-//! già assente, non cambia nulla e non ferma il daemon.
+//! già assente, non cambia nulla.
 //!
 //! La cartella la sceglie l'utente col selettore di sistema ([`pick_folder`]):
 //! il processo ne riceve il percorso e lo risolve con la libreria — canonico,
@@ -33,7 +39,7 @@ use tauri_plugin_dialog::DialogExt;
 use totum_daemon::administration::{self, Administration, Confirmation, Project, Projects};
 use totum_daemon::journal::Journal;
 
-use super::daemon::{self, DaemonError, DaemonView, Monitor};
+use super::daemon::{self, DaemonError, DaemonView, Monitor, Presence};
 
 /// Agenti che da una cartella non possono partire, con la radice che osservano.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -93,16 +99,47 @@ pub struct PickedView {
 }
 
 /// L'elenco dei progetti, letto senza lock e senza creare nulla: una radice
-/// assente è un elenco vuoto. L'avviso di ogni riga nasce dalle voci di
-/// `adapters.json`; un documento degli adapter che non si legge toglie gli
-/// avvisi, non l'elenco.
+/// assente è un elenco vuoto. Con il daemon in esecuzione l'elenco viene da
+/// lui, che lo ha in carico (N7); da fermo, dal file. L'avviso di ogni riga
+/// nasce dalle voci di `adapters.json`; un documento degli adapter che non si
+/// legge toglie gli avvisi, non l'elenco.
 pub fn list() -> Result<ProjectsView, DaemonError> {
-    let Some(root) = daemon::offline::open_state_root()? else {
-        return Ok(ProjectsView::empty());
+    let adapters = observed_adapters();
+    let projects = match daemon::list_projects() {
+        Ok(view) => rows(
+            view.projects.iter().map(|project| {
+                (
+                    project.project_id.as_str(),
+                    project.label.as_str(),
+                    project.path.as_str(),
+                )
+            }),
+            &adapters,
+        ),
+        // Il daemon non risponde: l'elenco è sul file, senza lock.
+        Err(DaemonError::Admin(error)) if daemon::channel::absent(&error) => {
+            match daemon::offline::open_state_root()? {
+                Some(root) => rows(
+                    administration::load_projects(&root)
+                        .map_err(DaemonError::Projects)?
+                        .entries()
+                        .iter()
+                        .map(|project| {
+                            (
+                                project.project_id.as_str(),
+                                project.label(),
+                                project.path.as_str(),
+                            )
+                        }),
+                    &adapters,
+                ),
+                None => return Ok(ProjectsView::empty()),
+            }
+        }
+        Err(error) => return Err(error),
     };
-    let projects = administration::load_projects(&root).map_err(DaemonError::Projects)?;
     Ok(ProjectsView {
-        projects: survey(&projects, &observed_adapters()),
+        projects,
         limit: administration::MAX_PROJECTS,
     })
 }
@@ -110,14 +147,30 @@ pub fn list() -> Result<ProjectsView, DaemonError> {
 /// Le righe dell'elenco per i progetti e gli adapter dati: guarda soltanto
 /// il file system, per gli avvisi.
 pub fn survey(projects: &Projects, adapters: &administration::Adapters) -> Vec<ProjectView> {
+    rows(
+        projects.entries().iter().map(|project| {
+            (
+                project.project_id.as_str(),
+                project.label(),
+                project.path.as_str(),
+            )
+        }),
+        adapters,
+    )
+}
+
+/// Una riga per progetto — identificativo, etichetta e percorso — con gli
+/// avvisi delle radici osservate.
+fn rows<'a>(
+    projects: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    adapters: &administration::Adapters,
+) -> Vec<ProjectView> {
     projects
-        .entries()
-        .iter()
-        .map(|project| ProjectView {
-            project_id: project.project_id.clone(),
-            label: project.label().to_owned(),
-            path: project.path.clone(),
-            outside: outside(&project.path, adapters),
+        .map(|(project_id, label, path)| ProjectView {
+            project_id: project_id.to_owned(),
+            label: label.to_owned(),
+            path: path.to_owned(),
+            outside: outside(path, adapters),
         })
         .collect()
 }
@@ -157,12 +210,13 @@ pub fn inspect_with(
 }
 
 /// Aggiunge una cartella ai progetti consentiti come `totum projects add
-/// --confirm` (N6): la voce è scritta sotto lock con il daemon fermato, se era
-/// in esecuzione, e il daemon è riavviato. La conferma — che ampliare l'elenco
-/// richiede — è già stata data dall'utente nella webview. Il percorso è
-/// verificato dalla libreria prima di fermare chiunque; la stessa cartella già
-/// in elenco non cambia nulla e non tocca il daemon. Al ritorno il daemon è
-/// com'era prima.
+/// --confirm` (N6). La conferma — che ampliare l'elenco richiede — è già
+/// stata data dall'utente nella webview. Il percorso è verificato dalla
+/// libreria prima di toccare chiunque; la stessa cartella già in elenco non
+/// cambia nulla. Con il daemon in esecuzione la voce è scritta da lui, sul
+/// canale amministrativo (N7): ha effetto subito e il daemon non si riavvia.
+/// Da fermo è scritta sotto lock, come faceva DA4, e vale dal prossimo avvio.
+/// Al ritorno il daemon è com'era prima.
 pub fn add(
     monitor: &Monitor,
     path: &str,
@@ -171,6 +225,16 @@ pub fn add(
     let project = resolve(path)?;
     if is_listed(&project)? {
         return Ok(monitor.current());
+    }
+    // Da N7, con il daemon in esecuzione la modifica passa da lui.
+    if matches!(daemon::presence(), Presence::Running(_)) {
+        match daemon::add_project(&project.path, None) {
+            Ok(_) => return Ok(monitor.current()),
+            // Scomparso fra la presenza e la richiesta: la modifica passa al
+            // file, con il daemon fermo.
+            Err(DaemonError::Admin(error)) if daemon::channel::absent(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     daemon::offline::paused(monitor, binary, || {
         let shared = daemon::offline::lock_root(true)?;
@@ -187,8 +251,11 @@ pub fn add(
 
 /// Toglie una cartella dai progetti consentiti come `totum projects remove`:
 /// non richiede conferma, perché toglie capacità. Un progetto già assente non
-/// cambia nulla e non tocca il daemon; un identificativo fuori formato è un
-/// rifiuto, prima di fermare chiunque. Al ritorno il daemon è com'era prima.
+/// cambia nulla; un identificativo fuori formato è un rifiuto, prima di
+/// toccare chiunque. Con il daemon in esecuzione la voce è tolta da lui, sul
+/// canale amministrativo (N7), con effetto subito e senza riavvio; da fermo è
+/// scritta sotto lock e vale dal prossimo avvio. Al ritorno il daemon è
+/// com'era prima.
 pub fn remove(
     monitor: &Monitor,
     project_id: &str,
@@ -201,6 +268,14 @@ pub fn remove(
     }
     if !is_listed_id(project_id)? {
         return Ok(monitor.current());
+    }
+    // Da N7, con il daemon in esecuzione la modifica passa da lui.
+    if matches!(daemon::presence(), Presence::Running(_)) {
+        match daemon::remove_project(project_id) {
+            Ok(_) => return Ok(monitor.current()),
+            Err(DaemonError::Admin(error)) if daemon::channel::absent(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
     daemon::offline::paused(monitor, binary, || {
         let shared = daemon::offline::lock_root(true)?;

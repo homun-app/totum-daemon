@@ -106,6 +106,22 @@ describe("pagina Projects", () => {
     expect(html).toContain('aria-label="Pages"');
   });
 
+  it("la sezione è un blocco con titolo e nota, come le tabelle di Connections", () => {
+    // Come «Phones» e «Agents» di Connections: un titolo di sezione, la nota
+    // accanto e la tabella sotto; la colonna delle azioni ha il nome
+    // dell'azione, nascosto.
+    const html = page(listed);
+    expect(html).toContain('<section class="block" aria-labelledby="projects-on-this-computer">');
+    expect(html).toContain('<h2 class="block__title" id="projects-on-this-computer">Allowed folders</h2>');
+    expect(html).toContain(
+      '<span class="block__note">The path stays on this computer: phones see only the name.</span>',
+    );
+    expect(html.indexOf("Allowed folders</h2>")).toBeLessThan(html.indexOf('<table class="table">'));
+    expect(html).toContain('<span class="visually-hidden">Remove</span>');
+    expect(html).not.toContain(">Actions</span>");
+    expect(html).not.toContain("agents__caption");
+  });
+
   it("l'elenco mostra nome e cartella, con «Remove» e l'avviso per una cartella fuori dalla radice osservata", () => {
     const html = page(listed);
     // Il nome e il percorso, che sul computer dell'utente si può vedere.
@@ -145,10 +161,13 @@ describe("pagina Projects", () => {
     ).toBe(true);
   });
 
-  it("senza progetti la pagina lo dice, e al limite «Add…» è spento", () => {
+  it("senza progetti la pagina lo dice nella tabella, e al limite «Add…» è spento", () => {
     const emptyPage = page(empty);
     expect(emptyPage).toContain("No projects yet.");
     expect(emptyPage).toContain("Add a folder to let phones start an agent in it.");
+    // Come le tabelle di Connections e Diagnostics: la riga vuota sta nella
+    // tabella, nel colore delle note.
+    expect(emptyPage).toContain('<tr class="table__row table__row--muted"><td colSpan="3">');
     expect(emptyPage).toContain(">Add…</button>");
     expect(emptyPage).not.toContain(">Remove</button>");
     // Sessantaquattro progetti: l'elenco è pieno.
@@ -197,18 +216,21 @@ describe("pagina Projects", () => {
 });
 
 describe("riga di un progetto", () => {
-  it("ha «Remove», che chiede conferma sulla riga e dice che il daemon riparte", () => {
+  it("ha «Remove», che chiede conferma sulla riga; da fermo dice che vale dal prossimo avvio", () => {
     const plainRow = row(inside);
     expect(plainRow).toContain(">Remove</button>");
     expect(plainRow).not.toContain("Remove this folder?");
     expect(plainRow).not.toContain("The daemon restarts");
+    expect(plainRow).not.toContain("next time the daemon starts");
     const asked = row(inside, true);
     expect(asked).toContain("Remove this folder?");
     expect(asked).toContain('class="button button--small button--danger">Remove</button>');
     expect(asked).toContain(">Cancel</button>");
-    // Togliere riavvia il daemon come aggiungere: la riga lo dice, e da fermo
-    // dice che vale dal prossimo avvio.
-    expect(asked).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
+    // Da N7, con il daemon in esecuzione la modifica ha effetto subito: la
+    // riga non parla di riavvio.
+    expect(asked).not.toContain("The daemon restarts");
+    expect(asked).not.toContain("next time the daemon starts");
+    // Da fermo la riga dice che vale dal prossimo avvio.
     const halted = row(inside, true, false, false);
     expect(halted).toContain("It applies the next time the daemon starts.");
     expect(halted).not.toContain("reconnect");
@@ -222,7 +244,7 @@ describe("riga di un progetto", () => {
 });
 
 describe("foglio di conferma di un'aggiunta", () => {
-  it("nomina la cartella, il riavvio del daemon e il percorso esatto", () => {
+  it("nomina la cartella e il percorso esatto, e da acceso non parla di riavvio", () => {
     const html = sheet(pickedInside);
     expect(html).toContain('role="dialog"');
     expect(html).toContain("Add “totum-daemon”?");
@@ -230,10 +252,14 @@ describe("foglio di conferma di un'aggiunta", () => {
       "Phones that can start sessions can start an agent in this folder.",
     );
     expect(html).toContain("/Users/fabio/Projects/totum-daemon");
-    expect(html).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
     expect(html).toContain(">Add</button>");
     expect(html).toContain(">Cancel</button>");
     expect(html).not.toContain("can't start from this folder");
+    // Da N7, con il daemon in esecuzione la modifica ha effetto subito: nel
+    // foglio non c'è nulla sul riavvio.
+    expect(html).not.toContain("The daemon restarts");
+    expect(html).not.toContain("next time the daemon starts");
+    expect(html).not.toContain("↺");
   });
 
   it("avvisa che un agente non può partire da una cartella fuori dalla sua radice", () => {
@@ -287,20 +313,22 @@ describe("pagina Projects in italiano", () => {
 
     const asked = row(outside, true);
     expect(asked).toContain("Rimuovere questa cartella?");
-    expect(asked).toContain("Il daemon si riavvia per applicare la modifica. I telefoni si ricollegano da soli.");
     expect(asked).toContain(">Annulla</button>");
+    expect(asked).not.toContain("riavvia");
+    const haltedRow = row(outside, true, false, false);
+    expect(haltedRow).toContain("Si applica al prossimo avvio del daemon.");
 
     const dialog = sheet(pickedOutside);
     for (const text of [
       "Aggiungere “notes”?",
       "I telefoni che possono avviare sessioni possono avviare un agente in questa cartella.",
       "Claude Code non può avviare da questa cartella: vede soltanto /Users/fabio.",
-      "Il daemon si riavvia per applicare la modifica. I telefoni si ricollegano da soli.",
       ">Aggiungi</button>",
       ">Annulla</button>",
     ]) {
       expect(dialog, text).toContain(text);
     }
+    expect(dialog).not.toContain("riavvia");
     const halted = sheet(pickedInside, false);
     expect(halted).toContain("Si applica al prossimo avvio del daemon.");
   });

@@ -272,8 +272,7 @@
     "list": "Cartelle consentite",
     "column": {
       "name": "Progetto",
-      "folder": "Cartella",
-      "actions": "Azioni"
+      "folder": "Cartella"
     },
     "none": "Ancora nessun progetto.",
     "noneHint": "Aggiungi una cartella per consentire ai telefoni di avviare un agente al suo interno.",

@@ -213,7 +213,9 @@ voce:
 
 `projects.json` (N2, AD-059) è l'elenco locale delle cartelle in cui un
 telefono con l'azione `startSession` può avviare un agente. Lo scrive soltanto
-l'amministrazione locale; il file assente significa nessun progetto.
+l'amministrazione locale — a daemon fermo, sotto lock, e dal N7 anche il thread
+dell'hub del residente con le stesse funzioni, mentre il daemon gira —; il file
+assente significa nessun progetto.
 
 ```json
 {"schemaVersion":1,"revision":3,"projects":[{"projectId":"prj.5e1d9c4b7a3028f6","path":"/Users/x/totum-daemon","label":"totum-daemon"}]}
@@ -244,7 +246,9 @@ l'amministrazione locale; il file assente significa nessun progetto.
   dell'hub; dal N3 ([AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller))
   l'elenco letto è consegnato all'hub all'apertura, che ne resta l'unico
   proprietario e risolve da lì il `cwd` di un `sessionStart`, così una modifica
-  vale dal riavvio.
+  a daemon fermo vale dal riavvio; dal N7 le modifiche fatte con il daemon
+  acceso — sul canale amministrativo, dal thread dell'hub — gli sono consegnate
+  subito con `Hub::replace_projects`, senza riavvio.
 - **Il percorso non sale mai.** Sulla superficie B ci sono soltanto
   `projectId` ed etichetta; nel journal e nei log soltanto l'identificativo.
   `totum projects list` è l'unica sede che lo mostra, sul computer dell'utente.
@@ -311,9 +315,9 @@ non esiste un nuovo tentativo automatico.
 | `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
 | `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |
 | `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint del controller, `controller.sock` o la named pipe di Windows (M3.2, M3.3): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
-| `totum projects [list]` | elenca le cartelle consentite con identificativo, etichetta e percorso (N2); è una lettura, senza lock |
-| `totum projects add <percorso> [--label <testo>] [--confirm]` | aggiunge una cartella assoluta ed esistente all'elenco dei progetti; richiede `--confirm` (N2) |
-| `totum projects remove <projectId>` | toglie una cartella dall'elenco senza conferma; un identificativo assente non è un errore (N2) |
+| `totum projects [list]` | elenca le cartelle consentite con identificativo, etichetta e percorso (N2); è una lettura, senza lock — dal daemon in esecuzione dal N7 |
+| `totum projects add <percorso> [--label <testo>] [--confirm]` | aggiunge una cartella assoluta ed esistente all'elenco dei progetti; richiede `--confirm` (N2); con il daemon in esecuzione ha effetto subito (N7) |
+| `totum projects remove <projectId>` | toglie una cartella dall'elenco senza conferma; un identificativo assente non è un errore (N2); con il daemon in esecuzione ha effetto subito (N7) |
 | `totum policy` | mostra azioni e minimi |
 | `totum policy --action <impronta> --class <classe> [--confirm]` | assegna una classe all'impronta |
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |

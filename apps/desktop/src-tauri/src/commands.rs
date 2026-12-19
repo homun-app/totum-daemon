@@ -499,7 +499,8 @@ pub async fn agents_disconnect(
 
 /// L'elenco dei progetti consentiti (N6, AD-059), letto senza lock e senza
 /// creare nulla: etichetta, percorso — che resta nell'applicazione — e gli
-/// agenti che da quella cartella non possono partire.
+/// agenti che da quella cartella non possono partire. Con il daemon in
+/// esecuzione viene da lui (N7).
 #[tauri::command]
 pub async fn projects_list() -> Result<ProjectsView, CommandError> {
     on_worker(|| projects::list().map_err(CommandError::from)).await
@@ -519,9 +520,10 @@ pub async fn projects_pick_folder(app: AppHandle) -> Result<Option<PickedView>, 
 }
 
 /// Aggiunge una cartella ai progetti consentiti come `totum projects add
-/// --confirm` (N6): il daemon è fermato se è in esecuzione, la voce è scritta
-/// sotto lock e il daemon è riavviato. La conferma è già stata data
-/// dall'utente nella webview.
+/// --confirm` (N6): con il daemon in esecuzione la voce è scritta da lui sul
+/// canale amministrativo, con effetto subito (N7); da fermo è scritta sotto
+/// lock e vale dal prossimo avvio. La conferma è già stata data dall'utente
+/// nella webview.
 #[tauri::command]
 pub async fn projects_add(
     monitor: State<'_, Arc<Monitor>>,
@@ -535,8 +537,9 @@ pub async fn projects_add(
 }
 
 /// Toglie una cartella dai progetti consentiti come `totum projects remove`
-/// (N6): non richiede conferma. La conferma della webview, che dice che il
-/// daemon riparte, è già stata data dall'utente.
+/// (N6): non richiede conferma. Con il daemon in esecuzione la voce è tolta
+/// da lui sul canale amministrativo, con effetto subito (N7); da fermo è
+/// scritta sotto lock e vale dal prossimo avvio.
 #[tauri::command]
 pub async fn projects_remove(
     monitor: State<'_, Arc<Monitor>>,

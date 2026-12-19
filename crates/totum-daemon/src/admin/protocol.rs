@@ -120,6 +120,15 @@ fn is_controller_request(request: &Envelope) -> bool {
     )
 }
 
+/// Vero per le tre richieste sui progetti consentiti (N7): le loro risposte
+/// sono quelle sui progetti.
+fn is_project_request(request: &Envelope) -> bool {
+    matches!(
+        request.message_type,
+        MessageType::ListLocalProjects | MessageType::AddProject | MessageType::RemoveProject
+    )
+}
+
 /// Vero per le tre richieste della finestra di pairing: le loro risposte sono
 /// quelle della finestra.
 fn is_pairing_request(request: &Envelope) -> bool {
@@ -136,13 +145,14 @@ fn is_log_request(request: &Envelope) -> bool {
 }
 
 /// Decodifica una risposta della finestra di pairing, dell'amministrazione
-/// dei controller (D14) o della lettura del log (D16) e ne verifica la
-/// correlazione.
+/// dei controller (D14), dei progetti consentiti (N7) o della lettura del log
+/// (D16) e ne verifica la correlazione.
 ///
 /// Sono ammesse le risposte del contratto di quelle famiglie, comprese le
-/// due tipizzate come rifiuto — `pairingError` e `logError` —: un rifiuto
-/// tipizzato è una risposta valida, non un guasto del canale. Ogni risposta
-/// appartiene alla propria famiglia di richieste.
+/// tipizzate come rifiuto — `pairingError`, `controllerError`,
+/// `projectError` e `logError` —: un rifiuto tipizzato è una risposta valida,
+/// non un guasto del canale. Ogni risposta appartiene alla propria famiglia
+/// di richieste.
 pub(super) fn interpret_pairing(
     document: &[u8],
     request: &Envelope,
@@ -161,6 +171,12 @@ pub(super) fn interpret_pairing(
             | AdminMessage::ControllerRevoked(_)
             | AdminMessage::ControllerError(_)),
         ) if is_controller_request(request) => Ok(body),
+        Body::Admin(
+            body @ (AdminMessage::LocalProjectList(_)
+            | AdminMessage::ProjectAdded(_)
+            | AdminMessage::ProjectRemoved(_)
+            | AdminMessage::ProjectError(_)),
+        ) if is_project_request(request) => Ok(body),
         Body::Admin(body @ (AdminMessage::LogRecords(_) | AdminMessage::LogError(_)))
             if is_log_request(request) =>
         {

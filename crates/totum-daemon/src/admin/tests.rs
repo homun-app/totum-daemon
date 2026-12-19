@@ -8,18 +8,19 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, DecodeError, Envelope, IdentityState,
-    MessageId, MessageType, decode, encode,
+    Message, MessageId, MessageType, decode, encode,
 };
 
 use super::client::require_server_account;
 use super::frame::{read_document, write_document};
 use super::server::require_same_account;
-use super::{AdminError, EXCHANGE_TIMEOUT, Status};
+use super::{AdminError, EXCHANGE_TIMEOUT, ResidentHandle, Status, manage, projects, respond};
 use crate::identity;
 use crate::platform;
 
@@ -494,6 +495,416 @@ fn controller_requests_without_a_resident_link_are_refused_as_unavailable() {
         report.log,
         Some(totum_contract::surface_a::LogSummary::Unavailable)
     );
+}
+
+/// N7: le tre richieste sui progetti, senza collegamento al residente,
+/// ricevono il rifiuto tipizzato `unavailable` con la correlazione della
+/// richiesta — non una chiusura muta.
+#[test]
+fn project_requests_without_a_resident_link_are_refused_as_unavailable() {
+    use totum_contract::surface_a::{
+        AddProject, ListLocalProjects, ProjectErrorCode, RemoveProject,
+    };
+
+    let status = Status::new(&identity::Identity::initial());
+    let empty = ResidentHandle::default();
+    for (kind, id, body) in [
+        (
+            MessageType::ListLocalProjects,
+            "projects.list",
+            AdminMessage::ListLocalProjects(ListLocalProjects {}),
+        ),
+        (
+            MessageType::AddProject,
+            "projects.add",
+            AdminMessage::AddProject(AddProject {
+                path: "/projects/alpha".to_owned(),
+                label: None,
+                confirmed: true,
+            }),
+        ),
+        (
+            MessageType::RemoveProject,
+            "projects.remove",
+            AdminMessage::RemoveProject(RemoveProject {
+                project_id: "prj.0123456789abcdef".to_owned(),
+            }),
+        ),
+    ] {
+        let response = respond(
+            &status,
+            &empty,
+            pairing_envelope(kind, id),
+            Body::Admin(body),
+        )
+        .expect("rifiuto tipizzato");
+        assert_eq!(
+            response
+                .envelope
+                .correlation_id
+                .as_ref()
+                .map(|value| value.as_str()),
+            Some(id)
+        );
+        let Body::Admin(AdminMessage::ProjectError(error)) = &response.body else {
+            panic!("atteso un projectError, ricevuto {:?}", response.body);
+        };
+        assert_eq!(error.code, ProjectErrorCode::Unavailable);
+        // La risposta è un messaggio del contratto codificabile.
+        encode(&response).expect("codificabile");
+    }
+}
+
+/// Il «thread dell'hub» della prova: serve i lavori dell'amministrazione con
+/// le funzioni vere, sul journal della radice, e risponde.
+fn servant(
+    shared: platform::SharedRoot,
+    log: Option<crate::diagnostics::events::EventLog>,
+) -> (mpsc::Sender<manage::Job>, thread::JoinHandle<()>) {
+    let (jobs, receiver) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let (mut journal, _) = crate::journal::Journal::open(shared.clone()).expect("journal");
+        for job in receiver {
+            match job {
+                manage::Job::AddProject {
+                    path,
+                    label,
+                    confirmed,
+                    reply,
+                } => {
+                    let _ = reply.send(projects::serve_add_project(
+                        &shared,
+                        &mut journal,
+                        log.as_ref(),
+                        &path,
+                        label.as_deref(),
+                        confirmed,
+                    ));
+                }
+                manage::Job::RemoveProject { project_id, reply } => {
+                    let _ = reply.send(projects::serve_remove_project(
+                        &shared,
+                        &mut journal,
+                        log.as_ref(),
+                        &project_id,
+                    ));
+                }
+                manage::Job::Revoke { .. } => panic!("nessuna revoca in questa prova"),
+            }
+        }
+    });
+    (jobs, handle)
+}
+
+/// Le cartelle di prova di una prova sui progetti: tolte quando finisce,
+/// riuscita o no.
+#[derive(Default)]
+struct Folders(Vec<std::path::PathBuf>);
+
+impl Folders {
+    fn keep(&mut self, path: &std::path::Path) {
+        self.0.push(path.to_path_buf());
+    }
+}
+
+impl Drop for Folders {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Una richiesta sui progetti e la risposta del canale.
+fn ask(
+    status: &Status,
+    handle: &ResidentHandle,
+    kind: MessageType,
+    id: &str,
+    body: AdminMessage,
+) -> Message {
+    let response = respond(
+        status,
+        handle,
+        pairing_envelope(kind, id),
+        Body::Admin(body),
+    )
+    .expect("risposta");
+    encode(&response).expect("la risposta è codificabile");
+    response
+}
+
+/// N7: con il collegamento al residente l'elenco si legge dalla radice e le
+/// modifiche passano dal thread dell'hub con le funzioni della libreria:
+/// l'aggiunta scritta e letta subito, la stessa cartella che non cambia nulla,
+/// la conferma che manca e la cartella che non c'è a non scrivere, la
+/// rimozione e la traccia `admin.changed` nel log del processo.
+#[test]
+fn project_requests_are_served_by_the_hub_thread_and_update_the_list() {
+    use totum_contract::surface_a::{
+        AddProject, ChannelSummary, ListLocalProjects, ProjectAdded, ProjectErrorCode,
+        ProjectRemoved, RemoveProject,
+    };
+
+    let scratch = PairingScratch::new();
+    let shared = scratch.shared();
+    let service =
+        crate::diagnostics::events::LogService::start(shared.clone(), std::time::UNIX_EPOCH)
+            .expect("log avviato");
+    let log = service.log();
+    let (jobs, hub_thread) = servant(shared.clone(), Some(log.clone()));
+    let handle = ResidentHandle::default();
+    handle.attach_manage(manage::Link {
+        shared: shared.clone(),
+        jobs,
+        channel: ChannelSummary::Off,
+    });
+    let status = Status::new(&identity::Identity::initial());
+
+    // Le cartelle di prova sono sorelle della radice — dentro di essa un
+    // oggetto estraneo la renderebbe inutilizzabile —, col nome della radice
+    // e un suffisso, e la prova le toglie quando finisce.
+    let name = scratch.0.file_name().expect("nome").to_string_lossy();
+    let mut folders = Folders::default();
+    let sibling = |suffix: &str| scratch.0.with_file_name(format!("{name}.{suffix}"));
+    let folder = sibling("alpha");
+    folders.keep(&folder);
+    std::fs::create_dir(&folder).expect("cartella di prova");
+    let canonical = folder.canonicalize().expect("canonica");
+    let path = canonical.to_str().expect("percorso UTF-8").to_owned();
+    let id = crate::administration::project_id_for(&path);
+
+    // L'elenco vuoto, a revisione nulla: nessun documento.
+    let listed = |id: &str| {
+        let Body::Admin(AdminMessage::LocalProjectList(list)) = ask(
+            &status,
+            &handle,
+            MessageType::ListLocalProjects,
+            id,
+            AdminMessage::ListLocalProjects(ListLocalProjects {}),
+        )
+        .body
+        else {
+            panic!("atteso un localProjectList");
+        };
+        list
+    };
+    let empty = listed("projects.empty");
+    assert_eq!(empty.revision, 0);
+    assert!(empty.projects.is_empty());
+    assert!(!empty.truncated);
+
+    // L'aggiunta, confermata: scritta e subito nell'elenco, col percorso —
+    // che resta sul canale dell'account.
+    let add = |folder: &str, label: Option<&str>, confirmed: bool, id: &str| {
+        ask(
+            &status,
+            &handle,
+            MessageType::AddProject,
+            id,
+            AdminMessage::AddProject(AddProject {
+                path: folder.to_owned(),
+                label: label.map(str::to_owned),
+                confirmed,
+            }),
+        )
+    };
+    let Body::Admin(AdminMessage::ProjectAdded(added)) =
+        add(&path, Some("Prova"), true, "projects.add").body
+    else {
+        panic!("atteso un projectAdded");
+    };
+    assert_eq!(
+        added,
+        ProjectAdded {
+            project_id: id.clone(),
+            changed: true,
+            revision: 1,
+        }
+    );
+    let list = listed("projects.after-add");
+    assert_eq!(list.revision, 1);
+    assert_eq!(list.projects.len(), 1);
+    assert_eq!(list.projects[0].project_id, id);
+    assert_eq!(list.projects[0].label, "Prova");
+    assert_eq!(list.projects[0].path, path);
+
+    // La stessa cartella: nulla cambia, nessuna conferma serve.
+    let Body::Admin(AdminMessage::ProjectAdded(again)) =
+        add(&path, None, false, "projects.again").body
+    else {
+        panic!("atteso un projectAdded");
+    };
+    assert!(!again.changed);
+    assert_eq!(again.revision, 1);
+
+    // Senza conferma una cartella nuova è rifiutata e nulla è scritto.
+    let other = sibling("beta");
+    folders.keep(&other);
+    std::fs::create_dir(&other).expect("cartella di prova");
+    let other_path = other.canonicalize().expect("canonica");
+    let other_path = other_path.to_str().expect("percorso UTF-8");
+    let refused = add(other_path, None, false, "projects.unconfirmed");
+    let Body::Admin(AdminMessage::ProjectError(error)) = refused.body else {
+        panic!("atteso un projectError, ricevuto {:?}", refused.body);
+    };
+    assert_eq!(error.code, ProjectErrorCode::ConfirmationRequired);
+    assert_eq!(listed("projects.after-refusal").revision, 1);
+
+    // Una cartella che non c'è è `invalidPayload`, col percorso indicato: è
+    // quello del client, non uno della radice.
+    let missing = sibling("missing");
+    let refused = add(
+        missing.to_str().expect("percorso UTF-8"),
+        None,
+        true,
+        "projects.missing",
+    );
+    let Body::Admin(AdminMessage::ProjectError(error)) = refused.body else {
+        panic!("atteso un projectError, ricevuto {:?}", refused.body);
+    };
+    assert_eq!(error.code, ProjectErrorCode::InvalidPayload);
+    assert!(
+        error.detail.contains("missing"),
+        "il dettaglio nomina la cartella indicata: {}",
+        error.detail
+    );
+    assert_eq!(listed("projects.after-missing").revision, 1);
+
+    // Un identificativo fuori formato è rifiutato dalla libreria.
+    let refused = ask(
+        &status,
+        &handle,
+        MessageType::RemoveProject,
+        "projects.malformed",
+        AdminMessage::RemoveProject(RemoveProject {
+            project_id: "prz.0123456789abcdef".to_owned(),
+        }),
+    );
+    let Body::Admin(AdminMessage::ProjectError(error)) = refused.body else {
+        panic!("atteso un projectError, ricevuto {:?}", refused.body);
+    };
+    assert_eq!(error.code, ProjectErrorCode::InvalidPayload);
+
+    // La rimozione, senza conferma: l'elenco torna vuoto a revisione due, e
+    // ripeterla non cambia nulla.
+    let remove = |id: &str, request: &str| {
+        ask(
+            &status,
+            &handle,
+            MessageType::RemoveProject,
+            request,
+            AdminMessage::RemoveProject(RemoveProject {
+                project_id: id.to_owned(),
+            }),
+        )
+    };
+    let Body::Admin(AdminMessage::ProjectRemoved(removed)) = remove(&id, "projects.remove").body
+    else {
+        panic!("atteso un projectRemoved");
+    };
+    assert_eq!(
+        removed,
+        ProjectRemoved {
+            project_id: id.clone(),
+            changed: true,
+            revision: 2,
+        }
+    );
+    let list = listed("projects.after-remove");
+    assert_eq!(list.revision, 2);
+    assert!(list.projects.is_empty());
+    let Body::Admin(AdminMessage::ProjectRemoved(again)) =
+        remove(&id, "projects.remove-again").body
+    else {
+        panic!("atteso un projectRemoved");
+    };
+    assert!(!again.changed);
+    assert_eq!(again.revision, 2);
+
+    // La traccia è quella della modifica a daemon fermo: `admin.changed` col
+    // solo identificativo del progetto, scritta dal thread del log del
+    // processo — la radice non si è aperta una seconda volta —, e mai il
+    // percorso.
+    assert!(log.flush(std::time::Duration::from_secs(30)));
+    let records = log
+        .read(500, totum_contract::surface_a::LogMinLevel::Info)
+        .expect("log letto");
+    let changes: Vec<_> = records
+        .records
+        .iter()
+        .filter(|record| record.code == "admin.changed")
+        .collect();
+    assert_eq!(changes.len(), 2, "{:?}", records.records);
+    assert!(
+        changes
+            .iter()
+            .all(|record| record.project.as_deref() == Some(id.as_str())),
+        "{:?}",
+        records.records
+    );
+    let text =
+        String::from_utf8(std::fs::read(scratch.0.join("daemon.log")).expect("log della radice"))
+            .expect("log UTF-8");
+    assert!(!text.contains(&path), "il percorso non è nel log:\n{text}");
+
+    drop(handle);
+    let _ = hub_thread.join();
+    let _ = service.finish(
+        crate::diagnostics::events::Event::Stopped,
+        Instant::now() + Duration::from_secs(30),
+    );
+}
+
+/// N7: un thread dell'hub che non c'è più, o che non risponde, dà i rifiuti
+/// tipizzati — `unavailable` e `timeout` — invece di una chiusura muta o di
+/// un'attesa senza fine.
+#[test]
+fn project_changes_refuse_when_the_hub_thread_is_gone_or_silent() {
+    use totum_contract::surface_a::ProjectErrorCode;
+
+    let scratch = PairingScratch::new();
+    let shared = scratch.shared();
+    let (jobs, receiver) = mpsc::channel();
+    drop(receiver);
+    let gone = manage::Link {
+        shared: shared.clone(),
+        jobs,
+        channel: totum_contract::surface_a::ChannelSummary::Off,
+    };
+    let refusal =
+        projects::request_add_project_within(&gone, "/projects/alpha", None, true, Duration::ZERO)
+            .expect_err("nessun thread dell'hub");
+    assert_eq!(refusal.code, ProjectErrorCode::Unavailable);
+    let refusal =
+        projects::request_remove_project_within(&gone, "prj.0123456789abcdef", Duration::ZERO)
+            .expect_err("nessun thread dell'hub");
+    assert_eq!(refusal.code, ProjectErrorCode::Unavailable);
+
+    // Il thread c'è ma non serve la coda: scaduta l'attesa l'esito non è
+    // noto, e lo dice il rifiuto.
+    let (jobs, _silent) = mpsc::channel();
+    let silent = manage::Link {
+        shared,
+        jobs,
+        channel: totum_contract::surface_a::ChannelSummary::Off,
+    };
+    let refusal = projects::request_add_project_within(
+        &silent,
+        "/projects/alpha",
+        None,
+        true,
+        Duration::from_millis(50),
+    )
+    .expect_err("nessuna risposta");
+    assert_eq!(refusal.code, ProjectErrorCode::Timeout);
+    let refusal = projects::request_remove_project_within(
+        &silent,
+        "prj.0123456789abcdef",
+        Duration::from_millis(50),
+    )
+    .expect_err("nessuna risposta");
+    assert_eq!(refusal.code, ProjectErrorCode::Timeout);
 }
 
 /// D16: con il log del processo collegato `readLog` legge i record dalla

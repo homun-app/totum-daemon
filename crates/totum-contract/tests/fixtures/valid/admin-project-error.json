@@ -1,0 +1,9 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-project-error",
+  "correlationId": "fixture-add-project",
+  "type": "projectError",
+  "code": "confirmationRequired",
+  "detail": "adding a project requires the explicit confirmation"
+}

@@ -84,7 +84,10 @@
 //! - l'hub è l'unico proprietario dell'elenco dei progetti e l'unico a
 //!   conoscerne i percorsi: al telefono [`Hub::list_projects`] dà
 //!   identificativi ed etichette, all'adapter il solo `cwd` dell'operazione,
-//!   e nel journal resta il digest del prompt;
+//!   e nel journal resta il digest del prompt; da N7 il thread dell'hub
+//!   cambia l'elenco dal canale amministrativo — le stesse funzioni della
+//!   libreria di `totum projects`, sotto il lock di processo — e lo consegna
+//!   di nuovo all'hub con [`Hub::replace_projects`], senza riavvio;
 //! - un `sessionStartResult` letto da `pump` si applica dopo la verifica di
 //!   provenienza — operazione in corso su quell'adapter, descrittore che
 //!   nomina il progetto dell'operazione, un runtime di quell'adapter e una
@@ -1357,6 +1360,17 @@ impl Hub {
             }
         }
         Ok(fit_project_list(list))
+    }
+
+    /// Consegna all'hub l'elenco dei progetti com'è rimasto scritto (N7,
+    /// AD-059): è ciò che il thread dell'hub fa dopo aver cambiato
+    /// `projects.json` dal canale amministrativo, così `listProjects` e
+    /// `startSession` vedono la modifica senza riavvio. L'hub resta l'unico
+    /// proprietario dell'elenco; un avvio in corso e le sessioni già nate
+    /// conservano il progetto che avevano, e nulla si journala — l'evento
+    /// `projectChanged` l'ha pubblicato la modifica.
+    pub fn replace_projects(&mut self, projects: Projects) {
+        self.projects = projects;
     }
 
     /// Eventi del log (D16) prodotti dall'hub e non ancora scritti (N3):
@@ -2900,6 +2914,111 @@ mod tests {
             ["discovery", "discovery"],
             "nessun evento `sessionDeclared`"
         );
+    }
+
+    /// Da N7 il thread dell'hub consegna all'hub l'elenco com'è rimasto
+    /// scritto (AD-059): `listProjects` e `startSession` vedono subito la
+    /// cartella aggiunta, e quella tolta non si avvia più, senza riavvio e
+    /// senza scrivere nulla nel catalogo.
+    #[test]
+    fn a_replaced_project_list_is_seen_at_once_by_listing_and_starting() {
+        use crate::administration::{Projects, resolve_directory};
+        use crate::controller_registry::ControllerGrants;
+        use totum_contract::error::ErrorCode;
+        use totum_contract::surface_b::{CommandState, ControllerAction, RiskClass, StartSession};
+
+        // Due cartelle vere della piattaforma corrente, sorelle della radice.
+        let scratch = Scratch::new();
+        let parent = scratch.root().parent().expect("cartella").to_path_buf();
+        let folder = |name: &str| {
+            let path = parent.join(name);
+            std::fs::create_dir(&path).expect("cartella di prova");
+            resolve_directory(path.to_str().expect("percorso UTF-8"), None)
+                .expect("progetto dell'elenco")
+        };
+        let first = folder("primo");
+        let second = folder("secondo");
+        let mut listed = Projects::empty();
+        listed.add(first.clone()).expect("elenco");
+        let mut hub = Hub::open(
+            journal_on(&scratch.root()),
+            Vec::new(),
+            HubOptions {
+                projects: listed,
+                ..HubOptions::default()
+            },
+        )
+        .expect("hub aperto");
+        let mut grants = ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]);
+        grants.actions.insert(ControllerAction::StartSession);
+        hub.register_controller("controller-1", grants)
+            .expect("controller registrato");
+        let start = |command: &str, project: &crate::administration::Project| StartSession {
+            command_id: command.parse().expect("comando"),
+            product_id: "reference".parse().expect("prodotto"),
+            project_id: project.project_id.parse().expect("progetto"),
+            prompt: "Spiega cosa cambia".to_owned(),
+            confirmed: true,
+            expires_at_unix_ms: None,
+        };
+        let ids = |hub: &Hub| -> Vec<String> {
+            hub.list_projects("controller-1")
+                .expect("elenco")
+                .projects
+                .into_iter()
+                .map(|view| view.project_id.to_string())
+                .collect()
+        };
+
+        // Prima della consegna la seconda cartella non è nell'elenco: un
+        // avvio da lì è `invalidPayload`, la prima passa il controllo
+        // dell'elenco e si ferma all'adapter, che qui non c'è.
+        assert_eq!(ids(&hub), [first.project_id.as_str()]);
+        let refused = hub
+            .start_session("controller-1", start("cmd.before", &second))
+            .expect("ricevuta");
+        assert_eq!(refused.state, CommandState::Rejected, "{refused:?}");
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::InvalidPayload)
+        );
+
+        // L'elenco com'è scritto dopo l'aggiunta: lo vede subito.
+        let mut written = Projects::empty();
+        written.add(first.clone()).expect("elenco");
+        written.add(second.clone()).expect("elenco");
+        hub.replace_projects(written);
+        let mut expected = [first.project_id.as_str(), second.project_id.as_str()];
+        expected.sort();
+        assert_eq!(ids(&hub), expected);
+        let receipt = hub
+            .start_session("controller-1", start("cmd.added", &second))
+            .expect("ricevuta");
+        assert_eq!(receipt.state, CommandState::Rejected, "{receipt:?}");
+        assert_eq!(
+            receipt.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::TargetUnavailable),
+            "la cartella è dell'elenco: manca soltanto l'adapter"
+        );
+
+        // E dopo la rimozione della prima: non si avvia più.
+        let mut written = Projects::empty();
+        written.add(second.clone()).expect("elenco");
+        hub.replace_projects(written);
+        assert_eq!(ids(&hub), [second.project_id.as_str()]);
+        let refused = hub
+            .start_session("controller-1", start("cmd.removed", &first))
+            .expect("ricevuta");
+        assert_eq!(refused.state, CommandState::Rejected, "{refused:?}");
+        assert_eq!(
+            refused.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::InvalidPayload)
+        );
+
+        // Nulla di tutto questo è nel catalogo.
+        let journal = hub.close().expect("hub chiuso");
+        let stats = journal.statistics().expect("statistiche");
+        assert_eq!(stats.high_water, stats.floor, "nessun record scritto");
     }
 
     #[test]

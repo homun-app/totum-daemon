@@ -476,7 +476,7 @@ Le 23 prove passano. GLM nel rapporto e DeepSeek nella revisione indipendente ha
 
 Dal 19 dicembre 2026 l'hub ha `Hub::start_session`, `Hub::list_projects` e `Hub::take_log_events`, specificati in [new-session.md](new-session.md), di cui ripetiamo le regole che toccano il nucleo:
 
-- l'elenco dei progetti arriva con `HubOptions::projects` ed è dell'hub: è l'unico a risolvere un `projectId` in un `cwd`, che va soltanto all'adapter;
+- l'elenco dei progetti arriva con `HubOptions::projects` ed è dell'hub: è l'unico a risolvere un `projectId` in un `cwd`, che va soltanto all'adapter; dal N7 (AD-059) `Hub::replace_projects` gli consegna l'elenco com'è rimasto scritto dopo una modifica fatta con il daemon acceso — `addProject` o `removeProject` sul canale amministrativo, serviti sul thread dell'hub stesso —, così `listProjects` e `startSession` la vedono senza riavvio: nulla si journala in quel passo, perché l'evento `projectChanged` l'ha pubblicato la modifica;
 - un avvio segue l'ordine fissato: grant, comando già registrato, progetto e prodotto, conferma, scadenza e limite di uno in corso, e soltanto alla fine `accepted` e il `sessionStart`; l'esito non si attende;
 - gli avvii in corso vivono in memoria per adapter e per operazione: una perdita li chiude come `outcomeUnknown` con `connectionLost` prima di toccare il catalogo, anche se nessuna sessione cambia;
 - `AdapterEvent::SessionStartResult` si applica dopo la verifica di provenienza: catalogo e comando si chiudono in un solo `append`, la sessione nuova è collegata e pubblicata a revisione zero; una violazione sospende l'adapter, un risultato per un'operazione non in corso lo perde.

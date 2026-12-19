@@ -1,0 +1,7 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-remove-project",
+  "type": "removeProject",
+  "projectId": "prj.0b1c2d3e4f506172"
+}

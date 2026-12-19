@@ -50,6 +50,14 @@
 //! l'azione, risolvere il progetto in un percorso e applicare l'esito al
 //! catalogo appartiene all'hub. Le versioni restano `1.0` sulle tre superfici.
 //!
+//! Dal N7 (AD-059) la superficie A governa l'elenco locale dei progetti
+//! consentiti con il daemon acceso: `listLocalProjects`/`localProjectList` —
+//! con i percorsi, perché viaggia soltanto verso l'amministrazione locale,
+//! dove il `listProjects` del controller non esiste —, `addProject`/
+//! `projectAdded`, `removeProject`/`projectRemoved` e il rifiuto
+//! `projectError`. Il contratto fissa il formato; scrivere l'elenco dal thread
+//! dell'hub e consegnarglielo appartiene al daemon.
+//!
 //! La codifica scelta per i contratti di lavoro A/B/C è JSON UTF-8, un
 //! documento per messaggio. La scelta non fissa la codifica del futuro
 //! protocollo mobile né quella del relay.
@@ -78,13 +86,15 @@ pub use ids::{
 pub use limits::MAX_MESSAGE_BYTES;
 pub use message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 pub use surface_a::{
-    AdapterSummary, AdapterSummaryState, AdminShutdown, ChannelSummary, ControllerError,
-    ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView, ControllerViewState,
-    Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, HubSummary, HubSummaryState,
-    IdentityState, ListControllers, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord,
-    LogRecords, LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError,
-    PairingOpened, PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport,
-    ReadLog, RevokeController, SessionCounts, SessionStateCount, ShutdownAccepted, StatusReport,
+    AdapterSummary, AdapterSummaryState, AddProject, AdminShutdown, ChannelSummary,
+    ControllerError, ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView,
+    ControllerViewState, Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, HubSummary,
+    HubSummaryState, IdentityState, ListControllers, ListLocalProjects, LocalProject,
+    LocalProjectList, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord, LogRecords,
+    LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
+    PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport, ProjectAdded,
+    ProjectError, ProjectErrorCode, ProjectRemoved, ReadLog, RemoveProject, RevokeController,
+    SessionCounts, SessionStateCount, ShutdownAccepted, StatusReport,
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,

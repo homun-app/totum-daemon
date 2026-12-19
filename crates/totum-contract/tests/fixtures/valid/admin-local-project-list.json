@@ -1,0 +1,16 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-local-project-list",
+  "correlationId": "fixture-list-local-projects",
+  "type": "localProjectList",
+  "revision": 3,
+  "projects": [
+    {
+      "projectId": "prj.5e1d9c4b7a3028f6",
+      "label": "totum-daemon",
+      "path": "/Users/x/totum-daemon"
+    }
+  ],
+  "truncated": false
+}

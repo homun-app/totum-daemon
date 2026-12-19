@@ -23,11 +23,16 @@
 //! relay: soltanto l'impronta `SHA-256[..8]` della chiave, la stessa che la
 //! conferma del pairing mostra. Da N2 (AD-059) ogni voce porta le azioni
 //! concesse del controller, soltanto quando non sono vuote.
+//!
+//! Da N7 (AD-059) lo stesso collegamento e lo stesso thread dell'hub servono
+//! l'elenco dei progetti consentiti, che sta in [`super::projects`]: [`Job`]
+//! porta anche le sue due modifiche, e [`forward`] è l'attesa comune.
 
 use std::fmt;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use totum_contract::surface_a::{
     ChannelSummary, ControllerErrorCode, ControllerList, ControllerView, ControllerViewState,
@@ -38,6 +43,8 @@ use crate::administration::{self, AdminError, Administration, load_registry};
 use crate::controller_registry::{self, Controller, ControllerState, RegistryError, hex_lower};
 use crate::journal::Journal;
 use crate::platform::SharedRoot;
+
+use super::projects::{ProjectRefusal, ProjectWork};
 
 /// Attesa massima della risposta del thread dell'hub a una revoca: resta
 /// entro lo scambio di [`EXCHANGE_TIMEOUT`](super::EXCHANGE_TIMEOUT), così il
@@ -50,6 +57,50 @@ pub(crate) enum Job {
         controller_id: String,
         reply: mpsc::SyncSender<Result<Revoked, Refusal>>,
     },
+    /// Aggiunta di una cartella ai progetti consentiti (N7).
+    AddProject {
+        path: String,
+        label: Option<String>,
+        confirmed: bool,
+        reply: mpsc::SyncSender<Result<ProjectWork, ProjectRefusal>>,
+    },
+    /// Rimozione di una cartella dall'elenco (N7).
+    RemoveProject {
+        project_id: String,
+        reply: mpsc::SyncSender<Result<ProjectWork, ProjectRefusal>>,
+    },
+}
+
+/// Perché un lavoro non ha avuto risposta dal thread dell'hub.
+pub(crate) enum Silence {
+    /// Il thread non c'è più: la coda dei lavori non ha nessuno che la serve.
+    Gone,
+    /// Il thread è terminato dopo che il lavoro era in coda.
+    Lost,
+    /// Nessuna risposta entro l'attesa: l'esito non è noto.
+    Timeout,
+}
+
+/// Affida un lavoro al thread dell'hub e ne attende l'esito entro `wait`.
+///
+/// Senza risposta entro l'attesa l'esito non è noto — il lavoro potrebbe
+/// essere servito più tardi — e `silence` lo traduce nel rifiuto tipizzato
+/// della famiglia del lavoro.
+pub(crate) fn forward<T, R>(
+    link: &Link,
+    job: Job,
+    reply: mpsc::Receiver<Result<T, R>>,
+    wait: Duration,
+    silence: impl FnOnce(Silence) -> R,
+) -> Result<T, R> {
+    if link.jobs.send(job).is_err() {
+        return Err(silence(Silence::Gone));
+    }
+    match reply.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(silence(Silence::Timeout)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(silence(Silence::Lost)),
+    }
 }
 
 /// Esito di una revoca applicata o già in vigore.
@@ -122,12 +173,16 @@ pub(crate) fn list(shared: &SharedRoot) -> Result<ControllerList, Refusal> {
     Ok(list)
 }
 
-/// Spazio per il corpo dell'elenco: il limite del messaggio meno un margine
-/// per l'envelope, che porta identificativo e correlazione della richiesta.
-const BODY_BUDGET: usize = limits::MAX_MESSAGE_BYTES - 1024;
+/// Spazio per il corpo di un elenco verso il canale: il limite del messaggio
+/// meno un margine per l'envelope, che porta identificativi e correlazione
+/// della richiesta. Vale anche per l'elenco dei progetti
+/// ([`super::projects::list_projects`]).
+pub(super) const BODY_BUDGET: usize = limits::MAX_MESSAGE_BYTES - 1024;
 
-fn encoded_len(list: &ControllerList) -> usize {
-    serde_json::to_vec(list).map_or(usize::MAX, |bytes| bytes.len())
+/// Quanto occupa un documento del contratto una volta codificato; il massimo
+/// rappresentabile se non si codifica.
+pub(super) fn encoded_len<T: Serialize>(document: &T) -> usize {
+    serde_json::to_vec(document).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 fn view(controller: &Controller) -> ControllerView {
@@ -184,23 +239,20 @@ pub(crate) fn request_revoke(link: &Link, controller_id: &str) -> Result<Revoked
         controller_id: controller_id.to_owned(),
         reply,
     };
-    if link.jobs.send(job).is_err() {
-        return Err(Refusal::new(
+    forward(link, job, outcome, REVOKE_WAIT, |silence| match silence {
+        Silence::Gone => Refusal::new(
             ControllerErrorCode::Unavailable,
             "il thread dell'hub non è in esecuzione",
-        ));
-    }
-    match outcome.recv_timeout(REVOKE_WAIT) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(Refusal::new(
-            ControllerErrorCode::Timeout,
-            "l'hub non ha risposto: esito non noto, verifica con l'elenco dei controller",
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Refusal::new(
+        ),
+        Silence::Lost => Refusal::new(
             ControllerErrorCode::Unavailable,
             "il thread dell'hub è terminato prima di rispondere",
-        )),
-    }
+        ),
+        Silence::Timeout => Refusal::new(
+            ControllerErrorCode::Timeout,
+            "l'hub non ha risposto: esito non noto, verifica con l'elenco dei controller",
+        ),
+    })
 }
 
 /// Esegue la revoca sul thread dell'hub.

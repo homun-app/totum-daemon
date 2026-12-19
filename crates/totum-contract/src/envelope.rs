@@ -66,6 +66,17 @@ pub enum MessageType {
     RevokeController,
     ControllerRevoked,
     ControllerError,
+    /// Elenco locale, aggiunta e rimozione dei progetti consentiti con il
+    /// daemon acceso (N7, AD-059), con il rifiuto tipizzato. L'elenco ha un
+    /// nome proprio — `listLocalProjects`, non il `listProjects` del
+    /// controller — perché è un altro documento: porta i percorsi.
+    ListLocalProjects,
+    LocalProjectList,
+    AddProject,
+    ProjectAdded,
+    RemoveProject,
+    ProjectRemoved,
+    ProjectError,
     /// Arresto ordinato richiesto dal canale amministrativo (D15). Ha lo
     /// stesso nome wire del `shutdown` della superficie C, ma appartiene a
     /// un'altra superficie: la superficie dichiarata decide quale dei due è.
@@ -141,6 +152,13 @@ impl MessageType {
             Self::RevokeController => "revokeController",
             Self::ControllerRevoked => "controllerRevoked",
             Self::ControllerError => "controllerError",
+            Self::ListLocalProjects => "listLocalProjects",
+            Self::LocalProjectList => "localProjectList",
+            Self::AddProject => "addProject",
+            Self::ProjectAdded => "projectAdded",
+            Self::RemoveProject => "removeProject",
+            Self::ProjectRemoved => "projectRemoved",
+            Self::ProjectError => "projectError",
             Self::AdminShutdown => "shutdown",
             Self::ShutdownAccepted => "shutdownAccepted",
             Self::ReadLog => "readLog",
@@ -204,6 +222,13 @@ impl MessageType {
             | Self::RevokeController
             | Self::ControllerRevoked
             | Self::ControllerError
+            | Self::ListLocalProjects
+            | Self::LocalProjectList
+            | Self::AddProject
+            | Self::ProjectAdded
+            | Self::RemoveProject
+            | Self::ProjectRemoved
+            | Self::ProjectError
             | Self::AdminShutdown
             | Self::ShutdownAccepted
             | Self::ReadLog
@@ -248,6 +273,13 @@ impl MessageType {
             "revokeController" => Self::RevokeController,
             "controllerRevoked" => Self::ControllerRevoked,
             "controllerError" => Self::ControllerError,
+            "listLocalProjects" => Self::ListLocalProjects,
+            "localProjectList" => Self::LocalProjectList,
+            "addProject" => Self::AddProject,
+            "projectAdded" => Self::ProjectAdded,
+            "removeProject" => Self::RemoveProject,
+            "projectRemoved" => Self::ProjectRemoved,
+            "projectError" => Self::ProjectError,
             // `shutdown` nomina due messaggi su due superfici diverse: quello
             // della superficie A chiede l'arresto del daemon, quello della
             // superficie C l'arresto dell'adapter. Sulla superficie del
@@ -317,6 +349,11 @@ impl MessageType {
             | Self::ControllerList
             | Self::ControllerRevoked
             | Self::ControllerError
+            // Le risposte sui progetti consentiti (N7).
+            | Self::LocalProjectList
+            | Self::ProjectAdded
+            | Self::ProjectRemoved
+            | Self::ProjectError
             | Self::ShutdownAccepted
             | Self::LogRecords
             | Self::LogError
