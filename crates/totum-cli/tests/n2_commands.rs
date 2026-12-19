@@ -9,6 +9,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -18,8 +21,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use totum_daemon::administration::PROJECTS_FILE;
-use totum_daemon::identity;
-use totum_daemon::journal::Journal;
 use totum_daemon::platform;
 use totum_daemon::streaming::{self, Decoded};
 
@@ -56,20 +57,8 @@ impl Scratch {
         }
     }
 
-    fn create_state(&self) -> PathBuf {
-        let state = self.state();
-        fs::create_dir_all(&state).expect("radice di prova creabile");
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
-            .expect("permessi della radice di prova");
-        state
-    }
-
     fn initialize(&self) -> PathBuf {
-        let state = self.create_state();
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
-        state
+        harness::initialize(&self.state())
     }
 
     /// Una cartella di progetto esistente sotto la HOME di prova.
@@ -106,7 +95,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.totum().args(args).output().expect("totum eseguito")
+        harness::output(self.totum().args(args)).expect("totum eseguito")
     }
 }
 
@@ -163,20 +152,18 @@ fn entries(root: &Path) -> Vec<String> {
 
 /// Payload degli eventi del flusso presenti nel journal della radice.
 fn journal_events(state: &Path) -> Vec<String> {
-    let verified = platform::prepare_root(state).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    let shared = locked.share();
-    let (journal, _) = Journal::open(shared).expect("journal");
-    journal
-        .read_after(0, 16)
-        .expect("lettura del journal")
-        .iter()
-        .filter_map(|event| match streaming::decode(&event.payload) {
-            Ok(Decoded::Event(event)) => Some(event.payload),
-            Ok(Decoded::Foreign) => None,
-            Err(error) => panic!("evento del flusso non valido: {error}"),
-        })
-        .collect()
+    harness::read_journal(state, |journal| {
+        journal
+            .read_after(0, 16)
+            .expect("lettura del journal")
+            .iter()
+            .filter_map(|event| match streaming::decode(&event.payload) {
+                Ok(Decoded::Event(event)) => Some(event.payload),
+                Ok(Decoded::Foreign) => None,
+                Err(error) => panic!("evento del flusso non valido: {error}"),
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -425,6 +412,10 @@ fn projects_changes_are_refused_while_the_lock_is_held() {
     let id = added_id(&output);
     let before = fs::read(&projects).expect("elenco");
 
+    // La guardia è dichiarata per prima e accompagna il lock fino al
+    // rilascio: nessun figlio avviato da un'altra prova ne eredita il
+    // descrittore mentre `totum` deve riprenderlo.
+    let _forks = harness::fork_window();
     let verified = platform::prepare_root(&state).expect("radice verificata");
     let held = platform::lock(verified).expect("lock della radice");
     for args in [
@@ -443,7 +434,9 @@ fn projects_changes_are_refused_while_the_lock_is_held() {
     let output = scratch.run(&["projects"]);
     assert_eq!(code(&output), 0, "la lettura non acquisisce il lock");
     assert!(stdout(&output).contains(&id));
+    // Prima il lock, poi la guardia.
     drop(held);
+    drop(_forks);
 
     let output = scratch.run(&["projects", "remove", &id]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));

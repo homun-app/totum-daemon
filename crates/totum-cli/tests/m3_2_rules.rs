@@ -11,6 +11,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -19,8 +22,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use totum_daemon::identity;
-use totum_daemon::journal::Journal;
 use totum_daemon::platform;
 use totum_daemon::streaming::{self, Decoded};
 
@@ -61,14 +62,7 @@ impl Scratch {
 
     /// Radice inizializzata come dopo il primo avvio del daemon.
     fn initialize(&self) -> PathBuf {
-        let state = self.state();
-        fs::create_dir_all(&state).expect("radice di prova creabile");
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
-            .expect("permessi della radice di prova");
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
-        state
+        harness::initialize(&self.state())
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -78,7 +72,7 @@ impl Scratch {
             command.env("XDG_STATE_HOME", self.path.join("state"));
             command.env("XDG_CONFIG_HOME", self.path.join("config"));
         }
-        command.args(args).output().expect("totum eseguito")
+        harness::output(command.args(args)).expect("totum eseguito")
     }
 }
 
@@ -119,24 +113,23 @@ fn entries(root: &Path) -> Vec<String> {
 
 /// Quanti eventi `controllerChanged` di `local-test` portano il tipo indicato.
 fn controller_changes(state: &Path, change: &str) -> usize {
-    let verified = platform::prepare_root(state).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    let (journal, _) = Journal::open(locked.share()).expect("journal");
-    journal
-        .read_after(0, 16)
-        .expect("lettura del journal")
-        .iter()
-        .filter_map(|event| match streaming::decode(&event.payload) {
-            Ok(Decoded::Event(event)) => Some(event.payload),
-            Ok(Decoded::Foreign) => None,
-            Err(error) => panic!("evento del flusso non valido: {error}"),
-        })
-        .filter(|payload| {
-            payload.contains("\"controllerChanged\"")
-                && payload.contains("\"local-test\"")
-                && payload.contains(&format!("\"{change}\""))
-        })
-        .count()
+    harness::read_journal(state, |journal| {
+        journal
+            .read_after(0, 16)
+            .expect("lettura del journal")
+            .iter()
+            .filter_map(|event| match streaming::decode(&event.payload) {
+                Ok(Decoded::Event(event)) => Some(event.payload),
+                Ok(Decoded::Foreign) => None,
+                Err(error) => panic!("evento del flusso non valido: {error}"),
+            })
+            .filter(|payload| {
+                payload.contains("\"controllerChanged\"")
+                    && payload.contains("\"local-test\"")
+                    && payload.contains(&format!("\"{change}\""))
+            })
+            .count()
+    })
 }
 
 /// Sostituisce `controllers.json` con i byte indicati, con le protezioni che
