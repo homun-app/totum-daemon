@@ -66,6 +66,14 @@ impl Precedence {
     }
 }
 
+impl Precedence {
+    /// La versione porta un pre-rilascio: una Beta di un canale, non una
+    /// Stable.
+    pub fn is_pre_release(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
 impl PartialOrd for Precedence {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -221,5 +229,21 @@ mod tests {
         // Un pre-rilascio con più trattini è lecito: il primo separa.
         assert!(Precedence::parse("1.2.3-rc-1").is_some());
         assert!(Precedence::parse("1.2.3-a-b.c").is_some());
+    }
+
+    #[test]
+    fn only_a_version_with_a_pre_release_is_on_a_beta_channel() {
+        for version in ["0.1.0", "1.2.3", "1.2.3+build.7", "0.0.0"] {
+            assert!(!parse(version).is_pre_release(), "{version}");
+        }
+        for version in [
+            "0.1.0-beta.1",
+            "1.0.0-rc.1",
+            "1.0.0-alpha",
+            "1.2.3-rc-1",
+            "1.0.0-x.7.z.92+exp.sha.5114f85",
+        ] {
+            assert!(parse(version).is_pre_release(), "{version}");
+        }
     }
 }

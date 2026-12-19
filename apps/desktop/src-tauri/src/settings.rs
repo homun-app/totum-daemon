@@ -20,6 +20,13 @@
 //! ogni avvio, e [`Store::set_known_version`], quando la pagina si apre: mai
 //! da un cambiamento delle altre preferenze.
 //!
+//! Da DA7d porta le preferenze sugli aggiornamenti — `updates`, con il canale
+//! e il download automatico — e ciò che il processo ricorda dei controlli, che
+//! cambia soltanto da [`Store::record_update`] e [`Store::set_announced_update`]:
+//! `lastUpdateCheck`, `pendingUpdate` e `announcedUpdate`. `hookVersion` è la
+//! versione dell'applicazione che ha composto la copia dell'hook di Claude Code
+//! ([`Store::set_hook_version`]).
+//!
 //! La lingua dell'interfaccia è decisa qui, in un solo posto, perché la webview
 //! e i testi nativi — menu dell'icona, titoli delle finestre, notifiche —
 //! devono dire la stessa cosa: con `system` si usa la prima lingua preferita
@@ -34,6 +41,8 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+use crate::updater::Channel;
 
 /// Nome del documento nella cartella di configurazione dell'applicazione.
 pub const FILE: &str = "settings.json";
@@ -109,6 +118,41 @@ impl Default for NotificationPreferences {
     }
 }
 
+/// Le preferenze sugli aggiornamenti (DA7d): il canale e il download
+/// automatico. Ciò che il processo ricorda dei controlli sta accanto, nel
+/// documento, e cambia soltanto dai comandi suoi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePreferences {
+    /// `stable` oppure `beta`.
+    #[serde(default)]
+    pub channel: Channel,
+    /// Scaricare e verificare l'aggiornamento appena un controllo lo trova.
+    #[serde(default = "yes")]
+    pub auto_download: bool,
+}
+
+/// Il canale predefinito.
+impl Default for Channel {
+    fn default() -> Self {
+        Self::Stable
+    }
+}
+
+/// Stable, con il download automatico.
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            channel: Channel::Stable,
+            auto_download: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// Le preferenze persistite.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,10 +174,32 @@ pub struct Settings {
     pub installed_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_at_ms: Option<u64>,
+    /// Le preferenze sugli aggiornamenti (DA7d).
+    #[serde(default)]
+    pub updates: UpdatePreferences,
+    /// Quando è riuscito l'ultimo controllo degli aggiornamenti (DA7d), in
+    /// millisecondi dall'epoca; `None` se non c'è mai stato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check: Option<u64>,
+    /// La versione di un aggiornamento trovato da un controllo e non ancora
+    /// installata (DA7d): al lancio si cerca di nuovo, perché i byte del
+    /// pacchetto non sopravvivono alla chiusura.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_update: Option<String>,
+    /// La versione il cui pacchetto pronto è già stata annunciata con una
+    /// notifica (DA7d): una volta per versione, finché resta da installare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_update: Option<String>,
+    /// La versione dell'applicazione che ha composto la copia dell'hook di
+    /// Claude Code nel marketplace locale (DA7d): diversa da quella in
+    /// esecuzione, la riga di Agents lo dice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_version: Option<String>,
 }
 
 /// I valori iniziali: inglese, aspetto di sistema, tutto acceso, benvenuto in
-/// attesa, nessuna versione nota.
+/// attesa, nessuna versione nota, aggiornamenti da Stable con il download
+/// automatico.
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -145,26 +211,32 @@ impl Default for Settings {
             known_version: None,
             installed_version: None,
             installed_at_ms: None,
+            updates: UpdatePreferences::default(),
+            last_update_check: None,
+            pending_update: None,
+            announced_update: None,
+            hook_version: None,
         }
     }
 }
 
 /// Ciò che la webview manda per cambiare le preferenze: tutto tranne lo
 /// schema, che mette il processo, e tranne ciò che cambia soltanto dai
-/// comandi suoi — il primo avvio e ciò che la pagina «What's new» ricorda —,
-/// che nessuna finestra riscrive per sbaglio: [`Self::into_settings`] li
-/// porta avanti da `kept`.
+/// comandi suoi — il primo avvio, ciò che la pagina «What's new» ricorda e ciò
+/// che gli aggiornamenti ricordano —, che nessuna finestra riscrive per
+/// sbaglio: [`Self::into_settings`] li porta avanti da `kept`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
     pub language: Language,
     pub appearance: Appearance,
     pub notifications: NotificationPreferences,
+    pub updates: UpdatePreferences,
 }
 
 impl SettingsPatch {
-    /// Le preferenze dal cambiamento, con lo stato del primo avvio e la
-    /// versione nota e installata come sono in `kept`.
+    /// Le preferenze dal cambiamento, con lo stato del primo avvio, le versioni
+    /// ricordate e lo stato dei controlli come sono in `kept`.
     pub fn into_settings(self, kept: &Settings) -> Settings {
         Settings {
             schema_version: SCHEMA_VERSION,
@@ -175,6 +247,11 @@ impl SettingsPatch {
             known_version: kept.known_version.clone(),
             installed_version: kept.installed_version.clone(),
             installed_at_ms: kept.installed_at_ms,
+            updates: self.updates,
+            last_update_check: kept.last_update_check,
+            pending_update: kept.pending_update.clone(),
+            announced_update: kept.announced_update.clone(),
+            hook_version: kept.hook_version.clone(),
         }
     }
 }
@@ -197,6 +274,8 @@ pub struct SettingsView {
     /// La versione le cui note sono state viste non è quella in esecuzione:
     /// la voce «What's new» porta il puntino.
     pub whats_new_unseen: bool,
+    /// Il canale e il download automatico (DA7d).
+    pub updates: UpdatePreferences,
 }
 
 impl SettingsView {
@@ -210,6 +289,7 @@ impl SettingsView {
             effective_language: effective_language(settings.language, &system).to_owned(),
             system_languages: system,
             whats_new_unseen: settings.whats_new_pending(crate::VERSION),
+            updates: settings.updates,
         }
     }
 }
@@ -253,6 +333,20 @@ impl Settings {
         settings.installed_at_ms = object
             .get("installedAtMs")
             .and_then(serde_json::Value::as_u64);
+        // DA7d: le preferenze sugli aggiornamenti e ciò che il processo ricorda
+        // dei controlli e della copia dell'hook, letti allo stesso modo.
+        if let Some(updates) = object.get("updates").and_then(|value| value.as_object()) {
+            settings.updates.channel =
+                known(updates, "channel").unwrap_or(settings.updates.channel);
+            settings.updates.auto_download =
+                flag(updates, "autoDownload").unwrap_or(settings.updates.auto_download);
+        }
+        settings.last_update_check = object
+            .get("lastUpdateCheck")
+            .and_then(serde_json::Value::as_u64);
+        settings.pending_update = text(object, "pendingUpdate");
+        settings.announced_update = text(object, "announcedUpdate");
+        settings.hook_version = text(object, "hookVersion");
         if let Some(notifications) = object
             .get("notifications")
             .and_then(|value| value.as_object())
@@ -632,6 +726,55 @@ impl Store {
         settings.save(&self.path)?;
         Ok(Some(self.replace(settings)))
     }
+
+    /// Un controllo degli aggiornamenti è finito (DA7d): `checked_at_ms` è
+    /// l'istante di quello riuscito — `None` lascia il precedente — e
+    /// `pending` la versione trovata e non installata, se c'è. Senza più
+    /// niente da installare si dimentica anche l'annuncio già fatto. `None` se
+    /// non c'era nulla da cambiare.
+    pub fn record_update(
+        &self,
+        checked_at_ms: Option<u64>,
+        pending: Option<&str>,
+    ) -> io::Result<Option<SettingsView>> {
+        let mut settings = self.current();
+        if checked_at_ms.is_none() && settings.pending_update.as_deref() == pending {
+            return Ok(None);
+        }
+        if let Some(checked_at_ms) = checked_at_ms {
+            settings.last_update_check = Some(checked_at_ms);
+        }
+        settings.pending_update = pending.map(str::to_owned);
+        if pending.is_none() {
+            settings.announced_update = None;
+        }
+        settings.save(&self.path)?;
+        Ok(Some(self.replace(settings)))
+    }
+
+    /// Il pacchetto pronto di una versione è stato annunciato con una
+    /// notifica (DA7d). `None` se lo era già.
+    pub fn set_announced_update(&self, version: Option<&str>) -> io::Result<Option<SettingsView>> {
+        let mut settings = self.current();
+        if settings.announced_update.as_deref() == version {
+            return Ok(None);
+        }
+        settings.announced_update = version.map(str::to_owned);
+        settings.save(&self.path)?;
+        Ok(Some(self.replace(settings)))
+    }
+
+    /// La copia dell'hook di Claude Code è stata composta da questa versione
+    /// dell'applicazione (DA7d). `None` se lo era già.
+    pub fn set_hook_version(&self, version: &str) -> io::Result<Option<SettingsView>> {
+        let mut settings = self.current();
+        if settings.hook_version.as_deref() == Some(version) {
+            return Ok(None);
+        }
+        settings.hook_version = Some(version.to_owned());
+        settings.save(&self.path)?;
+        Ok(Some(self.replace(settings)))
+    }
 }
 
 /// Che cosa l'avvio ha trovato confrontando la versione in esecuzione con
@@ -670,9 +813,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Appearance, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences, Observed,
-        Onboarding, Settings, SettingsPatch, SettingsView, Store, effective_language,
-        primary_subtag, system_languages,
+        Appearance, Channel, DEFAULT_LANGUAGE, FILE, INSTALLED, Language, NotificationPreferences,
+        Observed, Onboarding, Settings, SettingsPatch, SettingsView, Store, UpdatePreferences,
+        effective_language, primary_subtag, system_languages,
     };
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -717,6 +860,13 @@ mod tests {
         assert!(settings.notifications.agent_wont_start);
         assert!(settings.notifications.daemon_stopped);
         assert_eq!(settings.onboarding, Onboarding::Pending);
+        // DA7d: Stable e download automatico; nessun controllo ancora.
+        assert_eq!(settings.updates.channel, Channel::Stable);
+        assert!(settings.updates.auto_download);
+        assert_eq!(settings.last_update_check, None);
+        assert_eq!(settings.pending_update, None);
+        assert_eq!(settings.announced_update, None);
+        assert_eq!(settings.hook_version, None);
     }
 
     #[test]
@@ -730,22 +880,33 @@ mod tests {
                 "language": "it",
                 "appearance": "dark",
                 "notifications": { "agentWontStart": false, "daemonStopped": true },
-                "onboarding": "pending"
+                "onboarding": "pending",
+                "updates": { "channel": "stable", "autoDownload": true }
             })
         );
         assert!(italian().to_json().ends_with("}\n"));
         // La webview riceve gli stessi nomi, più ciò che serve a mostrarli. Il
-        // primo avvio e ciò che «What's new» ricorda restano quelli che sono.
+        // primo avvio, ciò che «What's new» ricorda e ciò che gli aggiornamenti
+        // ricordano restano quelli che sono.
+        let updates = UpdatePreferences {
+            channel: Channel::Beta,
+            auto_download: false,
+        };
         let patch = SettingsPatch {
             language: Language::System,
             appearance: Appearance::Light,
             notifications: NotificationPreferences::default(),
+            updates,
         };
         let done = patch.into_settings(&Settings {
             onboarding: Onboarding::Done,
             known_version: Some("0.1.0".to_owned()),
             installed_version: Some("0.1.0".to_owned()),
             installed_at_ms: Some(5),
+            last_update_check: Some(7),
+            pending_update: Some("0.2.0".to_owned()),
+            announced_update: Some("0.2.0".to_owned()),
+            hook_version: Some("0.1.0".to_owned()),
             ..Settings::default()
         });
         assert_eq!(done.schema_version, 1);
@@ -754,6 +915,14 @@ mod tests {
         assert_eq!(done.installed_version.as_deref(), Some("0.1.0"));
         assert_eq!(done.installed_at_ms, Some(5));
         assert_eq!(done.language, Language::System);
+        assert_eq!(done.updates, updates);
+        assert_eq!(done.last_update_check, Some(7));
+        assert_eq!(done.pending_update.as_deref(), Some("0.2.0"));
+        assert_eq!(done.announced_update.as_deref(), Some("0.2.0"));
+        assert_eq!(done.hook_version.as_deref(), Some("0.1.0"));
+        // Sul filo: il canale in minuscolo, e il download automatico.
+        let json = serde_json::to_value(updates).expect("serializzabile");
+        assert_eq!(json, json!({ "channel": "beta", "autoDownload": false }));
         let view = SettingsView {
             language: Language::System,
             appearance: Appearance::Light,
@@ -762,6 +931,7 @@ mod tests {
             effective_language: "it".to_owned(),
             system_languages: vec!["fr".to_owned(), "it-IT".to_owned()],
             whats_new_unseen: false,
+            updates,
         };
         let json = serde_json::to_value(&view).expect("serializzabile");
         assert_eq!(json["language"], "system");
@@ -771,6 +941,10 @@ mod tests {
         assert_eq!(json["systemLanguages"], json!(["fr", "it-IT"]));
         assert_eq!(json["onboarding"], "done");
         assert_eq!(json["whatsNewUnseen"], false);
+        assert_eq!(
+            json["updates"],
+            json!({ "channel": "beta", "autoDownload": false })
+        );
         // Ciò che DA7c ricorda entra nel documento soltanto quando c'è.
         let known = Settings {
             known_version: Some("0.1.0".to_owned()),
@@ -1023,7 +1197,7 @@ mod tests {
             std::fs::read_to_string(&path).expect("documento"),
             "{\n  \"schemaVersion\": 1,\n  \"language\": \"en\",\n  \"appearance\": \"system\",\n  \
              \"notifications\": {\n    \"agentWontStart\": true,\n    \"daemonStopped\": true\n  },\n  \
-             \"onboarding\": \"done\"\n}\n"
+             \"onboarding\": \"done\",\n  \"updates\": {\n    \"channel\": \"stable\",\n    \"autoDownload\": true\n  }\n}\n"
         );
         assert_eq!(
             Store::load(path.clone()).view().onboarding,
@@ -1097,6 +1271,63 @@ mod tests {
         assert_eq!(none, Settings::default());
         let absent = Settings::parse(br#"{"schemaVersion":1,"notifications":null}"#);
         assert_eq!(absent, Settings::default());
+        // DA7d: gli aggiornamenti si leggono allo stesso modo — un canale che
+        // non c'è e un campo non booleano valgono i valori iniziali, per quel
+        // campo soltanto — e ciò che i controlli ricordano è testo o un istante.
+        let updates = Settings::parse(
+            br#"{"schemaVersion":1,"updates":{"channel":"beta","autoDownload":false},"lastUpdateCheck":42,"pendingUpdate":"1.2.0","announcedUpdate":"1.2.0","hookVersion":"0.1.0"}"#,
+        );
+        assert_eq!(updates.updates.channel, Channel::Beta);
+        assert!(!updates.updates.auto_download);
+        assert_eq!(updates.last_update_check, Some(42));
+        assert_eq!(updates.pending_update.as_deref(), Some("1.2.0"));
+        assert_eq!(updates.announced_update.as_deref(), Some("1.2.0"));
+        assert_eq!(updates.hook_version.as_deref(), Some("0.1.0"));
+        let initial = UpdatePreferences {
+            channel: Channel::Stable,
+            auto_download: true,
+        };
+        for document in [
+            json!({ "schemaVersion": 1, "updates": { "channel": "nightly", "autoDownload": "yes", "future": 1 } }),
+            json!({ "schemaVersion": 1, "updates": "on" }),
+            json!({ "schemaVersion": 1, "updates": null }),
+            json!({ "schemaVersion": 1, "updates": {} }),
+            json!({ "schemaVersion": 1, "updates": { "channel": "Beta" } }),
+        ] {
+            let settings = Settings::parse(document.to_string().as_bytes());
+            assert_eq!(settings.updates, initial, "{document}");
+        }
+        // Un campo che manca lascia il valore iniziale, gli altri si leggono.
+        let beta = Settings::parse(br#"{"schemaVersion":1,"updates":{"channel":"beta"}}"#);
+        assert_eq!(
+            beta.updates,
+            UpdatePreferences {
+                channel: Channel::Beta,
+                auto_download: true,
+            }
+        );
+        let manual = Settings::parse(br#"{"schemaVersion":1,"updates":{"autoDownload":false}}"#);
+        assert_eq!(
+            manual.updates,
+            UpdatePreferences {
+                channel: Channel::Stable,
+                auto_download: false,
+            }
+        );
+        for document in [
+            json!({ "schemaVersion": 1, "lastUpdateCheck": "ieri" }),
+            json!({ "schemaVersion": 1, "lastUpdateCheck": -1 }),
+            json!({ "schemaVersion": 1, "lastUpdateCheck": 1.5 }),
+            json!({ "schemaVersion": 1, "pendingUpdate": "  " }),
+            json!({ "schemaVersion": 1, "announcedUpdate": 3 }),
+            json!({ "schemaVersion": 1, "hookVersion": [] }),
+        ] {
+            let settings = Settings::parse(document.to_string().as_bytes());
+            assert_eq!(settings.last_update_check, None, "{document}");
+            assert_eq!(settings.pending_update, None, "{document}");
+            assert_eq!(settings.announced_update, None, "{document}");
+            assert_eq!(settings.hook_version, None, "{document}");
+        }
     }
 
     #[test]
@@ -1110,7 +1341,7 @@ mod tests {
             std::fs::read_to_string(&path).expect("documento"),
             "{\n  \"schemaVersion\": 1,\n  \"language\": \"it\",\n  \"appearance\": \"dark\",\n  \
              \"notifications\": {\n    \"agentWontStart\": false,\n    \"daemonStopped\": true\n  },\n  \
-             \"onboarding\": \"pending\"\n}\n"
+             \"onboarding\": \"pending\",\n  \"updates\": {\n    \"channel\": \"stable\",\n    \"autoDownload\": true\n  }\n}\n"
         );
         // Soltanto il documento resta nella cartella: nessun temporaneo.
         let mut names: Vec<String> = std::fs::read_dir(&directory)
@@ -1171,6 +1402,133 @@ mod tests {
             .expect("scrittura oltre il temporaneo");
         assert_eq!(Settings::load(&path), Settings::default());
         std::fs::remove_dir_all(directory.parent().expect("cartella di prova")).ok();
+    }
+
+    #[test]
+    fn what_the_update_checks_remember_is_written_only_by_its_own_commands() {
+        const DAY: u64 = 86_400_000;
+        let directory = scratch();
+        let path = directory.join(FILE);
+        let store = Store::load(path.clone());
+        let initial = UpdatePreferences {
+            channel: Channel::Stable,
+            auto_download: true,
+        };
+
+        // Un controllo riuscito senza aggiornamenti: la data si scrive.
+        let view = store
+            .record_update(Some(10 * DAY), None)
+            .expect("scrittura")
+            .expect("cambiato");
+        assert_eq!(view.updates, initial);
+        let written = Store::load(path.clone()).current();
+        assert_eq!(written.last_update_check, Some(10 * DAY));
+        assert_eq!(written.pending_update, None);
+        // L'istante sta nel documento dopo le preferenze, col suo nome.
+        let document = std::fs::read_to_string(&path).expect("documento");
+        assert!(
+            document.contains(r#""lastUpdateCheck": 864000000"#),
+            "{document}"
+        );
+        assert!(document.contains(r#""autoDownload": true"#), "{document}");
+
+        // Un aggiornamento trovato e non installato: la versione si ricorda,
+        // senza toccare la data.
+        store
+            .record_update(None, Some("1.2.0"))
+            .expect("scrittura")
+            .expect("cambiato");
+        let found = store.current();
+        assert_eq!(found.last_update_check, Some(10 * DAY));
+        assert_eq!(found.pending_update.as_deref(), Some("1.2.0"));
+        // Ripeterlo non è un cambiamento: nulla si scrive.
+        std::fs::write(&path, "rovinato").expect("documento rovinato");
+        assert_eq!(
+            store.record_update(None, Some("1.2.0")).expect("scrittura"),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("intatto"), "rovinato");
+
+        // Il pacchetto pronto viene annunciato una volta per versione.
+        let announced = store
+            .set_announced_update(Some("1.2.0"))
+            .expect("scrittura")
+            .expect("cambiato");
+        assert_eq!(announced.updates, initial);
+        assert_eq!(store.current().announced_update.as_deref(), Some("1.2.0"));
+        assert_eq!(
+            store
+                .set_announced_update(Some("1.2.0"))
+                .expect("scrittura"),
+            None
+        );
+        assert_eq!(
+            Store::load(path.clone())
+                .current()
+                .announced_update
+                .as_deref(),
+            Some("1.2.0")
+        );
+
+        // Il controllo che non trova più nulla fa dimenticare sia l'aggiornamento
+        // sia l'annuncio; la data è quella nuova.
+        store
+            .record_update(Some(11 * DAY), None)
+            .expect("scrittura")
+            .expect("cambiato");
+        let current = store.current();
+        assert_eq!(current.last_update_check, Some(11 * DAY));
+        assert_eq!(current.pending_update, None);
+        assert_eq!(current.announced_update, None);
+        // L'annuncio si può dimenticare da sé.
+        store
+            .record_update(Some(12 * DAY), Some("1.3.0"))
+            .expect("scrittura");
+        store
+            .set_announced_update(Some("1.3.0"))
+            .expect("scrittura")
+            .expect("cambiato");
+        store
+            .set_announced_update(None)
+            .expect("scrittura")
+            .expect("cambiato");
+        assert_eq!(store.current().announced_update, None);
+        assert_eq!(store.current().pending_update.as_deref(), Some("1.3.0"));
+
+        // La copia dell'hook è di una versione: cambiare le preferenze non la
+        // tocca, e cambiare versione la riscrive.
+        store
+            .set_hook_version("0.1.0")
+            .expect("scrittura")
+            .expect("cambiato");
+        assert_eq!(store.current().hook_version.as_deref(), Some("0.1.0"));
+        assert_eq!(store.set_hook_version("0.1.0").expect("scrittura"), None);
+        let patch = SettingsPatch {
+            language: Language::It,
+            appearance: Appearance::Light,
+            notifications: NotificationPreferences::default(),
+            updates: UpdatePreferences {
+                channel: Channel::Beta,
+                auto_download: false,
+            },
+        };
+        let changed = patch.into_settings(&store.current());
+        assert_eq!(changed.updates.channel, Channel::Beta);
+        assert!(!changed.updates.auto_download);
+        assert_eq!(changed.hook_version.as_deref(), Some("0.1.0"));
+        assert_eq!(changed.pending_update.as_deref(), Some("1.3.0"));
+        assert_eq!(changed.last_update_check, Some(12 * DAY));
+
+        // Un documento che non si può scrivere non cambia le preferenze.
+        let blocked = directory.join("config");
+        std::fs::write(&blocked, b"non una cartella").expect("file al posto della cartella");
+        let blocked = Store::load(blocked.join(FILE));
+        assert!(blocked.record_update(Some(1), Some("9.9.9")).is_err());
+        assert!(blocked.set_announced_update(Some("9.9.9")).is_err());
+        assert!(blocked.set_hook_version("9.9.9").is_err());
+        assert_eq!(blocked.current(), Settings::default());
+
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]

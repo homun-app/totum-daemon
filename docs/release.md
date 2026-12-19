@@ -146,7 +146,7 @@ Per ripetere la pubblicazione — un asset sostituito a mano, un run da rifare �
 - `stable.json` descrive la release pubblicata più recente il cui tag non è né `-beta.N` né `-rc.N`; `beta.json` la più recente in assoluto, Beta o Stable. Chi sta su una Beta riceve anche la Stable che la supera — nel semver `1.0.0` viene dopo `1.0.0-beta.3` —; chi sta su Stable non riceve mai una Beta.
 - L'ordine di pubblicazione non conta: i canali si ricalcolano ogni volta sull'elenco delle release pubblicate. Pubblicare una Beta più vecchia della Stable corrente non cambia `beta.json`.
 - Le chiavi di `platforms` nominano anche il formato, così un'installazione da `.deb` non riceve mai l'AppImage: `darwin-aarch64-app`, `darwin-x86_64-app`, `windows-x86_64-nsis`, `linux-x86_64-appimage`, `linux-x86_64-deb`.
-- Ogni firma dichiara, nel commento fidato, la versione per cui è stata fatta: è ciò che `tauri signer sign --app-version` lega alla firma, e il workflow lo pretende in ogni artefatto. L'updater dell'applicazione (DA7d) potrà pretendere a sua volta che la versione del manifest sia quella della firma.
+- Ogni firma dichiara, nel commento fidato, la versione per cui è stata fatta: è ciò che `tauri signer sign --app-version` lega alla firma, e il workflow lo pretende in ogni artefatto. L'updater dell'applicazione lo pretende a sua volta (DA7d, AD-064: `plugins.updater.requireSignedVersion` è acceso) e rifiuta come non verificato un aggiornamento la cui versione annunciata non è quella firmata.
 
 ## Quando qualcosa si ferma
 

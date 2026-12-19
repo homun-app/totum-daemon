@@ -82,7 +82,7 @@ pub struct Plural {
     pub body_other: String,
 }
 
-/// Le notifiche di DA3 e di DA7c.
+/// Le notifiche di DA3, DA7c e DA7d.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notices {
@@ -91,6 +91,8 @@ pub struct Notices {
     pub phone_waiting: Text,
     /// Una versione nuova è installata (DA7c).
     pub installed: Text,
+    /// Un aggiornamento è scaricato e verificato (DA7d).
+    pub update_ready: Text,
 }
 
 /// Il tratto di file di lingua che serve al processo Rust; le altre sezioni
@@ -259,6 +261,8 @@ mod tests {
                 &labels.notifications.phone_waiting.body,
                 &labels.notifications.installed.title,
                 &labels.notifications.installed.body,
+                &labels.notifications.update_ready.title,
+                &labels.notifications.update_ready.body,
             ] {
                 assert!(!text.trim().is_empty(), "{labels:?}");
             }
@@ -332,12 +336,16 @@ mod tests {
             assert!(notices.phone_waiting.body.contains("{{code}}"));
             // La versione installata porta la versione nel titolo.
             assert!(notices.installed.title.contains("{{version}}"));
+            // L'aggiornamento pronto porta la versione nel corpo; il titolo no.
+            assert!(notices.update_ready.body.contains("{{version}}"));
+            assert!(!notices.update_ready.title.contains("{{"));
             // Le notifiche senza dati non hanno segnaposto.
             for text in [
                 &notices.daemon_stopped.title,
                 &notices.daemon_stopped.body,
                 &notices.phone_waiting.title,
                 &notices.installed.body,
+                &notices.update_ready.title,
             ] {
                 assert!(!text.contains("{{"), "{text}");
             }

@@ -32,7 +32,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use totum_daemon::platform;
-use totum_desktop::agents::{self, Agent, Places};
+use totum_desktop::VERSION;
+use totum_desktop::agents::{self, Agent, Hook, Places};
 use totum_desktop::daemon::{self, CommandError, DaemonView, ErrorKind, Monitor, Step, phase};
 
 const CHILD: &str = "TOTUM_DA4B_AGENTS_CHILD";
@@ -111,12 +112,14 @@ fn agents_connect_and_disconnect_with_the_daemon_restarted_and_a_fake_claude() {
         "socket file: ",
         "entry claude-code: --claude ",
         "scan: claude-code configured, 3 changes to disconnect",
+        "hook refreshed; claude commands 2",
         "connect zcode: running",
         "entry zcode: --node ",
         "running: adapters [",
         "stop: stopped",
         "disconnect claude-code: stopped",
         "claude commands 4",
+        "hook refresh without claude-code: false",
         "disconnect zcode: stopped",
         "adapters: []",
         "failed step: Plugin / PluginCommand / Plugin \"totum\" not found",
@@ -225,7 +228,7 @@ fn child() {
     };
 
     // 1. Senza radice di stato: gli strumenti ci sono, nessuno è collegato.
-    let scan = agents::scan(&places).expect("lettura");
+    let scan = agents::scan(&places, None).expect("lettura");
     let [claude_code, zcode] = [&scan.agents[0], &scan.agents[1]];
     println!(
         "scan without a root: claude-code found, {} changes; zcode found, {} change",
@@ -313,7 +316,7 @@ fn child() {
     );
     assert_eq!(document["schemaVersion"], 2);
 
-    let scan = agents::scan(&places).expect("lettura");
+    let scan = agents::scan(&places, None).expect("lettura");
     println!(
         "scan: claude-code configured, {} changes to disconnect",
         scan.agents[0].disconnect.len()
@@ -328,6 +331,58 @@ fn child() {
         scan.agents[0].disconnect[0].text,
         format!("{claude_path} plugin uninstall totum@totum-local --scope user --json")
     );
+
+    // 4b. DA7d: la copia dell'hook è di questa versione; cambiata, è vecchia
+    //     anche se il documento ricorda questa versione; rinfrescarla ricompone
+    //     il marketplace dal pacchetto senza passare da `claude` e senza
+    //     toccare la voce. ZCode non ha hook e non ne dice nulla.
+    assert_eq!(
+        agents::scan(&places, Some(VERSION))
+            .expect("lettura")
+            .agents[0]
+            .hook,
+        Some(Hook::Current)
+    );
+    assert_eq!(
+        agents::scan(&places, Some(VERSION))
+            .expect("lettura")
+            .agents[1]
+            .hook,
+        None
+    );
+    std::fs::write(&hook, "#!/bin/sh\necho vecchio\n").expect("una copia vecchia");
+    assert_eq!(
+        agents::scan(&places, Some(VERSION))
+            .expect("lettura")
+            .agents[0]
+            .hook,
+        Some(Hook::Stale {
+            version: Some(VERSION.to_owned())
+        })
+    );
+    assert_eq!(
+        agents::scan(&places, None).expect("lettura").agents[0].hook,
+        Some(Hook::Stale { version: None })
+    );
+    assert!(agents::refresh_hook(&places).expect("rinfresco"));
+    assert_eq!(
+        std::fs::read(&hook).expect("hook rinfrescato"),
+        std::fs::read(adapters.join("totum-claude-hook")).expect("hook del pacchetto")
+    );
+    assert_eq!(claude_commands(), 2, "rinfrescare non passa da `claude`");
+    assert_eq!(
+        entry(&adapters_document(), "claude-code").expect("voce")["revision"],
+        1,
+        "la voce non si tocca"
+    );
+    assert_eq!(
+        agents::scan(&places, Some(VERSION))
+            .expect("lettura")
+            .agents[0]
+            .hook,
+        Some(Hook::Current)
+    );
+    println!("hook refreshed; claude commands {}", claude_commands());
 
     // 5. ZCode: soltanto la voce, con l'Elettrone come runtime.
     let view =
@@ -391,6 +446,13 @@ fn child() {
         ]
     );
     assert!(entry(&adapters_document(), "claude-code").is_none());
+    // DA7d: senza Claude Code collegato non c'è alcuna copia da rinfrescare.
+    assert!(!agents::refresh_hook(&places).expect("rinfresco"));
+    println!(
+        "hook refresh without claude-code: false; claude commands {}",
+        claude_commands()
+    );
+    assert_eq!(claude_commands(), 4);
 
     let view =
         agents::disconnect(&monitor, &places, Agent::ZCode, never).expect("scollegamento di ZCode");

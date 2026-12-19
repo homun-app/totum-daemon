@@ -52,6 +52,21 @@ tauri-plugin-clipboard-manager = "2"
 # `objc2-core-foundation` e `block2`: `SMAppService` non li usa e non si
 # compilano. Su Linux nessuna dipendenza: il file `autostart/totum.desktop` è
 # testo.
+# DA7d (AD-064): gli aggiornamenti dell'applicazione — controllo dei canali,
+# download e verifica della firma minisign, installazione — con il plugin
+# ufficiale di Tauri, della stessa serie 2 degli altri, con le feature
+# predefinite (`rustls-tls`, `system-proxy`, `zip`). Lo usa il processo Rust
+# dai comandi `update_check`, `update_download` e `update_install`: la webview
+# non ne ha il permesso, la capability resta `core:default` e nessun pacchetto
+# JavaScript si aggiunge.
+tauri-plugin-updater = "2.14"
+
+# DA7d (AD-064): l'applicazione finta di Tauri su cui la prova del backend vero
+# fa girare il plugin con una chiave generata nella prova stessa. È la stessa
+# `tauri` già dipendenza, con la sua feature `test`, che non aggiunge crate.
+[dev-dependencies]
+tauri = { version = "2.13", features = ["test"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-service-management = { version = "0.3", default-features = false, features = [
     "SMAppService",

@@ -4,8 +4,10 @@ import {
   claudeCode,
   connectedClaudeCode,
   connectedZCode,
+  currentHook,
   missingClaudeCode,
   runningWith,
+  staleHook,
   unavailable,
   unsupported,
   zcode,
@@ -407,5 +409,36 @@ describe("pagina Agents in italiano", () => {
     ]) {
       expect(dialog, text).toContain(text);
     }
+  });
+});
+
+describe("copia dell'hook di Claude Code (DA7d)", () => {
+  it("una copia di una versione precedente lo dice e invita a ricollegare", () => {
+    const html = page([staleHook, connectedZCode], {
+      view: runningWith({ claudeCode: "ready", zcode: "ready" }),
+    });
+    expect(html).toContain("Hook from version 0.1.0.");
+    expect(html).toContain(">Reconnect to update it.</button>");
+    // Senza una versione ricordata, lo dice lo stesso.
+    const unknown = page([{ ...staleHook, hook: { state: "stale", version: null } }, connectedZCode]);
+    expect(unknown).toContain("Hook from an older version.");
+    expect(unknown).toContain(">Reconnect to update it.</button>");
+  });
+
+  it("con la copia di questa versione, o senza hook, non c'è nulla da dire", () => {
+    for (const rows of [
+      [currentHook, connectedZCode],
+      [connectedClaudeCode, connectedZCode],
+      [claudeCode, zcode],
+    ]) {
+      const html = page(rows, { view: runningWith({ claudeCode: "ready", zcode: "ready" }) });
+      expect(html, JSON.stringify(rows[0]?.id)).not.toContain("Hook from");
+      expect(html).not.toContain("Reconnect to update it.");
+    }
+  });
+
+  it("un'azione lunga spegne anche «Reconnect»", () => {
+    const html = page([staleHook], { busy: { agent: "claude-code", action: "disconnect" } });
+    expect(html).toContain('class="linkbutton" disabled="">Reconnect to update it.</button>');
   });
 });

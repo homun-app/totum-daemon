@@ -28,7 +28,9 @@
     "empty": {
       "stopped": "The daemon is not running.",
       "hint": "Start the daemon to see your sessions, phones and agents."
-    }
+    },
+    "updateReady": "Update ready · {{version}}",
+    "restartToUpdate": "Restart to update"
   },
   "daemon": {
     "label": "Daemon",
@@ -206,6 +208,9 @@
     "lookingFor": "Looking for another tool? New integrations appear in What's new.",
     "rescan": "Rescan",
     "openDiagnostics": "Diagnostics",
+    "hookStale": "Hook from version {{version}}.",
+    "hookStaleUnknown": "Hook from an older version.",
+    "hookReconnect": "Reconnect to update it.",
     "scanning": "Looking for the agents on this computer…",
     "unavailableNow": "The agents on this computer are not available right now.",
     "sheet": {
@@ -275,6 +280,60 @@
       "connected": "Connected",
       "supported": "Supported",
       "notInstalled": "It isn't installed on this computer."
+    }
+  },
+  "updates": {
+    "title": "Updates",
+    "ready": {
+      "title": "Version {{version}} is ready",
+      "body": "Downloaded and verified. The daemon restarts too; phones reconnect on their own.",
+      "action": "Restart to update"
+    },
+    "available": {
+      "title": "Version {{version}} is available",
+      "action": "Download"
+    },
+    "autoDownload": "Download updates automatically",
+    "channel": {
+      "label": "Channel",
+      "stable": "Stable",
+      "beta": "Beta",
+      "onBeta": "You're on a Beta. You'll move to Stable with the next Stable release."
+    },
+    "installed": "Installed {{version}}",
+    "checkedNever": "never checked",
+    "checkedNow": "checked just now",
+    "checked": {
+      "minutes_one": "checked {{count}} minute ago",
+      "minutes_other": "checked {{count}} minutes ago",
+      "hours_one": "checked {{count}} hour ago",
+      "hours_other": "checked {{count}} hours ago",
+      "days_one": "checked {{count}} day ago",
+      "days_other": "checked {{count}} days ago"
+    },
+    "checking": "Checking…",
+    "checkNow": "Check now",
+    "downloading": {
+      "percent": "Downloading version {{version}}… {{percent}}%",
+      "size": "Downloading version {{version}}… {{received}}"
+    },
+    "installing": "Installing the update… Totum restarts on its own.",
+    "daemonMismatch": "Daemon version {{version}} doesn't match. Restart Totum to update it.",
+    "unavailable": {
+      "notInstalled": "Updates are available in the installed app.",
+      "diskImage": "Move Totum to the Applications folder to enable updates.",
+      "translocated": "Move Totum to the Applications folder to enable updates.",
+      "notApplications": "Move Totum to the Applications folder to enable updates.",
+      "noKey": "Update checks are off in this build."
+    },
+    "errors": {
+      "network": "Can't reach the update server. Check your connection and try again.",
+      "unverified": "The update couldn't be verified, so nothing was installed.",
+      "daemonNotStopped": "The daemon didn't stop. Nothing was installed.",
+      "installFailed": "The update couldn't be installed. Totum keeps running this version.",
+      "authentication": "The update needs your password to install.",
+      "unsupported": "Updates aren't available for this system.",
+      "internal": "The update didn't complete. Try again."
     }
   },
   "diagnosticsPage": {
@@ -497,6 +556,10 @@
     "installed": {
       "title": "Totum {{version}} is installed",
       "body": "See what's new"
+    },
+    "updateReady": {
+      "title": "Update ready",
+      "body": "Totum {{version}} installs when you restart. No session is lost."
     }
   },
   "settings": {

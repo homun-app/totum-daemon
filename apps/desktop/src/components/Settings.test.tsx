@@ -4,6 +4,7 @@ import { failed, foreign, off, on, partial, requiresApproval, development } from
 import { running, stopped } from "../daemon/fixtures";
 import i18n from "../i18n";
 import { initial, italian, systemEnglish, systemItalian } from "../settings/fixtures";
+import { idle, installing } from "../updates/fixtures";
 import type { SettingsView } from "../settings/types";
 import { plain } from "../testutils";
 import { ChannelDialog } from "./ChannelDialog";
@@ -33,6 +34,12 @@ const handlers = {
   onReset: noop,
   onUninstall: noop,
   uninstall: null,
+  update: null,
+  onUpdateChannel: noop,
+  onAutoDownload: noop,
+  onCheckUpdates: noop,
+  onDownloadUpdate: noop,
+  onInstallUpdate: noop,
   onDismissError: noop,
   onDismissOutcome: noop,
 };
@@ -93,19 +100,37 @@ describe("pagina delle impostazioni", () => {
     for (const text of ["Uninstall Totum", "Daemon, login item, hooks and data", ">Uninstall…</button>"]) {
       expect(html, text).toContain(text);
     }
-    // Niente aggiornamenti né lingue da scaricare: appartengono ad altri
-    // passi. Il foglio della disinstallazione non è aperto.
+    // Da DA7d la sezione Updates c'è; niente lingue da scaricare, che
+    // appartengono a un altro passo. Il foglio della disinstallazione non è
+    // aperto.
+    expect(html).toContain(">Updates</h2>");
+    for (const absent of ["Uninstall Totum?", "Choose what to remove", "Built in"]) {
+      expect(html, absent).not.toContain(absent);
+    }
+    // Prima della prima risposta del processo la sezione ha soltanto il titolo:
+    // la versione installata, «Check now» e i comandi arrivano con la vista.
     for (const absent of [
-      "Uninstall Totum?",
-      "Choose what to remove",
-      "Updates",
-      "Download",
-      "Built in",
-      "Stable",
-      "Beta",
+      "Check now",
+      ">Download</button>",
+      "Installed ",
+      "Download updates automatically",
+      ">Stable</span>",
     ]) {
       expect(html, absent).not.toContain(absent);
     }
+    // Con la vista: la riga della versione installata e i comandi, dopo
+    // «Daemon and channel» come nella bozza.
+    const withView = page(initial, { update: idle() });
+    expect(withView).toContain("Installed 0.1.0 · checked 10 minutes ago");
+    expect(withView).toContain("Download updates automatically");
+    expect(withView).toContain(">Stable</span>");
+    expect(withView.indexOf(">Daemon and channel</h2>")).toBeLessThan(withView.indexOf(">Updates</h2>"));
+    // Un'installazione in corso è l'azione lunga `update` della pagina, che la
+    // finestra dichiara: attende anche ciò che tocca il daemon.
+    const installingPage = page(initial, { update: installing, view: running(), busy: "update" });
+    expect(installingPage).toContain("Installing the update… Totum restarts on its own.");
+    expect(installingPage).toMatch(/class="button button--small" disabled="">Restart<\/button>/);
+    expect(switchState(installingPage, "channel-network").disabled).toBe(true);
     // La barra laterale ha le cinque pagine, con quella corrente in rilievo.
     expect(html).toContain(">Connections</button>");
     expect(html).toContain(">What's new</button>");
@@ -290,6 +315,7 @@ describe("pagina delle impostazioni", () => {
       ">Impostazioni</h1>",
       ">Connessioni</button>",
       ">Impostazioni</button>",
+      ">Aggiornamenti</h2>",
       "Lingua",
       "Lingua dell'app",
       "Usa la lingua di sistema quando è inclusa",

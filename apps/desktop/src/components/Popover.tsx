@@ -1,8 +1,9 @@
 // Il popover (360×560): intestazione con nome e stato, ciò che aspetta
-// l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti e, in
-// fondo, «Pair a phone», «Connections…», «Settings…» e «Quit Totum». Con il
-// daemon fermo mostra lo stato vuoto con «Start daemon». Non mostra ciò che il
-// daemon non espone.
+// l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti, il
+// banner «Update ready» quando c'è un pacchetto pronto (DA7d) e, in fondo,
+// «Pair a phone», «Connections…», «Settings…» e «Quit Totum». Con il daemon
+// fermo mostra lo stato vuoto con «Start daemon». Non mostra ciò che il daemon
+// non espone.
 
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -16,8 +17,18 @@ import {
   tileTone,
   waitingCount,
 } from "../daemon/format";
+import type { UpdateView } from "../updates/types";
 import { ErrorNotice } from "./ErrorNotice";
-import { ErrorIcon, Mascot, PhoneIcon, QrIcon, QuestionIcon, StatusDot, WarningIcon } from "./Icons";
+import {
+  DownloadIcon,
+  ErrorIcon,
+  Mascot,
+  PhoneIcon,
+  QrIcon,
+  QuestionIcon,
+  StatusDot,
+  WarningIcon,
+} from "./Icons";
 import { agentStatus, shortPermissions } from "./summaries";
 import { canStart, statusLabel, toneOf } from "./status";
 
@@ -33,6 +44,11 @@ export type PopoverProps = {
   onConnections: () => void;
   /** «Settings…»: apre la finestra Connections sulle impostazioni. */
   onSettings: () => void;
+  /** Lo stato degli aggiornamenti (DA7d): con un pacchetto pronto il banner
+   * «Update ready»; `null` prima della prima risposta, e allora non c'è. */
+  update?: UpdateView | null;
+  /** «Restart to update»: ferma il daemon, installa e riavvia. */
+  onInstallUpdate?: () => void;
   onQuit: () => void;
   onDismissError: () => void;
 };
@@ -59,6 +75,8 @@ export function Popover({
   onPair,
   onConnections,
   onSettings,
+  update = null,
+  onInstallUpdate,
   onQuit,
   onDismissError,
 }: PopoverProps) {
@@ -154,6 +172,23 @@ export function Popover({
                 {t("daemon.start")}
               </button>
             )}
+          </section>
+        )}
+
+        {update?.state === "ready" && (
+          <section className="updateBanner" aria-label={t("popover.updateReady", { version: update.update.version })}>
+            <DownloadIcon />
+            <button type="button" className="updateBanner__text" onClick={onSettings}>
+              {t("popover.updateReady", { version: update.update.version })}
+            </button>
+            <button
+              type="button"
+              className="updateBanner__action"
+              disabled={busy}
+              onClick={onInstallUpdate}
+            >
+              {t("popover.restartToUpdate")}
+            </button>
           </section>
         )}
 

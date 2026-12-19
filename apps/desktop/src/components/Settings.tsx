@@ -8,7 +8,8 @@
 // Da DA5, in Generali, l'avvio al login — un interruttore sullo stato letto
 // dal sistema, con le righe che lo spiegano — e «Show the welcome again».
 // Da DA6, accanto al reset, «Uninstall Totum»: apre il foglio della
-// disinstallazione, che la finestra mostra sopra la pagina.
+// disinstallazione, che la finestra mostra sopra la pagina. Da DA7d la sezione
+// Updates, con la vista del processo degli aggiornamenti.
 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -17,6 +18,7 @@ import type { CommandError, DaemonView } from "../daemon/types";
 import { INSTALLED, type InstalledLanguage } from "../i18n";
 import type { Page } from "../navigation";
 import { installedSystemLanguage, selectableLanguage } from "../settings/format";
+import type { Channel, UpdateView } from "../updates/types";
 import type {
   Appearance,
   ChannelConfig,
@@ -32,12 +34,15 @@ import { ChannelDialog } from "./ChannelDialog";
 import { CloseIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
 import { ResetDialog } from "./ResetDialog";
+import { Row, Section } from "./Setting";
 import { Shell } from "./Shell";
 import { Switch } from "./Switch";
+import { Updates } from "./Updates";
 
 /** L'azione lunga in corso: quella sull'ascolto del canale o sull'identità,
- * che fermano e riavviano il daemon. */
-export type SettingsBusy = "channel" | "reset" | null;
+ * che fermano e riavviano il daemon, o l'installazione di un aggiornamento
+ * (DA7d), che li ferma e riavvia l'applicazione. */
+export type SettingsBusy = "channel" | "reset" | "update" | null;
 
 const THEMES: readonly Appearance[] = ["system", "light", "dark"];
 
@@ -73,6 +78,14 @@ export type SettingsProps = {
   onReset: () => void;
   /** «Uninstall…» (DA6): apre il foglio della disinstallazione. */
   onUninstall: () => void;
+  /** La sezione Updates (DA7d): la vista del processo, `null` prima della
+   * prima risposta. */
+  update: UpdateView | null;
+  onUpdateChannel: (channel: Channel) => void;
+  onAutoDownload: (on: boolean) => void;
+  onCheckUpdates: () => void;
+  onDownloadUpdate: () => void;
+  onInstallUpdate: () => void;
   /** Il foglio della disinstallazione, quando è aperto: sta sopra ogni altro
    * dialogo della pagina. */
   uninstall: ReactNode;
@@ -102,6 +115,12 @@ export function Settings({
   onReset,
   onUninstall,
   uninstall,
+  update,
+  onUpdateChannel,
+  onAutoDownload,
+  onCheckUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
   onDismissError,
   onDismissOutcome,
 }: SettingsProps) {
@@ -116,6 +135,9 @@ export function Settings({
   const preferencesLocked = busy !== null;
   // L'ascolto e l'identità passano dal daemon: attendono anche le sue azioni.
   const daemonLocked = busy !== null || daemonBusy;
+  // La sezione Updates attende le altre azioni lunghe; la sua installazione è
+  // essa stessa l'azione lunga `update` e dice da sé ciò che resta spento.
+  const updatesLocked = busy !== null && busy !== "update";
   // Senza radice di stato non c'è nulla da accendere né da azzerare: il daemon
   // va avviato una volta.
   const unset = view?.state === "error" && view.kind === "stateAbsent";
@@ -357,61 +379,21 @@ export function Settings({
                 </button>
               </Row>
             </Section>
+
+            <Updates
+              view={update}
+              updates={settings.updates}
+              daemon={view}
+              locked={updatesLocked}
+              onChannel={onUpdateChannel}
+              onAutoDownload={onAutoDownload}
+              onCheck={onCheckUpdates}
+              onDownload={onDownloadUpdate}
+              onInstall={onInstallUpdate}
+            />
           </div>
         </div>
       </main>
     </Shell>
-  );
-}
-
-/** Una scheda della pagina: un titolo e le righe separate da un filetto. */
-function Section({
-  id,
-  title,
-  danger = false,
-  children,
-}: {
-  id: string;
-  title: string;
-  danger?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <section className={`card card--settings${danger ? " card--danger" : ""}`} aria-labelledby={id}>
-      <h2 className="card__heading" id={id}>
-        {title}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-/** Una riga: il testo a sinistra — con la sua nota, e ciò che lo stato
- * aggiunge sotto — e il controllo a destra. */
-function Row({
-  label,
-  note,
-  htmlFor,
-  children,
-}: {
-  label: string;
-  note?: ReactNode;
-  htmlFor?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="setting-row">
-      <div className="setting-row__text">
-        {htmlFor === undefined ? (
-          <span className="setting-row__label">{label}</span>
-        ) : (
-          <label className="setting-row__label" htmlFor={htmlFor}>
-            {label}
-          </label>
-        )}
-        {note !== undefined && <div className="setting-row__note">{note}</div>}
-      </div>
-      <div className="setting-row__control">{children}</div>
-    </div>
   );
 }

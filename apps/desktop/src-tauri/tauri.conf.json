@@ -78,7 +78,14 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": ""
+      "pubkey": "",
+      "endpoints": [
+        "https://raw.githubusercontent.com/homun-app/totum-daemon/update-manifests/stable.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

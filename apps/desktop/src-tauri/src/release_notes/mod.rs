@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::Agent;
 use crate::settings;
-use version::Precedence;
+pub use version::Precedence;
 
 /// La versione dello schema scritta e compresa.
 pub const SCHEMA_VERSION: u64 = 1;

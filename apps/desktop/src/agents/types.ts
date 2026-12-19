@@ -29,7 +29,14 @@ export type AgentRow = {
   connect: Change[];
   /** Che cosa cambia scollegandolo; vuoto se non è collegato. */
   disconnect: Change[];
+  /** La copia dell'hook di Claude Code nel marketplace locale (DA7d):
+   * `null` per chi non ha hook e per Claude Code non collegato. */
+  hook: Hook | null;
 };
+
+/** Com'è la copia dell'hook: di questa versione, o di un'altra — quella che
+ * l'ha composta, se il documento la ricorda — da ricollegare. */
+export type Hook = { state: "current" } | { state: "stale"; version: string | null };
 
 export type AgentsView = { agents: AgentRow[] };
 
