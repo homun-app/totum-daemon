@@ -15,6 +15,9 @@
 //! Dal D16 (AD-058) la superficie legge il log del daemon residente con
 //! `readLog`/`logRecords`, rifiuta con `logError` quando il log non è
 //! disponibile e lo `statusReport` porta lo stato del log (`log`).
+//!
+//! Dal N2 (AD-059) ogni voce di `controllerList` porta le azioni concesse del
+//! controller (`actions`), soltanto quando non sono vuote.
 
 use std::fmt;
 
@@ -667,7 +670,9 @@ impl ListControllers {
 ///
 /// Porta soltanto ciò che l'amministrazione locale mostra: nome, stato, grant
 /// e l'impronta della chiave. Non porta mai la chiave pubblica intera né la
-/// credenziale del relay: le voci rifiutano ogni campo sconosciuto.
+/// credenziale del relay: le voci rifiutano ogni campo sconosciuto. Da N2
+/// (AD-059) ogni voce porta le azioni concesse, soltanto quando non sono
+/// vuote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControllerList {
@@ -732,6 +737,11 @@ pub struct ControllerView {
     pub destination_count: u64,
     /// Tipi di richiesta ammessi, distinti.
     pub kinds: Vec<crate::surface_b::RequestKind>,
+    /// Azioni concesse che non sono decisioni su una richiesta dell'agente
+    /// (N2, AD-059), distinte. Il campo viaggia soltanto quando l'insieme non
+    /// è vuoto: una voce senza azioni resta byte per byte quella di D14.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<crate::surface_b::ControllerAction>,
     /// Impronta della chiave pubblica fissata dal pairing, `SHA-256[..8]` in
     /// 16 esadecimali minuscoli; assente per le voci senza chiave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -779,6 +789,15 @@ impl ControllerView {
                 return Err(ValidationError::invalid(
                     "controllers.kinds",
                     "must not repeat a request kind",
+                ));
+            }
+        }
+        let mut actions = std::collections::BTreeSet::new();
+        for action in &self.actions {
+            if !actions.insert(*action) {
+                return Err(ValidationError::invalid(
+                    "controllers.actions",
+                    "must not repeat an action",
                 ));
             }
         }

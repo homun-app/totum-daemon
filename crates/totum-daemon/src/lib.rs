@@ -94,6 +94,14 @@
 //! e la sequenza del binario, che chiude hub e journal sul thread dell'hub,
 //! ferma i listener, rimuove `admin.sock` con la sua evidenza e rilascia lo
 //! stato (AD-051).
+//! N2 (AD-059) aggiunge ad [`administration`] i progetti consentiti —
+//! `projects.json`, l'elenco locale delle cartelle in cui un telefono può
+//! avviare un agente, scritto a daemon fermo con `projectChanged` pubblicato
+//! nel journal — e ai grant del registro le azioni concesse, con
+//! `controllers.json` allo schema 4 e gli schemi 2 e 3 riscritti in schema 4
+//! all'avvio; [`resident`] legge l'elenco dei progetti prima di aprire l'hub
+//! e un documento inutilizzabile ferma l'avvio. L'hub non usa ancora né
+//! l'elenco né le azioni: è N3.
 
 pub mod adapter_host;
 pub mod administration;

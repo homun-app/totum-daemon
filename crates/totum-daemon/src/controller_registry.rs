@@ -1,4 +1,4 @@
-//! Registro persistito dei controller, schema 3 (D13 P2).
+//! Registro persistito dei controller, schema 4 (N2, AD-059).
 //!
 //! D3 P7 conservava soltanto il contenitore iniziale
 //! `{"schemaVersion":1,"grantRevision":0,"controllers":[]}` e rinviava lo
@@ -7,24 +7,31 @@
 //! l'insieme dei grant (destinazioni, classe massima, tipi di richiesta). Il
 //! passo P2 di D13 aggiunge lo schema 3: una voce nata dal pairing porta la
 //! chiave pubblica compressa del controller, l'istante del primo contatto e la
-//! credenziale opaca del relay, tutti assenti nelle voci create da D10.
+//! credenziale opaca del relay, tutti assenti nelle voci create da D10. N2
+//! aggiunge lo schema 4: i grant portano l'insieme facoltativo `actions`, le
+//! azioni concesse che non sono decisioni su una richiesta dell'agente — oggi
+//! il solo `startSession` —, vuoto in ogni voce che non le ha ricevute.
 //!
 //! Regole:
 //!
 //! - il documento è un oggetto JSON con campi esatti, senza duplicati né campi
-//!   sconosciuti; una versione diversa da 1, 2 o 3 è uno schema futuro;
+//!   sconosciuti; una versione diversa da 1, 2, 3 o 4 è uno schema futuro;
 //! - il v1 resta quello di D3: vuoto e a revisione zero è iniziale, ogni altro
 //!   contenuto è non iniziale e non viene migrato qui;
 //! - il v2 è valido soltanto se identificativi, nomi, destinazioni, classi e
 //!   revisioni sono tutti conformi e gli identificativi sono unici; viene
-//!   letto come registro corrente e riscritto come v3 alla prima modifica
-//!   persistita (D13 P2);
+//!   letto come registro corrente, con i campi del canale e le azioni assenti,
+//!   e riscritto nella versione corrente alla prima modifica persistita
+//!   (D13 P2);
 //! - il v3 aggiunge campi opzionali: la chiave pubblica (33 byte compressi,
 //!   66 esadecimali minuscoli, prefisso `02` o `03`), l'istante del primo
 //!   contatto (`firstContact`, millisecondi dall'epoca Unix) e la credenziale
 //!   del relay (32 byte, 64 esadecimali minuscoli). Un primo contatto richiede
 //!   la credenziale e una credenziale richiede la chiave; due voci non possono
 //!   portare la stessa chiave, perché il canale le riconoscerebbe entrambe;
+//! - il v4 aggiunge `grants.actions`, facoltativo e scritto soltanto quando
+//!   non è vuoto; un documento v2 o v3 che lo portasse è un rifiuto, non una
+//!   migrazione implicita, come per i campi del canale nello schema 2;
 //! - gli identificativi dei controller sono opachi, senza spazi, al massimo di
 //!   128 caratteri; i nomi sono testo stampabile di al massimo 64 caratteri;
 //! - il modulo è puro: non legge file, non usa orologi e non genera
@@ -48,16 +55,19 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use totum_contract::surface_b::ControllerAction;
 use totum_contract::{ProjectId, RequestKind, RiskClass, SessionId};
 
 use crate::streaming::Destination;
 
 /// Nome del file del registro nella radice di stato.
 pub const CONTROLLERS_FILE: &str = "controllers.json";
-/// Versione dello schema scritta da D13 P2.
-pub const SCHEMA_VERSION: u64 = 3;
-/// Versione dello schema scritto da D10, ancora leggibile.
-pub const PREVIOUS_SCHEMA_VERSION: u64 = 2;
+/// Versione dello schema scritta da N2 (AD-059).
+pub const SCHEMA_VERSION: u64 = 4;
+/// Versione dello schema scritta da D13 P2, ancora leggibile.
+pub const PREVIOUS_SCHEMA_VERSION: u64 = 3;
+/// Versione dello schema scritta da D10, ancora leggibile.
+pub const D10_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema iniziale di D3.
 pub const INITIAL_SCHEMA_VERSION: u64 = 1;
 /// Massimo numero di caratteri di un identificativo di controller.
@@ -95,11 +105,17 @@ impl ControllerState {
     }
 }
 
-/// Grant di un controller: visibilità, classe massima e tipi ammessi.
+/// Grant di un controller: visibilità, classe massima, tipi ammessi e azioni
+/// concesse.
 ///
 /// L'insieme vuoto di destinazioni non dà visibilità su nulla; la classe
 /// massima è quella che `authz` usa per decidere e i tipi ammessi limitano le
-/// richieste decidibili.
+/// richieste decidibili. Le azioni (N2, AD-059) sono ciò che il controller
+/// può fare fuori da una richiesta dell'agente — oggi avviare una sessione —
+/// e un insieme vuoto non consente nulla: è quello con cui nasce ogni voce,
+/// `local-test` compreso. `actions` è scritto soltanto quando non è vuoto,
+/// così il documento di una voce senza azioni resta byte per byte quello che
+/// aveva nello schema 3, a parte la versione.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControllerGrants {
@@ -111,20 +127,25 @@ pub struct ControllerGrants {
     /// Tipi di richiesta ammessi, senza duplicati.
     #[serde(default)]
     pub kinds: BTreeSet<RequestKind>,
+    /// Azioni concesse, senza duplicati (N2).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub actions: BTreeSet<ControllerAction>,
 }
 
 impl ControllerGrants {
-    /// Grant minimi: nessuna visibilità, nessun tipo ammesso, classe `high`
-    /// per prudenza.
+    /// Grant minimi: nessuna visibilità, nessun tipo ammesso, nessuna azione e
+    /// classe `high` per prudenza.
     pub fn none() -> Self {
         Self {
             max_class: RiskClass::High,
             destinations: BTreeSet::new(),
             kinds: BTreeSet::new(),
+            actions: BTreeSet::new(),
         }
     }
 
-    /// Grant con le destinazioni indicate e tutti i tipi di richiesta.
+    /// Grant con le destinazioni indicate e tutti i tipi di richiesta, senza
+    /// azioni.
     pub fn with_destinations(
         max_class: RiskClass,
         destinations: impl IntoIterator<Item = Destination>,
@@ -135,22 +156,26 @@ impl ControllerGrants {
             kinds: [RequestKind::Approval, RequestKind::Input]
                 .into_iter()
                 .collect(),
+            actions: BTreeSet::new(),
         }
     }
 
     /// Grant fissi del controller di prova locale (M3.1): classe massima
-    /// `high`, entrambi i tipi di richiesta e la sola destinazione `hub`, che
-    /// copre tutto ciò che l'hub pubblica (AD-031).
+    /// `high`, entrambi i tipi di richiesta, la sola destinazione `hub`, che
+    /// copre tutto ciò che l'hub pubblica (AD-031), e nessuna azione (N2):
+    /// dalla CLI locale non si avvia nulla.
     pub fn local_test() -> Self {
         Self::with_destinations(RiskClass::High, [Destination::hub()])
     }
 
-    /// Indica se i grant coprono tutte le destinazioni e i tipi dati: usato per
-    /// distinguere un ampliamento, che richiede conferma.
+    /// Indica se i grant coprono tutte le destinazioni, i tipi e le azioni
+    /// dati: usato per distinguere un ampliamento, che richiede conferma.
+    /// Un'azione in più è un ampliamento; un'azione in meno no.
     pub fn contains(&self, other: &ControllerGrants) -> bool {
         self.max_class >= other.max_class
             && self.destinations.is_superset(&other.destinations)
             && self.kinds.is_superset(&other.kinds)
+            && self.actions.is_superset(&other.actions)
     }
 }
 
@@ -496,8 +521,9 @@ impl Registry {
     /// Sostituisce i grant di un controller attivo.
     ///
     /// Un insieme identico non cambia nulla; ogni differenza avanza la
-    /// revisione. Un controller revocato non può ricevere grant nuovi. I grant
-    /// del controller di prova locale sono fissi: [`RegistryError::FixedGrants`].
+    /// revisione — anche un'azione concessa o tolta (N2). Un controller
+    /// revocato non può ricevere grant nuovi. I grant del controller di prova
+    /// locale sono fissi: [`RegistryError::FixedGrants`].
     pub fn set_grants(
         &mut self,
         id: &str,
@@ -811,8 +837,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     };
     match header.schema_version {
         INITIAL_SCHEMA_VERSION => parse_v1(bytes),
-        PREVIOUS_SCHEMA_VERSION => parse_v2(bytes),
-        SCHEMA_VERSION => parse_v3(bytes),
+        D10_SCHEMA_VERSION => parse_v2(bytes),
+        PREVIOUS_SCHEMA_VERSION => parse_v3(bytes),
+        SCHEMA_VERSION => parse_current(bytes),
         version => Parsed::UnsupportedSchema {
             schema_version: version,
         },
@@ -855,10 +882,34 @@ fn parse_v1(bytes: &[u8]) -> Parsed {
     }
 }
 
+/// Grant come li scrivono D10 (schema 2) e D13 P2 (schema 3): senza `actions`.
+/// La forma è esatta: un documento di quegli schemi che portasse le azioni
+/// dello schema 4 è un rifiuto, non una migrazione implicita.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantsBeforeActions {
+    max_class: RiskClass,
+    #[serde(default)]
+    destinations: BTreeSet<Destination>,
+    #[serde(default)]
+    kinds: BTreeSet<RequestKind>,
+}
+
+impl From<GrantsBeforeActions> for ControllerGrants {
+    fn from(grants: GrantsBeforeActions) -> Self {
+        Self {
+            max_class: grants.max_class,
+            destinations: grants.destinations,
+            kinds: grants.kinds,
+            actions: BTreeSet::new(),
+        }
+    }
+}
+
 /// Schema 2 scritto da D10: le voci non hanno i campi del canale. La forma è
 /// esatta; un documento v2 con quei campi è un rifiuto, non una migrazione
 /// implicita. In lettura il registro è quello corrente, con i campi assenti;
-/// la prima modifica persistita lo riscrive come v3.
+/// la prima modifica persistita lo riscrive nella versione corrente.
 fn parse_v2(bytes: &[u8]) -> Parsed {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -877,10 +928,73 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
         name: String,
         state: ControllerState,
         revision: u64,
-        grants: ControllerGrants,
+        grants: GrantsBeforeActions,
     }
 
     let document: DocumentV2 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.schema_version != D10_SCHEMA_VERSION {
+        return Parsed::Invalid {
+            detail: "schemaVersion non coerente".to_owned(),
+        };
+    }
+    registered(Registry {
+        grant_revision: document.grant_revision,
+        controllers: document
+            .controllers
+            .into_iter()
+            .map(|controller| Controller {
+                id: controller.id,
+                name: controller.name,
+                state: controller.state,
+                revision: controller.revision,
+                grants: controller.grants.into(),
+                public_key: None,
+                first_contact: None,
+                relay_credential: None,
+            })
+            .collect(),
+    })
+}
+
+/// Schema 3 scritto da D13 P2: i campi del canale compaiono, facoltativi; i
+/// grant non portano ancora le azioni. In lettura il registro è quello
+/// corrente, con le azioni vuote; la prima modifica persistita e l'avvio del
+/// daemon lo riscrivono nella versione corrente (N2).
+fn parse_v3(bytes: &[u8]) -> Parsed {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DocumentV3 {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u64,
+        #[serde(rename = "grantRevision")]
+        grant_revision: u64,
+        controllers: Vec<ControllerV3>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ControllerV3 {
+        id: String,
+        name: String,
+        state: ControllerState,
+        revision: u64,
+        grants: GrantsBeforeActions,
+        #[serde(default)]
+        public_key: Option<String>,
+        #[serde(default)]
+        first_contact: Option<u64>,
+        #[serde(default)]
+        relay_credential: Option<String>,
+    }
+
+    let document: DocumentV3 = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
             return Parsed::Invalid {
@@ -903,16 +1017,17 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
                 name: controller.name,
                 state: controller.state,
                 revision: controller.revision,
-                grants: controller.grants,
-                public_key: None,
-                first_contact: None,
-                relay_credential: None,
+                grants: controller.grants.into(),
+                public_key: controller.public_key,
+                first_contact: controller.first_contact,
+                relay_credential: controller.relay_credential,
             })
             .collect(),
     })
 }
 
-fn parse_v3(bytes: &[u8]) -> Parsed {
+/// Schema 4, la versione corrente (N2): i grant portano `actions`, facoltativo.
+fn parse_current(bytes: &[u8]) -> Parsed {
     let document: Document = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
@@ -1152,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn the_v1_container_is_initial_the_v2_document_is_read_and_the_v3_round_trips() {
+    fn the_v1_container_is_initial_the_v2_document_is_read_and_the_v4_round_trips() {
         assert!(matches!(
             parse(br#"{"schemaVersion":1,"grantRevision":0,"controllers":[]}"#),
             Parsed::Initial
@@ -1165,6 +1280,10 @@ mod tests {
         assert!(controller.public_key.is_none());
         assert!(controller.first_contact.is_none());
         assert!(controller.relay_credential.is_none());
+        assert!(
+            controller.grants.actions.is_empty(),
+            "N2: uno schema senza azioni si legge con l'insieme vuoto"
+        );
 
         let mut keyed = migrated;
         keyed
@@ -1173,8 +1292,12 @@ mod tests {
         keyed.revoke("ctrl-1").expect("revoca");
         let bytes = serialize(&keyed).expect("serializzazione");
         let document = String::from_utf8(bytes.clone()).expect("UTF-8");
-        assert!(document.contains("\"schemaVersion\":3"), "{document}");
+        assert!(document.contains("\"schemaVersion\":4"), "{document}");
         assert!(document.contains("\"publicKey\":\"02"), "{document}");
+        assert!(
+            !document.contains("\"actions\""),
+            "nessuna azione concessa, nessun campo: {document}"
+        );
         let Parsed::Registered(parsed) = parse(&bytes) else {
             panic!("registro non riconosciuto");
         };
@@ -1187,6 +1310,110 @@ mod tests {
         let mut key = [0x11u8; PUBLIC_KEY_BYTES];
         key[0] = prefix;
         key.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn schema_4_carries_actions_and_earlier_schemas_cannot() {
+        // Un documento schema 3 si legge con le azioni vuote e si riscrive in
+        // schema 4 senza il campo.
+        let v3 = br#"{"schemaVersion":3,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]}}]}"#;
+        let Parsed::Registered(mut registry) = parse(v3) else {
+            panic!("registro v3 non riconosciuto");
+        };
+        assert!(
+            registry
+                .get("ctrl-1")
+                .expect("voce")
+                .grants
+                .actions
+                .is_empty()
+        );
+        let rewritten = String::from_utf8(serialize(&registry).expect("serializzazione"))
+            .expect("registro UTF-8");
+        assert!(rewritten.contains("\"schemaVersion\":4"), "{rewritten}");
+        assert!(!rewritten.contains("\"actions\""), "{rewritten}");
+
+        // Lo schema 3 non può portare le azioni dello schema 4: è un rifiuto,
+        // non una migrazione implicita. Lo stesso vale per lo schema 2.
+        for smuggled in [
+            br#"{"schemaVersion":3,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[],"actions":["startSession"]}}]}"#.as_slice(),
+            br#"{"schemaVersion":3,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[],"actions":[]}}]}"#.as_slice(),
+            br#"{"schemaVersion":2,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[],"actions":["startSession"]}}]}"#.as_slice(),
+        ] {
+            assert!(matches!(parse(smuggled), Parsed::Invalid { .. }), "{smuggled:?}");
+        }
+
+        // Un'azione concessa si scrive, si rilegge e fa avanzare la revisione.
+        let mut with_action = ControllerGrants::none();
+        with_action
+            .actions
+            .insert(totum_contract::surface_b::ControllerAction::StartSession);
+        let change = registry
+            .set_grants("ctrl-1", with_action.clone())
+            .expect("grant");
+        assert!(change.changed);
+        assert_eq!(change.grant_revision, 2);
+        let bytes = serialize(&registry).expect("serializzazione");
+        let document = String::from_utf8(bytes.clone()).expect("registro UTF-8");
+        assert!(
+            document.contains("\"grants\":{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[],\"actions\":[\"startSession\"]}"),
+            "{document}"
+        );
+        let Parsed::Registered(parsed) = parse(&bytes) else {
+            panic!("registro non riconosciuto");
+        };
+        assert_eq!(parsed.get("ctrl-1").expect("voce").grants, with_action);
+        assert_eq!(parsed, registry);
+
+        // Nel documento corrente il campo è facoltativo: assente vale vuoto.
+        let absent = br#"{"schemaVersion":4,"grantRevision":2,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":2,"grants":{"maxClass":"high","destinations":[],"kinds":[]}}]}"#;
+        let Parsed::Registered(parsed) = parse(absent) else {
+            panic!("registro non riconosciuto");
+        };
+        assert!(
+            parsed
+                .get("ctrl-1")
+                .expect("voce")
+                .grants
+                .actions
+                .is_empty()
+        );
+
+        // Un'azione sconosciuta non esiste: è un rifiuto.
+        let unknown = br#"{"schemaVersion":4,"grantRevision":2,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":2,"grants":{"maxClass":"high","destinations":[],"kinds":[],"actions":["stopSession"]}}]}"#;
+        assert!(matches!(parse(unknown), Parsed::Invalid { .. }));
+
+        // Lo schema 5 non esiste.
+        assert!(matches!(
+            parse(br#"{"schemaVersion":5,"grantRevision":0,"controllers":[]}"#),
+            Parsed::UnsupportedSchema { schema_version: 5 }
+        ));
+    }
+
+    #[test]
+    fn a_granted_action_widens_and_a_removed_one_reduces() {
+        let plain = grants();
+        let mut with_action = plain.clone();
+        with_action
+            .actions
+            .insert(totum_contract::surface_b::ControllerAction::StartSession);
+        assert!(
+            !plain.contains(&with_action),
+            "concedere un'azione è un ampliamento"
+        );
+        assert!(
+            with_action.contains(&plain),
+            "togliere un'azione non è un ampliamento"
+        );
+        assert!(
+            !ControllerGrants::local_test().contains(&with_action),
+            "i grant fissi di local-test non coprono l'azione"
+        );
+        assert_eq!(
+            ControllerGrants::local_test(),
+            ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]),
+            "i grant fissi di local-test sono quelli di sempre, senza azioni"
+        );
     }
 
     #[test]

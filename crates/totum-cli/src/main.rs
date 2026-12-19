@@ -20,7 +20,12 @@
 //! registra `totum-daemon` — accanto a questo eseguibile — e non più la CLI.
 //! Da D16 (AD-058) `log` legge il log del daemon — dal canale amministrativo
 //! con il daemon acceso, sotto lock quando è fermo — e ogni modifica applicata
-//! a daemon fermo è scritta in quel log come `admin.changed`.
+//! a daemon fermo è scritta in quel log come `admin.changed`. Da N2 (AD-059)
+//! `controllers grants` concede le azioni con `--actions` — è un ampliamento e
+//! richiede `--confirm` —, l'elenco dei controller le mostra, e `projects`
+//! governa l'elenco locale delle cartelle in cui un telefono può avviare un
+//! agente: `list` non acquisisce il lock, `add` richiede `--confirm`, `remove`
+//! no, e ogni modifica vale dal prossimo avvio del daemon.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -32,7 +37,8 @@ use std::process::ExitCode;
 use std::process::ExitStatus;
 
 use totum_daemon::administration::{
-    self, Administration, Confirmation, ControllerGrants, POLICY_FILE, agents, parse_request_kind,
+    self, Administration, Confirmation, ControllerGrants, POLICY_FILE, agents,
+    controller_action_names, is_project_id, parse_controller_action, parse_request_kind,
     parse_risk_class, request_kind_name, risk_class_name,
 };
 use totum_daemon::autostart::Autostart;
@@ -63,10 +69,13 @@ Comandi:
   daemon stop                   arresto ordinato del daemon in esecuzione
   controllers [list]            elenca i controller registrati
   controllers rename <id> <nome>
-  controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--confirm]
+  controllers grants <id> --max-class <low|medium|high> [--destinations <lista>] [--kinds <lista>] [--actions <lista>] [--confirm]
   controllers revoke <id>       revoca; con il daemon in esecuzione ha effetto subito
   controllers local-test enable [--confirm]
   controllers local-test disable
+  projects [list]               elenca le cartelle in cui un telefono può avviare un agente
+  projects add <percorso> [--label <testo>] [--confirm]
+  projects remove <projectId>   toglie una cartella; non richiede conferma
   watch [--json] [--once]       sessioni e richieste del controller di prova, dal vivo (macOS, Linux, Windows)
   decide <sessione> <richiesta> approve|reject [--reason <testo>] [--confirm]
   reply <sessione> <richiesta> <testo> [--confirm]
@@ -102,6 +111,10 @@ daemon start avvia soltanto totum-daemon accanto a questo eseguibile, senza PATH
 né variabili d'ambiente; autostart install registra lo stesso binario.
 identity reset richiede --confirm: revoca ogni associazione dei controller.
 channel enable richiede --confirm: configura l'ascolto del canale sulla rete locale.
+--actions concede a un controller azioni che non sono decisioni su una richiesta
+(oggi il solo startSession): è un ampliamento e richiede --confirm.
+projects add richiede --confirm: da quella cartella un telefono con l'azione
+startSession può avviare un agente. L'elenco vale dal prossimo avvio del daemon.
 watch, decide e reply richiedono `totum controllers local-test enable --confirm`
 e un daemon in esecuzione. pair parla il canale di prova su stdin/stdout e
 chiede la conferma locale sul terminale: senza terminale l'associazione è
@@ -165,6 +178,9 @@ fn main() -> ExitCode {
     }
     if command == OsStr::new("agents") {
         return agents_command(rest);
+    }
+    if command == OsStr::new("projects") {
+        return projects(rest);
     }
     if command == OsStr::new("autostart") {
         return autostart(rest);
@@ -516,6 +532,15 @@ fn daemon_controllers() -> Option<ExitCode> {
                     ControllerViewState::Active => "active",
                     ControllerViewState::Revoked => "revoked",
                 };
+                // Da N2 le azioni concesse seguono i tipi, soltanto quando ci
+                // sono: la riga di una voce senza azioni resta quella di D14.
+                let names: Vec<&str> = controller
+                    .actions
+                    .iter()
+                    .copied()
+                    .map(administration::controller_action_name)
+                    .collect();
+                let actions = actions_field(&names);
                 let fingerprint = controller
                     .fingerprint
                     .as_deref()
@@ -533,7 +558,7 @@ fn daemon_controllers() -> Option<ExitCode> {
                     ""
                 };
                 println!(
-                    "{} {:?} {state} rev={} maxClass={} kinds={} destinations={destinations}{fingerprint}{suffix}",
+                    "{} {:?} {state} rev={} maxClass={} kinds={}{actions} destinations={destinations}{fingerprint}{suffix}",
                     controller.controller_id,
                     controller.name,
                     controller.revision,
@@ -577,6 +602,17 @@ fn has_fixed_local_test_grants(controller: &totum_daemon::admin::ControllerView)
         && controller.destinations == destinations
         && controller.destination_count == u64::try_from(destinations.len()).unwrap_or(u64::MAX)
         && controller.kinds == kinds
+        && controller.actions.is_empty()
+}
+
+/// La parte ` actions=<lista>` della riga di un controller: vuota quando non
+/// ha azioni, così la riga di una voce senza azioni resta quella di D14.
+fn actions_field(names: &[&str]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" actions={}", names.join(","))
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -666,7 +702,7 @@ fn controllers_offline(words: &[String]) -> ExitCode {
                 Ok(options) => options,
                 Err(message) => return usage_error(message),
             };
-            if !options.allows_only(&["max-class", "destinations", "kinds", "confirm"]) {
+            if !options.allows_only(&["max-class", "destinations", "kinds", "actions", "confirm"]) {
                 return usage_error("opzioni non riconosciute per grants");
             }
             let confirmation = Confirmation::from_flag(options.flag("confirm"));
@@ -698,10 +734,28 @@ fn controllers_offline(words: &[String]) -> ExitCode {
                     None => return usage_error(format!("tipo di richiesta sconosciuto: {item}")),
                 }
             }
+            // N2: le azioni concesse, lette col nome del filo. Come gli altri
+            // insiemi, `--actions` sostituisce quello corrente: ometterlo toglie
+            // ogni azione, che è una riduzione e non chiede conferma.
+            let mut actions = BTreeSet::new();
+            for item in options.list("actions") {
+                match parse_controller_action(&item) {
+                    Some(action) => {
+                        actions.insert(action);
+                    }
+                    None => {
+                        return usage_error(format!(
+                            "azione sconosciuta: {item} (azioni ammesse: {})",
+                            controller_action_names().join(", ")
+                        ));
+                    }
+                }
+            }
             let grants = ControllerGrants {
                 max_class,
                 destinations,
                 kinds,
+                actions,
             };
             let id = id.clone();
             mutate(move |shared| {
@@ -804,8 +858,16 @@ fn list_controllers_offline() -> ExitCode {
                     } else {
                         ""
                     };
+                    let names: Vec<&str> = controller
+                        .grants
+                        .actions
+                        .iter()
+                        .copied()
+                        .map(administration::controller_action_name)
+                        .collect();
+                    let actions = actions_field(&names);
                     println!(
-                        "{} {:?} {} rev={} maxClass={} kinds={} destinations={}{suffix}",
+                        "{} {:?} {} rev={} maxClass={} kinds={}{actions} destinations={}{suffix}",
                         controller.id,
                         controller.name,
                         controller.state.as_str(),
@@ -1115,6 +1177,135 @@ fn agents_disable(words: &[String]) -> ExitCode {
         }
         Ok(None)
     })
+}
+
+/// `totum projects [list|add|remove]` (N2, AD-059): l'elenco locale delle
+/// cartelle in cui un telefono con l'azione `startSession` può avviare un
+/// agente.
+///
+/// Gli argomenti sono decisi prima di qualunque accesso allo stato; la
+/// cartella — assoluta ed esistente — è verificata dall'amministrazione prima
+/// di scrivere, come il programma di un adapter. `list` è una lettura: non
+/// acquisisce il lock, non crea nulla e funziona anche con il daemon in
+/// esecuzione. `add` e `remove` seguono la regola di D10, con la radice libera
+/// dal daemon, e valgono dal prossimo avvio. Aggiungere è un ampliamento — da
+/// quella cartella un telefono può avviare un agente — e richiede `--confirm`:
+/// senza, l'uscita è 1 e nulla è scritto. La cartella è salvata col percorso
+/// canonico. Togliere non richiede conferma e un identificativo assente non è
+/// un errore; uno fuori formato è un uso non valido.
+fn projects(rest: &[OsString]) -> ExitCode {
+    let words: Vec<String> = rest
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match words.as_slice() {
+        [] => list_projects(),
+        [word] if word == "list" => list_projects(),
+        [word, path, flags @ ..] if word == "add" => {
+            let options = match Options::parse(flags) {
+                Ok(options) => options,
+                Err(message) => return usage_error(message),
+            };
+            if !options.allows_only(&["label", "confirm"]) {
+                return usage_error("opzioni non riconosciute per projects add");
+            }
+            let label = options.value("label").map(String::as_str);
+            let confirmation = Confirmation::from_flag(options.flag("confirm"));
+            let path = path.clone();
+            mutate(move |shared| {
+                let (mut journal, _) =
+                    Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+                let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+                let applied = admin
+                    .add_project(&path, label, confirmation, &mut journal)
+                    .map_err(|error| error.to_string())?;
+                report_project(&applied);
+                Ok(None)
+            })
+        }
+        [word, id] if word == "remove" => {
+            if !is_project_id(id) {
+                return usage_error(format!(
+                    "identificativo di progetto fuori formato: {id:?} (atteso prj. più 16 esadecimali minuscoli)"
+                ));
+            }
+            let id = id.clone();
+            mutate(move |shared| {
+                let (mut journal, _) =
+                    Journal::open(shared.clone()).map_err(|error| error.to_string())?;
+                let admin = Administration::open(&shared).map_err(|error| error.to_string())?;
+                let applied = admin
+                    .remove_project(&id, &mut journal)
+                    .map_err(|error| error.to_string())?;
+                report_project(&applied);
+                Ok(None)
+            })
+        }
+        [word, ..] if word == "remove" => {
+            usage_error("projects remove non prende opzioni: la rimozione non richiede conferma")
+        }
+        [word, ..] if word == "add" => {
+            usage_error("serve la cartella: projects add <percorso> [--label <testo>] [--confirm]")
+        }
+        _ => usage_error("azione sconosciuta: usare list, add oppure remove"),
+    }
+}
+
+/// L'elenco dei progetti, in sola lettura e senza creare la radice.
+fn list_projects() -> ExitCode {
+    let nominal = match platform::state_root() {
+        Ok(path) => path,
+        Err(error) => return fail(error),
+    };
+    let root = match platform::open_root_readonly(&nominal) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            println!("Nessuno stato: prima esecuzione.");
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => return fail(error),
+    };
+    match administration::load_projects(&root) {
+        Ok(projects) => {
+            if projects.entries().is_empty() {
+                println!("Nessun progetto configurato.");
+            } else {
+                for project in projects.entries() {
+                    println!(
+                        "{} label={} path={}",
+                        project.project_id,
+                        project.label(),
+                        project.path
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(error),
+    }
+}
+
+fn report_project(applied: &administration::ProjectApplied) {
+    use administration::ProjectChangeKind;
+
+    let id = &applied.change.project_id;
+    match (applied.change.kind, applied.change.changed) {
+        (ProjectChangeKind::Added, true) => println!(
+            "Progetto {id} aggiunto, revisione {}; vale dal prossimo avvio del daemon.",
+            applied.change.revision
+        ),
+        (ProjectChangeKind::Added, false) => println!("Progetto {id} già presente."),
+        (ProjectChangeKind::Removed, true) => println!(
+            "Progetto {id} rimosso, revisione {}; vale dal prossimo avvio del daemon.",
+            applied.change.revision
+        ),
+        (ProjectChangeKind::Removed, false) => {
+            println!("Progetto {id} non era configurato.")
+        }
+    }
+    if applied.durability == Some(administration::Durability::Unknown) {
+        println!("Durabilità della voce di directory non confermata.");
+    }
 }
 
 /// Nome del binario del daemon accanto a questo eseguibile.

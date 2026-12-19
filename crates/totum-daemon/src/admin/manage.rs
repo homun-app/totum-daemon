@@ -21,7 +21,8 @@
 //!
 //! L'elenco non porta mai la chiave pubblica intera né la credenziale del
 //! relay: soltanto l'impronta `SHA-256[..8]` della chiave, la stessa che la
-//! conferma del pairing mostra.
+//! conferma del pairing mostra. Da N2 (AD-059) ogni voce porta le azioni
+//! concesse del controller, soltanto quando non sono vuote.
 
 use std::fmt;
 use std::sync::mpsc;
@@ -149,6 +150,7 @@ fn view(controller: &Controller) -> ControllerView {
         destinations,
         destination_count: u64::try_from(controller.grants.destinations.len()).unwrap_or(u64::MAX),
         kinds: controller.grants.kinds.iter().copied().collect(),
+        actions: controller.grants.actions.iter().copied().collect(),
         fingerprint: controller.public_key.as_deref().and_then(fingerprint),
         first_contact_ms: controller.first_contact.filter(|&value| value > 0),
     }
@@ -269,6 +271,8 @@ pub(crate) fn refusal_message(refusal: Refusal) -> AdminMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::streaming::Destination;
+    use totum_contract::surface_b::{ControllerAction, RiskClass};
 
     #[test]
     fn the_fingerprint_is_the_first_eight_bytes_of_the_key_digest() {
@@ -278,5 +282,27 @@ mod tests {
         assert_eq!(expected.len(), 16);
         assert_eq!(fingerprint("0g"), None);
         assert_eq!(fingerprint("012"), None);
+    }
+
+    #[test]
+    fn the_view_carries_the_granted_actions_and_nothing_else_of_the_grants() {
+        let mut controller = Controller::new("ctrl-1", "Telefono").expect("voce");
+        let plain = view(&controller);
+        assert!(plain.actions.is_empty(), "nessuna azione concessa");
+        controller.grants.max_class = RiskClass::High;
+        controller.grants.destinations.insert(Destination::project(
+            "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+        ));
+        controller
+            .grants
+            .actions
+            .insert(ControllerAction::StartSession);
+        let granted = view(&controller);
+        assert_eq!(granted.actions, [ControllerAction::StartSession]);
+        assert_eq!(granted.max_class, RiskClass::High);
+        assert_eq!(granted.destinations, ["project:prj.5e1d9c4b7a3028f6"]);
+        assert_eq!(granted.destination_count, 1);
+        assert!(granted.kinds.is_empty());
+        assert!(granted.fingerprint.is_none());
     }
 }

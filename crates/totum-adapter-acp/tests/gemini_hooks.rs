@@ -53,6 +53,9 @@ const SETTLE: Duration = Duration::from_millis(400);
 /// Il controllo sulla vita dei processi osservati, con ampio margine per un
 /// hub carico.
 const WAIT_LIVENESS: Duration = Duration::from_secs(8);
+/// Oltre l'intervallo di due secondi con cui l'adapter controlla la vita del
+/// processo di una sessione osservata.
+const PAST_LIVENESS: Duration = Duration::from_millis(2_600);
 
 /// Sessioni di Gemini CLI del terminale: identificativi come quelli reali.
 const G1: &str = "0b7c6a52-6f0e-4c1e-9d2a-1f3e5a7b9c01";
@@ -1549,6 +1552,74 @@ fn an_agent_that_cannot_start_leaves_the_terminal_observed() {
 fn an_agent_that_exits_before_the_handshake_leaves_the_terminal_observed() {
     let mut scene = start_with_agent("nohandshake", Path::new(FAKE_AGENT), &["--exit-at-start"]);
     terminal_observed_without_agent(&mut scene, "has exited");
+}
+
+/// Una sessione osservata dalla shell — come la osserva Gemini CLI — resta
+/// dichiarata oltre il controllo periodico sulla vita del suo processo: il
+/// processo che l'hook nomina è quello che ha fatto eseguire il comando alla
+/// shell, qui la prova stessa, e non la shell, che termina insieme all'hook.
+/// Su Debian e su Ubuntu `/bin/sh -c` non sostituisce se stessa col comando
+/// (AD-057): senza la risalita degli antenati nell'hook la sessione
+/// scomparirebbe entro due secondi dal segnale.
+#[test]
+fn a_session_observed_from_the_shell_survives_the_liveness_check() {
+    let missing =
+        std::env::temp_dir().join(format!("totum-gh-no-such-agent-{}", std::process::id()));
+    assert!(!missing.exists());
+    let mut scene = start_with_agent("stable", &missing, &[]);
+    let h = &mut scene.h;
+    handshake(h);
+    let cwd = scene.observe.clone();
+    let command = hook_command(hook::SESSION_START, Path::new(HOOK), &scene.socket);
+    let out = fire(
+        &command,
+        &payload(hook::SESSION_START, G5, &cwd, Some("startup")),
+    );
+    assert!(out.status.success(), "{out:?}");
+    wait_hint(h, "sessione osservata dalla shell", WAIT, G5, true);
+    // Oltre il controllo periodico: l'elenco non è cambiato…
+    thread::sleep(PAST_LIVENESS);
+    h.settle();
+    assert_eq!(h.hints(), [vec![totum_id(G5)]], "{:#?}", h.brief());
+    // …e la sessione è ancora dichiarata, con lo stato del suo segnale.
+    let result = discover(h, "stable-after");
+    assert_eq!(result.sessions.len(), 1, "{:#?}", h.brief());
+    assert_eq!(session(&result, G5).state, SessionState::Unknown);
+}
+
+/// Su Linux la shell che ha eseguito l'hook si scavalca anche quando è una
+/// qualsiasi a restare viva fino alla fine dell'hook: con `<comando>; true`
+/// l'hook non è l'ultimo comando e ogni `sh -c` lo esegue in un figlio che
+/// attende, come `/bin/sh` fa sempre su Debian e su Ubuntu. Il processo della
+/// sessione resta quello che ha fatto eseguire il comando alla shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_that_waits_for_the_hook_is_not_the_process_of_the_session() {
+    let missing =
+        std::env::temp_dir().join(format!("totum-gh-no-such-agent-{}", std::process::id()));
+    assert!(!missing.exists());
+    let mut scene = start_with_agent("forking", &missing, &[]);
+    let h = &mut scene.h;
+    handshake(h);
+    let cwd = scene.observe.clone();
+    let command = hook_command(hook::SESSION_START, Path::new(HOOK), &scene.socket);
+    let out = fire(
+        &format!("{command}; true"),
+        &payload(hook::SESSION_START, G5, &cwd, Some("startup")),
+    );
+    assert!(out.status.success(), "{out:?}");
+    wait_hint(
+        h,
+        "sessione osservata da una shell che attende",
+        WAIT,
+        G5,
+        true,
+    );
+    thread::sleep(PAST_LIVENESS);
+    h.settle();
+    let result = discover(h, "forking-after");
+    assert_eq!(result.sessions.len(), 1, "{:#?}", h.brief());
+    assert_eq!(session(&result, G5).state, SessionState::Unknown);
 }
 
 // --- Prova dal vivo ----------------------------------------------------------

@@ -81,7 +81,7 @@ Il file vive nella radice già verificata, protetto 0600, limitato a 64 KiB come
 Il registro dei controller resta in `controllers.json`, il record del pairing in `pairing.json`: due file, quindi due scritture. L'ordine è fissato per non perdere né duplicare un'associazione:
 
 1. `proposed` → `committing`, con `outcome` già calcolato e persistito; questa scrittura è il punto di non ritorno della conferma locale.
-2. inserimento nel registro con la voce descritta (`insert_paired(id, name, publicKey)` e grant `none`): identificativo, nome e chiave pubblica P-256 compressa finiscono in `controllers.json` schema 3; **questa scrittura è il punto di commit dell'associazione**.
+2. inserimento nel registro con la voce descritta (`insert_paired(id, name, publicKey)` e grant `none`): identificativo, nome e chiave pubblica P-256 compressa finiscono in `controllers.json` (dallo schema 3 di D13 P2; da N2 il documento è scritto nello schema 4); **questa scrittura è il punto di commit dell'associazione**.
 3. `committing` → `confirmed`.
 
 Con D13 P2 la chiave del controller è persistita dal commit: la stessa chiave è anche nel blocco `controller` di `pairing.json`, e serve alla prova di possesso del canale. Un'associazione creata prima di questo passo non ha chiave e non può autenticarsi sul canale: serve un nuovo pairing. La voce senza chiave resta nel registro, non autenticabile, finché l'amministrazione locale non la revoca.

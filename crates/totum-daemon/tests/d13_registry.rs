@@ -1,10 +1,12 @@
 //! Prove d'integrazione D13 P2 delle migrazioni del registro dei controller.
 //!
 //! Il registro di D10/D12 è schema 2; D13 P2 scrive lo schema 3 con la chiave
-//! pubblica, mantenendo leggibile il precedente. La riscrittura avviene
-//! soltanto in avanti e soltanto per la versione immediatamente precedente:
-//! il contenitore iniziale e gli schemi futuri restano come sono. Le prove
-//! usano radici temporanee sotto `target/` e non toccano il profilo reale.
+//! pubblica, mantenendo leggibile il precedente, e N2 (AD-059) scrive lo
+//! schema 4 con le azioni dei grant, mantenendo leggibili gli schemi 2 e 3.
+//! La riscrittura avviene soltanto in avanti e soltanto da una versione
+//! precedente ancora letta: il contenitore iniziale e gli schemi futuri
+//! restano come sono. Le prove usano radici temporanee sotto `target/` e non
+//! toccano il profilo reale.
 
 #![cfg(unix)]
 
@@ -80,7 +82,10 @@ fn the_previous_registry_schema_is_upgraded_once() {
     assert!(upgrade.migrated);
     assert!(upgrade.durability.is_some(), "la riscrittura è persistita");
     let document = String::from_utf8(scratch.read()).expect("documento");
-    assert!(document.contains("\"schemaVersion\":3"), "{document}");
+    assert!(
+        document.contains("\"schemaVersion\":4"),
+        "N2: la versione corrente è la 4: {document}"
+    );
 
     // Contenuti conservati: la voce resta senza chiave, come creata da D12.
     let registry = Administration::open(&shared)
@@ -103,14 +108,14 @@ fn the_previous_registry_schema_is_upgraded_once() {
 fn the_initial_container_and_future_schemas_are_left_alone() {
     for contents in [
         br#"{"schemaVersion":1,"grantRevision":0,"controllers":[]}"#.as_slice(),
-        br#"{"schemaVersion":4,"grantRevision":0,"controllers":[]}"#.as_slice(),
+        br#"{"schemaVersion":5,"grantRevision":0,"controllers":[]}"#.as_slice(),
     ] {
         let scratch = Scratch::new();
         scratch.write(contents);
         let upgrade = administration::upgrade_registry(&scratch.shared()).expect("lettura");
         assert!(
             !upgrade.migrated,
-            "nessuna riscrittura fuori dalla versione 2"
+            "nessuna riscrittura fuori dalle versioni precedenti"
         );
         assert_eq!(upgrade.durability, None);
         assert_eq!(scratch.read(), contents, "il documento resta identico");

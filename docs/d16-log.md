@@ -49,9 +49,9 @@ Nessuna dipendenza nuova. Nessun campo nuovo in `Record`: le informazioni stanno
 | `pairing.confirmed` | info | controller | pairing confermato |
 | `pairing.declined` | info | | pairing rifiutato o annullato |
 | `pairing.expired` | info | | finestra scaduta |
-| `admin.changed` | info | adapter o controller | modifica amministrativa applicata (abilitazione, disabilitazione, grant, policy, canale) |
+| `admin.changed` | info | adapter, controller o progetto | modifica amministrativa applicata (abilitazione, disabilitazione, grant, policy, canale, elenco dei progetti) |
 
-L'identificativo dell'adapter è il nome della tabella chiusa (`reference`, `claude-code`, `zcode`); quello del controller è l'identificativo opaco già pubblicato negli eventi. Nessun nome di telefono, porta, percorso o impronta.
+L'identificativo dell'adapter è il nome della tabella chiusa (`reference`, `claude-code`, `zcode`); quello del controller è l'identificativo opaco già pubblicato negli eventi; quello del progetto, dal N2 (AD-059), è l'identificativo `prj.…` dell'elenco dei progetti consentiti, mai il percorso della cartella. Nessun nome di telefono, porta, percorso o impronta.
 
 `daemon.unclean_stop` è ciò che l'applicazione mostra come «Last unexpected stop»: data del record e, se presente, il codice `daemon.fatal`, `journal.write_failed` o `channel.bind_failed` che lo precede.
 

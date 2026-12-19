@@ -42,6 +42,16 @@
 //! pubblicata, e un log che non si apre o non si scrive è soltanto segnalato
 //! su standard error — e la revoca non passa da qui: nel residente è il thread
 //! dell'hub a scrivere `controller.revoked`.
+//!
+//! N2 (AD-059) aggiunge i progetti consentiti, `projects.json`: l'elenco
+//! locale delle cartelle in cui un telefono può avviare un agente, scritto a
+//! daemon fermo da [`Administration::add_project`] e
+//! [`Administration::remove_project`]. Aggiungere è un ampliamento e richiede
+//! [`Confirmation::Confirmed`]; ogni modifica pubblica l'evento redatto
+//! `projectChanged` con il solo identificativo del progetto. Lo stesso passo
+//! porta nello schema 4 del registro l'insieme `actions` dei grant, che si
+//! concede con `totum controllers grants --actions`: è un ampliamento e
+//! richiede la conferma come gli altri.
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -52,6 +62,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+use totum_contract::ProjectId;
+use totum_contract::surface_b::ControllerAction;
 
 use crate::controller_registry::{
     self, Change, ControllerState, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
@@ -65,6 +77,7 @@ use crate::streaming::{self, Destination, StreamError, StreamEvent, StreamEventI
 
 mod adapters;
 mod policy;
+mod projects;
 
 pub use crate::controller_registry::ControllerGrants;
 
@@ -76,6 +89,11 @@ pub use adapters::{
 pub use policy::{
     AdminPolicy, POLICY_FILE, POLICY_SCHEMA_VERSION, parse_request_kind, parse_risk_class,
     request_kind_name, risk_class_name,
+};
+pub use projects::{
+    MAX_LABEL_CHARS, MAX_PATH_BYTES, MAX_PROJECTS, MAX_PROJECTS_DOCUMENT_BYTES, PROJECTS_FILE,
+    PROJECTS_SCHEMA_VERSION, Project, ProjectChange, ProjectChangeKind, Projects, is_project_id,
+    project_id_for, resolve_directory,
 };
 
 /// Serializza nel processo le scritture del registro dei controller.
@@ -210,6 +228,17 @@ pub struct AdapterApplied {
     pub event_seq: Option<u64>,
 }
 
+/// Esito di una modifica ai progetti consentiti (N2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectApplied {
+    /// Modifica in memoria, anche quando non ha cambiato nulla.
+    pub change: ProjectChange,
+    /// Durabilità del commit; assente per una richiesta identica.
+    pub durability: Option<Durability>,
+    /// Sequenza dell'evento pubblicato nel journal.
+    pub event_seq: Option<u64>,
+}
+
 /// Errore dell'amministrazione locale.
 #[derive(Debug)]
 pub enum AdminError {
@@ -224,6 +253,11 @@ pub enum AdminError {
     },
     /// Adapter non validi.
     Adapters {
+        /// Dettaglio del controllo fallito.
+        detail: String,
+    },
+    /// Progetti consentiti non validi (N2): documento, percorso o etichetta.
+    Projects {
         /// Dettaglio del controllo fallito.
         detail: String,
     },
@@ -283,6 +317,9 @@ impl fmt::Display for AdminError {
             AdminError::Registry(error) => write!(formatter, "{error}"),
             AdminError::Policy { detail } => write!(formatter, "policy non valida: {detail}"),
             AdminError::Adapters { detail } => write!(formatter, "adapter non validi: {detail}"),
+            AdminError::Projects { detail } => {
+                write!(formatter, "progetti non validi: {detail}")
+            }
             AdminError::Journal(error) => write!(formatter, "journal non scrivibile: {error}"),
             AdminError::Stream(error) => {
                 write!(
@@ -387,6 +424,11 @@ impl Administration {
     /// Adapter abilitati; un file assente è un insieme vuoto.
     pub fn adapters(&self) -> Result<Adapters, AdminError> {
         load_adapters(self.root())
+    }
+
+    /// Progetti consentiti (N2); un file assente è un elenco vuoto.
+    pub fn projects(&self) -> Result<Projects, AdminError> {
+        load_projects(self.root())
     }
 
     /// Rinomina un controller. Il nome del controller di prova locale è fisso.
@@ -747,6 +789,89 @@ impl Administration {
         })
     }
 
+    /// Aggiunge una cartella ai progetti consentiti (N2, AD-059): da lì un
+    /// telefono con l'azione `startSession` può avviare un agente, quindi è
+    /// un ampliamento e richiede [`Confirmation::Confirmed`].
+    ///
+    /// Il percorso è risolto con [`resolve_directory`] — assoluto, cartella
+    /// esistente, canonico — prima di toccare lo stato: un percorso o
+    /// un'etichetta non validi sono rifiutati anche senza conferma. La stessa
+    /// cartella già in elenco non cambia nulla e non chiede conferma; senza
+    /// conferma nulla è scritto, nemmeno il file. La modifica applicata
+    /// pubblica `projectChanged` con `added` — destinazione il progetto, mai
+    /// il percorso — ed è scritta nel log (D16) col solo identificativo.
+    pub fn add_project(
+        &self,
+        path: &str,
+        label: Option<&str>,
+        confirmation: Confirmation,
+        journal: &mut Journal,
+    ) -> Result<ProjectApplied, AdminError> {
+        let project = resolve_directory(path, label)?;
+        let mut projects = load_projects(self.root())?;
+        let change = projects.add(project)?;
+        if !change.changed {
+            return Ok(ProjectApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        if confirmation.is_missing() {
+            return Err(AdminError::ConfirmationRequired {
+                operation: "l'aggiunta di un progetto",
+            });
+        }
+        self.commit_projects(projects, change, journal)
+    }
+
+    /// Toglie una cartella dai progetti consentiti (N2): l'inverso di
+    /// [`Self::add_project`].
+    ///
+    /// Non richiede conferma: toglie capacità, non la aggiunge. Un
+    /// identificativo assente non è un errore e non pubblica alcun evento;
+    /// uno fuori formato è un rifiuto. La rimozione applicata pubblica
+    /// `projectChanged` con `removed` ed è scritta nel log (D16). Vale dal
+    /// riavvio, come per gli adapter.
+    pub fn remove_project(
+        &self,
+        project_id: &str,
+        journal: &mut Journal,
+    ) -> Result<ProjectApplied, AdminError> {
+        let mut projects = load_projects(self.root())?;
+        let change = projects.remove(project_id)?;
+        if !change.changed {
+            return Ok(ProjectApplied {
+                change,
+                durability: None,
+                event_seq: None,
+            });
+        }
+        self.commit_projects(projects, change, journal)
+    }
+
+    /// Scrive l'elenco, pubblica `projectChanged` e lascia la traccia nel
+    /// log: come [`Self::commit_registry`] per i progetti.
+    fn commit_projects(
+        &self,
+        projects: Projects,
+        change: ProjectChange,
+        journal: &mut Journal,
+    ) -> Result<ProjectApplied, AdminError> {
+        let bytes = projects::serialize(&projects)?;
+        let durability = write_document(self.root(), PROJECTS_FILE, &bytes)?;
+        let event_seq = publish_project_change(journal, &change)?;
+        events::note_here(
+            &self.shared,
+            &Event::AdminChanged(AdminChange::Project(change.project_id.clone())),
+        );
+        Ok(ProjectApplied {
+            change,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
     /// Come [`Self::commit_registry`] e, quando la modifica ha cambiato
     /// qualcosa, la scrive nel log della radice come `admin.changed` (D16)
     /// con il soggetto restituito da `subject`. Una richiesta identica non
@@ -801,7 +926,12 @@ impl Administration {
 
 /// Registro corrente da una radice verificata, senza occupare slot.
 pub fn load_registry(root: &VerifiedRoot) -> Result<Registry, AdminError> {
-    let Some(bytes) = read_document(root, controller_registry::CONTROLLERS_FILE)? else {
+    let Some(bytes) = read_document(
+        root,
+        controller_registry::CONTROLLERS_FILE,
+        MAX_DOCUMENT_BYTES,
+    )?
+    else {
         return Ok(Registry::empty());
     };
     match controller_registry::parse(&bytes) {
@@ -825,23 +955,32 @@ pub fn load_registry(root: &VerifiedRoot) -> Result<Registry, AdminError> {
 
 /// Porta `controllers.json` alla versione corrente, soltanto in avanti.
 ///
-/// Riscrive il documento soltanto quando conserva la versione immediatamente
-/// precedente; un registro assente o iniziale resta com'è e una versione
-/// futura resta un rifiuto alla lettura. L'accesso condiviso trattiene il
-/// lock della radice e nessun evento di journal viene pubblicato: la
-/// migrazione non cambia contenuti.
+/// Riscrive il documento soltanto quando conserva una versione precedente
+/// ancora leggibile — lo schema 3 di D13 P2 o lo schema 2 di D10, che AD-042
+/// già riscriveva all'avvio —; un registro assente o iniziale resta com'è e
+/// una versione futura resta un rifiuto alla lettura. L'accesso condiviso
+/// trattiene il lock della radice e nessun evento di journal viene
+/// pubblicato: la migrazione non cambia contenuti.
 pub fn upgrade_registry(shared: &SharedRoot) -> Result<RegistryUpgrade, AdminError> {
     let root = shared.verified_root();
     let unchanged = RegistryUpgrade {
         migrated: false,
         durability: None,
     };
-    let Some(bytes) = read_document(root, controller_registry::CONTROLLERS_FILE)? else {
+    let Some(bytes) = read_document(
+        root,
+        controller_registry::CONTROLLERS_FILE,
+        MAX_DOCUMENT_BYTES,
+    )?
+    else {
         return Ok(unchanged);
     };
-    if controller_registry::stored_version(&bytes)
-        != Some(controller_registry::PREVIOUS_SCHEMA_VERSION)
-    {
+    if !matches!(
+        controller_registry::stored_version(&bytes),
+        Some(
+            controller_registry::PREVIOUS_SCHEMA_VERSION | controller_registry::D10_SCHEMA_VERSION
+        )
+    ) {
         return Ok(unchanged);
     }
     let registry = load_registry(root)?;
@@ -855,7 +994,7 @@ pub fn upgrade_registry(shared: &SharedRoot) -> Result<RegistryUpgrade, AdminErr
 
 /// Policy corrente da una radice verificata; assente è conservativa.
 pub fn load_policy(root: &VerifiedRoot) -> Result<AdminPolicy, AdminError> {
-    match read_document(root, POLICY_FILE)? {
+    match read_document(root, POLICY_FILE, MAX_DOCUMENT_BYTES)? {
         Some(bytes) => policy::parse(&bytes),
         None => Ok(AdminPolicy::conservative()),
     }
@@ -863,13 +1002,30 @@ pub fn load_policy(root: &VerifiedRoot) -> Result<AdminPolicy, AdminError> {
 
 /// Adapter abilitati da una radice verificata; assente è insieme vuoto.
 pub fn load_adapters(root: &VerifiedRoot) -> Result<Adapters, AdminError> {
-    match read_document(root, ADAPTERS_FILE)? {
+    match read_document(root, ADAPTERS_FILE, MAX_DOCUMENT_BYTES)? {
         Some(bytes) => adapters::parse(&bytes),
         None => Ok(Adapters::empty()),
     }
 }
 
-fn read_document(root: &VerifiedRoot, name: &str) -> Result<Option<Vec<u8>>, AdminError> {
+/// Progetti consentiti da una radice verificata (N2); assente è elenco vuoto.
+///
+/// È il lettore del residente all'avvio: un documento presente ma
+/// inutilizzabile, o di schema futuro, è un errore che nomina il file e non
+/// viene mai riparato né interpretato con valori predefiniti. Non occupa
+/// alcuno slot e non crea nulla.
+pub fn load_projects(root: &VerifiedRoot) -> Result<Projects, AdminError> {
+    match read_document(root, PROJECTS_FILE, MAX_PROJECTS_DOCUMENT_BYTES)? {
+        Some(bytes) => projects::parse(&bytes),
+        None => Ok(Projects::empty()),
+    }
+}
+
+fn read_document(
+    root: &VerifiedRoot,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, AdminError> {
     let path = root.path().join(name);
     let file = match root.open_file(OsStr::new(name)) {
         Ok(file) => file,
@@ -877,17 +1033,14 @@ fn read_document(root: &VerifiedRoot, name: &str) -> Result<Option<Vec<u8>>, Adm
         Err(error) => return Err(error.into()),
     };
     let mut buffer = Vec::new();
-    file.take(MAX_DOCUMENT_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut buffer)
         .map_err(|source| AdminError::Io {
             path: path.clone(),
             source,
         })?;
-    if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > MAX_DOCUMENT_BYTES {
-        return Err(AdminError::TooLarge {
-            path,
-            limit: MAX_DOCUMENT_BYTES,
-        });
+    if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > limit {
+        return Err(AdminError::TooLarge { path, limit });
     }
     Ok(Some(buffer))
 }
@@ -948,6 +1101,40 @@ fn publish_controller_change(
     publish_event(journal, payload)
 }
 
+/// Pubblica `projectChanged` (N2): l'evento porta il solo identificativo del
+/// progetto e il tipo di cambiamento, mai il percorso né l'etichetta. La
+/// destinazione è il progetto — coperta da `hub` oppure da `project:<id>`,
+/// come ogni evento di progetto (AD-031) —, così chi ha il grant su quel
+/// progetto apprende che l'elenco è cambiato senza ricevere notizie degli
+/// altri.
+fn publish_project_change(
+    journal: &mut Journal,
+    change: &ProjectChange,
+) -> Result<u64, AdminError> {
+    let payload = serde_json::to_string(&ProjectChangedEvent {
+        schema_version: 1,
+        kind: "projectChanged",
+        project: &change.project_id,
+        change: change.kind.as_str(),
+    })
+    .map_err(|_| AdminError::Projects {
+        detail: "evento non codificabile".to_owned(),
+    })?;
+    let project = ProjectId::new(change.project_id.clone()).map_err(|_| AdminError::Projects {
+        detail: format!(
+            "identificativo di progetto {:?} non valido per il flusso",
+            change.project_id
+        ),
+    })?;
+    let event = StreamEvent {
+        event_id: StreamEventId::new(next_event_id()).map_err(AdminError::Stream)?,
+        destination: Destination::project(project.clone()),
+        project: Some(project),
+        payload,
+    };
+    streaming::publish(journal, &event).map_err(AdminError::Stream)
+}
+
 fn publish_event(journal: &mut Journal, payload: String) -> Result<u64, AdminError> {
     let event_id = StreamEventId::new(next_event_id()).map_err(AdminError::Stream)?;
     let event = StreamEvent {
@@ -992,6 +1179,34 @@ struct AdapterChangedEvent<'a> {
     /// abilitazioni non lo portano, così i loro byte restano quelli di D10.
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ProjectChangedEvent<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    kind: &'static str,
+    project: &'a str,
+    change: &'static str,
+}
+
+/// Nome stabile di un'azione concessa a un controller: quello del filo.
+pub fn controller_action_name(action: ControllerAction) -> &'static str {
+    action.wire_name()
+}
+
+/// Legge un'azione concessa dal formato della CLI (`--actions`).
+pub fn parse_controller_action(value: &str) -> Option<ControllerAction> {
+    match value {
+        "startSession" => Some(ControllerAction::StartSession),
+        _ => None,
+    }
+}
+
+/// Le azioni che si possono concedere oggi, coi nomi della CLI: gli stessi che
+/// [`parse_controller_action`] legge.
+pub fn controller_action_names() -> [&'static str; 1] {
+    [ControllerAction::StartSession.wire_name()]
 }
 
 #[cfg(test)]

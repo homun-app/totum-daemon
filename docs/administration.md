@@ -4,9 +4,11 @@
 `local-test` dal 4 dicembre 2026 (M3.1) e suo endpoint dal 5 dicembre 2026
 (M3.2, AD-032; su Windows M3.3, AD-033); `adapters.json` schema 2 dal M7.1, 8
 dicembre 2026 (AD-035); registro schema 3 dal D13 P2, 11 dicembre 2026
-(AD-042).** Descrive il registro dei controller schema 3, la policy
-locale, l'elenco degli adapter abilitati, le conferme esplicite, gli eventi
-pubblicati nel journal e i comandi di `totum` che li espongono. Non descrive
+(AD-042); registro schema 4 e progetti consentiti dal 18 dicembre 2026 (N2,
+AD-059).** Descrive il registro dei controller schema 4, la policy locale,
+l'elenco degli adapter abilitati, l'elenco dei progetti consentiti, le
+conferme esplicite, gli eventi pubblicati nel journal e i comandi di `totum`
+che li espongono. Non descrive
 pairing, un'identità crittografica dei controller o un canale operativo di
 rete: restano fuori perimetro; l'archivio della chiave dell'hub è in
 [d11-key-archive.md](d11-key-archive.md) e il riconoscimento della chiave sul
@@ -22,13 +24,13 @@ richiedono la radice libera, quindi sono rifiutate con una diagnosi esplicita
 (uscita 1) finché `state.lock` è detenuto dal daemon. Nessun comando scrive
 sotto un'altra radice e nessuno crea una radice che non esista già.
 
-## Registro dei controller, schema 3
+## Registro dei controller, schema 4
 
 `controllers.json` conserva al più un documento JSON con campi esatti e senza
 duplicati:
 
 ```json
-{"schemaVersion":3,"grantRevision":8,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":7,"grants":{"maxClass":"medium","destinations":[{"kind":"hub"}],"kinds":["approval","input"]},"publicKey":"02f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100"}]}
+{"schemaVersion":4,"grantRevision":8,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":7,"grants":{"maxClass":"medium","destinations":[{"kind":"hub"}],"kinds":["approval","input"]},"publicKey":"02f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100"}]}
 ```
 
 - `id` è opaco, senza spazi, di al massimo 128 caratteri fra `[A-Za-z0-9._:-]`;
@@ -39,6 +41,14 @@ duplicati:
 - `grants` contiene la classe massima (`low`, `medium`, `high`), le destinazioni
   visibili (`hub`, `project:<id>`, `session:<id>`) e i tipi di richiesta
   (`approval`, `input`). Un insieme vuoto non dà visibilità.
+- `actions` (N2, AD-059) contiene le azioni concesse che non sono decisioni su
+  una richiesta dell'agente: oggi il solo `startSession`, cioè avviare una
+  sessione in un progetto dell'elenco. Un insieme vuoto non consente nulla ed
+  è quello di ogni voce che non l'ha ricevuta; il campo si scrive soltanto
+  quando non è vuoto, così il documento di una voce senza azioni è, a parte la
+  versione, quello dello schema 3. I grant fissi di `local-test` non lo portano.
+  `kinds` resta quello di sempre: un avvio non è una richiesta `approval` o
+  `input` e non passa dall'ammissione di una richiesta.
 - `publicKey` è la chiave pubblica P-256 compressa del controller — 33 byte in
   66 esadecimali minuscoli — fissata dal pairing; è unica nel registro e
   l'assenza significa che la voce non può autenticarsi sul canale. Le voci
@@ -54,10 +64,12 @@ duplicati:
 - Il contenitore iniziale di D3 (`{"schemaVersion":1,"grantRevision":0,"controllers":[]}`)
   resta valido e vale un registro vuoto; un v1 con contenuto è rifiutato e non
   viene migrato. Lo schema 2 di D10 è letto come il corrente con i campi del
-  canale assenti e viene riscritto in schema 3 all'avvio del daemon, sotto lo
-  stesso lock e soltanto in avanti; un v2 che contenesse già un campo del
-  canale è un rifiuto, non una migrazione implicita. Uno schema diverso da 1, 2
-  e 3 è uno schema futuro e blocca il comando con una diagnosi.
+  canale e le azioni assenti, lo schema 3 di D13 P2 con le azioni assenti, ed
+  entrambi sono riscritti nello schema 4 all'avvio del daemon, sotto lo stesso
+  lock e soltanto in avanti, e alla prima modifica persistita; un v2 che
+  contenesse già un campo del canale, o un v2 o v3 che contenesse `actions`,
+  è un rifiuto, non una migrazione implicita. Uno schema diverso da 1, 2, 3 e
+  4 è uno schema futuro e blocca il comando con una diagnosi.
 - D10 non aggiunge voci: l'inserimento appartiene al pairing, fuori perimetro.
   I comandi modificano soltanto voci già presenti. L'unica eccezione è il
   controller di prova `local-test` (M3.1), descritto più sotto, che è anche
@@ -75,7 +87,10 @@ riservata `local-test`:
 
 - **Identità.** Id `local-test`, nome `Prova locale` e grant fissi: `maxClass`
   `high`, tipi `approval` e `input`, sola destinazione `hub`, che con la
-  copertura gerarchica di AD-031 copre tutto ciò che l'hub pubblica. Dal M3.2
+  copertura gerarchica di AD-031 copre tutto ciò che l'hub pubblica, e — dal
+  N2 — nessuna azione: aggiungere `startSession` renderebbe «alterata» ogni
+  voce già abilitata e amplierebbe senza una nuova conferma, quindi dalla CLI
+  locale non si avvia nulla. Dal M3.2
   la connessione dallo stesso account verificato parla come `local-test`
   sull'endpoint del controller, che esiste soltanto se la voce è attiva e
   integra: `controller.sock` su macOS e Linux, la named pipe del controller su
@@ -191,6 +206,44 @@ voce:
   al file ha effetto al riavvio del daemon; nel frattempo lo stato dell'adapter
   si osserva con `totum status`.
 
+## Progetti consentiti, schema 1
+
+`projects.json` (N2, AD-059) è l'elenco locale delle cartelle in cui un
+telefono con l'azione `startSession` può avviare un agente. Lo scrive soltanto
+l'amministrazione locale; il file assente significa nessun progetto.
+
+```json
+{"schemaVersion":1,"revision":3,"projects":[{"projectId":"prj.5e1d9c4b7a3028f6","path":"/Users/x/totum-daemon","label":"totum-daemon"}]}
+```
+
+- `path` è assoluto e canonico: alla registrazione i collegamenti, `.` e `..`
+  sono risolti dal file system — su Windows la forma restituita dal sistema è
+  riportata a quella normale, senza il prefisso verbatim — e la cartella deve
+  essere esistente; al più 4096 byte, senza NUL e senza duplicati.
+- `projectId` è `prj.` più 16 esadecimali minuscoli, i primi 8 byte di
+  `SHA-256` dei byte del percorso canonico. È deterministico: aggiungere due
+  volte la stessa cartella non cambia nulla e una cartella rimossa e riaggiunta
+  riprende lo stesso identificativo, con i grant `project:<id>` ancora validi.
+- `label` è facoltativa, al più 256 caratteri e senza caratteri di controllo,
+  come le etichette del contratto; senza, vale il nome dell'ultima cartella, che
+  quindi dev'essere un'etichetta valida — altrimenti serve `--label`. Cambiare
+  l'etichetta di una voce si può soltanto togliendola e riaggiungendola.
+- Al più 64 progetti, in ordine di identificativo; `revision` conta le
+  modifiche applicate, quindi non è mai nulla in un documento che esiste, e
+  togliere l'ultimo progetto lascia il documento con `projects` vuoto.
+- Il documento si legge entro 2 MiB — un elenco completo può superare i 64 KiB
+  degli altri documenti — e con rigore: campi esatti, identificativo coerente
+  col percorso, percorso assoluto e già canonico nella forma, etichetta nella
+  regola, revisione diversa da zero. Un documento presente ma inutilizzabile,
+  o di schema futuro, ferma l'avvio del daemon con codice 1 e un messaggio che
+  nomina `projects.json`, come `adapters.json`: non viene mai riparato né
+  interpretato con valori predefiniti. Il daemon lo legge all'avvio, prima
+  dell'hub; risolvere un identificativo in un percorso per `sessionStart` è
+  N3.
+- **Il percorso non sale mai.** Sulla superficie B ci sono soltanto
+  `projectId` ed etichetta; nel journal e nei log soltanto l'identificativo.
+  `totum projects list` è l'unica sede che lo mostra, sul computer dell'utente.
+
 ## Conferme
 
 | Operazione | Conferma |
@@ -198,7 +251,10 @@ voce:
 | Revoca di un controller | non richiesta |
 | Riduzione dei grant | non richiesta |
 | Rinomina | non richiesta |
-| Ampliamento dei grant (classe più alta, destinazioni o tipi nuovi) | richiesta |
+| Ampliamento dei grant (classe più alta, destinazioni, tipi o azioni nuovi) | richiesta |
+| Aggiunta di un progetto (N2): da quella cartella un telefono può avviare un agente | richiesta |
+| Cartella già nell'elenco, anche con un'altra etichetta | non richiesta |
+| Rimozione di un progetto (N2) | non richiesta |
 | Inasprimento o conferma della policy | non richiesta |
 | Allentamento della policy | richiesta |
 | Abilitazione o cambio di programma o argomenti dell'adapter | richiesta |
@@ -215,8 +271,8 @@ interattivo.
 ## Eventi nel journal
 
 Dopo un commit riuscito viene pubblicato nel journal condiviso un evento del
-dominio `stream`, schema 1, destinazione hub, con un identificativo opaco
-generato dall'amministrazione:
+dominio `stream`, schema 1, in genere destinazione hub, con un identificativo
+opaco generato dall'amministrazione:
 
 - `controllerChanged`: `controller`, `change` (`renamed`, `grantsChanged`,
   `revoked`, `enabled`, `paired`, `policyChanged`) e `grantRevision`. Un cambio
@@ -227,6 +283,10 @@ generato dall'amministrazione:
 - `adapterChanged`: `adapter` e `revision`; la rimozione di una voce (AD-054)
   aggiunge `change` = `removed`. Una voce abilitata di nuovo riparte dalla
   revisione 1: l'ordine fra gli eventi è quello del journal.
+- `projectChanged` (N2): `project` e `change` (`added`, `removed`). È l'unico
+  con una destinazione diversa dall'hub: ha destinazione `project:<id>`, che
+  `hub` oppure `project:<id>` coprono come ogni evento di progetto (AD-031).
+  Mai il percorso né l'etichetta.
 
 Gli eventi non contengono percorsi, prompt, impronte o altri contenuti. Ogni
 modifica è un punto di commit sul proprio file, scritto con un temporaneo
@@ -239,13 +299,16 @@ non esiste un nuovo tentativo automatico.
 
 | Comando | Effetto |
 | --- | --- |
-| `totum controllers [list]` | elenca i controller con stato, revisione, classe massima, tipi e destinazioni |
+| `totum controllers [list]` | elenca i controller con stato, revisione, classe massima, tipi, azioni concesse (`actions=…`, soltanto quando ci sono) e destinazioni |
 | `totum controllers rename <id> <nome>` | rinomina una voce |
-| `totum controllers grants <id> --max-class <classe> [--destinations <lista>] [--kinds <lista>] [--confirm]` | sostituisce i grant della voce; le liste sono separate da virgole |
+| `totum controllers grants <id> --max-class <classe> [--destinations <lista>] [--kinds <lista>] [--actions <lista>] [--confirm]` | sostituisce i grant della voce; le liste sono separate da virgole. `--actions` (N2) concede le azioni: oggi `startSession`; è un ampliamento e richiede `--confirm`, ometterlo toglie ogni azione senza conferma |
 | `totum controllers revoke <id>` | revoca una voce senza conferma |
 | `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
 | `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |
 | `totum watch`, `totum decide`, `totum reply` | parlano con il controller di prova sull'endpoint del controller, `controller.sock` o la named pipe di Windows (M3.2, M3.3): sono descritti in [m3-controller.md](m3-controller.md) e [cli.md](cli.md) |
+| `totum projects [list]` | elenca le cartelle consentite con identificativo, etichetta e percorso (N2); è una lettura, senza lock |
+| `totum projects add <percorso> [--label <testo>] [--confirm]` | aggiunge una cartella assoluta ed esistente all'elenco dei progetti; richiede `--confirm` (N2) |
+| `totum projects remove <projectId>` | toglie una cartella dall'elenco senza conferma; un identificativo assente non è un errore (N2) |
 | `totum policy` | mostra azioni e minimi |
 | `totum policy --action <impronta> --class <classe> [--confirm]` | assegna una classe all'impronta |
 | `totum policy --minimum <approval\|input> --class <classe> [--confirm]` | fissa il minimo del tipo |

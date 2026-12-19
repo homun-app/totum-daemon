@@ -6,7 +6,8 @@
 //! con la revisione dei grant, i grant correnti, la credenziale e il
 //! flag `firstDelivery`. Il client risponde `welcomeAck`; soltanto dopo la
 //! persistenza di `firstContact` l'hub chiude il record di pairing quando è
-//! ancora quello del controller e risponde `ackOk`.
+//! ancora quello del controller e risponde `ackOk`. Da N2 (AD-059) i grant
+//! portano `actions` soltanto quando l'insieme non è vuoto.
 //!
 //! Ordine e idempotenza:
 //!
@@ -455,6 +456,7 @@ mod tests {
     use super::*;
     use crate::streaming::Destination;
     use totum_contract::RiskClass;
+    use totum_contract::surface_b::ControllerAction;
 
     fn prepared() -> Prepared {
         Prepared {
@@ -491,6 +493,31 @@ mod tests {
         assert_eq!(
             ack_ok_document().as_slice(),
             br#"{"schemaVersion":1,"type":"ackOk"}"#
+        );
+    }
+
+    /// N2 (AD-059): `welcome` porta `actions` soltanto per un controller che
+    /// ha ricevuto un'azione; senza, i byte sono quelli di D13 P3.
+    #[test]
+    fn welcome_carries_actions_only_when_granted() {
+        let mut plain = prepared();
+        let without = String::from_utf8(welcome_document(&plain)).expect("UTF-8");
+        assert!(!without.contains("\"actions\""), "{without}");
+
+        plain.grants.actions.insert(ControllerAction::StartSession);
+        let with = String::from_utf8(welcome_document(&plain)).expect("UTF-8");
+        assert!(
+            with.contains("\"kinds\":[\"approval\",\"input\"],\"actions\":[\"startSession\"]"),
+            "{with}"
+        );
+        let value: serde_json::Value = serde_json::from_slice(with.as_bytes()).expect("JSON");
+        assert_eq!(
+            value["grants"]["actions"],
+            serde_json::json!(["startSession"])
+        );
+        assert_eq!(
+            value["grants"]["kinds"],
+            serde_json::json!(["approval", "input"])
         );
     }
 
