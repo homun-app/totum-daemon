@@ -1,0 +1,83 @@
+name: Release manifests
+
+# DA7b (AD-062): dalla release pubblicata ai manifest dei canali
+# dell'updater, `stable.json` e `beta.json` sul ramo orfano `update-manifests`.
+# Parte quando il proprietario pubblica una bozza — l'evento `release`, nei
+# tipi `published` e `released` — e a mano, con il tag, per ripetere la
+# pubblicazione dopo una correzione.
+#
+# Perché non nel workflow del rilascio: gli asset di una release in bozza non
+# si scaricano — GitHub risponde 404 a chi non ha accesso in scrittura —, e un
+# manifest pubblicato prima della release annuncerebbe un aggiornamento che
+# nessuno può prendere. I canali si ricalcolano ogni volta su tutte le release
+# pubblicate: se una delle cinque piattaforme manca, o una firma non ha il suo
+# file, non si scrive nulla.
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag of the published release being announced
+        required: true
+        type: string
+
+# Una pubblicazione alla volta: la seconda aspetta la prima. Una release
+# Stable, che fa scattare entrambi i tipi dell'evento, pubblica due volte gli
+# stessi file.
+concurrency:
+  group: release-manifests
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Manifest dei canali
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Lo script viene da `main`: è quello che il proprietario ha unito.
+          ref: main
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # L'elenco dell'API dà le release pubblicate con i loro asset e gli
+      # indirizzi di scaricamento: `--paginate` stampa un array per pagina e
+      # `jq` li fonde in uno; le bozze, se l'elenco le porta, le salta lo
+      # script.
+      - name: The releases published so far
+        run: gh api --paginate "repos/$GITHUB_REPOSITORY/releases" | jq -s 'add' > "$RUNNER_TEMP/releases.json"
+      - name: The signatures of the published releases
+        run: |
+          mkdir -p "$RUNNER_TEMP/signatures"
+          for tag in $(jq -r '.[] | select(any(.assets[]; .name | endswith(".sig"))) | .tag_name' "$RUNNER_TEMP/releases.json"); do
+            mkdir -p "$RUNNER_TEMP/signatures/$tag"
+            gh release download "$tag" --pattern '*.sig' --dir "$RUNNER_TEMP/signatures/$tag"
+          done
+      - name: The two manifests
+        run: |
+          node apps/desktop/scripts/release-manifest.mjs \
+            --releases "$RUNNER_TEMP/releases.json" \
+            --signatures "$RUNNER_TEMP/signatures" \
+            --out "$RUNNER_TEMP/manifests" \
+            --tag "$TAG"
+      # Il ramo si ricrea ogni volta: due file, nessuna cronologia da conservare.
+      - name: The branch `update-manifests`, recreated
+        run: |
+          git checkout --orphan update-manifests
+          git rm -rf -q .
+          cp "$RUNNER_TEMP/manifests/stable.json" "$RUNNER_TEMP/manifests/beta.json" .
+          git add stable.json beta.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Update the manifests of the update channels from $TAG"
+          git push --force origin update-manifests

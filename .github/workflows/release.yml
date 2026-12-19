@@ -1,0 +1,383 @@
+name: Release
+
+# DA7b (AD-062): da un tag `v*` alla release in bozza, con i pacchetti dei tre
+# sistemi, gli artefatti firmati dell'updater e le somme di controllo. La
+# bozza non la pubblica nessun workflow: è un atto del proprietario, che prima
+# la installa. Dalla pubblicazione nascono i manifest dei canali
+# (`release-manifest.yml`).
+#
+# Soltanto dal push di un tag: mai da una richiesta di pull, così i segreti non
+# raggiungono un contributore esterno. `docs/release.md` dice le chiavi, i
+# segreti e la procedura.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Un run per tag: un secondo push dello stesso tag aspetta il primo.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Nessun permesso di default: li dichiara ciascun job, e `contents: write`
+# soltanto chi scrive la release.
+permissions: {}
+
+env:
+  LINUX_WEBVIEW_PACKAGES: >-
+    libwebkit2gtk-4.1-dev
+    libayatana-appindicator3-dev
+    librsvg2-dev
+    patchelf
+    file
+
+jobs:
+  # I controlli vengono prima di costruire: un controllo rosso costa secondi.
+  # Nessun segreto entra in questo job; del segreto della chiave privata si
+  # guarda soltanto se c'è — l'espressione è valutata dal runner e al job
+  # arriva un vero o un falso, mai il valore.
+  check:
+    name: Controlli prima di costruire
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.channel.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Tutto lo storico, per dire se il commit del tag sta su `main`.
+          fetch-depth: 0
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: The tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: The tag is the version of the four places
+        id: version
+        run: |
+          version="$(node apps/desktop/scripts/check-versions.mjs --tag "$GITHUB_REF_NAME" --print)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: The channel of the tag
+        id: channel
+        run: |
+          channel="$(node apps/desktop/scripts/release-manifest.mjs --channel "$GITHUB_REF_NAME")"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - name: The release notes of the version are in both languages
+        run: node apps/desktop/scripts/release-notes.mjs --check --version "$GITHUB_REF_NAME"
+      - name: The updater public key is in the configuration
+        run: >-
+          node apps/desktop/scripts/release-artifacts.mjs --check-pubkey
+          --config apps/desktop/src-tauri/tauri.conf.json
+      - name: The updater private key is a secret of the repository
+        run: |
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            echo "::error title=Segreto mancante::TAURI_SIGNING_PRIVATE_KEY non c'è: senza, una release non aggiornerebbe nessuno. docs/release.md"
+            exit 1
+          fi
+          echo "TAURI_SIGNING_PRIVATE_KEY c'è: di questo job conta la presenza, mai il valore."
+
+  # La bozza nasce qui, col titolo e il corpo dalle note di rilascio; i job di
+  # costruzione vi caricano dentro gli artefatti. Una bozza già presente — un
+  # run ripetuto — si riusa; una release pubblicata con lo stesso tag no.
+  prepare:
+    name: Bozza di release
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: The release notes in English, for the body
+        run: >-
+          node apps/desktop/scripts/release-notes.mjs --notes "${{ needs.check.outputs.version }}"
+          > "$RUNNER_TEMP/notes.md"
+      - name: Create the draft, or reuse the one of a run before
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.channel == 'beta' }}
+        run: |
+          flags=(--draft --verify-tag --title "Totum $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          if gh release view "$TAG" --json databaseId,isDraft --jq '"\(.databaseId) \(.isDraft)"' > "$RUNNER_TEMP/release" 2> /dev/null; then
+            read -r id draft < "$RUNNER_TEMP/release"
+            if [ "$draft" != "true" ]; then
+              echo "::error title=Release già pubblicata::$TAG è già una release pubblicata: un tag non si rilascia due volte."
+              exit 1
+            fi
+            echo "La bozza di $TAG c'è già ($id): la si riusa, gli artefatti con lo stesso nome si sostituiscono."
+          else
+            gh release create "$TAG" "${flags[@]}"
+            id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
+            echo "Bozza di $TAG creata ($id)."
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  # I pacchetti, come li costruisce `pnpm package` ma con gli artefatti firmati
+  # dell'updater e, quando ci sono i segreti, con la firma del codice. I
+  # segreti di firma sono facoltativi: senza, macOS si firma ad hoc —
+  # `signingIdentity` `-` nell'overlay — e Windows non si firma; quelli
+  # dell'aggiornamento no, e li ha pretesi `check`.
+  #
+  # I segreti entrano nell'ambiente soltanto quando esistono: il job riceve
+  # dei veri o falsi sulla loro presenza, e un passo — `if: env.<nome>` —
+  # scrive in `$GITHUB_ENV` soltanto i valori che ci sono, così a Tauri non
+  # arrivano mai valori vuoti. Nessun passo stampa l'ambiente.
+  build:
+    name: Pacchetti (${{ matrix.system }})
+    needs: [check, prepare]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: write
+    # Chi vuole può dare all'environment `release` un revisore obbligatorio:
+    # i segreti arrivano al job soltanto dopo l'approvazione.
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: macOS
+            os: macos-latest
+            timeout: 90
+            target: universal-apple-darwin
+            artifacts: macos
+            root: src-tauri/target/universal-apple-darwin/release/bundle
+            # I pacchetti di ogni sistema come `pnpm package`, poi i due overlay.
+            # L'archivio di macOS si chiama, nella release, con versione e
+            # architettura: `tauri-action` lo carica così.
+            args: >-
+              --target universal-apple-darwin
+              --bundles app,dmg
+              --config src-tauri/tauri.package.conf.json
+              --config src-tauri/tauri.release.conf.json
+          - system: Linux
+            os: ubuntu-latest
+            timeout: 60
+            target: ''
+            artifacts: linux
+            root: src-tauri/target/release/bundle
+            args: >-
+              --bundles deb,appimage
+              --config src-tauri/tauri.package.conf.json
+              --config src-tauri/tauri.release.conf.json
+          - system: Windows
+            os: windows-latest
+            timeout: 90
+            target: ''
+            artifacts: windows
+            root: src-tauri/target/release/bundle
+            # `signing.windows.json` lo scrive un passo del job: vuoto senza
+            # il certificato, con l'impronta e il server di datazione con.
+            args: >-
+              --bundles nsis
+              --config src-tauri/tauri.package.conf.json
+              --config src-tauri/tauri.release.conf.json
+              --config signing.windows.json
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop
+    env:
+      HAS_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
+      HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+      HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' }}
+      HAS_APPLE_API_KEY: ${{ secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_PRIVATE_KEY != '' }}
+      HAS_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+      # Una variabile del repository, non un segreto: l'indirizzo pubblico del
+      # server di datazione del certificato di Windows.
+      WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show
+      - name: Install the two macOS targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install the webview libraries
+        if: runner.os == 'Linux'
+        run: |
+          read -r -a packages <<< "$LINUX_WEBVIEW_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}"
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - name: Install Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Install the frontend
+        run: pnpm install --frozen-lockfile
+      - name: Stage the sidecars
+        run: node scripts/stage-sidecars.mjs ${{ matrix.target && format('--target {0}', matrix.target) }}
+      - name: Export the updater key password, if there is one
+        if: env.HAS_KEY_PASSWORD == 'true'
+        env:
+          KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: printf '%s\n' "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+      # Prima di costruire: la chiave segreta è quella della chiave pubblica nel
+      # repository. Si firma un file di prova e la firma si verifica con
+      # `plugins.updater.pubkey`, legata alla versione del tag; una chiave che
+      # non corrisponde ferma tutto in secondi invece che dopo la costruzione.
+      - name: The updater private key is the one of the public key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          probe="$RUNNER_TEMP/updater-probe.txt"
+          printf 'totum updater key\n' > "$probe"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$VERSION" "$probe"
+          node scripts/release-artifacts.mjs verify --version "$VERSION" "$probe"
+      # Il certificato «Developer ID Application», in un portachiavi del runner:
+      # se ne legge l'identità — il nome, che Tauri usa per firmare — e la si
+      # passa come `APPLE_SIGNING_IDENTITY`, che prevale sul `-` dell'overlay.
+      # Tauri importa di nuovo il certificato nel suo portachiavi e controlla
+      # che l'identità sia la sua. Con il certificato ci vuole anche la
+      # notarizzazione: il team e, o un Apple ID con la sua password per le
+      # app, o una chiave API di App Store Connect — l'identificatore, l'issuer
+      # e il file `.p8`, che qui si scrive dal suo segreto in base64 —. Il
+      # portachiavi e il file restano nel runner, che è effimero.
+      - name: Import the Apple certificate and find the identity
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERTIFICATE == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          fail() { echo "::error title=Segreti di macOS incompleti::$1"; exit 1; }
+          [ "$HAS_APPLE_TEAM_ID" = "true" ] || fail "con APPLE_CERTIFICATE serve APPLE_TEAM_ID: senza non si notarizza."
+          if [ "$HAS_APPLE_ID" = "true" ]; then
+            export_variables="APPLE_ID APPLE_PASSWORD"
+          elif [ "$HAS_APPLE_API_KEY" = "true" ]; then
+            export_variables="APPLE_API_ISSUER APPLE_API_KEY"
+          else
+            fail "con APPLE_CERTIFICATE servono APPLE_ID e APPLE_PASSWORD, oppure APPLE_API_ISSUER, APPLE_API_KEY e APPLE_API_PRIVATE_KEY: senza non si notarizza."
+          fi
+          keychain=build.keychain
+          password="$(uuidgen)"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security default-keychain -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings -t 3600 -u "$keychain"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$certificate"
+          security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          rm -f "$certificate"
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application: .*($APPLE_TEAM_ID)" | head -n 1 | awk -F'"' '{print $2}')"
+          if [ -z "$identity" ]; then
+            security delete-keychain "$keychain" || true
+            fail "nel certificato non c'è un'identità «Developer ID Application» del team $APPLE_TEAM_ID."
+          fi
+          {
+            printf '%s\n' "APPLE_SIGNING_IDENTITY=$identity" "APPLE_TEAM_ID=$APPLE_TEAM_ID"
+            printf '%s\n' "APPLE_CERTIFICATE=$APPLE_CERTIFICATE" "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+            for name in $export_variables; do printf '%s\n' "$name=${!name}"; done
+          } >> "$GITHUB_ENV"
+          if [ "$HAS_APPLE_API_KEY" = "true" ]; then
+            key="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+            printf '%s' "$APPLE_API_PRIVATE_KEY" | base64 --decode > "$key"
+            chmod 600 "$key"
+            printf '%s\n' "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+          fi
+          echo "Identità di firma: $identity"
+      # Il certificato di firma del codice, nel certificato dell'utente del
+      # runner, e la configurazione che lo nomina: l'impronta, `sha256` e
+      # l'indirizzo del server di datazione, che è una variabile del
+      # repository. Nessuno dei tre valori sta nel repository; senza il
+      # certificato il documento è vuoto e l'installer non è firmato.
+      - name: Import the Windows certificate and write the signing configuration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $file = Join-Path $env:GITHUB_WORKSPACE "apps/desktop/signing.windows.json"
+          if ($env:HAS_WINDOWS_CERTIFICATE -ne "true") {
+            "{}" | Set-Content -NoNewline -Path $file
+            Write-Host "Nessun certificato di Windows: l'installer non sarà firmato."
+            exit 0
+          }
+          if (-not $env:WINDOWS_TIMESTAMP_URL) {
+            throw "manca la variabile WINDOWS_TIMESTAMP_URL: l'indirizzo del server di datazione del certificato (docs/release.md)"
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "certificate.pfx"
+          Set-Content -Path "$pfx.txt" -Value $env:WINDOWS_CERTIFICATE
+          certutil -decode "$pfx.txt" $pfx | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $pfx)) { throw "WINDOWS_CERTIFICATE non è il .pfx in base64" }
+          $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          # Il cmdlet restituisce il certificato importato: da lì l'impronta.
+          $imported = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          $thumbprint = @($imported)[0].Thumbprint
+          if (-not $thumbprint) { throw "il certificato importato non ha un'impronta" }
+          Remove-Item $pfx, "$pfx.txt"
+          $config = @{ bundle = @{ windows = @{
+            certificateThumbprint = $thumbprint
+            digestAlgorithm = "sha256"
+            timestampUrl = $env:WINDOWS_TIMESTAMP_URL
+          } } }
+          $config | ConvertTo-Json -Depth 5 -Compress | Set-Content -NoNewline -Path $file
+          Write-Host "Certificato importato: $thumbprint"
+      # `tauri-action` costruisce con `pnpm tauri build` e carica nella bozza i
+      # pacchetti e i file `.sig`. Il suo `latest.json` non si usa: assume un
+      # solo canale.
+      - name: Build and upload to the draft
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          projectPath: apps/desktop
+          tauriScript: pnpm tauri
+          uploadUpdaterJson: false
+          args: ${{ matrix.args }}
+      # Dopo la costruzione: gli artefatti dell'updater ci sono tutti — con
+      # `createUpdaterArtifacts: true` la CLI firma l'archivio di macOS,
+      # l'installer NSIS, l'AppImage e il pacchetto Debian — e le loro firme
+      # verificano con la chiave pubblica del repository, legate alla versione
+      # del tag.
+      - name: The updater artifacts are there and their signatures verify
+        run: |
+          node scripts/release-artifacts.mjs --list --os "${{ matrix.artifacts }}" --version "$VERSION" --root "${{ matrix.root }}" ${{ matrix.target && format('--target {0}', matrix.target) }} > "$RUNNER_TEMP/artifacts.json"
+          cat "$RUNNER_TEMP/artifacts.json"
+          node scripts/release-artifacts.mjs --verify --artifacts "$RUNNER_TEMP/artifacts.json" --version "$VERSION"
+      - name: The application bundle is signed
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict src-tauri/target/universal-apple-darwin/release/bundle/macos/Totum.app
+      - name: The checksums of the system
+        run: >-
+          node scripts/release-artifacts.mjs checksums
+          --artifacts "$RUNNER_TEMP/artifacts.json"
+          --out "$RUNNER_TEMP/SHA256SUMS-${{ matrix.artifacts }}.txt"
+      - name: Upload the checksums to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/SHA256SUMS-${{ matrix.artifacts }}.txt" --clobber

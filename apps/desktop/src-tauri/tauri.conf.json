@@ -75,5 +75,10 @@
     "resources": {
       "resources/release-notes": "release-notes"
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": ""
+    }
   }
 }
