@@ -99,7 +99,7 @@ impl Scratch {
     }
 
     fn state(&self) -> PathBuf {
-        self.local_app_data().join("Totum")
+        self.local_app_data().join("TotumDaemon")
     }
 
     fn file(&self, name: &str) -> PathBuf {

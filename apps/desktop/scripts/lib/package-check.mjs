@@ -70,6 +70,36 @@ export const PRERM = "prerm";
 export const PRERM_SOURCE = "linux/prerm";
 const MAINTAINER_SCRIPTS = ["preinst", "postinst", PRERM, "postrm"];
 
+// La radice di stato del daemon su Windows (AD-067): `%LOCALAPPDATA%\` più
+// `STATE_DIRECTORY`, come la risolve `platform::state_root` nel workspace del
+// daemon — `crates/totum-daemon/src/platform/windows.rs`, che ne ha la stessa
+// costante. È una cartella sorella di quella d'installazione dell'installer
+// NSIS — `%LOCALAPPDATA%\<productName>` con `installMode` `currentUser`, che
+// l'installer crea con l'eredità del profilo e il daemon rifiuta — e dei dati
+// della webview — `%APPDATA%\<identifier>` e `%LOCALAPPDATA%\<identifier>`,
+// che il disinstallatore toglie con «Delete app data», senza passare dalla
+// disinstallazione dell'account. Nessuno dei due nomi del pacchetto può
+// quindi essere la radice.
+export const STATE_DIRECTORY = "TotumDaemon";
+
+// I nomi del pacchetto che l'installer e il disinstallatore di NSIS usano per
+// i loro percorsi non sono la radice di stato del daemon.
+export function checkStateRoot(productName, identifier) {
+  const problems = [];
+  const state = STATE_DIRECTORY.toLowerCase();
+  if (productName.toLowerCase() === state) {
+    problems.push(
+      `productName è ${STATE_DIRECTORY}: l'installer metterebbe il programma nella radice di stato del daemon`,
+    );
+  }
+  if (identifier.toLowerCase() === state) {
+    problems.push(
+      `identifier è ${STATE_DIRECTORY}: «Delete app data» cancellerebbe la radice di stato del daemon`,
+    );
+  }
+  return problems;
+}
+
 // Le voci di `control.tar` come le controlla `checkMaintainerScripts`, con il
 // testo dei file: `{ path, kind, executable, text }`.
 export function maintainerScripts(entries) {

@@ -126,7 +126,7 @@ function Invoke-SelfTest {
     if ($null -eq (Get-MatrixViolation -Entry ([pscustomobject]@{ op = 'list'; control = $denied; deny = $denied }))) { throw 'self-test: controllo positivo fallito accettato' }
     Write-Pass 'self-test: verdetti della matrice'
 
-    $root = 'C:\Users\t8a1\AppData\Local\Totum'
+    $root = 'C:\Users\t8a1\AppData\Local\TotumDaemon'
     $refusal = "totum-daemon: avvio non riuscito: protezione ACL non valida per ${root}: voce estranea"
     if (-not (Test-DaemonRefused -ExitCode 1 -StdErr $refusal -ExpectedPath $root)) { throw 'self-test: rifiuto valido respinto' }
     if (Test-DaemonRefused -ExitCode 0 -StdErr $refusal -ExpectedPath $root) { throw 'self-test: uscita 0 accettata' }
@@ -380,7 +380,9 @@ function Invoke-Proof {
     Write-Pass "profili creati: $($a.Profile), $($b.Profile)"
 
     $localA = Join-Path $a.Profile 'AppData\Local'
-    $root = Join-Path $localA 'Totum'
+    # La radice di stato del daemon (AD-067): `%LOCALAPPDATA%\TotumDaemon`, non
+    # la cartella d'installazione dell'installer.
+    $root = Join-Path $localA 'TotumDaemon'
     if (-not (Test-Path -LiteralPath $localA)) { throw "LOCALAPPDATA del primo account assente: $localA" }
 
     # Attraversamento e lettura per il secondo account, sulla sola cartella di

@@ -170,7 +170,8 @@ pub type VerifiedRoot = std::convert::Infallible;
 ///
 /// - macOS: `$HOME/Library/Application Support/Totum`
 /// - Linux: `${XDG_STATE_HOME:-$HOME/.local/state}/totum`
-/// - Windows: `%LOCALAPPDATA%\Totum`
+/// - Windows: `%LOCALAPPDATA%\TotumDaemon` — non `Totum`, che è la cartella
+///   d'installazione dell'installer (AD-067)
 pub fn state_root() -> Result<PathBuf, PlatformError> {
     #[cfg(unix)]
     {

@@ -436,7 +436,7 @@ try {
     if ($refusalText -notmatch 'esecuzione elevata rifiutata') {
         throw 'il daemon elevato non ha diagnosticato il rifiuto dell''elevazione'
     }
-    if (Test-Path -LiteralPath (Join-Path $elevatedAppData 'Totum')) {
+    if (Test-Path -LiteralPath (Join-Path $elevatedAppData 'TotumDaemon')) {
         throw 'il rifiuto dell''elevazione ha comunque creato la radice di stato'
     }
     Write-Host 'rifiuto verificato: uscita 1, diagnosi presente, nessuna radice creata'
