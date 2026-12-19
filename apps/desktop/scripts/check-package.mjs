@@ -8,18 +8,23 @@
 //   node scripts/check-package.mjs --app /Volumes/Totum/Totum.app
 //   node scripts/check-package.mjs --installdir "$LOCALAPPDATA/Totum"
 //
-// `--appdir` è l'AppImage estratta con `--appimage-extract`, senza FUSE. Sul
-// `.deb` si controllano il nome, i campi di `control` e il contenuto di
-// `data.tar`; su `Totum.app` anche la versione di `Info.plist`: la versione è
+// `--appdir` è l'AppImage estratta con `--appimage-extract`, senza FUSE: la
+// si elenca per intero e si controllano i sei eseguibili, lo scheletro della
+// radice e di `usr` e che fuori dalle regole stia soltanto ciò che il bundler
+// e linuxdeploy vi mettono. Sul `.deb` si controllano il nome, i campi di
+// `control` e il contenuto di `data.tar`: gli eseguibili e soltanto ciò che
+// il bundler scrive da sé — il file `.desktop`, le icone e il plugin di
+// GStreamer. Su `Totum.app` anche la versione di `Info.plist`: la versione è
 // quella dei quattro posti che `check-versions.mjs` confronta. Uscita 0 se
-// ogni pacchetto è come atteso, 1 altrimenti, 2 per uso scorretto. Le regole
-// sono pure, in `lib/package-check.mjs`, e provate da `check-package.test.mjs`.
+// ogni pacchetto è come atteso, 1 altrimenti, 2 per uso scorretto. Con più
+// pacchetti i problemi si dicono tutti, di tutti. Le regole sono pure, in
+// `lib/package-check.mjs`, e provate da `check-package.test.mjs`.
 
 import { basename, join } from "node:path";
 
 import { Failure, parseArguments, runScript, showUsage } from "./lib/cli.mjs";
 import { readDeb } from "./lib/deb.mjs";
-import { listDirectory, readText } from "./lib/listing.mjs";
+import { listDirectory, listTree, readText } from "./lib/listing.mjs";
 import {
   checkAppDir,
   checkAppBundle,
@@ -32,7 +37,7 @@ import { commonVersion } from "./lib/versions.mjs";
 
 const USAGE = `Uso: node scripts/check-package.mjs (--deb <pacchetto> | --appdir <cartella> | --app <Totum.app> | --installdir <cartella>)...
   --deb <pacchetto>        il .deb: nome, campi di control e contenuto di data.tar
-  --appdir <cartella>      l'AppImage estratta con --appimage-extract
+  --appdir <cartella>      l'AppImage estratta con --appimage-extract (squashfs-root)
   --app <Totum.app>        il pacchetto di macOS, per esempio dal DMG montato
   --installdir <cartella>  la cartella d'installazione di Windows`;
 
@@ -75,9 +80,8 @@ function main(argv, usage) {
     }
   }
   for (const directory of options.appdir) {
-    const bin = join(directory, "usr", "bin");
-    for (const problem of checkAppDir(listDirectory(bin))) {
-      problems.push(`${bin}: ${problem}`);
+    for (const problem of checkAppDir(listTree(directory))) {
+      problems.push(`${directory}: ${problem}`);
     }
   }
   for (const bundle of options.app) {

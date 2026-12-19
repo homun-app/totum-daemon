@@ -1,18 +1,33 @@
 // I controlli sui pacchetti (DA7a), puri. Ogni funzione riceve un elenco di
 // voci — `{ path, kind, executable }`, quelle di un archivio o di una
-// cartella, con i percorsi relativi — e restituisce i problemi trovati,
+// cartella, con i percorsi relativi; per l'AppImage anche `link`, la
+// destinazione di un collegamento — e restituisce i problemi trovati,
 // nessuno quando il pacchetto è quello atteso:
 //
 // - il `.deb` contiene l'applicazione e i cinque sidecar, eseguibili, in
 //   `usr/bin`, e nessun file al di fuori di quelli: soltanto il file
-//   `.desktop` e le icone, che il bundler scrive da sé;
-// - l'AppImage, estratta, ha gli stessi sei in `usr/bin` e nient'altro lì;
+//   `.desktop`, le icone e il plugin di GStreamer, che il bundler scrive da sé;
+// - l'AppImage, estratta, ha gli stessi sei in `usr/bin` e nient'altro lì,
+//   lo scheletro che il bundler, linuxdeploy e appimagetool le danno nella
+//   radice e sotto `usr`, e fuori da lì soltanto ciò che quegli strumenti vi
+//   mettono: si rifiuta ciò che è di Totum e non è fra le regole — un file
+//   nella radice, un altro eseguibile, una cartella sotto `usr`, una risorsa —,
+//   non le librerie della macchina che ha costruito l'immagine;
 // - `Totum.app` ha gli stessi sei in `Contents/MacOS` e la versione in
 //   `Info.plist`;
 // - la cartella d'installazione di Windows ha gli stessi sei con `.exe`,
 //   `uninstall.exe` del modello di Tauri e nient'altro.
+//
+// Le regole vengono dal sorgente di `tauri-bundler` 2.11.1 — quello della CLI
+// 2.13.1 —, di linuxdeploy `07333c6` con il plugin GTK che il bundler
+// incorpora, e di `appimagetool`, che chiude l'immagine.
 
 import { SIDECAR_NAMES } from "./sidecars.mjs";
+
+// Il nome del prodotto, `productName` di `tauri.conf.json`: dà il nome
+// all'archivio Debian, al file `.desktop` e alla cartella del plugin e delle
+// risorse nel `.deb`.
+export const PRODUCT_NAME = "Totum";
 
 // L'eseguibile dell'applicazione nel pacchetto: il nome del crate.
 export const APP_BINARY = "totum-desktop";
@@ -56,18 +71,37 @@ export function checkExecutables(entries, { directory, names }) {
   return problems;
 }
 
-// Ciò che il bundler scrive nel `.deb` oltre agli eseguibili. Una risorsa
-// futura — le note di rilascio di DA7c — si aggiunge qui, con la sua prova.
+// Il plugin di GStreamer con cui la webview legge i media su `asset://`.
+// `tauri-bundler` lo incorpora e lo scrive da sé: nel `.deb` sempre, per i
+// target `x86_64` e `aarch64`, nella cartella del prodotto —
+// `usr/lib/<productName>/gstreamer-1.0/`, privata, perché GStreamer la legge
+// da `GST_PLUGIN_PATH` e non coincide con i pacchetti della distribuzione —;
+// in un'AppImage soltanto con `bundleMediaFramework`, che Totum non accende,
+// in `usr/lib/gstreamer-1.0/`, insieme ai plugin di GStreamer del sistema.
+// Ammesso, non preteso: è il bundler che lo mette.
+export const DEB_PLUGIN = `usr/lib/${PRODUCT_NAME}/gstreamer-1.0/libgsttauriasset.so`;
+
+// Ciò che il bundler scrive nel `.deb` oltre agli eseguibili: file regolari
+// con un percorso esatto (`path`) oppure con un prefisso e un suffisso. Una
+// risorsa futura — le note di rilascio di DA7c — si aggiunge qui, con la sua
+// prova.
 const DEB_ALLOWED = [
+  { path: DEB_PLUGIN },
   { prefix: "usr/share/applications/", suffix: ".desktop" },
   { prefix: "usr/share/icons/", suffix: ".png" },
 ];
+
+// Se una voce è uno dei file della regola.
+function admitted(entry, rule) {
+  if (rule.path !== undefined) return entry.path === rule.path;
+  return entry.path.startsWith(rule.prefix) && entry.path.endsWith(rule.suffix);
+}
 
 // Il nome dell'archivio Debian: il bundler lo scrive con il nome del
 // prodotto così com'è, `Totum_<versione>_amd64.deb`; il pacchetto, nel campo
 // `Package`, è `totum`.
 export function debName(version) {
-  return `Totum_${version}_amd64.deb`;
+  return `${PRODUCT_NAME}_${version}_amd64.deb`;
 }
 
 // Un elenco completo di `.deb`: `entries` sono le voci di `data.tar` e
@@ -78,12 +112,7 @@ export function checkDeb(entries, { version, control }) {
   const unexpected = entries.filter((entry) => {
     // Ciò che sta sotto `usr/bin` l'ha già detto il controllo di quella cartella.
     if (entry.kind === "dir" || entry.path.startsWith("usr/bin/")) return false;
-    return (
-      entry.kind !== "file" ||
-      !DEB_ALLOWED.some(
-        (rule) => entry.path.startsWith(rule.prefix) && entry.path.endsWith(rule.suffix),
-      )
-    );
+    return entry.kind !== "file" || !DEB_ALLOWED.some((rule) => admitted(entry, rule));
   });
   for (const entry of unexpected) {
     problems.push(`inaspettato nel pacchetto: ${entry.path} (${entry.kind})`);
@@ -105,9 +134,158 @@ export function checkDeb(entries, { version, control }) {
   return problems;
 }
 
-// La cartella `usr/bin` di un'AppImage estratta con `--appimage-extract`.
+// La radice di un'AppImage estratta con `--appimage-extract`. Il bundler
+// scrive `AppRun`, `<prodotto>.png` — la più grande delle icone —,
+// `.DirIcon` → `<prodotto>.png` e `<prodotto>.desktop` → il file in
+// `usr/share/applications`. linuxdeploy collega nella radice l'icona del file
+// `.desktop`, `<eseguibile>.png` → `usr/share/icons/hicolor/…`, e, quando un
+// plugin lascia un hook in `apprun-hooks/` — quello GTK lo fa sempre —,
+// rinomina `AppRun` in `AppRun.wrapped` e scrive un `AppRun` che esegue gli
+// hook prima. `appimagetool`, che chiude l'immagine, rifà `.DirIcon` verso
+// l'icona collegata da linuxdeploy. `required` dice ciò che deve esserci;
+// `executable` che un file dev'essere eseguibile; `link` la destinazione
+// esatta di un collegamento; `toIcon` un collegamento alla propria icona sotto
+// `usr/share/icons/hicolor/`; `toRootIcon` quello a una delle icone della radice.
+const ROOT_ICON = `${PRODUCT_NAME}.png`;
+const ROOT_ICON_LINK = `${APP_BINARY}.png`;
+const DESKTOP_FILE = `${PRODUCT_NAME}.desktop`;
+const DESKTOP_PATH = `usr/share/applications/${DESKTOP_FILE}`;
+const ICON_TARGET = new RegExp(
+  `^usr/share/icons/hicolor/\\d+x\\d+(?:@2)?/apps/${APP_BINARY}\\.png$`,
+);
+const APPIMAGE_ROOT = [
+  { name: "AppRun", kind: "file", executable: true, required: true },
+  { name: "AppRun.wrapped", kind: "file" },
+  { name: ROOT_ICON, kind: "file" },
+  { name: ".DirIcon", kind: "symlink", toRootIcon: true, required: true },
+  { name: ROOT_ICON_LINK, kind: "symlink", toIcon: true },
+  { name: DESKTOP_FILE, kind: "symlink", link: DESKTOP_PATH, required: true },
+  { name: "apprun-hooks", kind: "dir" },
+  { name: "usr", kind: "dir" },
+];
+
+// I figli di `usr`: `bin`, `lib` e `share` sempre — linuxdeploy porta le
+// librerie in `usr/lib` —; `lib64` e `libexec` dove la distribuzione della
+// macchina che costruisce tiene i processi della webview, perché il bundler li
+// copia allo stesso percorso relativo.
+const USR_FOLDERS = ["bin", "lib", "lib64", "libexec", "share"];
+
+// Ciò che sotto `usr/` e accanto a `usr/` non è di Totum: linuxdeploy vi porta
+// le librerie della macchina che costruisce l'immagine, i moduli di GTK, di GDK
+// PixBuf e di Gio e i tipi di GObject Introspection, tutti in `usr/lib/`; il
+// bundler vi copia i processi della webview, `webkit2gtk-4.1/` — li cerca in
+// `/usr/lib/<triplet>`, `/usr/lib64`, `/usr/lib` e `/usr/libexec` e li copia
+// allo stesso percorso relativo, quindi possono esserci anche `usr/lib64/` e
+// `usr/libexec/` — e — con `bundleMediaFramework` — il plugin in
+// `usr/lib/gstreamer-1.0/`; linuxdeploy vi mette le licenze dei pacchetti in
+// `usr/share/doc/`, il plugin GTK gli schemi di GLib in
+// `usr/share/glib-2.0/`, `appimagetool` può scriverci i metadati AppStream in
+// `usr/share/metainfo/`; gli hook dei plugin stanno in `apprun-hooks/`.
+// L'elenco delle librerie è della macchina, non si controlla.
+const APPIMAGE_TOOLS = [
+  "usr/lib/",
+  "usr/lib64/",
+  "usr/libexec/",
+  "usr/share/",
+  "apprun-hooks/",
+];
+
+// Le cartelle che il bundler riempie soltanto con ciò che Totum dichiara: le
+// risorse in `usr/lib/<prodotto>/` e il changelog in
+// `usr/share/doc/<prodotto>/`. Totum non ne dichiara, quindi un file lì è
+// inaspettato, come lo è nel `.deb`.
+const TOTUM_FOLDERS = new RegExp(`^usr/(?:lib|share(?:/doc)?)/${PRODUCT_NAME}/`);
+
+// Il tipo come lo dicono i messaggi.
+const ARTICLE = { file: "un file", symlink: "un collegamento", dir: "una cartella" };
+
+// I problemi di un collegamento nella radice, secondo la sua regola: `root`
+// e `present` sono le voci della radice e dell'albero, per percorso.
+function linkProblems(name, entry, rule, root, present) {
+  if (rule.toRootIcon) {
+    // `.DirIcon`: l'icona del bundler oppure quella che linuxdeploy collega.
+    const icons = [ROOT_ICON, ROOT_ICON_LINK];
+    return icons.includes(entry.link) && root.has(entry.link)
+      ? []
+      : [`${name} punta a "${entry.link}", non a un'icona della radice`];
+  }
+  if (rule.toIcon) {
+    if (!ICON_TARGET.test(entry.link ?? "")) {
+      return [`${name} punta a "${entry.link}", non a un'icona in usr/share/icons/hicolor`];
+    }
+    return present.get(entry.link)?.kind === "file"
+      ? []
+      : [`${name} punta a "${entry.link}", che non c'è`];
+  }
+  return entry.link === rule.link
+    ? []
+    : [`${name} punta a "${entry.link}", non a "${rule.link}"`];
+}
+
+// Se `path` è un figlio diretto di `prefix`.
+function directlyUnder(prefix, path) {
+  return path.startsWith(prefix) && !path.slice(prefix.length).includes("/");
+}
+
+// L'albero di un'AppImage estratta con `--appimage-extract`: i sei in
+// `usr/bin`, lo scheletro nella radice e sotto `usr`, e fuori dalle regole
+// soltanto ciò che gli strumenti di pacchettizzazione vi mettono.
 export function checkAppDir(entries) {
-  return checkExecutables(entries, { directory: null, names: executables() });
+  const sorted = [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const problems = checkExecutables(sorted, { directory: "usr/bin", names: executables() });
+  const present = new Map(sorted.map((entry) => [entry.path, entry]));
+  const root = new Map(
+    sorted.filter((entry) => !entry.path.includes("/")).map((entry) => [entry.path, entry]),
+  );
+  for (const [name, entry] of root) {
+    const rule = APPIMAGE_ROOT.find((candidate) => candidate.name === name);
+    if (rule === undefined) {
+      problems.push(`inaspettato nella radice: ${name} (${entry.kind})`);
+    } else if (entry.kind !== rule.kind) {
+      problems.push(`${name} non è ${ARTICLE[rule.kind]} (${entry.kind})`);
+    } else if (rule.kind === "file" && rule.executable && !entry.executable) {
+      problems.push(`${name} non è eseguibile`);
+    } else if (rule.kind === "symlink") {
+      problems.push(...linkProblems(name, entry, rule, root, present));
+    }
+  }
+  for (const rule of APPIMAGE_ROOT) {
+    if (rule.required && !root.has(rule.name)) problems.push(`manca ${rule.name}`);
+  }
+  // I figli diretti di `usr`.
+  for (const entry of sorted) {
+    if (!directlyUnder("usr/", entry.path)) continue;
+    if (entry.kind !== "dir" || !USR_FOLDERS.includes(entry.path.slice(4))) {
+      problems.push(`inaspettato sotto usr: ${entry.path} (${entry.kind})`);
+    }
+  }
+  for (const entry of sorted) {
+    if (!entry.path.startsWith("usr/share/applications/")) continue;
+    if (entry.path === DESKTOP_PATH) {
+      if (entry.kind !== "file") problems.push(`${DESKTOP_PATH} non è un file (${entry.kind})`);
+    } else {
+      problems.push(`inaspettato in usr/share/applications: ${entry.path} (${entry.kind})`);
+    }
+  }
+  if (!present.has(DESKTOP_PATH)) problems.push(`manca ${DESKTOP_PATH}`);
+  // Tutto il resto: soltanto ciò che gli strumenti mettono nelle loro
+  // cartelle, e mai in quelle di Totum.
+  for (const entry of sorted) {
+    const { path } = entry;
+    if (
+      entry.kind === "dir" ||
+      !path.includes("/") ||
+      path.startsWith("usr/bin/") ||
+      path.startsWith("usr/share/applications/") ||
+      directlyUnder("usr/", path)
+    ) {
+      continue;
+    }
+    if (TOTUM_FOLDERS.test(path) || !APPIMAGE_TOOLS.some((prefix) => path.startsWith(prefix))) {
+      problems.push(`inaspettato nell'AppImage: ${path} (${entry.kind})`);
+    }
+  }
+  return problems;
 }
 
 // La versione di un `Info.plist` in XML, oppure `null` se non si legge.

@@ -371,16 +371,18 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build the packages
         run: pnpm package
-      - name: Check the Debian package
-        run: >-
-          node scripts/check-package.mjs
-          --deb "src-tauri/target/release/bundle/deb/Totum_${{ steps.version.outputs.version }}_amd64.deb"
+      # Prima si estrae l'AppImage, poi una sola chiamata controlla il `.deb` e
+      # l'immagine: un run rosso dice tutti i problemi di entrambi, non soltanto
+      # quelli del primo passo fallito.
       - name: Extract the AppImage
         run: >-
           "src-tauri/target/release/bundle/appimage/Totum_${{ steps.version.outputs.version }}_amd64.AppImage"
           --appimage-extract
-      - name: Check the AppImage
-        run: node scripts/check-package.mjs --appdir squashfs-root
+      - name: Check the packages
+        run: >-
+          node scripts/check-package.mjs
+          --deb "src-tauri/target/release/bundle/deb/Totum_${{ steps.version.outputs.version }}_amd64.deb"
+          --appdir squashfs-root
       - name: Check the version of the binaries in the AppImage
         env:
           VERSION: ${{ steps.version.outputs.version }}
