@@ -155,7 +155,14 @@ export function Settings({
   }
 
   return (
-    <Shell page="settings" view={view} modal={dialog !== null} dialog={dialog} onNavigate={onNavigate}>
+    <Shell
+      page="settings"
+      view={view}
+      unseen={settings.whatsNewUnseen}
+      modal={dialog !== null}
+      dialog={dialog}
+      onNavigate={onNavigate}
+    >
       <main className="content">
         <h1 className="content__title">{t("settings.title")}</h1>
 

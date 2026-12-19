@@ -9,6 +9,7 @@
   "windows": {
     "connections": "Connessioni",
     "agents": "Agenti",
+    "whatsNew": "Novità",
     "diagnostics": "Diagnostica",
     "settings": "Impostazioni",
     "pairing": "Associa un telefono",
@@ -246,6 +247,36 @@
       "restart": "il riavvio del daemon"
     }
   },
+  "whatsNewPage": {
+    "title": "Novità",
+    "since": {
+      "integrations_one": "{{count}} nuova integrazione",
+      "integrations_other": "{{count}} nuove integrazioni",
+      "features_one": "{{count}} nuova funzione",
+      "features_other": "{{count}} nuove funzioni",
+      "fixes_one": "{{count}} correzione",
+      "fixes_other": "{{count}} correzioni",
+      "one": "{{kind}} dal tuo ultimo aggiornamento.",
+      "two": "{{first}} e {{second}} dal tuo ultimo aggiornamento.",
+      "many": "{{first}}, {{second}} e {{third}} dal tuo ultimo aggiornamento."
+    },
+    "integrations": "Nuove integrazioni",
+    "features": "Nuove funzioni",
+    "releaseNotes": "Note di rilascio",
+    "installed": "installato il {{date}}",
+    "installedToday": "installato oggi",
+    "reading": "Leggo le note di rilascio…",
+    "missing": "Le note di rilascio di questa versione non sono incluse.",
+    "all": "Tutte le note di rilascio",
+    "less": "Mostra meno",
+    "promise": "Niente si accende da solo. Le nuove integrazioni e le nuove funzioni aspettano qui finché non le scegli.",
+    "state": {
+      "found": "Trovato su questo computer",
+      "connected": "Collegato",
+      "supported": "Supportato",
+      "notInstalled": "Non è installato su questo computer."
+    }
+  },
   "diagnosticsPage": {
     "title": "Diagnostica",
     "copySummary": "Copia il riassunto",
@@ -462,6 +493,10 @@
     "phoneWaiting": {
       "title": "Un telefono vuole collegarsi",
       "body": "“{{name}}” aspetta la tua conferma. Codice {{code}}."
+    },
+    "installed": {
+      "title": "Totum {{version}} è installato",
+      "body": "Guarda le novità"
     }
   },
   "settings": {

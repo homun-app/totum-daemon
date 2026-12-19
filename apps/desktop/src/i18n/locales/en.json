@@ -9,6 +9,7 @@
   "windows": {
     "connections": "Connections",
     "agents": "Agents",
+    "whatsNew": "What's new",
     "diagnostics": "Diagnostics",
     "settings": "Settings",
     "pairing": "Pair a phone",
@@ -246,6 +247,36 @@
       "restart": "the daemon restart"
     }
   },
+  "whatsNewPage": {
+    "title": "What's new",
+    "since": {
+      "integrations_one": "{{count}} new integration",
+      "integrations_other": "{{count}} new integrations",
+      "features_one": "{{count}} new feature",
+      "features_other": "{{count}} new features",
+      "fixes_one": "{{count}} fix",
+      "fixes_other": "{{count}} fixes",
+      "one": "{{kind}} since your last update.",
+      "two": "{{first}} and {{second}} since your last update.",
+      "many": "{{first}}, {{second}} and {{third}} since your last update."
+    },
+    "integrations": "New integrations",
+    "features": "New features",
+    "releaseNotes": "Release notes",
+    "installed": "installed {{date}}",
+    "installedToday": "installed today",
+    "reading": "Reading the release notes…",
+    "missing": "Release notes for this version aren't included.",
+    "all": "All release notes",
+    "less": "Show less",
+    "promise": "Nothing turns on by itself. New integrations and features wait here until you choose.",
+    "state": {
+      "found": "Found on this computer",
+      "connected": "Connected",
+      "supported": "Supported",
+      "notInstalled": "It isn't installed on this computer."
+    }
+  },
   "diagnosticsPage": {
     "title": "Diagnostics",
     "copySummary": "Copy summary",
@@ -462,6 +493,10 @@
     "phoneWaiting": {
       "title": "A phone wants to connect",
       "body": "“{{name}}” is waiting for your confirmation. Code {{code}}."
+    },
+    "installed": {
+      "title": "Totum {{version}} is installed",
+      "body": "See what's new"
     }
   },
   "settings": {

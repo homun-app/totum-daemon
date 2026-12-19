@@ -51,6 +51,14 @@
 //!   appunti sono i plugin ufficiali di Tauri, usati dal processo (AD-060);
 //!   nel menu dell'icona «Uninstall Totum…» compare su macOS con il tasto
 //!   Opzione premuto.
+//! - La pagina «What's new» (DA7c) mostra le note di rilascio —
+//!   [`release_notes`], un file per lingua fra le risorse del pacchetto — con
+//!   le schede delle integrazioni, che si collegano da lì col percorso di
+//!   DA4b. A ogni avvio la versione in esecuzione è confrontata con quella
+//!   nota in `settings.json`: la prima esecuzione di una versione nuova porta
+//!   il puntino ambra sulla voce della barra laterale, finché la pagina non si
+//!   apre, e una notifica «Totum <v> is installed», una volta per versione, il
+//!   cui clic apre la pagina (`announce_whats_new` e `tray::FollowUp`).
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -77,21 +85,37 @@ mod i18n;
 mod notifications;
 pub mod pairing;
 mod popover;
+pub mod release_notes;
 mod settings;
 mod tray;
 pub mod uninstall;
 mod welcome;
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
 
 use crate::daemon::{DaemonView, Monitor};
 use crate::pairing::Watcher;
 use crate::settings::{Onboarding, Store};
 
+/// La versione dell'applicazione, quella del suo pacchetto: è quella che
+/// `check-versions.mjs` vuole uguale alle altre tre, quella che l'updater
+/// confronta e quella di cui si scrivono le note di rilascio.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
+
+/// L'istante dell'orologio, in millisecondi dall'epoca.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |passed| {
+            u64::try_from(passed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
 
 /// Un errore di I/O verso l'utente o il registro: il dettaglio tecnico senza
 /// il percorso, che l'errore non porta e l'applicazione non gli aggiunge.
@@ -159,6 +183,8 @@ pub fn run() {
             commands::uninstall_plan,
             commands::uninstall_run,
             commands::reveal_in_finder,
+            commands::whats_new_view,
+            commands::whats_new_seen,
             commands::quit_app,
         ])
         .setup(|app| {
@@ -181,7 +207,19 @@ pub fn run() {
             // nascono già nella lingua in uso. Il documento è quello
             // dell'applicazione, non del daemon: valori iniziali se manca.
             let directory = app.path().app_config_dir()?;
-            app.manage(Arc::new(Store::load(directory.join(settings::FILE))));
+            let store = Arc::new(Store::load(directory.join(settings::FILE)));
+            // DA7c: a ogni avvio la versione in esecuzione è confrontata con
+            // quella nota. La prima esecuzione in assoluto la scrive soltanto;
+            // la prima di una versione nuova ha da annunciarla, in fondo.
+            let (observed, saved) = store.observe_version(VERSION, now_ms());
+            if let Err(error) = saved {
+                eprintln!(
+                    "totum-desktop: what's new: la versione nota non è scritta: {}",
+                    io_detail(&error)
+                );
+            }
+            eprintln!("totum-desktop: what's new: {observed:?}");
+            app.manage(store);
             app.manage(connections::Navigation::default());
 
             tray::create(app, i18n::labels(app.handle())?)?;
@@ -191,6 +229,11 @@ pub fn run() {
             // DA6: la voce facoltativa del menu e il tasto Opzione seguito.
             app.manage(tray::Optional::default());
             app.manage(tray::Hovering::default());
+            // DA7c: la pagina che apre il clic sulla notifica di una versione
+            // installata. Su macOS soltanto, dove l'attivazione dell'applicazione
+            // arriva come `Reopen`.
+            #[cfg(target_os = "macos")]
+            app.manage(tray::FollowUp::default());
             app.manage(Arc::new(Watcher::new(app.handle().clone())));
             tray::refresh(app.handle());
 
@@ -204,6 +247,9 @@ pub fn run() {
                 && let Err(error) = welcome::show(app.handle())
             {
                 eprintln!("totum-desktop: benvenuto non mostrato: {error}");
+            }
+            if observed.announce() {
+                announce_whats_new(app.handle());
             }
             Ok(())
         })
@@ -255,14 +301,21 @@ pub fn run() {
             }
         }
         // Clic sull'icona nel Dock, o su una notifica: se un telefono aspetta
-        // la conferma torna la finestra di pairing, altrimenti Connections.
+        // la conferma torna la finestra di pairing; se la notifica era quella
+        // di una versione installata (DA7c), la pagina «What's new»; altrimenti
+        // Connections.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
             let confirming = app
                 .try_state::<Arc<Watcher>>()
                 .is_some_and(|watcher| watcher.confirming());
+            let followed = app
+                .try_state::<tray::FollowUp>()
+                .and_then(|follow_up| follow_up.take());
             let shown = if confirming {
                 pairing::window::show(app)
+            } else if let Some(page) = followed {
+                connections::show_page(app, page)
             } else {
                 connections::show(app)
             };
@@ -272,6 +325,39 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+/// «Totum <v> is installed» (DA7c): la prima esecuzione di una versione nuova
+/// la annuncia, e su macOS — dove l'attivazione dell'applicazione arriva come
+/// `Reopen` — un clic sulla notifica apre la pagina «What's new». Senza le
+/// note di quella versione — un pacchetto che non le porta — non c'è una
+/// pagina da mostrare, e non si annuncia nulla.
+fn announce_whats_new(app: &AppHandle) {
+    let Some(store) = app.try_state::<Arc<Store>>() else {
+        return;
+    };
+    let language = store.view().effective_language;
+    match commands::release_notes_of(app, &language) {
+        Some(notes) if notes.has_notes(VERSION) => {
+            // Il clic sulla notifica apre la pagina su macOS, dov'è
+            // `Reopen`; altrove non c'è nessuno che segua la notifica.
+            #[cfg(target_os = "macos")]
+            if let Some(follow_up) = app.try_state::<tray::FollowUp>() {
+                follow_up.set(connections::Page::WhatsNew);
+            }
+            eprintln!("totum-desktop: what's new: versione {VERSION} annunciata");
+            notifications::show(
+                app,
+                &notifications::Notice::Installed {
+                    version: VERSION.to_owned(),
+                },
+            );
+        }
+        Some(_) => eprintln!(
+            "totum-desktop: what's new: la versione {VERSION} non ha note di rilascio: nessuna notifica"
+        ),
+        None => {}
+    }
 }
 
 /// Una vista nuova: il passaggio da una fase all'altra è scritto sullo
@@ -330,7 +416,7 @@ fn describe(view: &DaemonView) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DaemonView, describe};
+    use super::{DaemonView, VERSION, describe, now_ms};
     use crate::daemon::ErrorKind;
 
     #[test]
@@ -345,5 +431,16 @@ mod tests {
             }),
             "error(StateAbsent)"
         );
+    }
+
+    #[test]
+    fn the_version_is_the_package_one_and_the_clock_counts_milliseconds() {
+        // La versione è quella del pacchetto, che `check-versions.mjs` vuole
+        // uguale alle altre tre; l'orologio è dopo il 2023 e cresce.
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!VERSION.is_empty());
+        let before = now_ms();
+        assert!(before > 1_700_000_000_000);
+        assert!(now_ms() >= before);
     }
 }

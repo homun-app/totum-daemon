@@ -106,8 +106,9 @@ describe("pagina delle impostazioni", () => {
     ]) {
       expect(html, absent).not.toContain(absent);
     }
-    // La barra laterale ha le quattro pagine, con quella corrente in rilievo.
+    // La barra laterale ha le cinque pagine, con quella corrente in rilievo.
     expect(html).toContain(">Connections</button>");
+    expect(html).toContain(">What's new</button>");
     expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);

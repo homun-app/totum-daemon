@@ -1,7 +1,8 @@
 // Specchio dei tipi serializzabili del processo Rust (`src-tauri/src/settings`
 // e `daemon::offline`): la stessa forma in camelCase, tenuta a mano allineata.
-// Il primo avvio (`onboarding`, DA5) si legge nella vista ma non si manda con
-// `SettingsPatch`: cambia soltanto dai suoi due comandi.
+// Il primo avvio (`onboarding`, DA5) e ciò che la pagina «What's new» ricorda
+// (DA7c) si leggono nella vista ma non si mandano con `SettingsPatch`:
+// cambiano soltanto dai comandi loro.
 
 /** La lingua dell'interfaccia: una di quelle incluse, oppure quella di sistema
  * quando è inclusa. */
@@ -35,6 +36,9 @@ export type SettingsView = SettingsPatch & {
   onboarding: Onboarding;
   /** Le lingue preferite sul sistema, già ridotte al sottotag primario. */
   systemLanguages: string[];
+  /** La pagina «What's new» aspetta di essere vista per la versione in
+   * esecuzione (DA7c): la sua voce nella barra laterale porta il puntino. */
+  whatsNewUnseen: boolean;
 };
 
 /** La configurazione dell'ascolto del canale del controller, in sola lettura:

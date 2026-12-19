@@ -39,7 +39,7 @@ pub(crate) use report::export;
 pub use report::{Report, accepted, file_name};
 
 /// La versione dell'applicazione, quella del suo pacchetto.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = crate::VERSION;
 
 /// Quanti codici del log entrano nel report: gli ultimi, come la tabella.
 pub const REPORT_CODES: usize = events::DEFAULT_LIMIT as usize;

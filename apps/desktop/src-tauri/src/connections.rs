@@ -5,12 +5,12 @@
 //! benvenuto in [`crate::welcome`].
 //!
 //! Da DA4 la finestra Connections ha pagine, con la navigazione nella barra
-//! laterale: Connections e le impostazioni, da DA4b anche Agents e da DA6 la
-//! diagnostica, che sta prima delle impostazioni come nella bozza. La pagina
-//! corrente è una verità del processo — il titolo nativo la nomina e la
-//! webview la rilegge ogni volta che la finestra viene mostrata, con l'evento
-//! [`WINDOW_SHOWN_EVENT`], così menu dell'icona e barra laterale passano dallo
-//! stesso percorso.
+//! laterale: Connections e le impostazioni, da DA4b anche Agents, da DA6 la
+//! diagnostica, che sta prima delle impostazioni come nella bozza, e da DA7c
+//! «What's new», fra Agents e la diagnostica. La pagina corrente è una verità
+//! del processo — il titolo nativo la nomina e la webview la rilegge ogni
+//! volta che la finestra viene mostrata, con l'evento [`WINDOW_SHOWN_EVENT`],
+//! così menu dell'icona e barra laterale passano dallo stesso percorso.
 //!
 //! Chiuderla non distrugge nulla: la finestra si nasconde e resta pronta per la
 //! volta successiva. Su macOS l'applicazione vive senza icona nel Dock
@@ -34,6 +34,8 @@ pub enum Page {
     Connections,
     /// Gli agenti che Totum collega (DA4b).
     Agents,
+    /// Le note di rilascio (DA7c).
+    WhatsNew,
     /// La diagnostica e il log del daemon (DA6).
     Diagnostics,
     /// Le impostazioni dell'applicazione (DA4).
@@ -46,6 +48,7 @@ impl Page {
         match name {
             "connections" => Some(Self::Connections),
             "agents" => Some(Self::Agents),
+            "whatsNew" => Some(Self::WhatsNew),
             "diagnostics" => Some(Self::Diagnostics),
             "settings" => Some(Self::Settings),
             _ => None,
@@ -101,6 +104,7 @@ fn page_title(page: Page, labels: &Labels) -> &str {
     match page {
         Page::Connections => &labels.windows.connections,
         Page::Agents => &labels.windows.agents,
+        Page::WhatsNew => &labels.windows.whats_new,
         Page::Diagnostics => &labels.windows.diagnostics,
         Page::Settings => &labels.windows.settings,
     }
@@ -168,6 +172,7 @@ mod tests {
     fn a_page_is_named_as_the_webview_and_the_menu_name_it() {
         assert_eq!(Page::parse("connections"), Some(Page::Connections));
         assert_eq!(Page::parse("agents"), Some(Page::Agents));
+        assert_eq!(Page::parse("whatsNew"), Some(Page::WhatsNew));
         assert_eq!(Page::parse("diagnostics"), Some(Page::Diagnostics));
         assert_eq!(Page::parse("settings"), Some(Page::Settings));
         assert_eq!(Page::default(), Page::Connections);
@@ -181,7 +186,11 @@ mod tests {
             "connection",
             "Diagnostics",
             "diagnostica",
-            "whatsNew",
+            "whatsnew",
+            "whats_new",
+            "whats-new",
+            "WhatsNew",
+            "novita",
         ] {
             assert_eq!(Page::parse(unknown), None, "{unknown:?}");
         }

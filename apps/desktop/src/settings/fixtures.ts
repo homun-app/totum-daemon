@@ -11,6 +11,7 @@ export const initial: SettingsView = {
   effectiveLanguage: "en",
   systemLanguages: ["en"],
   onboarding: "pending",
+  whatsNewUnseen: false,
 };
 
 /** L'italiano scelto, col tema scuro e una notifica spenta. */
@@ -21,6 +22,7 @@ export const italian: SettingsView = {
   effectiveLanguage: "it",
   systemLanguages: ["it"],
   onboarding: "done",
+  whatsNewUnseen: false,
 };
 
 /** La lingua di sistema, inclusa: è quella in uso. */

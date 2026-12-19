@@ -1,7 +1,7 @@
-// La finestra Connections: il contenitore che collega le quattro pagine —
-// Connections, gli agenti (DA4b), la diagnostica (DA6) e le impostazioni (DA4)
-// — allo stato del daemon, alle preferenze dell'applicazione e ai comandi del
-// processo Rust.
+// La finestra Connections: il contenitore che collega le cinque pagine —
+// Connections, gli agenti (DA4b), le novità (DA7c), la diagnostica (DA6) e le
+// impostazioni (DA4) — allo stato del daemon, alle preferenze dell'applicazione
+// e ai comandi del processo Rust.
 //
 // La pagina corrente è decisa dal processo, che ne fa il titolo nativo: la
 // barra laterale la chiede a lui e la webview la rilegge a ogni apertura. Le
@@ -12,7 +12,10 @@
 // e lo si cambia dal suo interruttore — e «Show the welcome again» riapre il
 // benvenuto. Da DA6 la diagnostica si rilegge all'apertura della sua pagina e
 // con «Run again», e la disinstallazione — aperta dalle impostazioni o dal
-// menu dell'icona — segue i passi che il processo annuncia.
+// menu dell'icona — segue i passi che il processo annuncia. Da DA7c la pagina
+// «What's new» si rilegga all'apertura e al cambio di lingua — le note stanno
+// nel pacchetto, un file per lingua — e aprirla segna la versione in esecuzione
+// come vista: il puntino della barra laterale sparisce.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -33,6 +36,9 @@ import { fetchDiagnostics, fetchLog, copyText, exportReport } from "./diagnostic
 import { reportFileName, summaryText } from "./diagnostics/format";
 import type { DiagnosticsView, LogFilter, LogView } from "./diagnostics/types";
 import { fetchPage, showPage, type Page } from "./navigation";
+import { fetchWhatsNew, markWhatsNewSeen } from "./whatsnew/api";
+import type { WhatsNewView } from "./whatsnew/types";
+import { WhatsNew } from "./components/WhatsNew";
 import { showPairingWindow } from "./pairing/api";
 import {
   fetchChannelConfig,
@@ -107,6 +113,8 @@ export function ConnectionsWindow() {
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
   const [diagnosticsNotice, setDiagnosticsNotice] = useState<DiagnosticsNotice | null>(null);
   const [uninstall, setUninstall] = useState<Uninstall | null>(null);
+  // Le note di rilascio (DA7c), letta all'apertura della pagina.
+  const [whatsNew, setWhatsNew] = useState<WhatsNewView | null>(null);
 
   const failed = useCallback((failure: unknown) => console.error(failure), []);
 
@@ -193,6 +201,29 @@ export function ConnectionsWindow() {
     await Promise.all([readDiagnostics(), readLog(filter.current)]);
   }, [readDiagnostics, readLog]);
 
+  const readWhatsNew = useCallback(async () => {
+    try {
+      setWhatsNew(await fetchWhatsNew());
+    } catch (failure: unknown) {
+      // Il comando non rifiuta per le note che mancano: lo dice la vista. Un
+      // rifiuto è del canale verso il processo.
+      setWhatsNew(null);
+      setPageError(toCommandError(failure));
+    }
+  }, []);
+
+  // Aprire la pagina la segna come vista: la versione in esecuzione diventa
+  // quella nota e il puntino sparisce — con l'evento delle preferenze, in ogni
+  // finestra. Una scrittura che non riesce lo dice sulla pagina.
+  const openWhatsNew = useCallback(async () => {
+    void readWhatsNew();
+    try {
+      await markWhatsNewSeen();
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    }
+  }, [readWhatsNew]);
+
   // La pagina, l'ascolto e l'avvio al login si rileggono a ogni apertura: una
   // finestra mostrata prima del suo caricamento avrebbe perso l'evento, la
   // pagina può essere cambiata dal menu dell'icona o dal popover, e le
@@ -214,6 +245,9 @@ export function ConnectionsWindow() {
           if (next === "diagnostics") {
             void refreshDiagnostics();
           }
+          if (next === "whatsNew") {
+            void openWhatsNew();
+          }
         })
         .catch(failed);
       void readChannel();
@@ -228,7 +262,17 @@ export function ConnectionsWindow() {
         unlisten();
       }
     };
-  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics]);
+  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics, openWhatsNew]);
+
+  // Le note stanno nel pacchetto in una lingua per file: cambiar lingua le
+  // rilegge, se la pagina è aperta.
+  const language = settings.effectiveLanguage;
+  useEffect(() => {
+    if (page === "whatsNew") {
+      void readWhatsNew();
+    }
+    // La pagina non è una dipendenza: aprirla rilegge già.
+  }, [language, readWhatsNew]);
 
   // La barra laterale mostra la pagina subito e lo dice al processo, che ne
   // cambia il titolo nativo; la rilettura all'apertura conferma.
@@ -238,6 +282,9 @@ export function ConnectionsWindow() {
     if (next === "diagnostics") {
       setDiagnosticsNotice(null);
       void refreshDiagnostics();
+    }
+    if (next === "whatsNew") {
+      void openWhatsNew();
     }
   };
 
@@ -456,6 +503,29 @@ export function ConnectionsWindow() {
     daemon.dismissError();
   };
 
+  if (page === "whatsNew") {
+    return (
+      <WhatsNew
+        view={daemon.view}
+        notes={whatsNew}
+        rows={agentRows}
+        busy={agentBusy}
+        failure={agentFailure}
+        error={pageError ?? daemon.error}
+        unseen={settings.whatsNewUnseen}
+        onConnect={(agent) => void changeAgent("connect", agent)}
+        onRetry={() => {
+          if (agentFailure !== null) {
+            void changeAgent(agentFailure.action, agentFailure.agent);
+          }
+        }}
+        onDismissFailure={() => setAgentFailure(null)}
+        onNavigate={navigate}
+        onDismissError={dismiss}
+      />
+    );
+  }
+
   if (page === "agents") {
     return (
       <Agents
@@ -479,6 +549,7 @@ export function ConnectionsWindow() {
         onNavigate={navigate}
         onDiagnostics={() => navigate("diagnostics")}
         onDismissError={dismiss}
+        unseen={settings.whatsNewUnseen}
       />
     );
   }
@@ -502,6 +573,7 @@ export function ConnectionsWindow() {
         onStart={() => void daemon.start()}
         onDismissError={dismiss}
         onDismissNotice={() => setDiagnosticsNotice(null)}
+        unseen={settings.whatsNewUnseen}
       />
     );
   }
@@ -569,6 +641,7 @@ export function ConnectionsWindow() {
       onRevoke={daemon.revoke}
       onNavigate={navigate}
       onDismissError={daemon.dismissError}
+      unseen={settings.whatsNewUnseen}
     />
   );
 }

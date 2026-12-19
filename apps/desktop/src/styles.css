@@ -37,6 +37,8 @@
   --color-danger-border: rgba(181, 69, 58, 0.4);
   /* Il riquadro di un guasto (DA6): il rosso, appena accennato. */
   --color-error-soft: rgba(200, 54, 43, 0.12);
+  /* La pillola di ciò che è collegato (DA7c): il verde, appena accennato. */
+  --color-running-soft: rgba(31, 138, 76, 0.12);
   /* Il velo sotto un dialogo modale. */
   --color-backdrop: rgba(0, 0, 0, 0.32);
 
@@ -83,6 +85,7 @@
   --color-danger: #ff847d;
   --color-danger-border: rgba(255, 132, 125, 0.4);
   --color-error-soft: rgba(252, 88, 85, 0.12);
+  --color-running-soft: rgba(79, 206, 116, 0.12);
   --color-backdrop: rgba(0, 0, 0, 0.55);
 
   --color-switch-track: #3d3d3b;
@@ -2375,4 +2378,239 @@ body {
 
 .dialog--uninstall .notice {
   margin: 14px 0 0;
+}
+
+/* --- pagina What's new (DA7c) --------------------------------------------- */
+
+.whatsnew__header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.whatsnew__lead {
+  margin: 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.whatsnew__waiting,
+.whatsnew__missing {
+  margin: 0;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+/* Le didascalie delle sezioni, come «New integrations» nella bozza. */
+.caption {
+  margin: 0 0 2px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* Due colonne: le schede a sinistra, le note a destra (330px, come nella
+   bozza); sotto una certa larghezza una sola. */
+.whatsnew {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.whatsnew__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.whatsnew__group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.whatsnew__side {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  width: 330px;
+}
+
+.whatsnew__toggle {
+  align-self: flex-start;
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .whatsnew {
+    flex-direction: column;
+  }
+
+  .whatsnew__side {
+    width: auto;
+    align-self: stretch;
+  }
+}
+
+/* Una scheda: piastrella, testo e — per un'integrazione trovata — l'azione. */
+.newCard {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+
+.newCard__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.newCard__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.newCard__title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.newCard__body {
+  margin: 5px 0 0;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.newCard__note {
+  margin: 4px 0 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.newCard__actions {
+  display: flex;
+  flex: none;
+  align-self: center;
+  gap: 8px;
+}
+
+/* La piastrella di una funzione: lo scintillio dell'accento su un fondo
+   neutro, com'è il glifo della barra laterale. */
+.newCard__tile {
+  display: grid;
+  place-items: center;
+  background: var(--color-active);
+  color: var(--color-accent);
+}
+
+.newCard__tile .icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* La pillola dello stato di un'integrazione: ambra per ciò che attende
+   l'utente — lo strumento è qui —, verde quando è collegato. */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--color-attention-soft);
+  color: var(--color-attention-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tag--connected {
+  background: var(--color-running-soft);
+  color: var(--color-running);
+}
+
+/* La scheda delle note di una versione: il numero, quando, e una riga per
+   voce col punto ambra. Le precedenti, scoperte da «All release notes», stanno
+   in un riquadro più quieto. */
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface);
+  line-height: 1.5;
+}
+
+.notes--earlier {
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+}
+
+.notes__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.notes__version {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.notes__when {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.notes__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.notes__item {
+  display: flex;
+  gap: 10px;
+}
+
+.notes__mark {
+  flex: none;
+  color: var(--color-attention);
+}
+
+/* La nota dal bordo tratteggiato: niente si accende da solo. */
+.whatsnew__promise {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: 12px;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+/* Il puntino ambra sulla voce «What's new» della barra laterale, finché la
+   pagina non si apre: lo stesso colore di ciò che attende l'utente. */
+.nav__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--color-attention);
 }

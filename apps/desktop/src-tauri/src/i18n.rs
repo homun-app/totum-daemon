@@ -56,6 +56,8 @@ pub struct WindowLabels {
     pub agents: String,
     /// Titolo della stessa finestra sulla pagina della diagnostica (DA6).
     pub diagnostics: String,
+    /// Titolo della stessa finestra sulla pagina delle novità (DA7c).
+    pub whats_new: String,
     /// Titolo della stessa finestra sulla pagina delle impostazioni.
     pub settings: String,
     /// Titolo della finestra di pairing.
@@ -80,13 +82,15 @@ pub struct Plural {
     pub body_other: String,
 }
 
-/// Le notifiche di DA3.
+/// Le notifiche di DA3 e di DA7c.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notices {
     pub daemon_stopped: Text,
     pub agent_wont_start: Plural,
     pub phone_waiting: Text,
+    /// Una versione nuova è installata (DA7c).
+    pub installed: Text,
 }
 
 /// Il tratto di file di lingua che serve al processo Rust; le altre sezioni
@@ -109,10 +113,12 @@ struct TrayKeys {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WindowKeys {
     connections: String,
     agents: String,
     diagnostics: String,
+    whats_new: String,
     settings: String,
     pairing: String,
     welcome: String,
@@ -147,6 +153,7 @@ impl Labels {
                 connections: messages.windows.connections,
                 agents: messages.windows.agents,
                 diagnostics: messages.windows.diagnostics,
+                whats_new: messages.windows.whats_new,
                 settings: messages.windows.settings,
                 pairing: messages.windows.pairing,
                 welcome: messages.windows.welcome,
@@ -219,6 +226,7 @@ mod tests {
         assert_eq!(labels.windows.connections, "Connections");
         assert_eq!(labels.windows.agents, "Agents");
         assert_eq!(labels.windows.diagnostics, "Diagnostics");
+        assert_eq!(labels.windows.whats_new, "What's new");
         assert_eq!(labels.windows.settings, "Settings");
         assert_eq!(labels.windows.pairing, "Pair a phone");
         assert_eq!(labels.windows.welcome, "Welcome to Totum");
@@ -238,6 +246,7 @@ mod tests {
                 &labels.windows.connections,
                 &labels.windows.agents,
                 &labels.windows.diagnostics,
+                &labels.windows.whats_new,
                 &labels.windows.settings,
                 &labels.windows.pairing,
                 &labels.windows.welcome,
@@ -248,6 +257,8 @@ mod tests {
                 &labels.notifications.agent_wont_start.body_other,
                 &labels.notifications.phone_waiting.title,
                 &labels.notifications.phone_waiting.body,
+                &labels.notifications.installed.title,
+                &labels.notifications.installed.body,
             ] {
                 assert!(!text.trim().is_empty(), "{labels:?}");
             }
@@ -268,6 +279,7 @@ mod tests {
                 &labels.windows.connections,
                 &labels.windows.agents,
                 &labels.windows.diagnostics,
+                &labels.windows.whats_new,
                 &labels.windows.settings,
                 &labels.windows.pairing,
                 &labels.windows.welcome,
@@ -294,6 +306,7 @@ mod tests {
         assert_eq!(italian.menu.uninstall, "Disinstalla Totum…");
         assert_eq!(italian.windows.agents, "Agenti");
         assert_eq!(italian.windows.diagnostics, "Diagnostica");
+        assert_eq!(italian.windows.whats_new, "Novità");
         assert_eq!(italian.windows.settings, "Impostazioni");
         assert_eq!(italian.windows.welcome, "Benvenuto in Totum");
         // Il nome delle lingue è lo stesso del file di lingua dell'interfaccia.
@@ -317,11 +330,14 @@ mod tests {
             }
             assert!(notices.phone_waiting.body.contains("{{name}}"));
             assert!(notices.phone_waiting.body.contains("{{code}}"));
+            // La versione installata porta la versione nel titolo.
+            assert!(notices.installed.title.contains("{{version}}"));
             // Le notifiche senza dati non hanno segnaposto.
             for text in [
                 &notices.daemon_stopped.title,
                 &notices.daemon_stopped.body,
                 &notices.phone_waiting.title,
+                &notices.installed.body,
             ] {
                 assert!(!text.contains("{{"), "{text}");
             }

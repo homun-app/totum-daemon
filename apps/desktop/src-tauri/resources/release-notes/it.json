@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "releases": [
+    {
+      "version": "0.1.0",
+      "date": "2026-12-19",
+      "summary": "Totum sul desktop: un'app nella barra dei menu che tiene il telefono in contatto con gli agenti di programmazione di questo computer.",
+      "items": [
+        {
+          "kind": "integration",
+          "title": "Claude Code",
+          "text": "Totum installa il suo plugin in Claude Code, così il telefono segue le sessioni di Claude Code e può rispondere alle sue richieste.",
+          "agent": "claude-code"
+        },
+        {
+          "kind": "integration",
+          "title": "ZCode",
+          "text": "Totum abilita l'adapter di ZCode, così il telefono segue le sessioni di ZCode e può rispondere alle sue richieste.",
+          "agent": "zcode"
+        },
+        {
+          "kind": "feature",
+          "title": "Associa un telefono dalla barra dei menu",
+          "text": "Scansiona un codice QR dal popover e conferma il codice su questo computer. Il telefono parte senza permessi finché non li concedi da qui."
+        },
+        {
+          "kind": "feature",
+          "title": "Agenti, collegati con il loro sistema",
+          "text": "La pagina Agenti trova Claude Code e ZCode su questo computer e li collega attraverso i loro sistemi di estensioni. Scollegare rimuove ciò che Totum ha aggiunto."
+        },
+        {
+          "kind": "feature",
+          "title": "Diagnostica da condividere",
+          "text": "Controlli, log del daemon e un report da allegare a una segnalazione, senza prompt, trascritti, percorsi di file né chiavi."
+        },
+        {
+          "kind": "feature",
+          "title": "Avvio all'accesso",
+          "text": "Totum e il suo daemon possono partire all'accesso, soltanto per il tuo account e senza privilegi di amministratore."
+        },
+        {
+          "kind": "feature",
+          "title": "Disinstallare dall'app",
+          "text": "Disinstalla Totum, nelle impostazioni, toglie la voce di avvio, gli hook, i telefoni associati, l'identità e i log, un passo alla volta."
+        }
+      ]
+    }
+  ]
+}

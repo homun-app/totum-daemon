@@ -6,6 +6,9 @@
 //
 // Collegare e scollegare passano dal foglio di conferma. Un passo che non
 // riesce lascia gli altri come sono: la riga lo dice, con «Try again».
+//
+// `unseen` dice se la pagina «What's new» aspetta di essere vista (DA7c): lo
+// mostra il puntino sulla sua voce della barra laterale.
 
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -21,8 +24,9 @@ import {
 import type { CommandError, DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
 import { AgentDialog } from "./AgentDialog";
+import { AgentFailure } from "./AgentFailure";
 import { AgentTile } from "./AgentTile";
-import { CloseIcon, StatusDot, WarningIcon } from "./Icons";
+import { StatusDot } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
 import { Shell } from "./Shell";
 import { agentDetailText } from "./summaries";
@@ -58,6 +62,9 @@ export type AgentsProps = {
    * diagnostica (DA6). */
   onDiagnostics: () => void;
   onDismissError: () => void;
+  /** La pagina «What's new» aspetta di essere vista (DA7c): la sua voce
+   * della barra laterale porta il puntino. */
+  unseen?: boolean;
 };
 
 export function Agents({
@@ -77,6 +84,7 @@ export function Agents({
   onNavigate,
   onDiagnostics,
   onDismissError,
+  unseen = false,
 }: AgentsProps) {
   const { t } = useTranslation();
   // Il foglio aperto: quale agente e quale azione attendono la conferma.
@@ -114,7 +122,14 @@ export function Agents({
   const ask = (agent: AgentId, action: AgentAction) => setSheet({ agent, action });
 
   return (
-    <Shell page="agents" view={view} modal={dialog !== null} dialog={dialog} onNavigate={onNavigate}>
+    <Shell
+      page="agents"
+      view={view}
+      unseen={unseen}
+      modal={dialog !== null}
+      dialog={dialog}
+      onNavigate={onNavigate}
+    >
       <main className="content">
         <header className="agents__header">
           <h1 className="content__title">{t("agentsPage.title")}</h1>
@@ -220,8 +235,6 @@ function AgentRowView({
         : null;
   const dot = working !== null ? "pending" : agentDot(state);
   const connected = action === "disconnect";
-  // Il passo da mostrare: un errore senza passo va nell'avviso della pagina.
-  const failedStep = failure === null ? null : (failure.error.step ?? null);
   return (
     <div className={`agentRow${state === "installed" ? " agentRow--connectable" : ""}`}>
       <AgentTile id={row.id} />
@@ -245,27 +258,13 @@ function AgentRowView({
           )}
         </div>
         {state === "installed" && row.found !== null && <div className="agentRow__path">{row.found}</div>}
-        {failedStep !== null && failure !== null && (
-          <div className="agentRow__failure" role="alert">
-            <WarningIcon />
-            <div className="agentRow__failureText">
-              <div>{t("agentsPage.stepFailed", { step: t(`agentsPage.step.${failedStep}`) })}</div>
-              {failure.error.message !== "" && (
-                <div className="agentRow__failureDetail">{failure.error.message}</div>
-              )}
-            </div>
-            <button type="button" className="button button--small" disabled={busy} onClick={onRetry}>
-              {t("agentsPage.tryAgain")}
-            </button>
-            <button
-              type="button"
-              className="notice__dismiss"
-              aria-label={t("errors.dismiss")}
-              onClick={onDismissFailure}
-            >
-              <CloseIcon />
-            </button>
-          </div>
+        {failure !== null && failure.error.step !== null && (
+          <AgentFailure
+            failure={failure}
+            busy={busy}
+            onRetry={onRetry}
+            onDismiss={onDismissFailure}
+          />
         )}
       </div>
       <div className="agentRow__actions">

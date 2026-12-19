@@ -26,6 +26,10 @@
 //! «concesso» — un'applicazione desktop non ha un permesso da chiedere, dice
 //! la sua documentazione — e su macOS è il sistema a chiederlo alla prima
 //! consegna.
+//!
+//! Da DA7c c'è anche «Totum <v> is installed»: la prima esecuzione di una
+//! versione nuova, una volta per versione, la annuncia — soltanto se la
+//! versione ha le note da mostrare — e un clic apre la pagina «What's new».
 
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
@@ -90,6 +94,9 @@ pub enum Notice {
     AgentWontStart { adapter: String, failures: u64 },
     /// Un telefono aspetta la conferma locale del pairing.
     PhoneWaiting { name: String, code: String },
+    /// Una versione nuova è stata installata (DA7c): la pagina «What's new»
+    /// ha qualcosa da mostrarle.
+    Installed { version: String },
 }
 
 /// Le notifiche che nascono da un cambiamento della vista del daemon, meno
@@ -187,6 +194,10 @@ fn texts(labels: &Labels, notice: &Notice) -> (String, String) {
             texts.phone_waiting.title.clone(),
             i18n::interpolate(&texts.phone_waiting.body, &[("name", name), ("code", code)]),
         ),
+        Notice::Installed { version } => (
+            i18n::interpolate(&texts.installed.title, &[("version", version)]),
+            texts.installed.body.clone(),
+        ),
     }
 }
 
@@ -264,7 +275,9 @@ mod tests {
             .into_iter()
             .filter_map(|notice| match notice {
                 Notice::AgentWontStart { adapter, failures } => Some((adapter, failures)),
-                Notice::DaemonStopped | Notice::PhoneWaiting { .. } => None,
+                Notice::DaemonStopped | Notice::PhoneWaiting { .. } | Notice::Installed { .. } => {
+                    None
+                }
             })
             .collect()
     }
@@ -582,6 +595,36 @@ mod tests {
         assert_eq!(
             texts(&italian, &Notice::DaemonStopped).0,
             "Il daemon si è fermato"
+        );
+    }
+
+    #[test]
+    fn an_installed_version_is_announced_with_its_number_and_the_way_to_the_page() {
+        let labels = Labels::for_language("en").expect("en.json ha i testi delle notifiche");
+        assert_eq!(
+            texts(
+                &labels,
+                &Notice::Installed {
+                    version: "1.2.0".to_owned()
+                }
+            ),
+            (
+                "Totum 1.2.0 is installed".to_owned(),
+                "See what's new".to_owned()
+            )
+        );
+        let italian = Labels::for_language("it").expect("it.json ha i testi delle notifiche");
+        assert_eq!(
+            texts(
+                &italian,
+                &Notice::Installed {
+                    version: "1.2.0".to_owned()
+                }
+            ),
+            (
+                "Totum 1.2.0 è installato".to_owned(),
+                "Guarda le novità".to_owned()
+            )
         );
     }
 }

@@ -1,21 +1,32 @@
 // La cornice delle pagine della finestra Connections (DA4): la barra laterale
 // con il marchio, la navigazione interna e lo stato del daemon, e il contenuto
 // della pagina corrente. Da DA6 la barra ha anche Diagnostics, prima delle
-// impostazioni; «What's new» arriverà con DA7 e finora non si mostra. I dialoghi modali passano da `dialog` e stanno fuori
-// dalla cornice, che diventa `inert` finché sono aperti: il focus resta nel
-// dialogo.
+// impostazioni; da DA7c «What's new», fra Agents e Diagnostics, con il puntino
+// ambra quando la pagina aspetta di essere vista per la versione in esecuzione.
+// I dialoghi modali passano da `dialog` e stanno fuori dalla cornice, che
+// diventa `inert` finché sono aperti: il focus resta nel dialogo.
 
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
-import { AgentsIcon, ConnectionsIcon, Mascot, PulseIcon, SettingsIcon } from "./Icons";
+import {
+  AgentsIcon,
+  ConnectionsIcon,
+  Mascot,
+  PulseIcon,
+  SettingsIcon,
+  SparkleIcon,
+} from "./Icons";
 import { stateLabel } from "./status";
 
 export type ShellProps = {
   page: Page;
   /** La vista del daemon, per lo stato in fondo alla barra. */
   view: DaemonView | null;
+  /** La pagina «What's new» aspetta di essere vista per la versione in
+   * esecuzione (DA7c): la sua voce porta il puntino ambra. */
+  unseen?: boolean;
   /** Un dialogo modale è aperto: la cornice non prende il focus. */
   modal?: boolean;
   dialog?: ReactNode;
@@ -23,7 +34,15 @@ export type ShellProps = {
   children: ReactNode;
 };
 
-export function Shell({ page, view, modal = false, dialog = null, onNavigate, children }: ShellProps) {
+export function Shell({
+  page,
+  view,
+  unseen = false,
+  modal = false,
+  dialog = null,
+  onNavigate,
+  children,
+}: ShellProps) {
   const { t } = useTranslation();
   const running = view?.state === "running" ? view : null;
   const hub = running?.hub ?? null;
@@ -54,6 +73,16 @@ export function Shell({ page, view, modal = false, dialog = null, onNavigate, ch
             >
               <AgentsIcon />
               {t("agentsPage.title")}
+            </button>
+            <button
+              type="button"
+              className={`nav${page === "whatsNew" ? " nav--active" : ""}${unseen ? " nav--unseen" : ""}`}
+              aria-current={page === "whatsNew" ? "page" : undefined}
+              onClick={() => onNavigate("whatsNew")}
+            >
+              <SparkleIcon />
+              {t("whatsNewPage.title")}
+              {unseen && <span className="nav__dot" aria-hidden="true" />}
             </button>
             <button
               type="button"
