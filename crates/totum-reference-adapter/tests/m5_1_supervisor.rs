@@ -9,6 +9,15 @@
 //! chiude con un ping e gli avvisi delle modalità di prova sono scritti prima
 //! del pong, quindi la lettura che segue li trova sempre.
 //!
+//! L'unica misura reale che entra nelle decisioni del supervisore è quanto una
+//! discovery occupa il thread: dopo una discovery per avviso l'adapter attende
+//! il maggiore fra un secondo e undici volte la sua durata. La prova legge
+//! quella durata dal di fuori, dove è solo un tetto — quello del giro che l'ha
+//! fatta —, e ne trae la scadenza che deve trovare la discovery successiva:
+//! con l'adapter di riferimento resta il secondo della specifica, e lo
+//! allunga soltanto una discovery più lenta di un undicesimo di secondo, che
+//! su una macchina sotto carico può accadere.
+//!
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
 //! Specifica: `docs/m5-1-discovery-hint.md`.
@@ -38,6 +47,10 @@ const LATE_REQUEST: &str = "req.late.one";
 const SECOND: Duration = Duration::from_secs(1);
 /// Un millisecondo meno del limite: il secondo non è ancora trascorso.
 const ALMOST_A_SECOND: Duration = Duration::from_millis(999);
+/// Quante volte la durata di una discovery per avviso sta, come minimo, fra
+/// il giro in cui è fatta e la successiva: dieci volte dalla sua fine, undici
+/// dall'inizio del giro.
+const SPACING: u32 = 11;
 
 // --- attrezzatura -----------------------------------------------------------
 
@@ -144,8 +157,35 @@ fn hinted(supervisor: &Supervisor) -> bool {
 /// giro e a ogni riavvio — e la `spawn` sta dentro la libreria: come ogni
 /// avvio di un figlio, la chiamata passa dalla guardia dell'harness.
 fn tick(supervisor: &mut Supervisor, now: Instant) -> Round {
-    harness::spawning(|| supervisor.tick(now))
-        .unwrap_or_else(|error| panic!("giro fallito: {error:?}"))
+    tick_timed(supervisor, now).0
+}
+
+/// Come [`tick`], con quanto il giro ha occupato davvero il thread di prova,
+/// misurato dentro la guardia: l'attesa del proprio turno non dice nulla di
+/// quanto una discovery è durata per il supervisore, che la misura con il suo
+/// orologio intorno a `rediscover` e non la espone. Dal di fuori la durata del
+/// giro è l'unico tetto di quella della discovery: non può essere durata di
+/// più.
+fn tick_timed(supervisor: &mut Supervisor, now: Instant) -> (Round, Duration) {
+    harness::spawning(|| {
+        let began = Instant::now();
+        let round = supervisor
+            .tick(now)
+            .unwrap_or_else(|error| panic!("giro fallito: {error:?}"));
+        (round, began.elapsed())
+    })
+}
+
+/// L'istante da cui la discovery per avviso successiva a quella fatta nel giro
+/// `at` è certamente dovuta: il maggiore fra un secondo e undici volte la
+/// durata della discovery. Quella vera la conosce soltanto il supervisore e
+/// dal di fuori non supera `round`, la durata del giro che l'ha fatta. Con una
+/// discovery rapida — com'è quella dell'adapter di riferimento, pochi
+/// millisecondi — resta il secondo della specifica; soltanto una più lunga di
+/// un undicesimo di secondo lo supera, e allora è la quota del thread
+/// dell'hub a volere l'attesa più lunga.
+fn due_by(at: Instant, round: Duration) -> Instant {
+    at + SECOND.max(round.saturating_mul(SPACING))
 }
 
 /// Eventi del dominio `registry` conservati nel journal, in ordine di
@@ -268,31 +308,38 @@ fn hints_without_end_cause_at_most_one_discovery_per_second_and_merge() {
 
     // Il primo avviso è servito subito...
     let first = start + Duration::from_millis(10);
-    assert_eq!(tick(&mut supervisor, first), Round::Busy);
+    let (round, took) = tick_timed(&mut supervisor, first);
+    assert_eq!(round, Round::Busy);
     // ...e quella discovery legge tre avvisi nuovi, scritti prima del suo
     // pong: restano pendenti.
     assert!(hinted(&supervisor));
 
     // Nel secondo successivo nessuna seconda discovery, per quanti avvisi
-    // siano arrivati.
+    // siano arrivati: l'attesa dopo una discovery per avviso non scende mai
+    // sotto un secondo, quale sia stata la sua durata.
     assert_eq!(tick(&mut supervisor, first), Round::Idle);
     assert_eq!(tick(&mut supervisor, first + ALMOST_A_SECOND), Round::Idle);
 
-    // Trascorso il secondo, una sola discovery serve i tre avvisi: un giro
-    // nello stesso istante non ne fa un'altra.
-    let second = first + SECOND;
-    assert_eq!(tick(&mut supervisor, second), Round::Busy);
+    // Trascorso il secondo — o undici volte la durata, se la discovery è stata
+    // lenta —, una sola discovery serve i tre avvisi: un giro nello stesso
+    // istante non ne fa un'altra, e nemmeno uno un secondo meno un millisecondo
+    // dopo.
+    let second = due_by(first, took);
+    let (round, took) = tick_timed(&mut supervisor, second);
+    assert_eq!(round, Round::Busy);
     assert_eq!(tick(&mut supervisor, second), Round::Idle);
     assert_eq!(tick(&mut supervisor, second + ALMOST_A_SECOND), Round::Idle);
-    assert_eq!(tick(&mut supervisor, second + SECOND), Round::Busy);
-    assert_eq!(tick(&mut supervisor, second + SECOND), Round::Idle);
+    let third = due_by(second, took);
+    assert_eq!(tick(&mut supervisor, third), Round::Busy);
+    assert_eq!(tick(&mut supervisor, third), Round::Idle);
 
     // Un adapter che avvisa senza sosta non è mai una perdita né un errore.
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 1, 0));
     assert_eq!(supervisor.hub().suspension(INSTANCE), None);
 
-    // Nel journal l'avvio e le tre discovery per avviso: una al secondo, non
-    // una per ciascuno dei nove avvisi.
+    // Nel journal l'avvio e le tre discovery per avviso: una per ogni attesa
+    // scaduta — il secondo, o la quota di una discovery lenta —, non una per
+    // ciascuno dei nove avvisi.
     let journal = supervisor.close().expect("hub chiuso");
     let events = registry_events(&journal);
     assert_eq!(discoveries(&events), 4, "{events:?}");

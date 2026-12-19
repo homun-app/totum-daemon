@@ -30,6 +30,12 @@
 //! - una lettura che scade non consuma il frame successivo: i byte già letti
 //!   restano nel buffer del lettore e un frame iniziato deve completarsi entro
 //!   [`EXCHANGE_TIMEOUT`](crate::admin::EXCHANGE_TIMEOUT);
+//! - un controller che se ne va è una connessione chiusa, non un guasto: che
+//!   l'hub lo scopra leggendo — fine del flusso, con o senza `close_notify`,
+//!   o un collegamento azzerato — o scrivendogli una consegna che non
+//!   leggerà mai. Su Windows la scoperta può arrivare con la scrittura, che
+//!   fallisce subito, mentre su Unix la stessa scrittura riesce in locale e
+//!   l'errore arriva alla lettura successiva;
 //! - l'hub resta il solo proprietario di journal e stream: questo modulo non
 //!   introduce un secondo percorso di scrittura.
 
@@ -42,7 +48,7 @@ use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use totum_contract::decode;
-use totum_contract::frame::write_frame;
+use totum_contract::frame::{FrameError, write_frame};
 use totum_contract::limits::MAX_MESSAGE_BYTES;
 use totum_contract::message::{Body, ControllerMessage};
 
@@ -467,14 +473,23 @@ pub fn serve_connection(
     let mut last_check = Instant::now();
     let outcome: Result<Outcome, SurfaceError> = 'connection: loop {
         // Le consegne dell'hub vanno scritte prima di tornare ad attendere il
-        // client: il canale in uscita è l'unico legame con il broker.
+        // client: il canale in uscita è l'unico legame con il broker. Una
+        // consegna a un controller che se n'è già andato chiude la
+        // connessione come la lettura che lo trova: l'hub ne produce ancora
+        // per un po' dopo l'ultimo comando del client, e chi ne scrive una a
+        // un socket senza più peer lo scopre qui, su Windows con un errore
+        // subito, su Unix soltanto alla lettura che segue.
         loop {
             match inbound.try_recv() {
-                Ok(frame) => {
-                    if let Err(error) = write_frame(session, &frame) {
+                Ok(frame) => match write_frame(session, &frame) {
+                    Ok(()) => {}
+                    Err(FrameError::Io(error)) if departed(&error) => {
+                        break 'connection Ok(Outcome::Closed);
+                    }
+                    Err(error) => {
                         break 'connection Err(SurfaceError::Io(io::Error::other(error)));
                     }
-                }
+                },
                 Err(TryRecvError::Empty) => break,
                 // Il broker ha chiuso la connessione: nessuna risposta.
                 Err(TryRecvError::Disconnected) => break 'connection Ok(Outcome::Closed),
@@ -599,6 +614,26 @@ enum Next {
     Closed,
 }
 
+/// Vero se un errore del trasporto dice che il controller è andato via: una
+/// fine del flusso — con o senza `close_notify` —, un collegamento azzerato o
+/// interrotto dal peer o dallo stack locale, un socket senza più una
+/// connessione sotto. Vale per la lettura e per la scrittura: su Windows una
+/// consegna scritta a un client già chiuso fallisce subito con
+/// `ConnectionAborted` o `ConnectionReset`, su Unix la stessa scritta riesce e
+/// l'errore arriva all'operazione successiva, come `BrokenPipe`. Un errore
+/// che non è di queste specie — la scadenza di una scrittura, un frame oltre
+/// il limite — resta un guasto della connessione.
+fn departed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
 /// Lettore incrementale: una lettura che scade non perde i byte già letti.
 #[derive(Default)]
 struct Reader {
@@ -638,16 +673,7 @@ impl Reader {
                 // Un controller chiuso senza `close_notify` (processo terminato
                 // o stream rilasciato) è una connessione chiusa: nessun frame
                 // parziale è stato consegnato e non c'è nulla da conservare.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                    ) =>
-                {
-                    return Ok(Next::Closed);
-                }
+                Err(error) if departed(&error) => return Ok(Next::Closed),
                 Err(error) => return Err(SurfaceError::Io(error)),
             }
         }
@@ -683,5 +709,40 @@ impl Reader {
             .drain(..totum_contract::frame::HEADER_BYTES + length);
         self.started = None;
         Ok(Some(document))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::departed;
+
+    /// Le specie che dicono che il controller è andato via sono le stesse per
+    /// la lettura e per la scrittura; una scadenza o un errore che non parla
+    /// del peer restano un guasto della connessione.
+    #[test]
+    fn a_departure_is_recognized_the_same_way_on_reads_and_writes() {
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::NotConnected,
+        ] {
+            assert!(
+                departed(&io::Error::new(kind, "controllore andato")),
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!departed(&io::Error::new(kind, "altro")), "{kind:?}");
+        }
     }
 }
