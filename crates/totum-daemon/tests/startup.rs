@@ -157,7 +157,7 @@ fn state_root(base: &Path) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        base.join("localappdata/Totum")
+        base.join("localappdata/TotumDaemon")
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -1012,6 +1012,88 @@ fn a_second_daemon_refuses_a_root_with_foreign_protections_before_the_lock() {
         "il primo daemon resta residente: il tentativo non lo ha disturbato"
     );
     daemon.stop();
+}
+
+/// Radice annunciata dal daemon nella riga di prontezza, fra `radice di stato`
+/// e il punto e virgola che apre l'endpoint.
+#[cfg(windows)]
+fn announced_root(stderr: &str) -> String {
+    const MARK: &str = "radice di stato ";
+    const END: &str = "; endpoint";
+    let line = stderr
+        .lines()
+        .find(|line| line.contains(" pronto:"))
+        .unwrap_or_else(|| panic!("riga di prontezza assente:\n{stderr}"));
+    let start = line
+        .find(MARK)
+        .unwrap_or_else(|| panic!("la prontezza non nomina la radice:\n{line}"))
+        + MARK.len();
+    let end = start + line[start..].find(END).unwrap_or(line.len() - start);
+    line[start..end].to_owned()
+}
+
+/// Su Windows la cartella d'installazione dell'installer NSIS di Tauri non è
+/// la radice di stato (AD-067). L'installer mette il programma in
+/// `%LOCALAPPDATA%\Totum` e crea la cartella con la DACL ereditata dal profilo,
+/// che `platform` rifiuta e non ripara: finché la radice era quella cartella,
+/// il daemon installato non partiva. La radice è `%LOCALAPPDATA%\TotumDaemon`,
+/// una cartella sua: il daemon parte accanto alla cartella d'installazione,
+/// scrive soltanto nella radice e lascia il programma com'è.
+#[cfg(windows)]
+#[test]
+fn the_install_folder_of_the_installer_is_not_the_state_root() {
+    let scratch = Scratch::new("install-folder");
+    let local = scratch.base().join("localappdata");
+    let install = local.join("Totum");
+    fs::create_dir_all(&install).expect("cartella d'installazione creabile");
+    // Ciò che l'installer lascia: i file del programma e nient'altro, come li
+    // elenca `names`.
+    let program = ["totum-daemon.exe", "totum-desktop.exe", "uninstall.exe"];
+    for name in program {
+        fs::write(install.join(name), b"programma").expect("file del programma");
+    }
+    // La condizione del difetto: la cartella creata da chiunque non è una
+    // radice conforme, e `platform` non la ripara.
+    assert!(
+        matches!(
+            platform::open_root_readonly(&install),
+            Err(platform::PlatformError::AclViolation { .. })
+        ),
+        "la cartella d'installazione non è una radice conforme"
+    );
+
+    let mut running = Running::spawn(scratch.base(), "install-folder");
+    let stderr = running.wait_ready();
+    let state = scratch.state();
+    assert_eq!(
+        Path::new(&announced_root(&stderr)),
+        state.as_path(),
+        "il daemon annuncia la radice sua:\n{stderr}"
+    );
+    for name in [
+        CONFIG_FILE,
+        IDENTITY_FILE,
+        CONTROLLERS_FILE,
+        KEY_ARCHIVE_FILE,
+        JOURNAL_FILE,
+        LOCK_FILE,
+    ] {
+        assert!(
+            state.join(name).is_file(),
+            "{name} sta nella radice di stato, non nel programma"
+        );
+    }
+    assert!(
+        !state.starts_with(&install),
+        "la radice non è annidata nella cartella d'installazione"
+    );
+    running.stop();
+    assert_no_temporaries(&state);
+    assert_eq!(
+        names(&install),
+        program.map(String::from),
+        "il daemon non scrive nulla nella cartella d'installazione"
+    );
 }
 
 #[test]

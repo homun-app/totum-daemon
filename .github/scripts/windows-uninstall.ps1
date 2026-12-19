@@ -1,8 +1,9 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Il disinstallatore di Totum su Windows (DA7f): installa, prepara l'account,
-disinstalla e controlla che nulla resti.
+Il disinstallatore di Totum su Windows (DA7f, AD-067): installa, prepara
+l'account, avvia il daemon del pacchetto, disinstalla e controlla che ciò che
+deve andare via sia andato.
 
 .DESCRIPTION
 L'installer NSIS di Totum è per l'utente corrente e il suo disinstallatore
@@ -14,25 +15,31 @@ il marketplace locale di Claude Code.
 Il runner GitHub-hosted esegue come amministratore e la libreria del daemon
 rifiuta il token elevato: questo harness crea un account locale effimero che
 non appartiene al gruppo amministratori, installa per lui, prepara ciò che un
-uso vero lascia nell'account, disinstalla col suo token e controlla che nulla
-resti. Il token effettivo viene letto prima con
+uso vero lascia nell'account, avvia il daemon del pacchetto installato,
+disinstalla col suo token e controlla che ciò che deve andare via sia andato.
+Il token effettivo viene letto prima con
 GetTokenInformation(TOKEN_ELEVATION) e il SID viene confrontato con quello
 dell'account creato: non si presume che il metodo di lancio riduca i
 privilegi.
 
-La cartella d'installazione dell'installer, %LOCALAPPDATA%\Totum, coincide
-con quella in cui il daemon cerca la sua radice di stato; l'installer la crea
-con un'eredità del profilo che il daemon non accetta. Per provare il
-disinstallatore -- e non quel difetto, che spetta a una decisione separata --
-il processo del disinstallatore riceve LOCALAPPDATA in una cartella che non è
-quella dell'installazione: per la libreria del daemon è come se la radice di
-stato fosse altrove e non ancora nata, com'è su un computer dove il daemon
-non ha mai girato.
+Il pacchetto è provato come lo usa un account vero, col suo LOCALAPPDATA. La
+cartella d'installazione dell'installer, %LOCALAPPDATA%\Totum, nasce con
+l'eredità del profilo e non è una radice di stato accettabile: la radice è
+%LOCALAPPDATA%\TotumDaemon, una cartella sua fuori dal programma (AD-067), ed
+è il daemon del pacchetto installato a crearla, avviato con il token
+dell'account. Finché la radice era la cartella d'installazione stessa, il
+daemon installato non partiva: questa è la prova di regressione. Dopo un uso
+vero la radice contiene lo stato e il daemon è in esecuzione, e la
+disinstallazione dell'account -- che il disinstallatore chiama -- deve fermarlo;
+la radice attraversa la disinstallazione, perché la tolgono la procedura, per
+identità e log, e chi la cancella a mano, non il disinstallatore.
 
 Lo script rifiuta di funzionare fuori da un runner GitHub-hosted. Crea
 l'account soltanto se non esiste già, lo rimuove soltanto se lo ha creato e
-pulisce albero e profilo anche in caso di errore. Il runner effimero resta il
-limite di sicurezza: un timeout del job interrompe anche la pulizia.
+pulisce albero e profilo anche in caso di errore. La radice di stato ha una
+DACL per il solo account di prova: la rimuove il suo proprietario, prima
+dell'account, senza indebolire le ACL. Il runner effimero resta il limite di
+sicurezza: un timeout del job interrompe anche la pulizia.
 
 Con -Credential Start-Process passa da CreateProcessWithLogonW, la cui riga
 di comando si ferma a 1024 caratteri: i comandi PowerShell dell'account di
@@ -71,6 +78,7 @@ $script:credential = $null
 $script:powerShell = ''
 $script:savedEnvironment = $null
 $script:runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:stateRoot = ''
 
 # Le eccezioni d'ambiente portano questo prefisso: l'uscita e' 2, non 1.
 $script:envMarker = 'AMBIENTE INADEGUATO: '
@@ -153,10 +161,27 @@ function Get-CommandLineRefusal {
 function Get-UninstallViolation {
     param([Parameter(Mandatory = $true)] $Observation)
     if ($Observation.InstallDirectory) { return "la cartella d'installazione e' ancora lì" }
+    if ($Observation.DaemonRunning) { return 'il daemon del pacchetto e'' ancora in esecuzione: la disinstallazione dell''account non l''ha fermato' }
     if ($Observation.Settings) { return 'le preferenze dell''applicazione sono ancora lì: la disinstallazione dell''account non e'' corsa fino in fondo' }
     if ($Observation.Marketplace) { return 'la cartella locale del marketplace e'' ancora lì' }
     foreach ($name in $Observation.RunValues) { return "il valore '$name' della chiave Run e'' ancora lì" }
     return $null
+}
+
+# Se un percorso è una cartella data o sta dentro di essa, senza distinzione
+# fra maiuscole e minuscole: la radice di stato non deve stare nel programma.
+function Test-PathInside {
+    param([Parameter(Mandatory = $true)][string] $Path, [Parameter(Mandatory = $true)][string] $Directory)
+    $prefix = $Directory.TrimEnd('\') + '\'
+    return ($Path -ieq $Directory.TrimEnd('\')) -or $Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# I processi `totum-daemon.exe` la cui immagine è l'eseguibile dato.
+function Get-DaemonProcesses {
+    param([Parameter(Mandatory = $true)][string] $Executable)
+    # Non leggere CommandLine: può contenere dati dell'account.
+    return @(Get-CimInstance -ClassName Win32_Process -Filter "Name='totum-daemon.exe'" -Property ProcessId, ExecutablePath -OperationTimeoutSec 10 -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $Executable) })
 }
 
 function Stop-ProcessTree {
@@ -296,6 +321,92 @@ function Invoke-AsUserScript {
     return $result
 }
 
+# Avvia un programma come l'account di prova e non ne attende l'uscita: per
+# il daemon residente, che deve essere pronto prima di proseguire.
+function Start-AsUser {
+    param(
+        [Parameter(Mandatory = $true)][string] $Label,
+        [Parameter(Mandatory = $true)][string] $FilePath,
+        [string[]] $Arguments = @(),
+        [hashtable] $Environment = @{}
+    )
+    $stdout = Join-Path $script:logDir "$Label.out"
+    $stderr = Join-Path $script:logDir "$Label.err"
+    Set-ProcessEnvironment -Environment $Environment
+    try {
+        $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Credential $script:credential -LoadUserProfile -WorkingDirectory $script:workRoot -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        return [pscustomobject]@{ Process = $process; StdOut = $stdout; StdErr = $stderr }
+    }
+    finally {
+        Set-ProcessEnvironment -Restore
+    }
+}
+
+# Attende che il daemon scriva la riga di prontezza -- completa, fino alla
+# fine della riga -- e restituisce la radice che annuncia. Se esce prima, o
+# non è pronto entro il limite, mostra i suoi output, lo termina e fallisce.
+function Wait-DaemonReady {
+    param(
+        [Parameter(Mandatory = $true)] $Started,
+        [Parameter(Mandatory = $true)][string] $Label,
+        [int] $TimeoutSeconds = 60
+    )
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $text = ''
+    while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $text = ''
+        try { if (Test-Path -LiteralPath $Started.StdErr) { $text = [string](Get-Content -LiteralPath $Started.StdErr -Raw) } } catch { $text = '' }
+        if ($text -match ' pronto:[^\r\n]*\r?\n') { break }
+        if ($Started.Process.HasExited) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($text -notmatch ' pronto:[^\r\n]*\r?\n') {
+        Show-Output -Result $Started
+        if (-not $Started.Process.HasExited) { Stop-ProcessTree -ProcessId $Started.Process.Id }
+        throw "il daemon del pacchetto installato non e' diventato pronto entro $TimeoutSeconds secondi"
+    }
+    if ($text -notmatch 'radice di stato ([^;\r\n]+);') {
+        Show-Output -Result $Started
+        Stop-ProcessTree -ProcessId $Started.Process.Id
+        throw 'la prontezza del daemon non nomina la radice di stato'
+    }
+    Write-Host "radice annunciata dal daemon: $($Matches[1])"
+    return $Matches[1]
+}
+
+# Il valore di una riga `Testo` che comincia con `Prefisso`, o $null.
+function Read-LineValue {
+    param([string] $Text, [Parameter(Mandatory = $true)][string] $Prefix)
+    foreach ($line in ($Text -split '\r?\n')) {
+        if ($line.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { return $line.Substring($Prefix.Length) }
+    }
+    return $null
+}
+
+# La radice di stato letta dall'account di prova, l'unico con accesso -- la
+# sua DACL è per il solo proprietario: `Root` dice se la cartella c'è,
+# `Config` se contiene `config.json`. Due letture vere, da un confronto a
+# `True`/`False`: una riga che manca non vale come un'assenza.
+function Get-StateObservation {
+    param([Parameter(Mandatory = $true)][string] $Label)
+    $literal = $script:stateRoot.Replace("'", "''")
+    $probe = @"
+`$root = '$literal'
+Write-Output ('State root: ' + (Test-Path -LiteralPath `$root -PathType Container))
+Write-Output ('State config: ' + (Test-Path -LiteralPath (Join-Path `$root 'config.json') -PathType Leaf))
+"@
+    $result = Invoke-AsUserScript -Label $Label -Script $probe
+    if ($result.ExitCode -ne 0) { throw "la lettura della radice di stato e' uscita con $($result.ExitCode)" }
+    $text = if (Test-Path -LiteralPath $result.StdOut) { [string](Get-Content -LiteralPath $result.StdOut -Raw) } else { '' }
+    $root = Read-LineValue -Text $text -Prefix 'State root: '
+    $config = Read-LineValue -Text $text -Prefix 'State config: '
+    if ($null -eq $root -or $null -eq $config) { throw "la lettura della radice di stato non ha risposto: $($result.StdOut)" }
+    foreach ($value in @($root, $config)) {
+        if ($value -ne 'True' -and $value -ne 'False') { throw "lettura della radice di stato inattesa: '$value'" }
+    }
+    return [pscustomobject]@{ Root = ($root -eq 'True'); Config = ($config -eq 'True') }
+}
+
 function Reset-TreeAttributes {
     param([Parameter(Mandatory = $true)][string] $Path)
     Get-ChildItem -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue |
@@ -318,6 +429,29 @@ function Remove-Tree {
     if (Test-Path -LiteralPath $Path) {
         throw "impossibile rimuovere $Path"
     }
+}
+
+# La radice di stato ha una DACL per il solo account di prova: l'amministratore
+# del runner non la rimuove. La toglie il suo proprietario, con i suoi processi
+# già terminati, PRIMA di cancellare l'account e senza indebolire le ACL. La
+# presenza la decide il proprietario, che è l'unico che la può leggere.
+function Remove-StateRootAsUser {
+    if (-not $script:userName -or -not $script:credential -or -not $script:stateRoot) { return }
+    $qualified = "$env:COMPUTERNAME\$($script:userName)"
+    & taskkill.exe /FI "USERNAME eq $qualified" /T /F 2>$null | Out-Null
+    Write-Host "arresto processi dell'account effimero: uscita=$LASTEXITCODE"
+    Start-Sleep -Seconds 2
+    $literal = $script:stateRoot.Replace("'", "''")
+    $cleanup = @"
+`$ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath '$literal') {
+    Remove-Item -LiteralPath '$literal' -Recurse -Force
+}
+if (Test-Path -LiteralPath '$literal') { throw 'radice di stato non rimossa' }
+"@
+    $result = Invoke-AsUserScript -Label 'cleanup-state' -Script $cleanup
+    if ($result.ExitCode -ne 0) { throw "rimozione della radice di stato con l'account di prova fallita: $($result.ExitCode)" }
+    Write-Host "radice di stato rimossa dal suo proprietario, se c'era: $($script:stateRoot)"
 }
 
 function Remove-EphemeralAccount {
@@ -366,10 +500,10 @@ function Invoke-SelfTest {
     }
     Write-Host 'PASS: controlli d''ambiente'
 
-    $clean = @{ InstallDirectory = $false; Settings = $false; Marketplace = $false; RunValues = @() }
+    $clean = @{ InstallDirectory = $false; DaemonRunning = $false; Settings = $false; Marketplace = $false; RunValues = @() }
     if ($null -ne (Get-UninstallViolation -Observation $clean)) { throw 'self-test: disinstallazione pulita rifiutata' }
     foreach ($case in @(
-            @{ InstallDirectory = $true }, @{ Settings = $true }, @{ Marketplace = $true },
+            @{ InstallDirectory = $true }, @{ DaemonRunning = $true }, @{ Settings = $true }, @{ Marketplace = $true },
             @{ RunValues = @('app.homun.totum.daemon') }, @{ RunValues = @('Totum', 'app.homun.totum.daemon') })) {
         $observation = $clean.Clone()
         foreach ($key in $case.Keys) { $observation[$key] = $case[$key] }
@@ -377,6 +511,16 @@ function Invoke-SelfTest {
         if ($null -eq $reason) { throw "self-test: un residuo non e' stato segnalato ($($case.Keys -join ','))" }
     }
     Write-Host 'PASS: residui dopo la disinstallazione'
+
+    $program = 'C:\Users\u\AppData\Local\Totum'
+    if (-not (Test-PathInside -Path $program -Directory $program)) { throw 'self-test: il programma non sta in se stesso' }
+    if (-not (Test-PathInside -Path 'C:\Users\u\AppData\Local\Totum\state\config.json' -Directory $program)) { throw 'self-test: uno stato nel programma non e'' stato visto' }
+    if (-not (Test-PathInside -Path 'c:\users\u\appdata\local\totum\config.json' -Directory $program)) { throw 'self-test: il confronto non ignora le maiuscole' }
+    if (Test-PathInside -Path 'C:\Users\u\AppData\Local\TotumDaemon' -Directory $program) { throw 'self-test: la radice di stato scambiata per il programma' }
+    if (Test-PathInside -Path 'C:\Users\u\AppData\Local\TotumDaemon\config.json' -Directory $program) { throw 'self-test: lo stato della radice scambiato per il programma' }
+    if (Test-PathInside -Path 'C:\Users\u\AppData\Local\com.homun.totum' -Directory $program) { throw 'self-test: i dati dell''applicazione scambiati per il programma' }
+    if (Test-PathInside -Path 'C:\Totum' -Directory $program) { throw 'self-test: una cartella omonima altrove scambiata per il programma' }
+    Write-Host 'PASS: la radice di stato sta fuori dal programma'
 
     if ((ConvertTo-DaemonRunValue -Executable 'C:\Users\u\AppData\Local\Totum\totum-daemon.exe') -ne 'C:\Users\u\AppData\Local\Totum\totum-daemon.exe') { throw 'self-test: valore Run del daemon senza spazi' }
     if ((ConvertTo-DaemonRunValue -Executable 'C:\Program Files\Totum\totum-daemon.exe') -ne '"C:\Program Files\Totum\totum-daemon.exe"') { throw 'self-test: valore Run del daemon con spazi' }
@@ -521,6 +665,12 @@ try {
     if ($result.ExitCode -ne 0) { throw "l'installer e' uscito con $($result.ExitCode)" }
     $installDir = Join-Path $environment.LOCALAPPDATA 'Totum'
     if (-not (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe'))) { throw "l'installazione silenziosa non ha lasciato nulla in $installDir" }
+    # La radice di stato del daemon (AD-067): una cartella sua accanto al
+    # programma, che l'installer non tocca -- su un account nuovo non esiste
+    # ancora -- e il disinstallatore non conosce.
+    $script:stateRoot = Join-Path $environment.LOCALAPPDATA 'TotumDaemon'
+    if (Test-PathInside -Path $script:stateRoot -Directory $installDir) { throw "la radice di stato $($script:stateRoot) sta nella cartella d'installazione" }
+    if (Test-Path -LiteralPath $script:stateRoot) { throw "la radice di stato esiste gia' dopo la sola installazione: l'installer l'ha toccata ($($script:stateRoot))" }
 
     Write-Phase 'Controllo dei file installati'
     Push-Location (Join-Path $Repository 'apps\desktop')
@@ -565,21 +715,55 @@ Write-Output ('Run: Totum=' + `$item.'Totum' + ' daemon=' + `$item.'app.homun.to
     $marketplace = Join-Path $roaming 'com.homun.totum\claude-marketplace'
     if (-not (Test-Path -LiteralPath $settings) -or -not (Test-Path -LiteralPath $marketplace)) { throw 'la preparazione dell''account non ha scritto le cartelle dell''applicazione' }
 
+    Write-Phase 'Il daemon del pacchetto installato'
+    # La prova di regressione di AD-067: accanto alla cartella d'installazione
+    # -- che l'installer ha creato con l'eredità del profilo, e che non è una
+    # radice di stato accettabile -- il daemon del pacchetto parte col
+    # LOCALAPPDATA vero dell'account, crea la radice di stato nella cartella sua
+    # e non scrive nulla nel programma. Resta in esecuzione, come in un uso
+    # vero, fino alla disinstallazione.
+    $started = Start-AsUser -Label 'daemon' -FilePath $daemonExe -Environment $environment
+    $announced = Wait-DaemonReady -Started $started -Label 'daemon'
+    if ($announced -ine $script:stateRoot) {
+        Stop-ProcessTree -ProcessId $started.Process.Id
+        throw "il daemon del pacchetto ha annunciato la radice '$announced' invece di '$($script:stateRoot)'"
+    }
+    $state = Get-StateObservation -Label 'state-running'
+    if (-not $state.Root -or -not $state.Config) {
+        Stop-ProcessTree -ProcessId $started.Process.Id
+        throw "la radice di stato annunciata non contiene config.json: $($script:stateRoot)"
+    }
+    # Il controllo positivo di ciò che la verifica finale leggerà: il daemon
+    # in esecuzione è osservabile dalla sua immagine.
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((@(Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (@(Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) {
+        Stop-ProcessTree -ProcessId $started.Process.Id
+        throw 'il daemon in esecuzione non e'' stato osservato dalla sua immagine'
+    }
+    Write-Host "il daemon del pacchetto e' pronto e residente, con la radice in $($script:stateRoot)"
+    Push-Location (Join-Path $Repository 'apps\desktop')
+    try {
+        & node scripts/check-package.mjs --installdir $installDir
+        if ($LASTEXITCODE -ne 0) { throw 'il daemon ha lasciato qualcosa nella cartella d''installazione' }
+    }
+    finally {
+        Pop-Location
+    }
+
     Write-Phase 'Disinstallazione silenziosa come l''account di prova'
-    # Il disinstallatore riceve la stessa sessione, con LOCALAPPDATA in una
-    # cartella che l'account non ha mai creato, dentro la sua cartella locale:
-    # per la libreria del daemon la radice di stato -- che da LOCALAPPDATA
-    # ricava -- e' altrove e non ancora nata, com'e' su un account dove il
-    # daemon non ha mai girato, e non la cartella d'installazione.
-    $uninstallEnvironment = $environment.Clone()
-    $uninstallEnvironment.LOCALAPPDATA = (Join-Path $profile 'AppData\Local\totum-elsewhere')
-    $result = Invoke-AsUser -Label 'uninstall' -FilePath (Join-Path $installDir 'uninstall.exe') -Arguments @('/S') -Environment $uninstallEnvironment -TimeoutSeconds 120
+    # Con l'ambiente vero dell'account: la cartella d'installazione è quella
+    # dell'installer, la radice di stato c'è con lo stato di un uso vero e il
+    # daemon è in esecuzione. La disinstallazione dell'account che l'hook
+    # chiama deve fermarlo; il disinstallatore toglie il programma.
+    $result = Invoke-AsUser -Label 'uninstall' -FilePath (Join-Path $installDir 'uninstall.exe') -Arguments @('/S') -Environment $environment -TimeoutSeconds 120
     Show-Output -Result $result
     if ($result.ExitCode -ne 0) { throw "il disinstallatore e' uscito con $($result.ExitCode)" }
     # Il disinstallatore di NSIS si copia in una cartella temporanea e prosegue
-    # dopo l'uscita del processo avviato: si aspetta che la cartella sparisca.
+    # dopo l'uscita del processo avviato: si aspetta che la cartella sparisca e
+    # che il daemon, fermato dalla disinstallazione dell'account, termini.
     $deadline = (Get-Date).AddSeconds(180)
-    while ((Test-Path -LiteralPath $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (((Test-Path -LiteralPath $installDir) -or (@(Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 
     Write-Phase 'Verifiche'
     $verify = @"
@@ -597,14 +781,21 @@ Write-Output ('Run values left: ' + (`$present -join ', '))
     $left = @(Get-Content -LiteralPath $result.StdOut | Where-Object { $_ -like 'Run values left: *' } | ForEach-Object { $_.Substring('Run values left: '.Length) -split ', ' } | Where-Object { $_ })
     $observation = @{
         InstallDirectory = (Test-Path -LiteralPath $installDir)
+        DaemonRunning = (@(Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)
         Settings = (Test-Path -LiteralPath $settings)
         Marketplace = (Test-Path -LiteralPath $marketplace)
         RunValues = $left
     }
-    Write-Host ("residui: cartella d'installazione={0} preferenze={1} marketplace={2} valori Run=[{3}]" -f $observation.InstallDirectory, $observation.Settings, $observation.Marketplace, ($left -join ', '))
+    Write-Host ("residui: cartella d'installazione={0} daemon={1} preferenze={2} marketplace={3} valori Run=[{4}]" -f $observation.InstallDirectory, $observation.DaemonRunning, $observation.Settings, $observation.Marketplace, ($left -join ', '))
     $violation = Get-UninstallViolation -Observation $observation
     if ($null -ne $violation) { throw "la disinstallazione ha lasciato qualcosa: $violation" }
-    Write-Host 'PASS: il disinstallatore ha chiamato la disinstallazione dell''account e i file del programma sono andati via'
+    # La radice di stato ha attraversato la disinstallazione, fuori dal
+    # programma: la tolgono la procedura, per identità e log, e chi la cancella
+    # a mano, non il disinstallatore.
+    $state = Get-StateObservation -Label 'state-uninstalled'
+    if (-not $state.Root) { throw "la radice di stato non ha attraversato la disinstallazione: $($script:stateRoot)" }
+    Write-Host "la radice di stato e' ancora al suo posto, fuori dal programma: $($script:stateRoot)"
+    Write-Host 'PASS: il daemon del pacchetto installato parte, il disinstallatore ha chiamato la disinstallazione dell''account -- che ha fermato il daemon -- e i file del programma sono andati via'
 }
 catch {
     $script:exitCode = 1
@@ -620,6 +811,13 @@ catch {
 finally {
     if ($script:workRootCreated -or $script:userName) {
         Write-Phase 'Pulizia'
+        try {
+            Remove-StateRootAsUser
+        }
+        catch {
+            $script:exitCode = 1
+            Write-Host "ERRORE DI PULIZIA DELLA RADICE: $($_.Exception.Message)" -ForegroundColor Red
+        }
         try {
             Remove-EphemeralAccount
         }

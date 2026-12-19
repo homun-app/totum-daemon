@@ -58,9 +58,28 @@ const ANCESTOR_REPLACEMENT: u32 =
 
 const FILE_FLAGS: u32 = fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT;
 
+/// Nome della radice di stato sotto `%LOCALAPPDATA%` (AD-067).
+///
+/// Non è `Totum`, il nome del prodotto: l'installer NSIS di Tauri mette il
+/// programma in `%LOCALAPPDATA%\<prodotto>` e crea quella cartella con la DACL
+/// ereditata dal profilo, che [`check_object`] rifiuta e non ripara. Non è
+/// nemmeno una sottocartella di `%LOCALAPPDATA%\<identificatore>` —
+/// `com.homun.totum`, dove la webview tiene i suoi dati —, perché con «Delete
+/// app data» il disinstallatore la rimuove con tutto ciò che contiene, senza
+/// passare dalla disinstallazione dell'account. Un nome suo, che non è l'una e
+/// non sta nell'altra, non è toccato dall'installer, dal disinstallatore e
+/// dall'aggiornamento: lo creano, leggono e scrivono soltanto i processi di
+/// Totum, con le protezioni di questo modulo.
+const STATE_DIRECTORY: &str = "TotumDaemon";
+
 /// Radice di stato nominale dell'account.
 pub(super) fn state_root() -> Result<PathBuf, PlatformError> {
-    let value = std::env::var_os("LOCALAPPDATA").ok_or(PlatformError::MissingEnvironment {
+    state_root_from(std::env::var_os("LOCALAPPDATA"))
+}
+
+/// La radice di stato sotto la cartella locale dell'account, pura.
+fn state_root_from(local_app_data: Option<OsString>) -> Result<PathBuf, PlatformError> {
+    let value = local_app_data.ok_or(PlatformError::MissingEnvironment {
         variable: "LOCALAPPDATA",
     })?;
     let path = PathBuf::from(value);
@@ -70,7 +89,7 @@ pub(super) fn state_root() -> Result<PathBuf, PlatformError> {
             reason: "il percorso non è assoluto",
         });
     }
-    Ok(path.join("Totum"))
+    Ok(path.join(STATE_DIRECTORY))
 }
 
 /// Rilevamento dell'esecuzione elevata tramite il token del processo.
@@ -1558,5 +1577,62 @@ mod tests {
 
         assert_eq!(first_identity, second_identity, "la radice viene riusata");
         assert_eq!(base_identity, base_after, "il prefisso non viene ricreato");
+    }
+
+    /// La radice di stato non è la cartella d'installazione dell'installer
+    /// NSIS di Tauri — `%LOCALAPPDATA%\<prodotto>`, che l'installer crea con la
+    /// DACL ereditata dal profilo — e non sta nelle cartelle che il suo
+    /// disinstallatore toglie con «Delete app data», `%APPDATA%\<identificatore>`
+    /// e `%LOCALAPPDATA%\<identificatore>` (AD-067). I due nomi sono quelli del
+    /// pacchetto dell'applicazione desktop, `productName` e `identifier` di
+    /// `apps/desktop/src-tauri/tauri.conf.json`: qui come letterali, perché il
+    /// workspace del daemon non legge l'applicazione; che non diventino il nome
+    /// della radice lo controllano le prove dei pacchetti.
+    #[test]
+    fn the_state_root_is_neither_the_install_folder_nor_inside_the_app_data() {
+        const PRODUCT_NAME: &str = "Totum";
+        const IDENTIFIER: &str = "com.homun.totum";
+
+        let local = Path::new(r"C:\Users\a\AppData\Local");
+        let root = state_root_from(Some(local.as_os_str().to_owned())).expect("radice risolta");
+        assert!(root.is_absolute());
+        assert_eq!(root, local.join(STATE_DIRECTORY));
+        assert_ne!(
+            root,
+            local.join(PRODUCT_NAME),
+            "la cartella d'installazione"
+        );
+        assert!(
+            !root.starts_with(local.join(PRODUCT_NAME)),
+            "la radice non è annidata nella cartella d'installazione: {}",
+            root.display()
+        );
+        assert!(
+            !root.starts_with(local.join(IDENTIFIER)),
+            "la radice non sta nei dati dell'applicazione: {}",
+            root.display()
+        );
+    }
+
+    #[test]
+    fn the_state_root_needs_an_absolute_local_app_data() {
+        assert!(matches!(
+            state_root_from(None),
+            Err(PlatformError::MissingEnvironment {
+                variable: "LOCALAPPDATA"
+            })
+        ));
+        for relative in [r"AppData\Local", r"\AppData\Local", ""] {
+            assert!(
+                matches!(
+                    state_root_from(Some(OsString::from(relative))),
+                    Err(PlatformError::InvalidEnvironment {
+                        variable: "LOCALAPPDATA",
+                        ..
+                    })
+                ),
+                "{relative:?} deve essere rifiutato"
+            );
+        }
     }
 }

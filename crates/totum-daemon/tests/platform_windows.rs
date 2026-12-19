@@ -290,3 +290,21 @@ fn the_verified_root_names_the_nominal_path_in_the_daemon_form() {
         .expect("la radice conforme si apre");
     assert_eq!(opened.path().to_string_lossy(), form);
 }
+
+/// Come su Unix (`tests/platform.rs`): la radice nominale è assoluta, sta
+/// sotto la cartella locale dell'account e ha il nome della piattaforma. Su
+/// Windows il nome non è quello del prodotto — `%LOCALAPPDATA%\Totum` è la
+/// cartella d'installazione dell'installer NSIS, che lui crea con una DACL che
+/// `platform` rifiuta — né la radice sta sotto l'identificatore del pacchetto,
+/// le cartelle che il disinstallatore toglie con «Delete app data» (AD-067).
+#[test]
+fn state_root_is_absolute_and_named() {
+    let local =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA nell'ambiente"));
+    let root = platform::state_root().expect("radice nominale risolvibile");
+    assert!(root.is_absolute());
+    assert_eq!(root.parent(), Some(local.as_path()));
+    assert_eq!(root.file_name(), Some(OsStr::new("TotumDaemon")));
+    assert!(!root.starts_with(local.join("Totum")));
+    assert!(!root.starts_with(local.join("com.homun.totum")));
+}

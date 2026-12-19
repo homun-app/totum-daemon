@@ -434,12 +434,15 @@ jobs:
       # nella sua forma da riga di comando. Il token del runner è elevato e la
       # libreria del daemon lo rifiuta: l'harness installa, prepara l'account,
       # disinstalla e controlla con un account locale effimero non amministratore.
+      # Con l'ambiente vero dell'account (AD-067) avvia anche il daemon del
+      # pacchetto installato, che deve partire con la radice di stato in
+      # `%LOCALAPPDATA%\TotumDaemon`, fuori dalla cartella d'installazione.
       # Il suo self-test, senza modifiche, viene prima.
       - name: Self-test of the uninstaller harness, without changes
         shell: pwsh
         working-directory: ${{ github.workspace }}
         run: pwsh -NoLogo -NoProfile -File ./.github/scripts/windows-uninstall.ps1 -SelfTest
-      - name: Install, check and uninstall as a standard user
+      - name: Install, run the daemon and uninstall as a standard user
         shell: pwsh
         working-directory: ${{ github.workspace }}
         env:

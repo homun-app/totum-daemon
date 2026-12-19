@@ -39,6 +39,7 @@ import {
   PRODUCT_NAME,
   RELEASE_NOTES,
   RELEASE_NOTES_DIRECTORY,
+  STATE_DIRECTORY,
   checkAgent,
   checkAppDir,
   checkAppBundle,
@@ -48,6 +49,7 @@ import {
   checkMaintainerScripts,
   checkNsisHooks,
   checkReleaseNotes,
+  checkStateRoot,
   debName,
   executables,
   fromArchive,
@@ -1213,4 +1215,22 @@ test("la configurazione di Tauri è quella da cui nascono le regole", () => {
     assert.equal(bundle.linux?.deb?.changelog, undefined);
     assert.equal(bundle.linux?.appimage?.files, undefined);
   }
+  // L'installer NSIS mette il programma in `%LOCALAPPDATA%\<productName>` e
+  // il suo disinstallatore toglie, con «Delete app data», `%APPDATA%\<identifier>`
+  // e `%LOCALAPPDATA%\<identifier>`. La radice di stato del daemon su Windows è
+  // `%LOCALAPPDATA%\TotumDaemon` (AD-067), una cartella sorella dell'una e
+  // dell'altra: nessuno dei due nomi può essere lei. Nessuna configurazione
+  // dice `installMode`, che resta `currentUser`, quello per cui quel percorso
+  // d'installazione è vero.
+  assert.deepEqual(checkStateRoot(base.productName, base.identifier), []);
+  assert.equal(base.identifier, "com.homun.totum");
+  for (const config of [base, overlay, release]) {
+    assert.equal(config.bundle.windows?.nsis?.installMode, undefined);
+  }
+  assert.deepEqual(checkStateRoot(STATE_DIRECTORY, base.identifier), [
+    `productName è ${STATE_DIRECTORY}: l'installer metterebbe il programma nella radice di stato del daemon`,
+  ]);
+  assert.deepEqual(checkStateRoot(base.productName, STATE_DIRECTORY.toUpperCase()), [
+    `identifier è ${STATE_DIRECTORY}: «Delete app data» cancellerebbe la radice di stato del daemon`,
+  ]);
 });

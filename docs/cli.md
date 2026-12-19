@@ -99,7 +99,7 @@ Su Windows (M3.3) è la named pipe `\\.\pipe\totum-controller-<SID>`, con lo ste
 
 ```text
 totum-daemon: endpoint del controller \\.\pipe\totum-controller-S-1-5-21-… (al massimo 4 connessioni contemporanee); controller local-test attivo
-totum-daemon 0.1.0 pronto: radice di stato C:\Users\esempio\AppData\Local\Totum; endpoint amministrativo \\.\pipe\totum-admin-S-1-5-21-… (al massimo 8 connessioni contemporanee); nessun listener di rete
+totum-daemon 0.1.0 pronto: radice di stato C:\Users\esempio\AppData\Local\TotumDaemon; endpoint amministrativo \\.\pipe\totum-admin-S-1-5-21-… (al massimo 8 connessioni contemporanee); nessun listener di rete
 ```
 
 Sui tre sistemi una voce `local-test` attiva ma con nome o grant diversi da quelli fissi non crea l'endpoint ed è segnalata con la stessa riga. Su Windows un nome della pipe già occupato — un altro daemon dello stesso account con `local-test` attivo — ferma l'avvio con codice 1, senza prontezza e senza rimuovere nulla, come per la pipe amministrativa. Il resto di questa sezione vale per i socket di macOS e Linux.
@@ -515,7 +515,7 @@ in [administration.md](administration.md).
 La riga `radice` nomina il percorso così come lo nomina il daemon nella riga di
 prontezza, che è la forma con cui il daemon apre la radice: su Windows è il
 percorso nominale ricostruito dai suoi componenti — separatori di sistema,
-nessun prefisso verbatim, per esempio `C:\Users\<utente>\AppData\Local\Totum` —;
+nessun prefisso verbatim, per esempio `C:\Users\<utente>\AppData\Local\TotumDaemon` —;
 su macOS e Linux è il percorso canonicalizzato. `doctor` non lo riscrive.
 
 Senza radice di stato — la prima esecuzione — il referto si riduce alla riga
