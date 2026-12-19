@@ -195,6 +195,18 @@ describe("Connections", () => {
     expect(html).toContain(">Paired</th>");
   });
 
+  it("lo stato di un agente è testo colorato dentro la cella, come nella bozza, mai la cella stessa", () => {
+    const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
+
+    // Come «Active» nella tabella «Phones»: la cella resta una cella e lo stato
+    // è uno <span> dentro. `.state` è `inline-flex`, e su una <td> la toglie
+    // dalla riga — filetto sotto il solo testo, testo fuori asse —.
+    expect(html).toContain('<td><span class="state state--ready">Ready</span></td>');
+    expect(html).toContain('<td><span class="state state--backoff">Retrying · 3 failures</span></td>');
+    expect(html).toContain('<td><span class="state state--starting">Starting…</span></td>');
+    expect(html).not.toMatch(/<t[dh][^>]*class="[^"]*\bstate\b/);
+  });
+
   it("ferma il daemon soltanto dopo la conferma", () => {
     const idle = plain(
       renderToString(<Connections view={running()} controllers={null} {...handlers} />),

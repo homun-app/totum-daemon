@@ -389,7 +389,12 @@ export function Connections({
                             {agentName(adapter.name, t)}
                           </span>
                         </th>
-                        <td className={`state state--${adapter.state}`}>{agentStatus(adapter, t)}</td>
+                        {/* Lo stato è testo colorato dentro la cella, come in
+                            «Phones»: `.state` è `inline-flex` e su una <td> la
+                            toglierebbe dalla riga. */}
+                        <td>
+                          <span className={`state state--${adapter.state}`}>{agentStatus(adapter, t)}</span>
+                        </td>
                         <td className="table__muted table__number">{adapter.generation}</td>
                         <td className="table__muted">
                           {agentNoteText(adapter, t)}
