@@ -1,6 +1,6 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5, DA6, DA7e):
-//! l'applicazione Tauri 2 che vive nella barra dei menu e governa il daemon
-//! dal canale amministrativo.
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5, DA6, DA7e,
+//! DA7f): l'applicazione Tauri 2 che vive nella barra dei menu e governa il
+//! daemon dal canale amministrativo.
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
 //!   sinistro e apre un menu con il clic destro («Open Totum», «Settings…»,
@@ -63,7 +63,10 @@
 //!   e riprende da lì con «Try again». La finestra di salvataggio e gli
 //!   appunti sono i plugin ufficiali di Tauri, usati dal processo (AD-060);
 //!   nel menu dell'icona «Uninstall Totum…» compare su macOS con il tasto
-//!   Opzione premuto.
+//!   Opzione premuto. Da DA7f la stessa disinstallazione ha una forma da riga
+//!   di comando — `--uninstall`, letta in `main` prima di avviare Tauri, con
+//!   una riga per passo sullo standard error — che chiamano il
+//!   disinstallatore di Windows e lo `prerm` del pacchetto Debian.
 //! - La pagina «What's new» (DA7c) mostra le note di rilascio —
 //!   [`release_notes`], un file per lingua fra le risorse del pacchetto — con
 //!   le schede delle integrazioni, che si collegano da lì col percorso di
@@ -128,6 +131,13 @@ use crate::settings::{Onboarding, Store};
 /// `check-versions.mjs` vuole uguale alle altre tre, quella che l'updater
 /// confronta e quella di cui si scrivono le note di rilascio.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// L'identificatore del pacchetto, `identifier` di `tauri.conf.json`: dà il
+/// nome alle cartelle dell'applicazione — la configurazione e i dati, che in
+/// Tauri sono `app_config_dir` e `app_data_dir` —, che la forma da riga di
+/// comando della disinstallazione trova senza avviarlo
+/// ([`uninstall::directories`]).
+pub(crate) const IDENTIFIER: &str = "com.homun.totum";
 
 /// Evento alla webview di una finestra appena mostrata: ricarica i suoi dati.
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
@@ -523,7 +533,7 @@ fn describe(view: &DaemonView) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DaemonView, VERSION, describe, now_ms};
+    use super::{DaemonView, IDENTIFIER, VERSION, describe, now_ms};
     use crate::daemon::ErrorKind;
 
     #[test]
@@ -549,5 +559,14 @@ mod tests {
         let before = now_ms();
         assert!(before > 1_700_000_000_000);
         assert!(now_ms() >= before);
+    }
+
+    #[test]
+    fn the_identifier_is_the_one_of_the_package() {
+        // È `identifier` di `tauri.conf.json`: le cartelle che il processo
+        // trova senza Tauri devono chiamarsi come quelle che Tauri trova.
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        assert_eq!(config["identifier"], IDENTIFIER);
     }
 }

@@ -5,24 +5,28 @@
 //! identità o legge la cartella di stato dell'account. Quella vera si tocca
 //! in `tests/uninstall_flow.rs`, dentro una `HOME` temporanea.
 
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use super::{
-    Actions, Choices, Plan, ProgramRemoval, StepProgress, StepState, UninstallStep,
-    program_removal, remove_settings, run,
+    Actions, Choices, CommandLine, Directories, Environment, Plan, ProgramRemoval, StepProgress,
+    StepState, System, UNINSTALL_FLAG, UninstallStep, directories, line, parse, perform,
+    program_removal, removal_of, remove_settings, run, without_paths,
 };
-use crate::daemon::{CommandError, DaemonError, ErrorKind};
+use crate::agents::CLAUDE_TIMEOUT;
+use crate::daemon::{CommandError, DaemonError, ErrorKind, Step};
 
 /// I passi finti: registrano ogni chiamata e falliscono, la prima volta, i
-/// passi elencati in `fails`.
+/// passi elencati in `fails` — con `DaemonError::Uninstall`, o con l'errore
+/// dato in `refusal` per quel passo.
 #[derive(Default)]
 struct Fake {
     calls: Vec<UninstallStep>,
     fails: Vec<UninstallStep>,
     phones: u64,
+    refusal: Option<(UninstallStep, DaemonError)>,
 }
 
 impl Fake {
@@ -30,6 +34,11 @@ impl Fake {
         self.calls.push(step);
         if self.fails.contains(&step) {
             self.fails.retain(|failed| *failed != step);
+            if let Some((refused, error)) = self.refusal.take()
+                && refused == step
+            {
+                return Err(error);
+            }
             return Err(DaemonError::Uninstall("fake failure".to_owned()));
         }
         Ok(())
@@ -449,6 +458,335 @@ fn the_plan_says_how_the_program_is_removed_on_this_system() {
         json,
         serde_json::json!({ "phones": null, "programRemoval": "uninstaller" })
     );
+}
+
+#[test]
+fn the_last_step_follows_the_system_the_package_and_the_app_image() {
+    // Su macOS e su Windows non dipende da dove sta l'eseguibile.
+    assert_eq!(
+        removal_of(System::MacOs, false, false),
+        ProgramRemoval::Trash
+    );
+    assert_eq!(removal_of(System::MacOs, true, true), ProgramRemoval::Trash);
+    assert_eq!(
+        removal_of(System::Windows, false, false),
+        ProgramRemoval::Uninstaller
+    );
+    // Su Linux l'AppImage viene prima: anche installata, non ha disinstallatore.
+    assert_eq!(
+        removal_of(System::Linux, true, true),
+        ProgramRemoval::AppImage
+    );
+    assert_eq!(
+        removal_of(System::Linux, true, false),
+        ProgramRemoval::Package
+    );
+    // Fuori da un pacchetto, come in sviluppo, la frase generica.
+    assert_eq!(
+        removal_of(System::Linux, false, false),
+        ProgramRemoval::Uninstaller
+    );
+    // I nomi sul filo, che la webview traduce.
+    for (removal, wire) in [
+        (ProgramRemoval::Trash, "trash"),
+        (ProgramRemoval::Uninstaller, "uninstaller"),
+        (ProgramRemoval::Package, "package"),
+        (ProgramRemoval::AppImage, "appImage"),
+    ] {
+        assert_eq!(serde_json::to_value(removal).unwrap(), wire);
+    }
+    // Questo eseguibile non sta in un pacchetto: su macOS il Cestino, altrove
+    // la frase generica.
+    let expected = if cfg!(target_os = "macos") {
+        ProgramRemoval::Trash
+    } else {
+        ProgramRemoval::Uninstaller
+    };
+    assert_eq!(program_removal(), expected);
+}
+
+#[test]
+fn the_command_line_is_read_before_anything_else() {
+    // Nessun argomento avvia l'applicazione; `--uninstall` da solo disinstalla.
+    assert_eq!(parse(Vec::<String>::new()), CommandLine::Run);
+    assert_eq!(parse(["--uninstall"]), CommandLine::Uninstall);
+    // Tutto il resto è uso scorretto, e lo dice com'è stato scritto.
+    assert_eq!(
+        parse(["--uninstall", "--keep-settings"]),
+        CommandLine::Usage("--uninstall --keep-settings".to_owned())
+    );
+    assert_eq!(
+        parse(["uninstall"]),
+        CommandLine::Usage("uninstall".to_owned())
+    );
+    assert_eq!(parse(["--help"]), CommandLine::Usage("--help".to_owned()));
+    assert_eq!(
+        parse(["-uninstall"]),
+        CommandLine::Usage("-uninstall".to_owned())
+    );
+    assert_eq!(parse([""]), CommandLine::Usage(String::new()));
+    assert_eq!(
+        parse(["a", "b", "c"]),
+        CommandLine::Usage("a b c".to_owned())
+    );
+    assert_eq!(UNINSTALL_FLAG, "--uninstall");
+}
+
+/// La forma da riga di comando sui passi finti: le righe e il codice d'uscita.
+fn performed(fake: &mut Fake) -> (u8, Vec<String>) {
+    let mut lines = Vec::new();
+    let code = perform(fake, &[], |line| lines.push(line.to_owned()));
+    (code, lines)
+}
+
+#[test]
+fn the_command_line_form_writes_one_line_per_step_and_exits_with_zero() {
+    let mut fake = Fake {
+        phones: 2,
+        ..Fake::default()
+    };
+    let (code, lines) = performed(&mut fake);
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        [
+            "uninstall: phones: done (2)",
+            "uninstall: stop: done",
+            "uninstall: hooks: done",
+            "uninstall: login: done",
+            "uninstall: identity: done",
+            "uninstall: settings: done",
+        ]
+    );
+    // I passi sono quelli del foglio con tutto spuntato, nell'ordine: uno
+    // per riga, e i passi in corso non scrivono nulla.
+    assert_eq!(fake.calls.len(), UninstallStep::ALL.len());
+    // Senza telefoni il conteggio non si scrive.
+    let (code, lines) = performed(&mut Fake::default());
+    assert_eq!(code, 0);
+    assert_eq!(lines[0], "uninstall: phones: done");
+}
+
+#[test]
+fn the_command_line_form_stops_at_the_failed_step_and_exits_with_one() {
+    let error = DaemonError::FailedStep {
+        step: Step::Plugin,
+        refusal: Box::new(DaemonError::AgentNotFound(crate::agents::Agent::ClaudeCode)),
+    };
+    let mut fake = Fake {
+        fails: vec![UninstallStep::Hooks],
+        refusal: Some((UninstallStep::Hooks, error)),
+        ..Fake::default()
+    };
+    let (code, lines) = performed(&mut fake);
+    assert_eq!(code, 1);
+    assert_eq!(
+        lines,
+        [
+            "uninstall: phones: done",
+            "uninstall: stop: done",
+            "uninstall: hooks: failed: agentNotFound (plugin): claude",
+        ],
+        "un passo fallito chiude la riga: niente dopo"
+    );
+    // Un errore senza dettaglio non lascia i due punti.
+    let mut fake = Fake {
+        fails: vec![UninstallStep::Identity],
+        refusal: Some((UninstallStep::Identity, DaemonError::Unsupported)),
+        ..Fake::default()
+    };
+    let (code, lines) = performed(&mut fake);
+    assert_eq!(code, 1);
+    assert_eq!(
+        lines.last(),
+        Some(&"uninstall: identity: failed: unsupported".to_owned())
+    );
+}
+
+#[test]
+fn a_claude_that_does_not_answer_fails_the_hooks_after_the_timeout_of_the_sheet() {
+    // Il comando di `claude` ha la scadenza di DA6: la forma da riga di
+    // comando passa dallo stesso `Removal`, che scollega con
+    // `agents::disconnect`.
+    assert_eq!(CLAUDE_TIMEOUT, Duration::from_secs(60));
+    let known = [("<home>", Path::new("/users/someone"))];
+    let error = DaemonError::FailedStep {
+        step: Step::Plugin,
+        refusal: Box::new(DaemonError::Claude(
+            "/users/someone/.local/bin/claude plugin uninstall totum@totum-local --scope user \
+             --json: timed out after 60 s"
+                .to_owned(),
+        )),
+    };
+    let entry = StepProgress {
+        step: UninstallStep::Hooks,
+        state: StepState::Failed,
+        count: None,
+        error: Some(CommandError::from(error)),
+    };
+    assert_eq!(
+        line(&entry, &known),
+        "uninstall: hooks: failed: pluginCommand (plugin): … plugin uninstall totum@totum-local \
+         --scope user --json: timed out after 60 s"
+    );
+    let mut fake = Fake {
+        fails: vec![UninstallStep::Hooks],
+        refusal: Some((UninstallStep::Hooks, DaemonError::Claude("…".to_owned()))),
+        ..Fake::default()
+    };
+    assert_eq!(performed(&mut fake).0, 1);
+}
+
+#[test]
+fn a_technical_error_names_no_path() {
+    let home = Path::new("/users/someone");
+    let state = Path::new("/users/someone/Library/Application Support/Totum");
+    let known = [
+        ("<home>", home),
+        ("<state>", state),
+        ("<temp>", Path::new("/tmp")),
+    ];
+    // Un percorso che l'account conosce diventa la sua etichetta; ciò che sta
+    // sotto, e ogni altro percorso, si perde in un `…` solo per parola persa.
+    assert_eq!(
+        without_paths(&format!("{}", state.display()), &known),
+        "<state>"
+    );
+    assert_eq!(
+        without_paths(
+            "un'altra istanza detiene il lock della radice: /users/someone/Library/Application \
+             Support/Totum/state.lock (il daemon è in esecuzione?)",
+            &known
+        ),
+        "un'altra istanza detiene il lock della radice: … (il daemon è in esecuzione?)"
+    );
+    assert_eq!(
+        without_paths(
+            "/users/someone/Library/Application Support/com.homun.totum/x",
+            &known
+        ),
+        "…"
+    );
+    assert_eq!(
+        without_paths("exit code 1: /usr/bin/env", &known),
+        "exit code 1: …"
+    );
+    // Una chiave del registro di Windows, e un percorso con le barre rovescie.
+    assert_eq!(
+        without_paths(
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\app.homun.totum.daemon: estraneo",
+            &known
+        ),
+        "… estraneo"
+    );
+    assert_eq!(
+        without_paths("C:\\Users\\someone\\AppData\\Local\\Totum", &known),
+        "…"
+    );
+    // Una radice corta — `/tmp` su Linux — vale come le altre: quattro
+    // caratteri sono il minimo perché conti, e ciò che le sta sotto si perde.
+    assert_eq!(without_paths("/tmp/totum-x/state.lock", &known), "…");
+    assert_eq!(without_paths("in /tmp ora", &known), "in <temp> ora");
+    // Un testo senza percorsi resta com'è, e quello vuoto resta vuoto.
+    assert_eq!(without_paths("15 s", &known), "15 s");
+    assert_eq!(without_paths("", &known), "");
+    assert_eq!(
+        without_paths("the folder no longer exists", &[]),
+        "the folder no longer exists"
+    );
+    // Senza radici note ogni percorso si perde.
+    assert_eq!(without_paths("/a/b c/d", &[]), "…");
+}
+
+#[test]
+fn the_app_folders_follow_the_rules_of_tauri_on_every_system() {
+    let home = Path::new("/users/someone");
+    let macos = directories(
+        System::MacOs,
+        &Environment {
+            home: Some(home),
+            ..Environment::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        macos,
+        Directories {
+            config: PathBuf::from("/users/someone/Library/Application Support/com.homun.totum"),
+            data: PathBuf::from("/users/someone/Library/Application Support/com.homun.totum"),
+        }
+    );
+    // Windows: `%APPDATA%` per entrambe.
+    let windows = directories(
+        System::Windows,
+        &Environment {
+            home: Some(home),
+            appdata: Some(OsStr::new("C:\\Users\\someone\\AppData\\Roaming")),
+            ..Environment::default()
+        },
+    )
+    .unwrap();
+    let roaming = PathBuf::from("C:\\Users\\someone\\AppData\\Roaming").join("com.homun.totum");
+    assert_eq!(windows.config, roaming);
+    assert_eq!(windows.config, windows.data);
+    assert!(
+        directories(
+            System::Windows,
+            &Environment {
+                home: Some(home),
+                ..Environment::default()
+            }
+        )
+        .is_err()
+    );
+    // Linux: le variabili XDG quando ci sono, non sono vuote e sono assolute.
+    let linux = |xdg_config_home: Option<&OsStr>, xdg_data_home: Option<&OsStr>| {
+        directories(
+            System::Linux,
+            &Environment {
+                home: Some(home),
+                xdg_config_home,
+                xdg_data_home,
+                ..Environment::default()
+            },
+        )
+        .unwrap()
+    };
+    let given = linux(Some(OsStr::new("/xdg/cfg")), Some(OsStr::new("/xdg/data")));
+    assert_eq!(given.config, PathBuf::from("/xdg/cfg/com.homun.totum"));
+    assert_eq!(given.data, PathBuf::from("/xdg/data/com.homun.totum"));
+    // Assenti, vuote o relative: sotto la casa, come fa `dirs`.
+    for (config, data) in [
+        (None, None),
+        (Some(OsStr::new("")), Some(OsStr::new(""))),
+        (Some(OsStr::new("relative")), Some(OsStr::new("./data"))),
+    ] {
+        let fallback = linux(config, data);
+        assert_eq!(
+            fallback.config,
+            PathBuf::from("/users/someone/.config/com.homun.totum")
+        );
+        assert_eq!(
+            fallback.data,
+            PathBuf::from("/users/someone/.local/share/com.homun.totum")
+        );
+    }
+    // Solo una variabile data è di Tauri: su Linux e Windows non contano le
+    // variabili dell'altro sistema.
+    let mixed = directories(
+        System::Windows,
+        &Environment {
+            home: Some(home),
+            appdata: Some(OsStr::new("C:\\Users\\someone\\AppData\\Roaming")),
+            xdg_config_home: Some(OsStr::new("/xdg/cfg")),
+            xdg_data_home: Some(OsStr::new("/xdg/data")),
+        },
+    )
+    .unwrap();
+    assert_eq!(mixed, windows);
+    // Senza la casa dell'account non c'è nulla da comporre.
+    assert!(directories(System::MacOs, &Environment::default()).is_err());
+    assert!(directories(System::Linux, &Environment::default()).is_err());
 }
 
 #[test]

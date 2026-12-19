@@ -63,7 +63,6 @@
 //! percorso di «Stop daemon» e lo riporta acceso se l'installazione fallisce;
 //! se riesce, l'applicazione riavvia.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -412,24 +411,13 @@ pub fn quit_app(app: AppHandle) {
 /// agenti (DA4b): quelli del processo, letti sul thread dell'interfaccia
 /// prima di passare al lavoro.
 pub(crate) fn places(app: &AppHandle) -> Result<Places, CommandError> {
-    Ok(Places {
-        home: app
-            .path()
+    Ok(Places::environment(
+        app.path()
             .home_dir()
             .map_err(|error| CommandError::internal(error.to_string()))?,
-        data: app.path().app_data_dir().ok(),
-        state_root: totum_daemon::platform::state_root().map_err(DaemonError::Platform)?,
-        applications: Path::new(agents::SYSTEM_APPLICATIONS).to_path_buf(),
-        system_directories: agents::SYSTEM_DIRECTORIES
-            .iter()
-            .map(|directory| Path::new(directory).to_path_buf())
-            .collect(),
-        path: std::env::var_os("PATH"),
-        adapters_variable: std::env::var_os(agents::ADAPTERS_VARIABLE),
-        executable_directory: std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf)),
-    })
+        app.path().app_data_dir().ok(),
+        totum_daemon::platform::state_root().map_err(DaemonError::Platform)?,
+    ))
 }
 
 /// Le righe degli agenti (DA4b): dove sono gli strumenti su questo computer,

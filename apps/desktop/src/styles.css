@@ -2411,6 +2411,15 @@ body {
   line-height: 1.5;
 }
 
+/* Il comando dell'ultimo passo, col pacchetto Debian: si copia. */
+.uninstall__command {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .dialog--uninstall .notice {
   margin: 14px 0 0;
 }

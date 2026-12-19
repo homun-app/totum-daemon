@@ -45,6 +45,17 @@ export function resumeFrom(progress: UninstallProgress): UninstallStep | null {
   return failedStep(progress)?.step ?? null;
 }
 
+/** L'ultimo passo con il pacchetto Debian (DA7f), in tre parti: la frase
+ * prima del comando, il comando — `sudo apt remove totum`, che non si
+ * traduce e si copia — e ciò che la frase ha dopo. La frase intera sta nei
+ * file di lingua, con il comando come segnaposto; il componente lo mostra in
+ * `<code>`. */
+export function packageCommandText(t: TFunction): { before: string; command: string; after: string } {
+  const command = t("uninstall.sheet.done.packageCommand");
+  const [before = "", after = ""] = t("uninstall.sheet.done.package", { command }).split(command);
+  return { before, command, after };
+}
+
 /** Ciò che un passo concluso ha fatto: i telefoni col loro numero, gli altri
  * con la loro riga. Un passo concluso in un'esecuzione precedente non
  * reinventa il conteggio. */

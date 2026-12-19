@@ -7,7 +7,8 @@
 // - il `.deb` contiene l'applicazione e i cinque sidecar, eseguibili, in
 //   `usr/bin`, e nessun file al di fuori di quelli: soltanto il file
 //   `.desktop`, le icone e il plugin di GStreamer, che il bundler scrive da
-//   sé, e le note di rilascio;
+//   sé, e le note di rilascio; in `control.tar`, fra gli script del
+//   manutentore, il solo `prerm` di DA7f, eseguibile e uguale al repository;
 // - l'AppImage, estratta, ha gli stessi sei in `usr/bin` e nient'altro lì,
 //   lo scheletro che il bundler, linuxdeploy e appimagetool le danno nella
 //   radice e sotto `usr`, e fuori da lì soltanto ciò che quegli strumenti vi
@@ -53,6 +54,99 @@ export const RELEASE_NOTES_DIRECTORY = "release-notes";
 // non c'è altro, e la firma del pacchetto lo copre.
 export const AGENT_PLIST = "Library/LaunchAgents/com.homun.totum.daemon.plist";
 export const AGENT_PLIST_SOURCE = "macos/com.homun.totum.daemon.plist";
+
+// Gli hook del modello NSIS di Tauri (DA7f): `src-tauri/` più `NSIS_HOOKS`,
+// che l'overlay di DA7a dà a `bundle.windows.nsis.installerHooks`. Il file è
+// letto com'è — lo compila il build di NSIS —: `checkNsisHooks` verifica che
+// abbia soltanto macro, e la sola che Totum definisce, e che nomini soltanto
+// ciò che il modello definisce prima di inserirla.
+export const NSIS_HOOKS = "windows/hooks.nsh";
+
+// Lo script `prerm` del pacchetto Debian (DA7f): `src-tauri/` più
+// `PRERM_SOURCE`, che l'overlay di DA7a dà a `bundle.linux.deb.preRemoveScript`
+// e il bundler copia in `control.tar` come `prerm`, con il bit di esecuzione.
+// È l'unico script del manutentore che Totum dichiara.
+export const PRERM = "prerm";
+export const PRERM_SOURCE = "linux/prerm";
+const MAINTAINER_SCRIPTS = ["preinst", "postinst", PRERM, "postrm"];
+
+// Le voci di `control.tar` come le controlla `checkMaintainerScripts`, con il
+// testo dei file: `{ path, kind, executable, text }`.
+export function maintainerScripts(entries) {
+  return entries.map((entry) => ({
+    path: entry.path,
+    kind: entry.kind,
+    executable: entry.kind === "file" && (entry.mode & 0o111) !== 0,
+    text: entry.kind === "file" ? entry.data.toString("utf8") : undefined,
+  }));
+}
+
+// Gli script del manutentore di un `.deb`: c'è il solo `prerm`, è un file
+// eseguibile ed è quello del repository, byte per byte.
+export function checkMaintainerScripts(entries, expectedPrerm) {
+  const problems = [];
+  for (const name of MAINTAINER_SCRIPTS) {
+    const entry = entries.find((candidate) => candidate.path === name);
+    if (entry === undefined) {
+      if (name === PRERM) problems.push(`manca ${PRERM} in control.tar`);
+    } else if (name !== PRERM) {
+      problems.push(`inaspettato in control.tar: ${name} (${entry.kind})`);
+    } else if (entry.kind !== "file") {
+      problems.push(`${PRERM} non è un file (${entry.kind})`);
+    } else {
+      if (!entry.executable) problems.push(`${PRERM} non è eseguibile`);
+      if (entry.text !== expectedPrerm) {
+        problems.push(`${PRERM} non è ${PRERM_SOURCE} del repository`);
+      }
+    }
+  }
+  return problems;
+}
+
+// Le macro che Totum definisce negli hook NSIS.
+const HOOK_MACROS = ["NSIS_HOOK_PREUNINSTALL"];
+// Ciò che il modello di Tauri ha già definito quando inserisce una macro degli
+// hook: LogicLib, incluso da `MUI2.nsh`, e i due nomi dell'applicazione. Il
+// file è incluso *prima* di quelli, quindi fuori da una macro non si usa
+// nulla; dentro, si usa solo questo.
+const TEMPLATE_DEFINES = ["If", "EndIf", "MAINBINARYNAME", "PRODUCTNAME"];
+
+// Gli hook NSIS di Totum, com'erano scritti: soltanto macro — il modello
+// include il file prima delle sue definizioni, e una riga fuori da una macro
+// leggerebbe solo ciò che è già definito —, quelle di Totum e nessun'altra, e
+// dentro di esse soltanto i nomi del modello. `checkNsisHooks` non compila:
+// quello lo fa makensis nel job `desktop-bundle (Windows)`.
+export function checkNsisHooks(text) {
+  const problems = [];
+  const defined = [];
+  let inside = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith(";") || line.startsWith("#")) continue;
+    const macro = /^!macro\s+(\S+)/.exec(line);
+    if (!inside) {
+      if (macro === null) {
+        problems.push(`fuori da una macro: ${line}`);
+        continue;
+      }
+      inside = true;
+      defined.push(macro[1]);
+      continue;
+    }
+    if (line === "!macroend") inside = false;
+  }
+  if (inside) problems.push("una macro non è chiusa");
+  for (const name of defined) {
+    if (!HOOK_MACROS.includes(name)) problems.push(`macro non prevista: ${name}`);
+  }
+  for (const name of HOOK_MACROS) {
+    if (!defined.includes(name)) problems.push(`manca la macro ${name}`);
+  }
+  for (const [, name] of text.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+    if (!TEMPLATE_DEFINES.includes(name)) problems.push(`nome fuori dalla macro: \${${name}}`);
+  }
+  return problems;
+}
 
 // I sei eseguibili del pacchetto: l'applicazione e i sidecar, col suffisso
 // del sistema.
@@ -146,10 +240,16 @@ export function debName(version) {
 }
 
 // Un elenco completo di `.deb`: `entries` sono le voci di `data.tar` e
-// `control` i campi del file `control`, quando si conoscono.
-export function checkDeb(entries, { version, control }) {
+// `control` i campi del file `control`, quando si conoscono; con `scripts` —
+// le voci di `control.tar`, come le dà `maintainerScripts` — e `prerm`, il
+// testo che lo script deve avere, si controllano anche gli script del
+// manutentore (DA7f).
+export function checkDeb(entries, { version, control, scripts, prerm }) {
   const names = executables();
   const problems = checkExecutables(entries, { directory: "usr/bin", names });
+  if (scripts !== undefined) {
+    problems.push(...checkMaintainerScripts(scripts, prerm));
+  }
   problems.push(...releaseNotesProblems(entries));
   const unexpected = entries.filter((entry) => {
     // Ciò che sta sotto `usr/bin` l'ha già detto il controllo di quella cartella,

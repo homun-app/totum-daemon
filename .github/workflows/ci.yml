@@ -369,6 +369,13 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install the frontend
         run: pnpm install --frozen-lockfile
+      # DA7f (AD-066): lo `prerm` del pacchetto, che porta via dal pacchetto la
+      # disinstallazione dell'account; il suo comportamento è provato con comandi
+      # finti dentro `pnpm test`, qui se ne controlla la sintassi con la shell
+      # che dpkg usa per eseguirlo, e `check-package.mjs --deb` lo pretende nel
+      # pacchetto, uguale al repository.
+      - name: Check the syntax of the maintainer script
+        run: sh -n src-tauri/linux/prerm
       - name: Build the packages
         run: pnpm package
       # Prima si estrae l'AppImage, poi una sola chiamata controlla il `.deb` e
@@ -422,26 +429,26 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build the installer
         run: pnpm package
-      - name: Check the installed files
+      # DA7f (AD-066): il disinstallatore di NSIS chiama, prima di togliere i
+      # file, `totum-desktop.exe --uninstall` — la disinstallazione dell'account
+      # nella sua forma da riga di comando. Il token del runner è elevato e la
+      # libreria del daemon lo rifiuta: l'harness installa, prepara l'account,
+      # disinstalla e controlla con un account locale effimero non amministratore.
+      # Il suo self-test, senza modifiche, viene prima.
+      - name: Self-test of the uninstaller harness, without changes
         shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: pwsh -NoLogo -NoProfile -File ./.github/scripts/windows-uninstall.ps1 -SelfTest
+      - name: Install, check and uninstall as a standard user
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $setup = "src-tauri/target/release/bundle/nsis/Totum_${env:VERSION}_x64-setup.exe"
+          $setup = "${{ github.workspace }}/apps/desktop/src-tauri/target/release/bundle/nsis/Totum_${env:VERSION}_x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "installer not found: $setup" }
-          $installDir = Join-Path $env:LOCALAPPDATA "Totum"
-          Start-Process -FilePath (Resolve-Path $setup).Path -ArgumentList "/S" -Wait
-          if (-not (Test-Path (Join-Path $installDir "totum.exe"))) { throw "silent install left nothing in $installDir" }
-          node scripts/check-package.mjs --installdir $installDir
-          if ($LASTEXITCODE -ne 0) { throw "check-package.mjs failed" }
-          $reported = & (Join-Path $installDir "totum.exe") --version
-          if ($reported -ne "totum ${env:VERSION}") { throw "totum.exe --version printed '$reported'" }
-          # Il disinstallatore di NSIS si copia in una cartella temporanea e prosegue
-          # dopo l'uscita del processo avviato: si aspetta che la cartella sparisca.
-          Start-Process -FilePath (Join-Path $installDir "uninstall.exe") -ArgumentList "/S" -Wait
-          $deadline = (Get-Date).AddSeconds(60)
-          while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          if (Test-Path $installDir) { throw "silent uninstall left $installDir behind" }
+          pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./.github/scripts/windows-uninstall.ps1 -Repository "${{ github.workspace }}" -Installer "$setup" -Version "${env:VERSION}"
+          if ($LASTEXITCODE -ne 0) { throw "windows-uninstall.ps1 failed with exit code $LASTEXITCODE" }
 
   desktop-bundle-macos:
     name: desktop-bundle (macOS)

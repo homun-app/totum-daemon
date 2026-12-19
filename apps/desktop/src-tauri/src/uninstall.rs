@@ -15,14 +15,25 @@
 //! agente esige il lock, cioè il daemon fermo. La disinstallazione non
 //! riavvia mai il daemon.
 //!
-//! La cartella di stato del daemon non si cancella per intero: si toglie
+//! La cartella di stato del daemon non si cancella per intera: si toglie
 //! soltanto ciò che le funzioni della libreria sanno togliere, perché la
 //! radice può contenere file che l'applicazione non conosce.
+//!
+//! Da DA7f la stessa sequenza ha una forma da riga di comando,
+//! `<eseguibile dell'applicazione> --uninstall`, letta in `main` prima di
+//! avviare Tauri: nessuna finestra, nessuna istanza singola, nessuna icona
+//! nella barra, e gira anche mentre l'applicazione è aperta. La chiamano il
+//! disinstallatore di Windows, prima di togliere i file, e lo `prerm` del
+//! pacchetto Debian, per l'utente del desktop. [`command_line`] decide che
+//! cosa fare della riga di comando, [`perform`] esegue i passi con le scelte
+//! predefinite del foglio e ne scrive una riga per passo sullo standard
+//! error — l'errore tecnico senza percorsi ([`without_paths`]) — e
+//! [`directories`] trova senza Tauri le cartelle dell'applicazione, con le
+//! stesse regole con cui le trova lui.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -179,12 +190,19 @@ impl Progress {
 
 /// Come si tolgono i file del programma, e lo dice la schermata finale: su
 /// macOS trascinando il pacchetto nel Cestino, altrove col disinstallatore del
-/// pacchetto (DA7).
+/// pacchetto (DA7) — l'installer di Windows, il pacchetto Debian — oppure, per
+/// l'AppImage, cancellando il file (DA7f).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProgramRemoval {
     Trash,
+    /// L'installer di Windows: «Apps › Installed apps» avvia il suo
+    /// disinstallatore, che chiama la forma da riga di comando.
     Uninstaller,
+    /// Il pacchetto Debian `totum`: `sudo apt remove totum`.
+    Package,
+    /// L'AppImage non ha disinstallatore: si cancella il file.
+    AppImage,
 }
 
 /// Ciò che il foglio mostra prima di cominciare.
@@ -211,11 +229,72 @@ impl Plan {
 
 /// Come si tolgono i file del programma su questo sistema.
 pub fn program_removal() -> ProgramRemoval {
-    if cfg!(target_os = "macos") {
-        ProgramRemoval::Trash
-    } else {
-        ProgramRemoval::Uninstaller
+    let system = system();
+    if system != System::Linux {
+        return removal_of(system, false, false);
     }
+    removal_of(system, installed_package(), app_image())
+}
+
+/// Il sistema, per le decisioni che dipendono da lui e si vogliono provare su
+/// ogni sistema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+fn system() -> System {
+    if cfg!(target_os = "macos") {
+        System::MacOs
+    } else if cfg!(windows) {
+        System::Windows
+    } else {
+        System::Linux
+    }
+}
+
+/// L'ultimo passo del programma su un sistema: su macOS il Cestino e su
+/// Windows il disinstallatore dell'installer, sempre; su Linux l'AppImage se
+/// l'eseguibile gira in una — non ha disinstallatore — e altrimenti il
+/// pacchetto Debian se l'applicazione è installata, cioè il daemon le sta
+/// accanto come lo mettono i pacchetti di DA7a. Fuori da un pacchetto, come in
+/// sviluppo, resta la frase generica.
+pub fn removal_of(system: System, installed: bool, app_image: bool) -> ProgramRemoval {
+    match system {
+        System::MacOs => ProgramRemoval::Trash,
+        System::Windows => ProgramRemoval::Uninstaller,
+        System::Linux if app_image => ProgramRemoval::AppImage,
+        System::Linux if installed => ProgramRemoval::Package,
+        System::Linux => ProgramRemoval::Uninstaller,
+    }
+}
+
+/// L'eseguibile è in un pacchetto installato: il daemon gli sta accanto
+/// ([`crate::location`]).
+fn installed_package() -> bool {
+    matches!(
+        crate::location::current(None),
+        crate::location::Location::Installed
+    )
+}
+
+/// L'eseguibile gira dentro un'AppImage: il suo runtime mette nell'ambiente
+/// `APPIMAGE`, il percorso dell'immagine, e montandola esegue l'applicazione
+/// da una cartella `.mount_…` della cartella temporanea.
+fn app_image() -> bool {
+    if std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    std::env::current_exe().is_ok_and(|executable| {
+        executable.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".mount_"))
+        })
+    })
 }
 
 /// Ciò che la disinstallazione fa, un metodo per passo. Ogni passo è
@@ -437,6 +516,330 @@ pub(crate) fn remove_settings(settings: &Path) -> Result<(), DaemonError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(DaemonError::Uninstall(crate::io_detail(&error))),
     }
+}
+
+// La forma da riga di comando (DA7f).
+
+/// L'argomento che disinstalla, da solo.
+pub const UNINSTALL_FLAG: &str = "--uninstall";
+
+/// L'uso dell'eseguibile, scritto sullo standard error quando la riga di
+/// comando non è quella.
+const USAGE: &str = "Uso: totum-desktop [--uninstall]
+
+  (senza argomenti)  avvia l'applicazione
+  --uninstall        toglie Totum da questo account con la sequenza del foglio
+                     dell'applicazione e tutte le scelte spuntate: scollega i
+                     telefoni, ferma il daemon, scollega gli agenti, toglie
+                     l'avvio al login, azzera identità e log, cancella le
+                     preferenze. Scrive una riga per passo sullo standard error
+                     ed esce con 0 se ogni passo è concluso, 1 se uno è fallito.";
+
+/// Ciò che la riga di comando chiede, letta da [`parse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandLine {
+    /// Nessun argomento: l'applicazione parte.
+    Run,
+    /// `--uninstall`, da solo.
+    Uninstall,
+    /// Qualunque altra riga di comando: uso scorretto, con gli argomenti come
+    /// sono stati scritti.
+    Usage(String),
+}
+
+/// Che cosa dice la riga di comando: nessun argomento avvia l'applicazione,
+/// `--uninstall` da solo disinstalla e ogni altra forma è uso scorretto —
+/// anche `--uninstall` con qualcosa accanto, perché le scelte si fanno nel
+/// foglio dell'applicazione e una riga di comando sbagliata non deve fare
+/// qualcosa di diverso da ciò che si era scritto.
+pub fn parse<I, A>(args: I) -> CommandLine
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .collect();
+    match args.as_slice() {
+        [] => CommandLine::Run,
+        [flag] if flag == UNINSTALL_FLAG => CommandLine::Uninstall,
+        _ => CommandLine::Usage(
+            args.iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    }
+}
+
+/// Ciò che `main` fa della riga di comando: `None` e l'applicazione parte;
+/// altrimenti il codice con cui uscire — 0 quando ogni passo è concluso, 1
+/// quando uno è fallito, 2 per l'uso scorretto — dopo aver scritto lo standard
+/// error. Si legge prima di avviare Tauri: nessuna finestra, nessuna istanza
+/// singola, nessuna icona nella barra.
+pub fn command_line<I, A>(args: I) -> Option<u8>
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
+    match parse(args) {
+        CommandLine::Run => None,
+        CommandLine::Uninstall => Some(uninstall()),
+        CommandLine::Usage(rejected) => {
+            eprintln!("totum-desktop: argomenti non supportati: {rejected}");
+            eprintln!("{USAGE}");
+            Some(2)
+        }
+    }
+}
+
+/// La disinstallazione di questo account con le azioni vere. Le cartelle
+/// sono quelle del processo, come le trova il comando `uninstall_run`: una
+/// che non si trova ferma tutto prima di cominciare, ed è un passo fallito.
+pub fn uninstall() -> u8 {
+    let context = match context() {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!(
+                "uninstall: not started: {}",
+                describe(&CommandError::from(error), &[])
+            );
+            return 1;
+        }
+    };
+    let known: Vec<(&str, &Path)> = context
+        .paths
+        .iter()
+        .map(|(label, path)| (*label, path.as_path()))
+        .collect();
+    let monitor = Monitor::new(Box::new(|_, _| {}));
+    let binary = daemon::daemon_binary;
+    let mut removal = Removal {
+        monitor: &monitor,
+        places: &context.places,
+        binary: &binary,
+        settings: &context.settings,
+    };
+    perform(&mut removal, &known, |line| eprintln!("{line}"))
+}
+
+/// Le cartelle e i percorsi di questa esecuzione.
+struct Context {
+    places: Places,
+    /// `settings.json` dell'applicazione.
+    settings: PathBuf,
+    /// I percorsi che l'account conosce e un errore tecnico non nomina: la
+    /// loro etichetta, e il percorso.
+    paths: Vec<(&'static str, PathBuf)>,
+}
+
+fn context() -> Result<Context, DaemonError> {
+    let home = std::env::home_dir().ok_or_else(home_unreadable)?;
+    let directories = directories(
+        system(),
+        &Environment {
+            home: Some(&home),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            xdg_data_home: std::env::var_os("XDG_DATA_HOME").as_deref(),
+            appdata: std::env::var_os("APPDATA").as_deref(),
+        },
+    )?;
+    let state_root = daemon::state_root()?;
+    let places = Places::environment(
+        home.clone(),
+        Some(directories.data.clone()),
+        state_root.clone(),
+    );
+    let settings = directories.config.join(crate::settings::FILE);
+    let mut paths = vec![
+        ("<home>", home),
+        ("<config>", directories.config),
+        ("<data>", directories.data),
+        ("<state>", state_root),
+    ];
+    if let Some(program) = &places.executable_directory {
+        paths.push(("<program>", program.clone()));
+    }
+    paths.push(("<temp>", std::env::temp_dir()));
+    Ok(Context {
+        places,
+        settings,
+        paths,
+    })
+}
+
+/// Esegue la disinstallazione come la forma da riga di comando (DA7f): le
+/// scelte predefinite del foglio, dal primo passo, e una riga per passo a
+/// `out` — [`line`] — appena il passo è concluso o fallito; i passi che
+/// aspettano il loro turno non scrivono nulla. Restituisce il codice d'uscita:
+/// 0 se ogni passo è concluso, 1 se uno è fallito — ci si ferma lì, come nel
+/// foglio. `known` sono i percorsi che un errore tecnico non nomina.
+pub fn perform(
+    actions: &mut dyn Actions,
+    known: &[(&str, &Path)],
+    mut out: impl FnMut(&str),
+) -> u8 {
+    let progress = run(Choices::default(), None, actions, |entry| {
+        if entry.state != StepState::Running {
+            out(&line(entry, known));
+        }
+    });
+    u8::from(!progress.finished)
+}
+
+/// La riga di un passo sullo standard error: `uninstall: <passo>: <esito>`,
+/// con il passo come lo serializza [`UninstallStep`] — `phones`, `stop`,
+/// `hooks`, `login`, `identity`, `settings` —, `done` — col conteggio quando
+/// il passo ne ha uno — e, se fallisce, l'errore tecnico senza percorsi.
+pub fn line(entry: &StepProgress, known: &[(&str, &Path)]) -> String {
+    let step = wire(&entry.step);
+    match entry.state {
+        StepState::Done => match entry.count {
+            Some(count) if count > 0 => format!("uninstall: {step}: done ({count})"),
+            _ => format!("uninstall: {step}: done"),
+        },
+        StepState::Failed => format!(
+            "uninstall: {step}: failed: {}",
+            entry
+                .error
+                .as_ref()
+                .map(|error| describe(error, known))
+                .unwrap_or_default()
+        ),
+        other => format!("uninstall: {step}: {}", wire(&other)),
+    }
+}
+
+/// L'errore di un passo: la categoria, il passo del collegamento quando
+/// c'è, e il dettaglio tecnico senza percorsi.
+pub(crate) fn describe(error: &CommandError, known: &[(&str, &Path)]) -> String {
+    let step = error
+        .step
+        .map(|step| format!(" ({})", wire(&step)))
+        .unwrap_or_default();
+    let message = without_paths(&error.message, known);
+    if message.is_empty() {
+        format!("{}{step}", wire(&error.kind))
+    } else {
+        format!("{}{step}: {message}", wire(&error.kind))
+    }
+}
+
+/// Il nome sul filo di un valore serializzabile.
+fn wire<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Il dettaglio tecnico di un errore senza i percorsi: quelli che l'account
+/// conosce diventano la loro etichetta — `<home>`, `<state>`, … — e ogni
+/// parola che ancora contiene un separatore di percorso, `/` o `\`, si perde
+/// in `…`: un percorso che l'account non conosceva, una chiave del registro,
+/// o ciò che resta di un percorso con degli spazi. Parole consecutive
+/// perdute diventano un `…` solo.
+pub(crate) fn without_paths(message: &str, known: &[(&str, &Path)]) -> String {
+    let mut text = message.to_owned();
+    let mut roots: Vec<(&str, String)> = known
+        .iter()
+        .map(|(label, path)| (*label, path.display().to_string()))
+        .filter(|(_, root)| root.chars().count() >= 4)
+        .collect();
+    roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.len()));
+    for (label, root) in roots {
+        if text.contains(&root) {
+            text = text.replace(&root, label);
+        }
+    }
+    let mut words: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        if word.contains(['/', '\\']) {
+            if words.last() != Some(&"…") {
+                words.push("…");
+            }
+        } else {
+            words.push(word);
+        }
+    }
+    words.join(" ")
+}
+
+/// Da dove si compongono le cartelle dell'applicazione senza Tauri: la casa
+/// dell'account e le variabili d'ambiente da cui dipendono.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Environment<'a> {
+    pub home: Option<&'a Path>,
+    /// `XDG_CONFIG_HOME`, su Linux.
+    pub xdg_config_home: Option<&'a OsStr>,
+    /// `XDG_DATA_HOME`, su Linux.
+    pub xdg_data_home: Option<&'a OsStr>,
+    /// `APPDATA`, su Windows.
+    pub appdata: Option<&'a OsStr>,
+}
+
+/// Le due cartelle dell'applicazione: `config` è quella di `settings.json`
+/// (`app_config_dir` di Tauri) e `data` quella del marketplace locale di
+/// Claude Code (`app_data_dir`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directories {
+    pub config: PathBuf,
+    pub data: PathBuf,
+}
+
+/// Le cartelle dell'applicazione su un sistema, con le regole con cui le
+/// trova Tauri — la libreria `dirs` che sta sotto `app.path()` —, così la
+/// forma da riga di comando usa le stesse senza avviarlo. Su macOS
+/// `~/Library/Application Support/<identificatore>` per entrambe; su Linux
+/// `$XDG_CONFIG_HOME` o `~/.config` e `$XDG_DATA_HOME` o `~/.local/share`, e
+/// una variabile XDG conta soltanto se non è vuota ed è un percorso assoluto;
+/// su Windows `%APPDATA%` per entrambe — la variabile d'ambiente, che è il
+/// ripiego di `dirs` alla cartella nota «AppData roaming», dove coincide.
+pub fn directories(
+    system: System,
+    environment: &Environment<'_>,
+) -> Result<Directories, DaemonError> {
+    let home = environment.home.ok_or_else(home_unreadable)?;
+    let support = home.join("Library/Application Support");
+    let (config, data) = match system {
+        System::MacOs => (support.clone(), support),
+        System::Windows => {
+            let roaming = PathBuf::from(
+                environment
+                    .appdata
+                    .ok_or_else(|| unreadable("the APPDATA folder of the account"))?,
+            );
+            (roaming.clone(), roaming)
+        }
+        System::Linux => (
+            xdg_folder(environment.xdg_config_home, home, ".config"),
+            xdg_folder(environment.xdg_data_home, home, ".local/share"),
+        ),
+    };
+    Ok(Directories {
+        config: config.join(crate::IDENTIFIER),
+        data: data.join(crate::IDENTIFIER),
+    })
+}
+
+/// Una cartella di freedesktop.org: la variabile se c'è, non è vuota ed è
+/// assoluta, altrimenti sotto la casa — anche una variabile relativa vale
+/// come assente, come per `dirs`.
+fn xdg_folder(value: Option<&OsStr>, home: &Path, fallback: &str) -> PathBuf {
+    value
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
+}
+
+fn unreadable(detail: &str) -> DaemonError {
+    DaemonError::internal(format!("{detail} is not readable"))
+}
+
+fn home_unreadable() -> DaemonError {
+    unreadable("the home folder of the account")
 }
 
 /// Dal menu dell'icona: la finestra Connections sulle impostazioni, con il

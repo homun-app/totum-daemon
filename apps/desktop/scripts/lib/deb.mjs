@@ -1,7 +1,8 @@
 // Il contenuto di un pacchetto `.deb` senza dipendenze: un archivio `ar` con
 // `debian-binary`, `control.tar.*` e `data.tar.*`. Di `data.tar` si leggono
 // le voci (percorso, tipo, modo, dati); di `control.tar` i campi del file
-// `control`. `data.tar.gz` — la compressione predefinita di Tauri —,
+// `control` e le voci — anche gli script del manutentore (DA7f).
+// `data.tar.gz` — la compressione predefinita di Tauri —,
 // `data.tar.zst` e `data.tar` si decomprimono con `zlib` di Node; con le
 // altre compressioni di Tauri (`xz`, `bzip2`) l'archivio tar lo dà
 // `dpkg-deb`, che c'è dove quei pacchetti si costruiscono.
@@ -215,8 +216,10 @@ export function controlFields(text) {
   return fields;
 }
 
-// Il contenuto di un pacchetto `.deb`: le voci di `data.tar` e i campi del
-// file `control` di `control.tar`.
+// Il contenuto di un pacchetto `.deb`: le voci di `data.tar`, i campi del
+// file `control` di `control.tar` e, in `scripts`, tutte le voci di
+// `control.tar` — `control`, `md5sums` e gli script del manutentore che il
+// bundler vi copia (DA7f), con il loro bit di esecuzione.
 export function readDeb(file) {
   let buffer;
   try {
@@ -239,7 +242,8 @@ export function readDeb(file) {
   if (data === undefined || control === undefined) {
     throw new Failure(`${file}: manca ${data === undefined ? "data.tar" : "control.tar"}`);
   }
-  const controlFile = readTar(tarOf(control, file, "--ctrl-tarfile")).find(
+  const scripts = readTar(tarOf(control, file, "--ctrl-tarfile"));
+  const controlFile = scripts.find(
     (entry) => entry.path === "control" && entry.kind === "file",
   );
   return {
@@ -247,5 +251,6 @@ export function readDeb(file) {
     control: controlFields(
       controlFile === undefined ? "" : controlFile.data.toString("utf8"),
     ),
+    scripts,
   };
 }
