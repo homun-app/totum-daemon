@@ -33,9 +33,10 @@ describe("finestra Connections", () => {
     expect(html).toContain("Agents");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");
-    // La barra laterale ha già le cinque pagine, con Connections in rilievo.
+    // La barra laterale ha già le sei pagine, con Connections in rilievo.
     expect(html).toContain(">Connections</button>");
     expect(html).toContain(">Agents</button>");
+    expect(html).toContain(">Projects</button>");
     expect(html).toContain(">What's new</button>");
     expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");

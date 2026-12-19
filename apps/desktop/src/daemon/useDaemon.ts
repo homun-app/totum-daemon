@@ -12,6 +12,7 @@ import {
   onWindowShown,
   restartDaemon,
   revokePhone,
+  setControllerAction,
   startDaemon,
   stopDaemon,
   toCommandError,
@@ -44,6 +45,9 @@ export type DaemonState = {
   restart: () => Promise<void>;
   /** Vero se la revoca è stata applicata o lo era già. */
   revoke: (controllerId: string) => Promise<boolean>;
+  /** Concede a un telefono l'avvio delle sessioni, o glielo toglie (N6): vero
+   * se la modifica è stata scritta e il daemon è ripartito. */
+  setStartSessions: (controllerId: string, allowed: boolean) => Promise<boolean>;
   refreshControllers: () => Promise<void>;
   dismissError: () => void;
 };
@@ -189,6 +193,27 @@ export function useDaemon(): DaemonState {
 
   const dismissError = useCallback(() => setError(null), []);
 
+  const setStartSessions = useCallback(
+    async (controllerId: string, allowed: boolean) => {
+      setBusy("action");
+      setError(null);
+      try {
+        await setControllerAction(controllerId, "startSession", allowed);
+        // La modifica non cambia subito la vista — il daemon riparte e la
+        // vista lo dice —: l'elenco lo si ricarica da qui, e ancora quando la
+        // vista cambia.
+        await refreshControllers();
+        return true;
+      } catch (failure: unknown) {
+        setError(toCommandError(failure));
+        return false;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [refreshControllers],
+  );
+
   useEffect(() => {
     let disposed = false;
     const unlistens: UnlistenFn[] = [];
@@ -232,6 +257,7 @@ export function useDaemon(): DaemonState {
     stop,
     restart,
     revoke,
+    setStartSessions,
     refreshControllers,
     dismissError,
   };

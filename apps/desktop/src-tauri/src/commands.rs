@@ -63,6 +63,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use totum_contract::surface_b::ControllerAction;
 
 use crate::agents::{self, Agent, AgentsView, Places};
 use crate::autostart::{self, AutostartView};
@@ -74,6 +75,7 @@ use crate::daemon::{
 use crate::diagnostics::{self, DiagnosticsView, LogFilter, LogView};
 use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
+use crate::projects::{self, PickedView, ProjectsView};
 use crate::release_notes::{self, ReleaseNotes, WhatsNewView};
 use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
 use crate::uninstall::{self, Choices, Plan, Progress, UninstallStep};
@@ -159,6 +161,7 @@ pub fn current_page(app: AppHandle) -> &'static str {
     match connections::current_page(&app) {
         connections::Page::Connections => "connections",
         connections::Page::Agents => "agents",
+        connections::Page::Projects => "projects",
         connections::Page::WhatsNew => "whatsNew",
         connections::Page::Diagnostics => "diagnostics",
         connections::Page::Settings => "settings",
@@ -451,6 +454,85 @@ pub async fn agents_disconnect(
     on_worker(move || {
         agents::disconnect(&monitor, &places, agent, daemon::daemon_binary)
             .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// L'elenco dei progetti consentiti (N6, AD-059), letto senza lock e senza
+/// creare nulla: etichetta, percorso — che resta nell'applicazione — e gli
+/// agenti che da quella cartella non possono partire.
+#[tauri::command]
+pub async fn projects_list() -> Result<ProjectsView, CommandError> {
+    on_worker(|| projects::list().map_err(CommandError::from)).await
+}
+
+/// Apre il selettore di cartelle di sistema (N6), dalla finestra Connections,
+/// e risolve la scelta con la libreria di `totum projects`: `None` se
+/// l'utente ha chiuso la finestra. La conferma viene dopo, nella webview.
+#[tauri::command]
+pub async fn projects_pick_folder(app: AppHandle) -> Result<Option<PickedView>, CommandError> {
+    on_worker(move || {
+        let window =
+            connections::find(&app).map_err(|error| CommandError::internal(error.to_string()))?;
+        projects::pick_folder(&app, &window).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Aggiunge una cartella ai progetti consentiti come `totum projects add
+/// --confirm` (N6): il daemon è fermato se è in esecuzione, la voce è scritta
+/// sotto lock e il daemon è riavviato. La conferma è già stata data
+/// dall'utente nella webview.
+#[tauri::command]
+pub async fn projects_add(
+    monitor: State<'_, Arc<Monitor>>,
+    path: String,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || {
+        projects::add(&monitor, &path, daemon::daemon_binary).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Toglie una cartella dai progetti consentiti come `totum projects remove`
+/// (N6): non richiede conferma. La conferma della webview, che dice che il
+/// daemon riparte, è già stata data dall'utente.
+#[tauri::command]
+pub async fn projects_remove(
+    monitor: State<'_, Arc<Monitor>>,
+    project_id: String,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || {
+        projects::remove(&monitor, project_id.trim(), daemon::daemon_binary)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Concede a un telefono un'azione — oggi il solo `startSession` — o gliela
+/// toglie (N6), come `totum controllers grants --actions`: il daemon è fermato
+/// se è in esecuzione, i grant sono riscritti sotto lock e il daemon è
+/// riavviato. Concedere è un ampliamento e la conferma esplicita è già stata
+/// data dall'utente nella webview.
+#[tauri::command]
+pub async fn set_controller_action(
+    monitor: State<'_, Arc<Monitor>>,
+    controller_id: String,
+    action: ControllerAction,
+    allowed: bool,
+) -> Result<DaemonView, CommandError> {
+    let monitor = monitor.inner().clone();
+    on_worker(move || {
+        daemon::set_controller_action(
+            &monitor,
+            daemon::daemon_binary,
+            controller_id.trim(),
+            action,
+            allowed,
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

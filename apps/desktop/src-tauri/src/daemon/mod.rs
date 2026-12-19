@@ -14,11 +14,13 @@
 //! - [`offline`]: le modifiche che richiedono il daemon fermo (DA4) — canale
 //!   del controller, azzeramento dell'identità e voci di `adapters.json`
 //!   (DA4b) —, le letture senza lock e, da DA6, i telefoni associati letti dal
-//!   registro e la loro revoca a daemon fermo;
+//!   registro e la loro revoca a daemon fermo; da N6 anche le azioni concesse a
+//!   un telefono;
 //! - [`error`]: gli errori tipizzati dei comandi.
 //!
 //! Gli agenti che l'applicazione collega — Claude Code e ZCode — sono in
-//! [`super::agents`], che usa le funzioni di [`offline`] per le voci. La
+//! [`super::agents`], che usa le funzioni di [`offline`] per le voci; la pagina
+//! Projects (N6) è in [`super::projects`], che le riusa per l'elenco. La
 //! diagnostica e la disinstallazione (DA6) sono in [`super::diagnostics`] e
 //! [`super::uninstall`].
 
@@ -40,7 +42,8 @@ pub use monitor::{
 pub(crate) use offline::LOCK_PATIENCE;
 pub use offline::{
     ChannelConfigView, ResetView, adapters_config, channel_config, disable_adapter, enable_adapter,
-    open_state_root, paired_phones, reset_identity, revoke_stopped, set_channel, state_root,
+    open_state_root, paired_phones, reset_identity, revoke_stopped, set_channel,
+    set_controller_action, state_root,
 };
 pub use view::{
     AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,

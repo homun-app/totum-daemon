@@ -5,7 +5,7 @@
 
 import { call } from "./daemon/api";
 
-export type Page = "connections" | "agents" | "whatsNew" | "diagnostics" | "settings";
+export type Page = "connections" | "agents" | "projects" | "whatsNew" | "diagnostics" | "settings";
 
 export const fetchPage = () => call<Page>("current_page");
 export const showPage = (page: Page) => call<void>("show_page", { page });

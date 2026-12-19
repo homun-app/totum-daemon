@@ -54,6 +54,8 @@ pub struct WindowLabels {
     pub connections: String,
     /// Titolo della stessa finestra sulla pagina degli agenti (DA4b).
     pub agents: String,
+    /// Titolo della stessa finestra sulla pagina dei progetti (N6).
+    pub projects: String,
     /// Titolo della stessa finestra sulla pagina della diagnostica (DA6).
     pub diagnostics: String,
     /// Titolo della stessa finestra sulla pagina delle novità (DA7c).
@@ -119,6 +121,7 @@ struct TrayKeys {
 struct WindowKeys {
     connections: String,
     agents: String,
+    projects: String,
     diagnostics: String,
     whats_new: String,
     settings: String,
@@ -154,6 +157,7 @@ impl Labels {
             windows: WindowLabels {
                 connections: messages.windows.connections,
                 agents: messages.windows.agents,
+                projects: messages.windows.projects,
                 diagnostics: messages.windows.diagnostics,
                 whats_new: messages.windows.whats_new,
                 settings: messages.windows.settings,
@@ -227,6 +231,7 @@ mod tests {
         assert_eq!(labels.menu.quit, "Quit Totum");
         assert_eq!(labels.windows.connections, "Connections");
         assert_eq!(labels.windows.agents, "Agents");
+        assert_eq!(labels.windows.projects, "Projects");
         assert_eq!(labels.windows.diagnostics, "Diagnostics");
         assert_eq!(labels.windows.whats_new, "What's new");
         assert_eq!(labels.windows.settings, "Settings");
@@ -247,6 +252,7 @@ mod tests {
                 &labels.menu.quit,
                 &labels.windows.connections,
                 &labels.windows.agents,
+                &labels.windows.projects,
                 &labels.windows.diagnostics,
                 &labels.windows.whats_new,
                 &labels.windows.settings,
@@ -282,6 +288,7 @@ mod tests {
             let titles = [
                 &labels.windows.connections,
                 &labels.windows.agents,
+                &labels.windows.projects,
                 &labels.windows.diagnostics,
                 &labels.windows.whats_new,
                 &labels.windows.settings,
@@ -309,6 +316,7 @@ mod tests {
         assert_eq!(italian.menu.settings, "Impostazioni…");
         assert_eq!(italian.menu.uninstall, "Disinstalla Totum…");
         assert_eq!(italian.windows.agents, "Agenti");
+        assert_eq!(italian.windows.projects, "Progetti");
         assert_eq!(italian.windows.diagnostics, "Diagnostica");
         assert_eq!(italian.windows.whats_new, "Novità");
         assert_eq!(italian.windows.settings, "Impostazioni");

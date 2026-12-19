@@ -246,6 +246,7 @@ describe("puntino sulla voce della barra laterale", () => {
     onRestart: noop,
     onPair: noop,
     onRevoke: async () => true,
+    onStartSessions: async () => true,
     onNavigate: noop,
     onDismissError: noop,
   };
@@ -257,9 +258,9 @@ describe("puntino sulla voce della barra laterale", () => {
     expect(waiting).toContain('class="nav nav--unseen"');
     expect(count(waiting, 'class="nav__dot"')).toBe(1);
     expect(waiting.indexOf('class="nav__dot"')).toBeGreaterThan(waiting.indexOf(">What's new"));
-    // Soltanto la voce di What's new lo porta: le altre quattro no.
+    // Soltanto la voce di What's new lo porta: le altre cinque no.
     expect(count(waiting, "nav--unseen")).toBe(1);
-    expect(waiting.match(/class="nav( nav--[a-z]+)*"/g)).toHaveLength(5);
+    expect(waiting.match(/class="nav( nav--[a-z]+)*"/g)).toHaveLength(6);
 
     const seen = plain(
       renderToString(<Connections view={stopped} controllers={null} {...connections} />),

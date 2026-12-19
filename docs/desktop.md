@@ -24,6 +24,8 @@
 
 Ogni passo è una PR separata. I passi oltre DA1 si dettagliano qui prima di essere implementati.
 
+Fuori dalla numerazione dei passi, perché appartiene a [new-session.md](new-session.md) (AD-059), c'è la pagina **Projects** (N6), descritta dopo DA4b: le cartelle da cui un telefono può avviare un agente.
+
 ## DA1 — Scheletro
 
 ### Perimetro
@@ -235,6 +237,38 @@ Come nella bozza: cosa cambia (per Claude Code: «The Totum plugin, installed in
 
 1. Controlli di DA4 verdi; in `crates/` soltanto le due modifiche di AD-054 con le loro prove; prova di regressione della radice verde.
 2. Prova a mano su macOS: Connect di Claude Code installa il plugin (`claude plugin list` lo mostra), il daemon riparte, una sessione nuova di Claude Code compare sul telefono e un'approvazione arriva; Disconnect lo toglie del tutto. Connect di ZCode mostra le sessioni di ZCode.
+
+## N6 — Projects
+
+La pagina Projects è l'incremento N6 di [new-session.md](new-session.md), attuato il 19 dicembre 2026 secondo **AD-059**: le cartelle da cui un telefono con l'azione `startSession` può avviare un agente — «Folders phones can start agents in». La specifica è la sezione «Applicazione desktop» di quel documento; qui sta com'è fatta, con lo schema di DA4 e DA4b. Nessuna dipendenza nuova: il selettore di cartelle è `tauri-plugin-dialog`, quello che DA6 usa per il report.
+
+### Comportamento
+
+- **Dove.** La voce «Projects» nella barra laterale di Connections, fra Agents e «What's new»: la stessa finestra (`Page::Projects`, nome sul filo `projects`, titolo nativo «Projects»/«Progetti»). La pagina mostra l'elenco — una riga per cartella, con l'etichetta che il telefono vede e il percorso, che sul computer dell'utente si può vedere — con «Add…» e «Remove», e la riga «The path stays on this computer: phones see only the name.». L'elenco si legge anche a daemon fermo, e da fermo si può cambiare: vale dal prossimo avvio.
+- **Come scrive.** Lo schema di DA4, lo stesso `paused` del canale e degli agenti: il daemon è fermato se risponde, la modifica è scritta sotto il lock esclusivo della radice con le funzioni della libreria di `totum projects` — `Administration::add_project` e `remove_project`, col journal aperto come fa la CLI — e il daemon è riavviato se era in esecuzione. L'applicazione non riscrive mai `projects.json` e non crea la radice di stato: senza radice «Add…» è spento e la pagina dice «Start the daemon once before adding a project». Una richiesta che nulla cambia — la stessa cartella, un progetto già assente — non tocca il daemon.
+- **La cartella.** «Add…» apre il selettore di cartelle di sistema (`tauri-plugin-dialog`, dal processo Rust su un thread di lavoro, con Connections per padre) e la scelta è risolta dalla libreria (`resolve_directory`): percorso canonico ed etichetta, cioè il nome della cartella. Il foglio di conferma mostra il percorso esatto, gli avvisi e la riga sul daemon — riparte se era in esecuzione, altrimenti la modifica vale al prossimo avvio —: aggiungere è un ampliamento e quella è la conferma esplicita che la libreria pretende. Una cartella già in elenco non apre il foglio: la pagina lo dice.
+- **La rimozione** chiede conferma sulla riga, e anche quella dice che il daemon riparte: togliere una cartella lo riavvia come aggiungerne una.
+- **Avvisi.** Per ogni voce di `adapters.json` con un `--observe-root` — è come DA4b scrive la radice osservata di Claude Code e di ZCode, ed è l'argomento anche dell'adapter ACP — una cartella che non sta sotto quella radice porta una riga, nel foglio e nell'elenco: «<agente> can't start from this folder: it only sees <radice>.», con la radice com'è scritta nella voce. Il confronto è per componenti del percorso — `/tmp/work-evil` non è sotto `/tmp/work` — e, quando non basta, sulle forme canoniche, perché la radice può essere scritta attraverso un collegamento. Un `adapters.json` che non si legge toglie gli avvisi, non l'elenco, e lo dice sullo standard error.
+- **L'azione `startSession`.** Un telefono appena associato nasce senza azioni, quindi non può avviare nulla finché non le riceve: dalla tabella «Phones» di Connections un telefono attivo che non è il controller di prova ottiene l'azione o la perde — «Allow starting sessions…», «Don't allow starting sessions…» — con un dialogo che dice cosa cambia e che il daemon riparte; chi l'ha la mostra fra i permessi («Can start sessions»). `set_controller_action` riscrive l'intero insieme dei grant come `totum controllers grants --actions`, con `Administration::set_grants`, sempre a daemon fermo: `local-test` — dai grant fissi —, un telefono revocato e uno sconosciuto sono rifiutati prima di fermare chiunque.
+- **Comandi Tauri.** `projects_list`, `projects_pick_folder`, `projects_add`, `projects_remove` e `set_controller_action`; `ControllerEntry` porta `actions` alla webview. Il percorso resta nell'applicazione: al telefono arrivano soltanto identificativo ed etichetta.
+
+### Note di revisione
+
+- **«Can start sessions» sulla pagina Agents non c'è.** `statusReport` porta di un adapter nome, stato, generazione e fallimenti, non le capacità del suo runtime, e dirlo esigerebbe un tipo nuovo sulla superficie A. La pagina Projects dice l'inverso — da quali cartelle un agente non può partire — senza toccare il contratto.
+- **Una cartella che non c'è è un errore del file system della libreria**, col percorso indicato, non una voce non valida: per la webview è lo stesso `projectsConfig`.
+- **L'etichetta di una cartella già in elenco è quella dell'elenco**, non il nome della cartella: è ciò che il telefono vede, ed è essa che la pagina nomina.
+- **L'arresto ordinato rilascia il lock dopo aver chiuso l'endpoint** (D15: il canale smette di accettare per primo, il lock se ne va per ultimo). Lo schema di DA4 non ne soffre, perché la modifica prende il lock — con la pazienza che le modifiche a daemon fermo già hanno — prima di far ripartire il daemon; ma `stop` seguito subito da `start` senza una modifica in mezzo — il «Restart daemon» di DA2 — può trovare il lock ancora preso e non partire. La prova d'integrazione aspetta il lock prima di riavviare; correggere il riavvio è fuori da questo passo.
+
+### Prove
+
+- Rust (`projects`, `daemon::error`, `daemon::view`, `connections`, `i18n`): l'avviso per agente e radice, con più adapter e senza `--observe-root`; una radice scritta attraverso un collegamento; il confronto per componenti, che rifiuta le radici relative; la cartella scelta, risolta dalla libreria, confrontata con l'elenco e coi rifiuti della libreria; le viste in camelCase; la categoria `projectsConfig` e quella, propria, della piattaforma; `actions` nella vista dei telefoni; il nome della pagina e i titoli.
+- `tests/projects.rs`, con il vero `totum-daemon` su una `HOME` temporanea: senza radice l'elenco è vuoto e l'aggiunta è rifiutata senza creare nulla; aggiungere a daemon acceso lo ferma, scrive `projects.json` nella forma canonica della libreria e lo riavvia, e la stessa cartella non lo tocca; a daemon fermo aggiungere una seconda cartella e abilitare un adapter con `--observe-root` lasciano il daemon fermo; l'avviso compare soltanto per la cartella fuori dalla radice; i rifiuti della libreria e il lock di un altro processo non scrivono nulla; l'azione `startSession` concessa a daemon acceso riavvia il daemon, che la elenca, ripeterla non lo riavvia e toglierla a daemon fermo la toglie dal file; `local-test` e un telefono sconosciuto sono rifiutati; togliere una cartella a daemon acceso lo riavvia e togliere un progetto assente non lo tocca.
+- Frontend: la pagina prima della lettura, con l'elenco e gli avvisi, vuota, al limite, con il daemon fermo e senza radice di stato; le azioni in corso; la riga con la conferma della rimozione; il foglio di conferma con l'avviso e le due frasi sul daemon; l'azione `startSession` nella tabella dei telefoni e i suoi due dialoghi; le letture pure (ciò che spegne «Add…», il testo dell'avviso); parità delle chiavi.
+
+### Accettazione
+
+1. Controlli di DA7d verdi; nessuna modifica in `crates/`, `Cargo.lock` della radice invariato.
+2. Prova a mano su macOS: «Add…» apre il selettore, il foglio mostra il percorso e l'avviso per una cartella fuori dalla casa di Claude Code, «Add» ferma e riavvia il daemon e la riga compare con «Remove»; una cartella già in elenco lo dice senza foglio; «Remove» chiede e riavvia; a daemon fermo la modifica vale all'avvio. In Connections, «Allow starting sessions…» su un telefono chiede conferma, riavvia il daemon e la riga dice «Can start sessions»; dal telefono, `listProjects` risponde con le cartelle e la sola etichetta.
 
 ## DA5 — Primo avvio e avvio al login
 

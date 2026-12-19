@@ -267,3 +267,21 @@ export function SparkleIcon() {
 export function StatusDot({ tone }: { tone: "running" | "stopped" | "pending" | "error" | "off" }) {
   return <span className={`dot dot--${tone}`} aria-hidden="true" />;
 }
+
+/** Il glifo dei progetti: una cartella. */
+export function FolderIcon() {
+  return (
+    <svg
+      className="icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M3 7a2 2 0 0 1 2-2h4.2l2.3 2.6H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </svg>
+  );
+}

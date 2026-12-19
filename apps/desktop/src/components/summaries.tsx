@@ -46,15 +46,17 @@ export function permissionParts(controller: ControllerEntry, t: TFunction): Perm
   return { headline, place, kinds };
 }
 
-/** Le due righe della tabella: che cosa e dove. */
+/** Le due righe della tabella: che cosa, dove e — da N6 — se può avviare
+ * sessioni, che è un'azione concessa e non una richiesta decidibile. */
 export function tablePermissions(
   controller: ControllerEntry,
   t: TFunction,
 ): { headline: string; detail: string } {
   const parts = permissionParts(controller, t);
+  const starting = controller.actions.includes("startSession") ? t("permissions.startSessions") : "";
   return {
     headline: parts.headline,
-    detail: [parts.place, parts.kinds].filter(Boolean).join(" · "),
+    detail: [parts.place, parts.kinds, starting].filter(Boolean).join(" · "),
   };
 }
 

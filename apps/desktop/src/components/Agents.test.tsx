@@ -62,7 +62,7 @@ afterEach(async () => {
 });
 
 describe("pagina Agents", () => {
-  it("prima della lettura non mostra né righe né stati, e la barra laterale ha cinque pagine", () => {
+  it("prima della lettura non mostra né righe né stati, e la barra laterale ha sei pagine", () => {
     const html = page(null);
     expect(html).toContain(">Agents</h1>");
     expect(html).toContain(
@@ -77,10 +77,11 @@ describe("pagina Agents", () => {
     // sa collegarli.
     expect(html).not.toContain("Codex");
     expect(html).not.toContain("Gemini");
-    // La barra laterale: Connections, Agents, What's new (DA7c), Diagnostics e
-    // Settings, con Agents in rilievo.
+    // La barra laterale: Connections, Agents, Projects (N6), What's new (DA7c),
+    // Diagnostics e Settings, con Agents in rilievo.
     expect(html.indexOf(">Connections</button>")).toBeLessThan(html.indexOf(">Agents</button>"));
-    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">What's new</button>"));
+    expect(html.indexOf(">Agents</button>")).toBeLessThan(html.indexOf(">Projects</button>"));
+    expect(html.indexOf(">Projects</button>")).toBeLessThan(html.indexOf(">What's new</button>"));
     expect(html.indexOf(">What's new</button>")).toBeLessThan(html.indexOf(">Diagnostics</button>"));
     expect(html.indexOf(">Diagnostics</button>")).toBeLessThan(html.indexOf(">Settings</button>"));
     expect(html).toMatch(/class="nav nav--active" aria-current="page">/);

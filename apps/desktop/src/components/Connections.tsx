@@ -5,6 +5,10 @@
 // È l'unico posto dell'applicazione che ferma il daemon: «Stop daemon» chiede
 // prima una conferma, in un dialogo sopra la finestra. «Quit Totum» — menu e
 // popover — chiude soltanto l'applicazione.
+//
+// Da N6 (AD-059) la tabella dei telefoni offre a un telefono attivo l'azione
+// `startSession`, che gli permette di avviare sessioni negli agenti: anche
+// questa modifica ferma e riavvia il daemon, e ha il suo dialogo di conferma.
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,6 +19,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { PhoneRow } from "./PhoneRow";
 import { Shell } from "./Shell";
 import { StatusDot } from "./Icons";
+import { StartSessionsDialog } from "./StartSessionsDialog";
 import { StopDaemonDialog } from "./StopDaemonDialog";
 import { agentNoteText, agentStatus } from "./summaries";
 import { canStart, stateLabel, toneOf } from "./status";
@@ -32,6 +37,9 @@ export type ConnectionsProps = {
   onPair: () => void;
   /** Vero se la revoca è stata applicata o lo era già. */
   onRevoke: (controllerId: string) => Promise<boolean>;
+  /** Concede a un telefono l'avvio delle sessioni, o glielo toglie (N6): vero
+   * se la modifica è stata scritta. */
+  onStartSessions: (controllerId: string, allowed: boolean) => Promise<boolean>;
   /** La barra laterale passa a un'altra pagina della finestra. */
   onNavigate: (page: Page) => void;
   onDismissError: () => void;
@@ -51,6 +59,7 @@ export function Connections({
   onRestart,
   onPair,
   onRevoke,
+  onStartSessions,
   onNavigate,
   onDismissError,
   unseen = false,
@@ -58,8 +67,10 @@ export function Connections({
   const { t } = useTranslation();
   // La revoca attende la conferma inline, una riga alla volta.
   const [confirming, setConfirming] = useState<string | null>(null);
-  // L'arresto del daemon attende la conferma in un dialogo sopra la finestra.
+  // L'arresto del daemon attende la conferma in un dialogo sopra la finestra;
+  // l'avvio delle sessioni di un telefono, concesso o tolto, in un dialogo suo.
   const [askingStop, setAskingStop] = useState(false);
+  const [askingStart, setAskingStart] = useState<string | null>(null);
   const stopTrigger = useRef<HTMLButtonElement>(null);
   const running = view?.state === "running" ? view : null;
   const hub = running?.hub ?? null;
@@ -67,10 +78,11 @@ export function Connections({
   const startable = canStart(view);
 
   // Se il daemon non è più in esecuzione — fermato altrove, o caduto — la
-  // domanda non ha più senso.
+  // domanda non ha più senso, e l'elenco dei telefoni se n'è andato con lui.
   useEffect(() => {
     if (view?.state !== "running") {
       setAskingStop(false);
+      setAskingStart(null);
     }
   }, [view]);
 
@@ -91,6 +103,30 @@ export function Connections({
     setAskingStop(false);
     onStop();
   };
+
+  // Il telefono di cui si chiede l'avvio delle sessioni, con l'azione che ha
+  // ora: il foglio concede oppure toglie.
+  const starting = controllers?.controllers.find((phone) => phone.controllerId === askingStart) ?? null;
+
+  let dialog = null;
+  if (askingStop) {
+    dialog = <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} />;
+  } else if (starting !== null) {
+    const allowed = starting.actions.includes("startSession");
+    dialog = (
+      <StartSessionsDialog
+        phone={starting}
+        withholding={allowed}
+        running={running !== null}
+        busy={busy}
+        onConfirm={() => {
+          setAskingStart(null);
+          void onStartSessions(starting.controllerId, !allowed);
+        }}
+        onCancel={() => setAskingStart(null)}
+      />
+    );
+  }
 
   // Prima i telefoni attivi, poi quelli revocati: ciascun gruppo nell'ordine
   // del registro.
@@ -117,10 +153,8 @@ export function Connections({
       page="connections"
       view={view}
       unseen={unseen}
-      modal={askingStop}
-      dialog={
-        askingStop ? <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} /> : null
-      }
+      modal={dialog !== null}
+      dialog={dialog}
       onNavigate={onNavigate}
     >
         <main className="content">
@@ -286,6 +320,8 @@ export function Connections({
                         void revoke(phone.controllerId);
                       }}
                       onCancel={() => setConfirming(null)}
+                      onAllowStart={() => setAskingStart(phone.controllerId)}
+                      onWithholdStart={() => setAskingStart(phone.controllerId)}
                     />
                   ))}
               </tbody>

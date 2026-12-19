@@ -9,6 +9,7 @@
   "windows": {
     "connections": "Connections",
     "agents": "Agents",
+    "projects": "Projects",
     "whatsNew": "What's new",
     "diagnostics": "Diagnostics",
     "settings": "Settings",
@@ -118,13 +119,24 @@
     "confirmYes": "Revoke",
     "confirmNo": "Cancel",
     "truncated": "Some phones are not shown.",
-    "never": "Never"
+    "never": "Never",
+    "startSessions": {
+      "allow": "Allow starting sessions…",
+      "withhold": "Don't allow starting sessions…",
+      "allowTitle": "Let “{{name}}” start sessions?",
+      "allowBody": "The phone can start new agent sessions in the folders listed in Projects, among the ones it is allowed to see. Every start counts as a high-risk action.",
+      "allowConfirm": "Allow",
+      "withholdTitle": "Stop “{{name}}” from starting sessions?",
+      "withholdBody": "The phone can no longer start agent sessions from this computer. Sessions already started keep going.",
+      "withholdConfirm": "Don't allow"
+    }
   },
   "permissions": {
     "none": "No access",
     "viewOnly": "View only",
     "approve": "Approves up to {{class}} risk",
     "reply": "Replies up to {{class}} risk",
+    "startSessions": "Can start sessions",
     "scope": {
       "hub": "Whole hub",
       "projects_one": "{{count}} project",
@@ -250,6 +262,38 @@
       "plugin": "the Claude Code plugin",
       "adapter": "the adapter in Totum",
       "restart": "the daemon restart"
+    }
+  },
+  "projectsPage": {
+    "title": "Projects",
+    "intro": "Folders phones can start agents in. The phone picks one of these folders and never sees the path.",
+    "reading": "Reading the projects…",
+    "unavailableNow": "The projects are not available right now.",
+    "list": "Allowed folders",
+    "column": {
+      "name": "Project",
+      "folder": "Folder",
+      "actions": "Actions"
+    },
+    "none": "No projects yet.",
+    "noneHint": "Add a folder to let phones start an agent in it.",
+    "pathNote": "The path stays on this computer: phones see only the name.",
+    "full": "The list is full: remove a project before adding another.",
+    "unset": "Start the daemon once before adding a project.",
+    "add": "Add…",
+    "adding": "Adding…",
+    "remove": "Remove",
+    "removing": "Removing…",
+    "confirmRemove": "Remove this folder?",
+    "alreadyListed": "“{{name}}” is already in the list.",
+    "outside": "{{agent}} can't start from this folder: it only sees {{root}}.",
+    "sheet": {
+      "title": "Add “{{name}}”?",
+      "body": "Phones that can start sessions can start an agent in this folder.",
+      "folder": "Folder",
+      "warning": "Agents that can't start from here",
+      "add": "Add",
+      "adding": "Adding…"
     }
   },
   "whatsNewPage": {
@@ -660,6 +704,7 @@
     "agentUnsupported": "This agent can't be connected on this system",
     "hookSocketPath": "The hook socket path is too long for this account",
     "adaptersConfig": "The adapter settings can't be used",
+    "projectsConfig": "The project list can't be used",
     "marketplace": "The local plugin folder couldn't be prepared",
     "pluginCommand": "Claude Code didn't complete the command",
     "autostart": "Start at login couldn't be set up",
