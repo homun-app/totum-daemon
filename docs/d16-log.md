@@ -50,8 +50,11 @@ Nessuna dipendenza nuova. Nessun campo nuovo in `Record`: le informazioni stanno
 | `pairing.declined` | info | | pairing rifiutato o annullato |
 | `pairing.expired` | info | | finestra scaduta |
 | `admin.changed` | info | adapter, controller o progetto | modifica amministrativa applicata (abilitazione, disabilitazione, grant, policy, canale, elenco dei progetti) |
+| `session.started` | info | controller, adapter, progetto, sessione | una sessione è nata da un avvio dal controller e il primo prompt è stato preso in carico (N3, [AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller)) |
+| `session.start_failed` | warn | controller, adapter, progetto, sessione se nata | un avvio dal controller è concluso con un fallimento certo (N3) |
+| `session.start_uncertain` | warn | controller, adapter, progetto, sessione se nata | un avvio dal controller è concluso con esito incerto: dichiarato dall'adapter, per una violazione di provenienza o per la perdita dell'adapter con l'avvio in corso (N3) |
 
-L'identificativo dell'adapter è il nome della tabella chiusa (`reference`, `claude-code`, `zcode`); quello del controller è l'identificativo opaco già pubblicato negli eventi; quello del progetto, dal N2 (AD-059), è l'identificativo `prj.…` dell'elenco dei progetti consentiti, mai il percorso della cartella. Nessun nome di telefono, porta, percorso o impronta.
+L'identificativo dell'adapter è il nome della tabella chiusa (`reference`, `claude-code`, `zcode`); quello del controller è l'identificativo opaco già pubblicato negli eventi; quello del progetto, dal N2 (AD-059), è l'identificativo `prj.…` dell'elenco dei progetti consentiti, mai il percorso della cartella. Nei tre eventi dell'avvio (N3) la sessione è l'identificatore Totum di quella nata, presente soltanto quando l'esito la dichiara: il prompt non ha un posto nel record e non vi entra mai. Nessun nome di telefono, porta, percorso o impronta.
 
 `daemon.unclean_stop` è ciò che l'applicazione mostra come «Last unexpected stop»: data del record e, se presente, il codice `daemon.fatal`, `journal.write_failed` o `channel.bind_failed` che lo precede.
 

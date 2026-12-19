@@ -33,7 +33,10 @@
 //! - un rifiuto dell'autorizzazione diventa una ricevuta `rejected`:
 //!   `confirmationRequired`, riprovabile, per la conferma mancante e
 //!   `permissionDenied`, non riprovabile, per ogni altro rifiuto, con il solo
-//!   nome della variante come dettaglio.
+//!   nome della variante come dettaglio;
+//! - l'elenco dei progetti (N3, AD-059) risponde al `listProjects` con la sua
+//!   correlazione e non è una consegna: l'hub lo compone già entro un
+//!   messaggio.
 
 use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
 use totum_contract::error::{EncodeError, ErrorCode, ProtocolError};
@@ -41,8 +44,8 @@ use totum_contract::ids::{CommandId, CorrelationId, InvalidValue, MessageId};
 use totum_contract::limits::{MAX_MESSAGE_BYTES, MAX_SNAPSHOT_EVENTS};
 use totum_contract::message::{Body, ControllerMessage, Message};
 use totum_contract::surface_b::{
-    CommandLookupResult, CommandReceipt, CommandState, Heartbeat, ResyncReason, ResyncRequired,
-    StreamCursor, StreamDelivery, StreamResumed, StreamSnapshot,
+    CommandLookupResult, CommandReceipt, CommandState, Heartbeat, ProjectList, ResyncReason,
+    ResyncRequired, StreamCursor, StreamDelivery, StreamResumed, StreamSnapshot,
 };
 use totum_contract::version::ADMIN_SURFACE_VERSION;
 use totum_contract::{decode, encode};
@@ -226,6 +229,8 @@ pub(crate) fn denial_receipt(command_id: &CommandId, error: &AuthzError) -> Comm
         }
         AuthzError::Suspended { .. } => (ErrorCode::PermissionDenied, "suspended"),
         AuthzError::SessionNotGranted => (ErrorCode::PermissionDenied, "sessionNotGranted"),
+        AuthzError::ProjectNotGranted => (ErrorCode::PermissionDenied, "projectNotGranted"),
+        AuthzError::ActionNotGranted => (ErrorCode::PermissionDenied, "actionNotGranted"),
         AuthzError::KindNotGranted(_) => (ErrorCode::PermissionDenied, "kindNotGranted"),
         AuthzError::ClassAboveGrant { .. } => (ErrorCode::PermissionDenied, "classAboveGrant"),
     };
@@ -248,6 +253,21 @@ pub(crate) fn receipt(ids: &mut Ids, receipt: CommandReceipt) -> Result<Message,
         MessageType::CommandReceipt,
         None,
         ControllerMessage::CommandReceipt(receipt),
+    ))
+}
+
+/// L'elenco dei progetti che risponde a un `listProjects` (N3, AD-059),
+/// correlato alla richiesta: identificativi ed etichette, mai percorsi.
+pub(crate) fn project_list(
+    ids: &mut Ids,
+    list: ProjectList,
+    request: &MessageId,
+) -> Result<Message, WireError> {
+    Ok(message(
+        ids.next("list")?,
+        MessageType::ProjectList,
+        Some(&correlation(request)?),
+        ControllerMessage::ProjectList(list),
     ))
 }
 
@@ -605,8 +625,9 @@ mod tests {
         CapabilityId, CorrelationId, ProductId, ProjectId, RequestId, SessionId,
     };
     use totum_contract::surface_b::{
-        CommandLookupOutcome, RequestDescriptor, RequestKind, RequestState, RequestUpdate,
-        RiskBasis, RiskClass, SessionUpdate, SessionView, StructuredAction,
+        CommandLookupOutcome, ProjectList, ProjectView, RequestDescriptor, RequestKind,
+        RequestState, RequestUpdate, RiskBasis, RiskClass, SessionUpdate, SessionView,
+        StructuredAction,
     };
     use totum_contract::surface_c::{SessionMode, SessionState};
 
@@ -723,6 +744,18 @@ mod tests {
                 "sessionNotGranted",
             ),
             (
+                AuthzError::ProjectNotGranted,
+                ErrorCode::PermissionDenied,
+                false,
+                "projectNotGranted",
+            ),
+            (
+                AuthzError::ActionNotGranted,
+                ErrorCode::PermissionDenied,
+                false,
+                "actionNotGranted",
+            ),
+            (
                 AuthzError::KindNotGranted(RequestKind::Input),
                 ErrorCode::PermissionDenied,
                 false,
@@ -779,6 +812,49 @@ mod tests {
             Correlation::Forbidden
         );
         encode(&message).expect("la ricevuta è codificabile");
+    }
+
+    #[test]
+    fn a_project_list_answers_its_request_and_is_not_a_delivery() {
+        let project = ProjectView {
+            project_id: "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+            label: Some("totum-daemon".to_owned()),
+            agents: vec!["gemini-cli".parse().expect("agente")],
+        };
+        for (list, expected) in [
+            (
+                ProjectList {
+                    projects: vec![project.clone()],
+                    truncated: false,
+                },
+                serde_json::json!({
+                    "projects": [{
+                        "projectId": "prj.5e1d9c4b7a3028f6",
+                        "label": "totum-daemon",
+                        "agents": ["gemini-cli"]
+                    }],
+                    "truncated": false
+                }),
+            ),
+            (
+                ProjectList {
+                    projects: Vec::new(),
+                    truncated: true,
+                },
+                serde_json::json!({ "projects": [], "truncated": true }),
+            ),
+        ] {
+            let message = project_list(&mut Ids::new(), list, &open_id()).expect("elenco sul filo");
+            assert_eq!(message.message_type(), MessageType::ProjectList);
+            assert_eq!(correlation_of(&message), Some("cli.open.1"));
+            assert_eq!(message.envelope.message_id.as_str(), "totum.list.1");
+            let text = encode(&message).expect("l'elenco è codificabile");
+            let document: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            assert_eq!(document["projects"], expected["projects"], "{text}");
+            assert_eq!(document["truncated"], expected["truncated"], "{text}");
+            assert_eq!(document["type"], "projectList");
+            assert_eq!(document["correlationId"], "cli.open.1");
+        }
     }
 
     #[test]

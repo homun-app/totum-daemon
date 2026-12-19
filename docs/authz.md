@@ -90,6 +90,47 @@ coperta da `hub` e da `session:<s>`.
   richiesta — da una assente o di un altro progetto, per la quale riceve
   `SessionNotGranted`.
 
+## Azioni e avvio di una sessione (N3, [AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller))
+
+Un controller può ricevere azioni che non sono decisioni su una richiesta
+dell'agente — oggi il solo `startSession` —: `Grant::with_action` le aggiunge a
+un insieme proprio, distinto dai tipi `kinds`, e `Grant::permits` dice se
+l'azione è concessa. Un insieme vuoto non concede nulla: è quello con cui nasce
+ogni controller associato, `local-test` compreso. Dal N2 il registro
+(`controllers.json` schema 4) porta le azioni concesse e l'hub le copia nel
+grant quando registra o aggiorna un controller.
+
+`Authorizer::authorize_start(adapter, grant, &StartDraft, confirmed)` è il
+percorso di un avvio, che non passa da `admit` perché non c'è una richiesta da
+classificare. Rifiuta, in quest'ordine:
+
+- `Suspended`: le decisioni remote dell'adapter sono sospese (AD-019);
+- `ProjectNotGranted`: il grant non copre il progetto dell'elenco — `hub`
+  oppure `project:<p>`, mai `session:<s>`, perché la sessione non esiste
+  ancora (`Grant::covers_project`);
+- `ActionNotGranted`: `actions` non contiene `startSession`;
+- `ClassAboveGrant`: un avvio è sempre di classe `high` (`START_RISK`), per
+  costruzione — nessuna classe riportata e nessuna policy lo abbassano —, e un
+  controller con `maxClass` sotto `high` può ricevere l'azione ma non avvia
+  nulla;
+- `ConfirmationRequired`: manca la conferma esplicita.
+
+Il token è `StartAuthorization`, che si ottiene soltanto da `authorize_start` e
+porta controller, comando, agente, progetto e **digest** del prompt — mai il
+testo: `command_dispatch::start` lo pretende per firma, come `Authorization`
+per le decisioni, e verifica che corrisponda all'avvio consegnato.
+`AuthzError` guadagna `ProjectNotGranted` e `ActionNotGranted`, che chi serve
+il controller traduce in ricevute `permissionDenied` con dettaglio
+`projectNotGranted` e `actionNotGranted`.
+
+L'ordine nell'hub (`Hub::start_session`) antepone la copertura del progetto,
+l'azione e la classe a ogni altra informazione: un controller senza `hub`
+riceve lo stesso `projectNotGranted` per un progetto sconosciuto e per uno che
+esiste ma non gli è concesso, così da un rifiuto non si apprende nulla
+sull'elenco. `Hub::list_projects` applica la stessa regola: una voce per
+progetto coperto, soltanto se il grant comprende l'azione e la classe `high`;
+altrimenti l'elenco è vuoto.
+
 ## Sospensione e riattivazione
 
 Lo stato di sospensione è per adapter e ha un motivo tipizzato:

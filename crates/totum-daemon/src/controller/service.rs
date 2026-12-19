@@ -15,6 +15,10 @@
 //! - `commandSubmit` e `commandLookup` viaggiano su uno stream aperto: su una
 //!   connessione senza stream aperto, per esempio dopo `resyncRequired`, sono
 //!   una violazione e chiudono la connessione;
+//! - `startSession` e `listProjects` (N3, AD-059) seguono le stesse regole:
+//!   soltanto a stream aperto, la ricevuta di un avvio è quella dell'hub oppure
+//!   quella di rifiuto dell'autorizzazione, e un rifiuto non chiude la
+//!   connessione;
 //! - una connessione che si chiude, da una parte o dall'altra, chiama
 //!   `disconnect` sul suo stream: il cursore resta valido e il client lo può
 //!   ripresentare;
@@ -39,7 +43,7 @@ use std::time::Instant;
 use totum_contract::encode;
 use totum_contract::ids::MessageId;
 use totum_contract::message::Message;
-use totum_contract::surface_b::{CommandLookup, CommandSubmit, StreamOpen};
+use totum_contract::surface_b::{CommandLookup, CommandSubmit, StartSession, StreamOpen};
 
 use crate::hub::{Hub, HubError, involves_a_write};
 use crate::streaming::{self, CloseReason, StreamError, StreamId};
@@ -78,6 +82,10 @@ pub(crate) enum Request {
     },
     /// Un comando del controller.
     Submit { conn: ConnId, submit: CommandSubmit },
+    /// L'avvio di una sessione dal controller (N3, AD-059).
+    Start { conn: ConnId, start: StartSession },
+    /// L'elenco dei progetti in cui il controller può avviare (N3, AD-059).
+    Projects { conn: ConnId, request: MessageId },
     /// La consultazione di un comando del controller.
     Lookup { conn: ConnId, lookup: CommandLookup },
     /// La connessione si è chiusa: lo stream va disconnesso.
@@ -162,6 +170,8 @@ impl Service {
                 request,
             } => self.open(hub, conn, None, open, request, now),
             Request::Submit { conn, submit } => self.submit(hub, conn, submit),
+            Request::Start { conn, start } => self.start(hub, conn, start),
+            Request::Projects { conn, request } => self.projects(hub, conn, &request),
             Request::Lookup { conn, lookup } => self.lookup(hub, conn, lookup),
             Request::Disconnect { conn } => {
                 self.close(hub, conn);
@@ -318,6 +328,68 @@ impl Service {
         match receipt {
             Ok(receipt) => {
                 self.emit(hub, conn, receipt, Instant::now());
+            }
+            Err(error) => self.undeliverable(hub, conn, error),
+        }
+        Ok(())
+    }
+
+    /// Avvia una sessione a nome del controller (N3, AD-059): la ricevuta è
+    /// quella dell'hub — `dispatched`, `rejected` oppure `expired` — oppure la
+    /// ricevuta di rifiuto di un avvio negato dall'autorizzazione, che non
+    /// registra nulla e non chiude la connessione. Ogni altro errore — per
+    /// esempio un conflitto di idempotenza — chiude la connessione, e quello
+    /// che coinvolge una scrittura blocca l'hub, come per i comandi.
+    fn start(&mut self, hub: &mut Hub, conn: ConnId, start: StartSession) -> Result<(), HubError> {
+        if !self.stream_open(hub, conn) {
+            return Ok(());
+        }
+        let command_id = start.command_id.clone();
+        let receipt = match hub.start_session(&self.controller, start) {
+            Ok(receipt) => wire::receipt(&mut self.ids, receipt).map(Outbound::from),
+            Err(HubError::Denied(error)) => {
+                wire::receipt(&mut self.ids, wire::denial_receipt(&command_id, &error))
+                    .map(Outbound::from)
+            }
+            Err(error) => {
+                if involves_a_write(&error) {
+                    return Err(error);
+                }
+                eprintln!(
+                    "totum-daemon: avvio {command_id} rifiutato dall'hub: {error}; la connessione del controller è chiusa"
+                );
+                self.close(hub, conn);
+                return Ok(());
+            }
+        };
+        match receipt {
+            Ok(receipt) => {
+                self.emit(hub, conn, receipt, Instant::now());
+            }
+            Err(error) => self.undeliverable(hub, conn, error),
+        }
+        Ok(())
+    }
+
+    /// Risponde a `listProjects` con l'elenco dei progetti in cui il
+    /// controller può avviare una sessione (N3, AD-059), correlato alla
+    /// richiesta. È una lettura: nulla si journala.
+    fn projects(
+        &mut self,
+        hub: &mut Hub,
+        conn: ConnId,
+        request: &MessageId,
+    ) -> Result<(), HubError> {
+        if !self.stream_open(hub, conn) {
+            return Ok(());
+        }
+        let list = match hub.list_projects(&self.controller) {
+            Ok(list) => list,
+            Err(error) => return self.unreadable(hub, conn, "elenco dei progetti", error),
+        };
+        match wire::project_list(&mut self.ids, list, request) {
+            Ok(message) => {
+                self.emit(hub, conn, Outbound::from(message), Instant::now());
             }
             Err(error) => self.undeliverable(hub, conn, error),
         }
@@ -1210,5 +1282,351 @@ mod tests {
             }
             other => panic!("atteso l'esito di una consultazione: {other:?}"),
         }
+    }
+
+    // --- avvio di una sessione dal controller (N3, AD-059) -------------------
+
+    use crate::adapter_host::{FakeDiscovery, fake_adapter_with};
+    use crate::administration::{Projects, resolve_directory};
+    use crate::lifecycle::AdapterLifecycle;
+    use totum_contract::envelope::MessageType;
+    use totum_contract::ids::{CapabilityId, ProductId};
+    use totum_contract::surface_b::{ControllerAction, ProjectList, SessionView, StartSession};
+    use totum_contract::surface_c::{
+        ConversationRef, ExecutionRef, ProjectDescriptor, RuntimeInstance, RuntimeState,
+        SessionDescriptor, SessionMode, SessionState,
+    };
+
+    /// Capability dell'adapter di prova che può avviare sessioni.
+    fn startable() -> Vec<CapabilityId> {
+        [
+            "readStatus",
+            "receiveApproval",
+            "decideApproval",
+            "reply",
+            "startTask",
+        ]
+        .iter()
+        .map(|name| name.parse().expect("capability sintetica"))
+        .collect()
+    }
+
+    fn startable_discovery() -> FakeDiscovery {
+        let capabilities = startable();
+        FakeDiscovery {
+            runtimes: vec![RuntimeInstance {
+                runtime_id: "rt.one".parse().expect("runtime sintetico"),
+                product_id: "reference".parse().expect("prodotto sintetico"),
+                technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+                runtime_version: "0.1.0".to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: capabilities.clone(),
+            }],
+            projects: vec![ProjectDescriptor {
+                project_id: "proj.one".parse().expect("progetto sintetico"),
+                label: None,
+            }],
+            sessions: vec![SessionDescriptor {
+                session_id: "sess.one".parse().expect("sessione sintetica"),
+                project_id: "proj.one".parse().expect("progetto sintetico"),
+                runtime_id: "rt.one".parse().expect("runtime sintetico"),
+                mode: SessionMode::Observed,
+                state: SessionState::Working,
+                conversation: ConversationRef {
+                    conversation_id: "conv.one".parse().expect("conversazione sintetica"),
+                },
+                execution: ExecutionRef {
+                    execution_id: "exec.one".parse().expect("esecuzione sintetica"),
+                },
+                declared_capabilities: capabilities,
+                unavailable_capabilities: Vec::new(),
+            }],
+        }
+    }
+
+    /// Hub con `local-test` registrato, l'elenco dei progetti che conta la
+    /// cartella della prova e un adapter di prova pronto, collegato, che
+    /// dichiara `startTask` e risponde a ogni `sessionStart`.
+    fn hub_with_a_startable_adapter(scratch: &Scratch) -> Hub {
+        let root = scratch.0.join("state");
+        let verified = platform::prepare_root(&root).expect("radice verificata");
+        let locked = platform::lock(verified).expect("lock della radice");
+        let (journal, _) = Journal::open(locked.share()).expect("journal aperto");
+        let project = resolve_directory(
+            scratch.0.to_str().expect("percorso UTF-8"),
+            Some("Progetto di prova"),
+        )
+        .expect("cartella della prova");
+        let mut projects = Projects::empty();
+        projects.add(project.clone()).expect("progetto nell'elenco");
+        let mut hub = Hub::open(
+            journal,
+            Vec::<HubAdapter>::new(),
+            HubOptions {
+                projects,
+                ..HubOptions::default()
+            },
+        )
+        .expect("hub aperto");
+        hub.register_controller(LOCAL_TEST, ControllerGrants::local_test())
+            .expect("controller registrato");
+        let (host, _peer) = fake_adapter_with("ref.n3", startable(), startable_discovery());
+        let lifecycle = AdapterLifecycle::started(host).expect("adapter di prova avviato");
+        hub.add_started_adapter("ref".to_owned(), lifecycle)
+            .expect("adapter di prova installato");
+        assert_eq!(hub.rediscover("ref").expect("discovery"), 1);
+        hub
+    }
+
+    /// Un controller con `hub`, classe `high` e l'azione `startSession`.
+    fn phone(hub: &mut Hub, id: &str) {
+        let mut grants = ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]);
+        grants.actions.insert(ControllerAction::StartSession);
+        hub.register_controller(id, grants)
+            .expect("controller registrato");
+    }
+
+    fn list(value: u64, request: &str) -> Request {
+        Request::Projects {
+            conn: conn(value),
+            request: MessageId::new(request).expect("identificativo"),
+        }
+    }
+
+    fn start(value: u64, command: &str, project_id: &str) -> Request {
+        Request::Start {
+            conn: conn(value),
+            start: StartSession {
+                command_id: CommandId::new(command).expect("comando"),
+                product_id: ProductId::new("reference").expect("prodotto"),
+                project_id: project_id.parse().expect("progetto"),
+                prompt: "Spiega cosa cambia in questa branch.".to_owned(),
+                confirmed: true,
+                expires_at_unix_ms: None,
+            },
+        }
+    }
+
+    fn project_list_of(message: &Message) -> &ProjectList {
+        match &message.body {
+            Body::Controller(ControllerMessage::ProjectList(list)) => list,
+            other => panic!("atteso un projectList: {other:?}"),
+        }
+    }
+
+    /// L'identificativo del progetto della prova, come l'hub lo elenca per un
+    /// controller che può avviare.
+    fn listed_project(hub: &mut Hub) -> String {
+        let list = hub.list_projects("phone").expect("elenco");
+        assert_eq!(list.projects.len(), 1, "{list:?}");
+        list.projects[0].project_id.to_string()
+    }
+
+    #[test]
+    fn list_projects_answers_with_a_correlated_list_of_where_the_controller_can_start() {
+        if skip_if_elevated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        let mut hub = hub_with_a_startable_adapter(&scratch);
+        let now = Instant::now();
+
+        // `local-test` non ha l'azione: un elenco vuoto, correlato alla
+        // richiesta e senza numero di consegna.
+        let mut service = Service::new(LOCAL_TEST);
+        let (link, receiver) = channel(16);
+        service
+            .serve(&mut hub, open(1, link, None), now)
+            .expect("servito");
+        assert_eq!(received(&receiver).len(), 1);
+        service
+            .serve(&mut hub, list(1, "cli.list.1"), now)
+            .expect("servito");
+        let messages = received(&receiver);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_type(), MessageType::ProjectList);
+        assert_eq!(
+            messages[0]
+                .envelope
+                .correlation_id
+                .as_ref()
+                .map(CorrelationId::as_str),
+            Some("cli.list.1")
+        );
+        assert!(project_list_of(&messages[0]).projects.is_empty());
+        assert_eq!(service.connections(), 1, "una lettura non chiude nulla");
+
+        // Un controller con l'azione vede la cartella della prova: identificativo,
+        // etichetta e agenti pronti, mai il percorso.
+        phone(&mut hub, "phone");
+        let project_id = listed_project(&mut hub);
+        assert!(
+            project_id.starts_with("prj.") && project_id.len() == 20,
+            "{project_id}"
+        );
+        let mut service = Service::new("phone");
+        let (link, receiver) = channel(16);
+        service
+            .serve(&mut hub, open(2, link, None), now)
+            .expect("servito");
+        received(&receiver);
+        service
+            .serve(&mut hub, list(2, "cli.list.2"), now)
+            .expect("servito");
+        let messages = received(&receiver);
+        assert_eq!(messages.len(), 1);
+        let list = project_list_of(&messages[0]);
+        assert_eq!(list.projects.len(), 1);
+        assert_eq!(list.projects[0].project_id.as_str(), project_id);
+        assert_eq!(list.projects[0].label.as_deref(), Some("Progetto di prova"));
+        assert_eq!(list.projects[0].agents.len(), 1);
+        assert_eq!(list.projects[0].agents[0].as_str(), "reference");
+        assert!(!list.truncated);
+        assert!(
+            !serde_json::to_string(&messages[0])
+                .expect("JSON")
+                .contains(scratch.0.to_str().expect("UTF-8")),
+            "il percorso non sale verso il controller"
+        );
+        assert_eq!(service.connections(), 1);
+    }
+
+    #[test]
+    fn a_start_on_an_open_stream_gets_the_receipt_and_the_born_session_is_published() {
+        if skip_if_elevated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        let mut hub = hub_with_a_startable_adapter(&scratch);
+        phone(&mut hub, "phone");
+        let project_id = listed_project(&mut hub);
+        let mut service = Service::new("phone");
+        let (link, receiver) = channel(16);
+        let now = Instant::now();
+        service
+            .serve(&mut hub, open(1, link, None), now)
+            .expect("servito");
+        received(&receiver);
+
+        // La ricevuta è `dispatched`: l'operazione è stata accettata
+        // dall'adapter, l'esito arriva dopo.
+        service
+            .serve(&mut hub, start(1, "cmd.start.1", &project_id), now)
+            .expect("servito");
+        let messages = received(&receiver);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_type(), MessageType::CommandReceipt);
+        let receipt = receipt_of(&messages[0]);
+        assert_eq!(receipt.command_id.as_str(), "cmd.start.1");
+        assert_eq!(receipt.state, CommandState::Dispatched);
+        assert!(receipt.session_id.is_none());
+        assert_eq!(service.connections(), 1, "una ricevuta non chiude nulla");
+
+        // La lettura dell'adapter applica il risultato: la consultazione dà la
+        // ricevuta finale con la sessione nata, e la vista è nello stream.
+        hub.pump(Duration::ZERO).expect("lettura dell'adapter");
+        service
+            .serve(&mut hub, lookup(1, "cmd.start.1"), now)
+            .expect("servito");
+        let messages = received(&receiver);
+        assert_eq!(messages[0].message_type(), MessageType::CommandLookupResult);
+        let session = match &messages[0].body {
+            Body::Controller(ControllerMessage::CommandLookupResult(result)) => {
+                match &result.result {
+                    CommandLookupOutcome::Found { receipt } => {
+                        assert_eq!(receipt.state, CommandState::Succeeded);
+                        receipt.session_id.clone().expect("la sessione nata")
+                    }
+                    CommandLookupOutcome::NotFound => panic!("il comando è registrato"),
+                }
+            }
+            other => panic!("atteso l'esito di una consultazione: {other:?}"),
+        };
+        let views: Vec<SessionView> = hub
+            .snapshot("phone")
+            .expect("snapshot")
+            .events
+            .into_iter()
+            .filter_map(|event| decode(event.payload.as_bytes()).ok())
+            .filter_map(|message| match message.body {
+                Body::Controller(ControllerMessage::SessionUpdate(update)) => Some(update.session),
+                _ => None,
+            })
+            .collect();
+        let view = views
+            .iter()
+            .find(|view| view.session_id == session)
+            .expect("la vista della sessione nata è pubblicata nello stream");
+        assert_eq!(view.project_id.as_str(), project_id);
+        assert_eq!(view.mode, SessionMode::Managed);
+        assert_eq!(view.revision, 0);
+        let record = hub
+            .sessions()
+            .find(|record| record.id.as_str() == session.as_str())
+            .expect("la sessione nata nel catalogo");
+        assert_eq!(record.project_id, project_id);
+        assert_eq!(record.mode, SessionMode::Managed);
+    }
+
+    #[test]
+    fn a_start_without_the_action_is_a_receipt_and_one_without_a_stream_closes() {
+        if skip_if_elevated() {
+            return;
+        }
+        let scratch = Scratch::new();
+        let mut hub = hub_with_a_startable_adapter(&scratch);
+        phone(&mut hub, "phone");
+        let project_id = listed_project(&mut hub);
+        let now = Instant::now();
+
+        // `local-test` non ha l'azione: ricevuta di rifiuto, connessione aperta.
+        let mut service = Service::new(LOCAL_TEST);
+        let (link, receiver) = channel(16);
+        service
+            .serve(&mut hub, open(1, link, None), now)
+            .expect("servito");
+        received(&receiver);
+        service
+            .serve(&mut hub, start(1, "cmd.no-action", &project_id), now)
+            .expect("servito");
+        let messages = received(&receiver);
+        let receipt = receipt_of(&messages[0]);
+        assert_eq!(receipt.state, CommandState::Rejected);
+        let error = receipt.error.as_ref().expect("motivo del rifiuto");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert_eq!(error.detail.as_deref(), Some("actionNotGranted"));
+        assert_eq!(service.connections(), 1);
+
+        // Dopo un `resyncRequired` lo stream non è aperto: un avvio o una
+        // lettura dell'elenco violano la conversazione e chiudono.
+        for (value, request) in [
+            (2, start(2, "cmd.no-stream", &project_id)),
+            (3, list(3, "cli.list.no-stream")),
+        ] {
+            let (link, receiver) = channel(16);
+            service
+                .serve(&mut hub, open(value, link, Some("cdeadbeef")), now)
+                .expect("servito");
+            assert_eq!(received(&receiver).len(), 1, "il resync");
+            let before = service.connections();
+            service.serve(&mut hub, request, now).expect("servito");
+            assert_eq!(
+                service.connections(),
+                before - 1,
+                "la richiesta senza stream aperto chiude la connessione"
+            );
+            assert!(
+                received(&receiver).is_empty(),
+                "nessuna risposta alla violazione"
+            );
+        }
+        assert!(
+            matches!(
+                hub.lookup(&CommandId::new("cmd.no-stream").expect("comando"))
+                    .result,
+                CommandLookupOutcome::NotFound
+            ),
+            "nulla è registrato"
+        );
     }
 }

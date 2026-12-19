@@ -29,6 +29,24 @@
 //!   l'identificativo del runtime, la sessione che il comando indica con
 //!   l'identificativo Totum.
 //!
+//! L'avvio di una sessione (N3, AD-059) riusa tutto questo — identificativi,
+//! ricevute, consultazione, idempotenza, riconciliazione e dominio del
+//! journal — senza nominare una sessione, che all'avvio non esiste ancora:
+//!
+//! - la parte deduplicabile di un avvio è [`StartSubmission`]: agente,
+//!   progetto dell'elenco, scadenza e **digest SHA-256** del primo prompt, mai
+//!   il testo; [`Submission`] la affianca alla sottomissione di una decisione
+//!   nello stesso documento, con lo stesso schema, perché un journal scritto
+//!   prima si rilegge senza migrazione;
+//! - [`start`] registra il comando `accepted`, poi invia il `sessionStart`
+//!   all'adapter con il `cwd` scelto dall'hub e attende al più i due secondi
+//!   di sempre `operationAccepted` oppure `operationRejected` — `dispatched`
+//!   oppure `rejected`, journalati — e **non attende l'esito**, che arriva
+//!   più tardi e chiude il comando con [`CommandEvent::StartResolved`];
+//! - un avvio in corso alla perdita dell'adapter, o consegnato e non concluso
+//!   al riavvio, è `outcomeUnknown`, senza inventare esiti: valgono le regole
+//!   di riconciliazione di sempre.
+//!
 //! Il comando `stop` non ha un percorso di autorizzazione in questo
 //! incremento: non esiste una richiesta su cui `authz` produca un token, e il
 //! dispatcher lo rifiuta. Il modulo non apre canali, non conosce controller e
@@ -37,17 +55,21 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use totum_contract::error::{ErrorCode, ProtocolError};
-use totum_contract::ids::{CommandId, OperationId, SessionId};
+use totum_contract::ids::{CommandId, OperationId, ProductId, ProjectId, SessionId};
 use totum_contract::surface_b::{
-    CommandBody, CommandLookupOutcome, CommandLookupResult, CommandReceipt, CommandState,
-    CommandSubmit,
+    ActionDigest, CommandBody, CommandLookupOutcome, CommandLookupResult, CommandReceipt,
+    CommandState, CommandSubmit, StartSession,
 };
-use totum_contract::surface_c::{OperationBody, OperationOutcome, UnknownOutcomeReason};
+use totum_contract::surface_c::{
+    OperationBody, OperationOutcome, SessionStart, SessionStartOutcome, UnknownOutcomeReason,
+};
 
 use crate::adapter_host::{AdapterHost, HostError, OperationResolution};
-use crate::authz::Authorization;
+use crate::authz::{Authorization, StartAuthorization};
+use crate::controller_registry::hex_lower;
 use crate::journal::{Journal, JournalError, Position};
 
 /// Dominio del documento nel journal condiviso.
@@ -59,11 +81,19 @@ pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 const REPLAY_PAGE: usize = 16;
 
-/// Parte deduplicabile di un comando: ciò che l'hub ha registrato e confronta
-/// quando lo stesso identificativo viene ripresentato.
+/// Digest SHA-256 del prompt di un avvio, in esadecimali minuscolo: è la
+/// sola parte del prompt che si journala (N3, AD-059). Il testo va
+/// all'adapter e non ha altro posto dove essere conservato.
+pub fn prompt_digest(prompt: &str) -> ActionDigest {
+    let digest = Sha256::digest(prompt.as_bytes());
+    ActionDigest::new(hex_lower(&digest[..])).expect("il digest SHA-256 è un'impronta valida")
+}
+
+/// Parte deduplicabile di una decisione: ciò che l'hub ha registrato e
+/// confronta quando lo stesso identificativo viene ripresentato.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Submission {
+pub struct DecisionSubmission {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix_ms: Option<u64>,
@@ -78,7 +108,7 @@ pub struct Submission {
     pub controller_id: Option<String>,
 }
 
-impl Submission {
+impl DecisionSubmission {
     fn from_submit(submit: CommandSubmit) -> Self {
         Self {
             session_id: submit.session_id,
@@ -88,8 +118,7 @@ impl Submission {
         }
     }
 
-    /// La stessa sottomissione a nome del controller indicato: è quella che il
-    /// dispatcher journala e che confronta alla ripresentazione.
+    /// La stessa sottomissione a nome del controller indicato.
     fn of(mut self, controller_id: &str) -> Self {
         self.controller_id = Some(controller_id.to_owned());
         self
@@ -119,6 +148,118 @@ impl Submission {
         self.session_id == *authorization.session_id()
             && *request_id == *authorization.request_id()
             && digest == authorization.action_digest()
+    }
+}
+
+/// Parte deduplicabile di un avvio di sessione (N3, AD-059): l'agente, il
+/// progetto dell'elenco, la scadenza e il **digest** del primo prompt — mai il
+/// testo. Il payload confrontato è esattamente questo: lo stesso `commandId`
+/// con lo stesso digest, lo stesso agente e lo stesso progetto è lo stesso
+/// avvio. `controller_id` segue la regola della decisione.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSubmission {
+    pub product_id: ProductId,
+    pub project_id: ProjectId,
+    pub prompt_digest: ActionDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_id: Option<String>,
+}
+
+impl StartSubmission {
+    fn from_start(start: &StartSession) -> Self {
+        Self {
+            product_id: start.product_id.clone(),
+            project_id: start.project_id.clone(),
+            prompt_digest: prompt_digest(&start.prompt),
+            expires_at_unix_ms: start.expires_at_unix_ms,
+            controller_id: None,
+        }
+    }
+
+    /// La stessa sottomissione a nome del controller indicato.
+    fn of(mut self, controller_id: &str) -> Self {
+        self.controller_id = Some(controller_id.to_owned());
+        self
+    }
+}
+
+/// Parte deduplicabile di un comando: una decisione su una richiesta oppure
+/// l'avvio di una sessione (N3, AD-059). Gli avvii condividono con i comandi
+/// lo spazio degli identificatori, quindi un identificativo già noto
+/// appartiene a uno dei due e l'altro è un conflitto.
+///
+/// Sul filo del journal le due forme si distinguono dai campi obbligati —
+/// una decisione porta `sessionId` e `command`, un avvio `productId`,
+/// `projectId` e `promptDigest` — e il documento di una decisione resta byte
+/// per byte quello di prima: `SCHEMA_VERSION` non cambia e un journal scritto
+/// prima si rilegge senza migrazione. Un journal con un avvio non si rilegge
+/// con un daemon precedente, e non esiste downgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Submission {
+    Decision(DecisionSubmission),
+    Start(StartSubmission),
+}
+
+impl Submission {
+    fn from_submit(submit: CommandSubmit) -> Self {
+        Self::Decision(DecisionSubmission::from_submit(submit))
+    }
+
+    fn from_start(start: &StartSession) -> Self {
+        Self::Start(StartSubmission::from_start(start))
+    }
+
+    /// La stessa sottomissione a nome del controller indicato: è quella che il
+    /// dispatcher journala e che confronta alla ripresentazione.
+    fn of(self, controller_id: &str) -> Self {
+        match self {
+            Self::Decision(submission) => Self::Decision(submission.of(controller_id)),
+            Self::Start(submission) => Self::Start(submission.of(controller_id)),
+        }
+    }
+
+    /// Controller che ha registrato il comando, se il documento lo porta.
+    pub fn controller_id(&self) -> Option<&str> {
+        match self {
+            Self::Decision(submission) => submission.controller_id.as_deref(),
+            Self::Start(submission) => submission.controller_id.as_deref(),
+        }
+    }
+
+    /// Vero per l'avvio di una sessione (N3, AD-059), falso per una decisione.
+    pub fn is_start(&self) -> bool {
+        matches!(self, Self::Start(_))
+    }
+
+    fn expires_at_unix_ms(&self) -> Option<u64> {
+        match self {
+            Self::Decision(submission) => submission.expires_at_unix_ms,
+            Self::Start(submission) => submission.expires_at_unix_ms,
+        }
+    }
+
+    /// Vero se il token dell'authorizer corrisponde al comando consegnato.
+    fn matches(&self, authorization: &Authorization) -> bool {
+        match self {
+            Self::Decision(submission) => submission.matches(authorization),
+            Self::Start(_) => false,
+        }
+    }
+
+    /// Vero se il token dell'autorizzazione di avvio corrisponde all'avvio
+    /// consegnato (N3, AD-059).
+    fn matches_start(&self, authorization: &StartAuthorization) -> bool {
+        let Self::Start(submission) = self else {
+            return false;
+        };
+        submission.controller_id.as_deref() == Some(authorization.controller_id())
+            && submission.product_id == *authorization.product_id()
+            && submission.project_id == *authorization.project_id()
+            && submission.prompt_digest == *authorization.prompt_digest()
     }
 }
 
@@ -163,6 +304,15 @@ pub enum CommandEvent {
         command_id: CommandId,
         submission: Submission,
     },
+    /// L'esito di un avvio di sessione, comunicato più tardi dall'adapter
+    /// (N3, AD-059), chiude il comando e conserva l'identificatore Totum della
+    /// sessione nata quando l'adapter l'ha dichiarata.
+    StartResolved {
+        command_id: CommandId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        outcome: SessionStartOutcome,
+    },
 }
 
 impl CommandEvent {
@@ -175,7 +325,8 @@ impl CommandEvent {
             | Self::Failed { command_id, .. }
             | Self::OutcomeUnknown { command_id, .. }
             | Self::Cancelled { command_id }
-            | Self::Expired { command_id, .. } => command_id,
+            | Self::Expired { command_id, .. }
+            | Self::StartResolved { command_id, .. } => command_id,
         }
     }
 
@@ -189,6 +340,7 @@ impl CommandEvent {
             Self::OutcomeUnknown { .. } => "outcomeUnknown",
             Self::Cancelled { .. } => "cancelled",
             Self::Expired { .. } => "expired",
+            Self::StartResolved { .. } => "startResolved",
         }
     }
 }
@@ -332,6 +484,10 @@ pub struct CommandRecord {
     operation_id: Option<OperationId>,
     outcome: Option<OperationOutcome>,
     error: Option<ProtocolError>,
+    /// Identificatore Totum della sessione nata da un avvio (N3, AD-059):
+    /// compare soltanto negli stati finali `succeeded`, `failed` e
+    /// `outcomeUnknown`, quando l'adapter l'ha dichiarata.
+    session_id: Option<SessionId>,
 }
 
 impl CommandRecord {
@@ -345,15 +501,25 @@ impl CommandRecord {
         &self.submission
     }
 
+    /// Identificativo dell'operazione con cui il comando è stato consegnato
+    /// all'adapter, dallo stato `dispatched` in poi.
+    pub fn operation_id(&self) -> Option<&OperationId> {
+        self.operation_id.as_ref()
+    }
+
     fn receipt(&self, command_id: &CommandId) -> CommandReceipt {
+        let resolved = matches!(
+            self.state,
+            CommandState::Succeeded | CommandState::Failed | CommandState::OutcomeUnknown
+        );
         CommandReceipt {
             command_id: command_id.clone(),
             state: self.state,
             outcome: self.outcome.clone(),
             error: self.error.clone(),
-            // La sessione nata da un avvio (N1) arriva con N3: fino ad allora
-            // nessun comando dell'hub ne dichiara una.
-            session_id: None,
+            // La sessione nata da un avvio (N3) si nomina soltanto in uno
+            // stato finale: in ogni altro stato è un errore sul campo.
+            session_id: self.session_id.clone().filter(|_| resolved),
         }
     }
 }
@@ -413,7 +579,7 @@ impl Commands {
         let owned = self
             .records
             .get(command_id)
-            .filter(|record| record.submission.controller_id.as_deref() == Some(controller));
+            .filter(|record| record.submission.controller_id() == Some(controller));
         let result = match owned {
             Some(record) => CommandLookupOutcome::Found {
                 receipt: record.receipt(command_id),
@@ -449,6 +615,25 @@ impl Commands {
         }
     }
 
+    /// Come [`Self::registered`] per l'avvio di una sessione (N3, AD-059): lo
+    /// stesso `commandId` con lo stesso payload — agente, progetto, scadenza e
+    /// digest del prompt — dallo stesso controller restituisce la ricevuta
+    /// corrente; un payload diverso, oppure lo stesso identificativo già
+    /// usato da una decisione o da un altro controller, è un conflitto.
+    pub fn registered_start(
+        &self,
+        start: &StartSession,
+        controller: &str,
+    ) -> Result<Option<CommandReceipt>, DispatchError> {
+        match self.records.get(&start.command_id) {
+            None => Ok(None),
+            Some(record) if record.submission == Submission::from_start(start).of(controller) => {
+                Ok(Some(record.receipt(&start.command_id)))
+            }
+            Some(_) => Err(DispatchError::IdempotencyConflict),
+        }
+    }
+
     /// Registra un comando autorizzato. Lo stesso comando ripresentato con lo
     /// stesso payload dallo stesso controller restituisce la ricevuta corrente
     /// senza una transizione; un payload diverso o un altro controller è un
@@ -462,12 +647,52 @@ impl Commands {
     ) -> Result<ReceiveOutcome, DispatchError> {
         let command_id = submit.command_id.clone();
         let submission = Submission::from_submit(submit).of(authorization.controller_id());
+        self.register(
+            command_id,
+            submission,
+            |submission| submission.matches(authorization),
+            now_unix_ms,
+        )
+    }
 
+    /// Come [`Self::receive`] per l'avvio di una sessione autorizzata (N3,
+    /// AD-059): lo stesso avvio ripresentato dallo stesso controller
+    /// restituisce la ricevuta corrente senza una transizione; un payload
+    /// diverso è un conflitto. Un avvio scaduto all'arrivo chiude subito con
+    /// `expired` e `requestExpired`, senza operazione.
+    pub fn receive_start(
+        &mut self,
+        authorization: &StartAuthorization,
+        start: StartSession,
+        now_unix_ms: u64,
+    ) -> Result<ReceiveOutcome, DispatchError> {
+        if authorization.command_id() != &start.command_id {
+            return Err(DispatchError::AuthorizationMismatch);
+        }
+        let command_id = start.command_id.clone();
+        let submission = Submission::from_start(&start).of(authorization.controller_id());
+        self.register(
+            command_id,
+            submission,
+            |submission| submission.matches_start(authorization),
+            now_unix_ms,
+        )
+    }
+
+    /// Punto unico di registrazione: deduplicazione, verifica del token,
+    /// `stop` senza autorizzazione e scadenza all'arrivo.
+    fn register(
+        &mut self,
+        command_id: CommandId,
+        submission: Submission,
+        matches: impl Fn(&Submission) -> bool,
+        now_unix_ms: u64,
+    ) -> Result<ReceiveOutcome, DispatchError> {
         if let Some(record) = self.records.get(&command_id) {
             if record.submission != submission {
                 return Err(DispatchError::IdempotencyConflict);
             }
-            if !submission.matches(authorization) {
+            if !matches(&submission) {
                 return Err(DispatchError::AuthorizationMismatch);
             }
             return Ok(ReceiveOutcome {
@@ -477,15 +702,21 @@ impl Commands {
             });
         }
 
-        if matches!(submission.command, CommandBody::Stop) {
+        if matches!(
+            submission,
+            Submission::Decision(DecisionSubmission {
+                command: CommandBody::Stop,
+                ..
+            })
+        ) {
             return Err(DispatchError::UnsupportedStop);
         }
-        if !submission.matches(authorization) {
+        if !matches(&submission) {
             return Err(DispatchError::AuthorizationMismatch);
         }
 
         let event = if submission
-            .expires_at_unix_ms
+            .expires_at_unix_ms()
             .is_some_and(|expires| expires <= now_unix_ms)
         {
             CommandEvent::Expired {
@@ -590,6 +821,37 @@ impl Commands {
         Ok(event)
     }
 
+    /// Registra l'esito di un avvio comunicato più tardi dall'adapter (N3,
+    /// AD-059): `started` porta l'identificatore Totum della sessione nata,
+    /// `failed` e `outcomeUnknown` lo portano soltanto se l'agente aveva
+    /// creato la sessione.
+    pub fn mark_start_resolved(
+        &mut self,
+        command_id: &CommandId,
+        session_id: Option<SessionId>,
+        outcome: SessionStartOutcome,
+    ) -> Result<CommandEvent, DispatchError> {
+        let event = CommandEvent::StartResolved {
+            command_id: command_id.clone(),
+            session_id,
+            outcome,
+        };
+        self.apply(&event)?;
+        Ok(event)
+    }
+
+    /// Vero se il controller ha un avvio in corso (N3, AD-059): un comando
+    /// `dispatched`, consegnato all'adapter e non ancora concluso. Un comando
+    /// `accepted` la cui consegna non ha avuto risposta non è un avvio in
+    /// corso: l'adapter non ha accettato nulla.
+    pub fn start_in_course(&self, controller: &str) -> bool {
+        self.records.values().any(|record| {
+            record.submission.is_start()
+                && record.submission.controller_id() == Some(controller)
+                && record.state == CommandState::Dispatched
+        })
+    }
+
     /// Riconciliazione all'avvio: un comando `accepted` non confermato passa a
     /// `cancelled`, un comando `dispatched` senza esito passa a
     /// `outcomeUnknown` perché il processo che lo eseguiva non c'è più.
@@ -634,6 +896,7 @@ impl Commands {
                         operation_id: None,
                         outcome: None,
                         error: None,
+                        session_id: None,
                     },
                 );
                 Ok(())
@@ -653,6 +916,7 @@ impl Commands {
                         operation_id: None,
                         outcome: None,
                         error: Some(ProtocolError::new(ErrorCode::RequestExpired, false)),
+                        session_id: None,
                     },
                 );
                 Ok(())
@@ -754,6 +1018,42 @@ impl Commands {
                     });
                 }
                 record.state = CommandState::Cancelled;
+                Ok(())
+            }
+            CommandEvent::StartResolved {
+                command_id,
+                session_id,
+                outcome,
+            } => {
+                let record = self
+                    .records
+                    .get_mut(command_id)
+                    .ok_or(DispatchError::UnknownCommand)?;
+                if record.state != CommandState::Dispatched {
+                    return Err(DispatchError::InvalidTransition {
+                        state: record.state,
+                        event: event.name(),
+                    });
+                }
+                let (state, outcome) = match outcome {
+                    SessionStartOutcome::Started => (
+                        CommandState::Succeeded,
+                        OperationOutcome::Succeeded { summary: None },
+                    ),
+                    SessionStartOutcome::Failed { error } => (
+                        CommandState::Failed,
+                        OperationOutcome::Failed {
+                            error: error.clone(),
+                        },
+                    ),
+                    SessionStartOutcome::OutcomeUnknown { reason } => (
+                        CommandState::OutcomeUnknown,
+                        OperationOutcome::OutcomeUnknown { reason: *reason },
+                    ),
+                };
+                record.state = state;
+                record.outcome = Some(outcome);
+                record.session_id = session_id.clone();
                 Ok(())
             }
         }
@@ -882,8 +1182,12 @@ pub fn dispatch_to(
     }
 
     let record = commands.get(&command_id).expect("comando appena accettato");
-    let operation =
-        operation_body(&record.submission.command).ok_or(DispatchError::UnsupportedStop)?;
+    // Un token di decisione corrisponde soltanto a una decisione: un avvio
+    // passa da [`start`], mai da qui.
+    let Submission::Decision(submission) = &record.submission else {
+        return Err(DispatchError::AuthorizationMismatch);
+    };
+    let operation = operation_body(&submission.command).ok_or(DispatchError::UnsupportedStop)?;
     let operation_id = OperationId::new(format!("totum.op.{command_id}")).map_err(|_| {
         DispatchError::InvalidOperationId {
             command_id: command_id.clone(),
@@ -918,6 +1222,64 @@ pub fn dispatch_to(
                 }
                 Err(error) => return Err(DispatchError::Host(error)),
             }
+        }
+    }
+
+    Ok(commands
+        .get(&command_id)
+        .expect("comando registrato")
+        .receipt(&command_id))
+}
+
+/// Consegna all'adapter un avvio di sessione autorizzato (N3, AD-059).
+///
+/// La registrazione — `accepted`, oppure `expired` se la scadenza è già
+/// passata — è journalata prima dell'operazione, come per le decisioni, e un
+/// comando già registrato non produce una seconda consegna. Poi l'host
+/// invia il `sessionStart` con il `cwd` risolto dall'hub e attende al più i
+/// due secondi di sempre `operationAccepted` oppure `operationRejected`:
+/// `dispatched` oppure `rejected`, journalati. L'esito non si attende: arriva
+/// più tardi come `sessionStartResult` e chiude il comando altrove. Un errore
+/// dell'host in questa attesa lascia il comando `accepted`: la
+/// riconciliazione all'avvio lo chiuderà come `cancelled`.
+pub fn start(
+    commands: &mut Commands,
+    journal: &mut Journal,
+    host: &mut AdapterHost,
+    authorization: &StartAuthorization,
+    start: StartSession,
+    cwd: &str,
+    now_unix_ms: u64,
+) -> Result<CommandReceipt, DispatchError> {
+    let outcome = commands.receive_start(authorization, start.clone(), now_unix_ms)?;
+    for event in &outcome.events {
+        append(journal, event)?;
+    }
+    let command_id = outcome.receipt.command_id.clone();
+    if outcome.idempotent || outcome.receipt.state != CommandState::Accepted {
+        return Ok(outcome.receipt);
+    }
+
+    let operation_id = OperationId::new(format!("totum.op.{command_id}")).map_err(|_| {
+        DispatchError::InvalidOperationId {
+            command_id: command_id.clone(),
+        }
+    })?;
+    let session_start = SessionStart {
+        operation_id: operation_id.clone(),
+        project_id: start.project_id,
+        cwd: cwd.to_owned(),
+        prompt: start.prompt,
+        expires_at_unix_ms: start.expires_at_unix_ms,
+    };
+    match host.session_start(session_start)? {
+        OperationResolution::Rejected(error) => {
+            let event = commands.mark_rejected(&command_id, error)?;
+            append(journal, &event)?;
+        }
+        OperationResolution::Accepted => {
+            let event = commands.mark_dispatched(&command_id, operation_id)?;
+            append(journal, &event)?;
         }
     }
 
@@ -965,7 +1327,9 @@ mod tests {
     use totum_contract::ids::RequestId;
     use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass, StructuredAction};
 
-    use crate::authz::{Authorizer, Grant, Policy, Provenance, RequestDraft};
+    use crate::authz::{Authorizer, Grant, Policy, Provenance, RequestDraft, StartDraft};
+    use crate::streaming::Destination;
+    use totum_contract::surface_b::ControllerAction;
 
     fn digest() -> ActionDigest {
         "0123456789abcdef0123456789abcdef"
@@ -1232,7 +1596,8 @@ mod tests {
             panic!("atteso un evento di accettazione");
         };
         assert_eq!(id, command_id("cmd.one"));
-        assert_eq!(submission.controller_id, None);
+        assert_eq!(submission.controller_id(), None);
+        assert!(!submission.is_start(), "una decisione non è un avvio");
         // Riscritto senza controller, il campo continua a non scriversi: il
         // documento resta byte per byte quello di prima.
         let event = CommandEvent::Accepted {
@@ -1248,7 +1613,7 @@ mod tests {
         // torna letto alla decodifica.
         let current = CommandEvent::Accepted {
             command_id: id.clone(),
-            submission: submission.of("controller-1"),
+            submission: submission.clone().of("controller-1"),
         };
         let encoded = encode(&current).expect("codifica");
         let document = String::from_utf8(encoded.clone()).expect("documento UTF-8");
@@ -1470,5 +1835,392 @@ mod tests {
             decode(&payload),
             Err(DispatchError::TooLarge { .. })
         ));
+    }
+
+    // --- avvio di una sessione (N3, AD-059) ---------------------------------
+
+    fn start_of(value: &str, prompt: &str) -> StartSession {
+        StartSession {
+            command_id: command_id(value),
+            product_id: "gemini-cli".parse().expect("prodotto"),
+            project_id: "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+            prompt: prompt.to_owned(),
+            confirmed: true,
+            expires_at_unix_ms: None,
+        }
+    }
+
+    /// Token di autorizzazione di un avvio, ottenuto dall'authorizer con il
+    /// grant del controller indicato: vale per `start_of(value, prompt)`.
+    fn start_token(controller: &str, value: &str, prompt: &str) -> StartAuthorization {
+        let authz = Authorizer::new(Policy::conservative());
+        let grant = Grant::new(controller, RiskClass::High)
+            .with_destination(Destination::hub())
+            .with_action(ControllerAction::StartSession);
+        authz
+            .authorize_start(
+                "ref.adapter",
+                &grant,
+                &StartDraft {
+                    command_id: command_id(value),
+                    product_id: "gemini-cli".parse().expect("prodotto"),
+                    project_id: "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+                    prompt_digest: prompt_digest(prompt),
+                },
+                true,
+            )
+            .expect("avvio autorizzato")
+    }
+
+    fn found(commands: &Commands, value: &str) -> CommandReceipt {
+        match commands.lookup(&command_id(value)).result {
+            CommandLookupOutcome::Found { receipt } => receipt,
+            CommandLookupOutcome::NotFound => panic!("command {value} must be registered"),
+        }
+    }
+
+    fn delivered(commands: &mut Commands, value: &str) {
+        commands
+            .mark_dispatched(
+                &command_id(value),
+                format!("totum.op.{value}").parse().expect("operazione"),
+            )
+            .expect("consegnato");
+    }
+
+    #[test]
+    fn a_start_walks_from_accepted_to_dispatched_to_resolved_with_its_session() {
+        let mut commands = Commands::new();
+        let receipt = commands
+            .receive_start(
+                &start_token("controller-1", "cmd.start-1", "Spiega cosa cambia"),
+                start_of("cmd.start-1", "Spiega cosa cambia"),
+                1_000,
+            )
+            .expect("avvio accettato")
+            .receipt;
+        assert_eq!(receipt.state, CommandState::Accepted);
+        assert!(receipt.session_id.is_none());
+
+        delivered(&mut commands, "cmd.start-1");
+        // Prima dell'esito la ricevuta non nomina alcuna sessione, e
+        // l'avvio è in corso per il suo controller e soltanto per lui.
+        let dispatched = found(&commands, "cmd.start-1");
+        assert_eq!(dispatched.state, CommandState::Dispatched);
+        assert!(dispatched.session_id.is_none());
+        assert!(commands.start_in_course("controller-1"));
+        assert!(!commands.start_in_course("controller-2"));
+
+        let session: SessionId = "totum.session.7".parse().expect("sessione");
+        commands
+            .mark_start_resolved(
+                &command_id("cmd.start-1"),
+                Some(session.clone()),
+                SessionStartOutcome::Started,
+            )
+            .expect("esito");
+        let receipt = found(&commands, "cmd.start-1");
+        assert_eq!(receipt.state, CommandState::Succeeded);
+        assert_eq!(
+            receipt.outcome,
+            Some(OperationOutcome::Succeeded { summary: None })
+        );
+        assert_eq!(receipt.session_id.as_ref(), Some(&session));
+        // Il comando concluso non è più un avvio in corso.
+        assert!(!commands.start_in_course("controller-1"));
+
+        // Un esito non può precedere la consegna, né seguire un altro esito.
+        commands
+            .receive_start(
+                &start_token("controller-2", "cmd.start-2", "Altro"),
+                start_of("cmd.start-2", "Altro"),
+                1_000,
+            )
+            .expect("secondo avvio");
+        assert!(matches!(
+            commands.mark_start_resolved(
+                &command_id("cmd.start-2"),
+                None,
+                SessionStartOutcome::Failed {
+                    error: ProtocolError::new(ErrorCode::AdapterFailure, false)
+                }
+            ),
+            Err(DispatchError::InvalidTransition {
+                state: CommandState::Accepted,
+                event: "startResolved"
+            })
+        ));
+        delivered(&mut commands, "cmd.start-2");
+        commands
+            .mark_start_resolved(
+                &command_id("cmd.start-2"),
+                None,
+                SessionStartOutcome::Failed {
+                    error: ProtocolError::new(ErrorCode::AdapterFailure, false),
+                },
+            )
+            .expect("esito");
+        assert!(matches!(
+            commands.mark_start_resolved(
+                &command_id("cmd.start-2"),
+                None,
+                SessionStartOutcome::Started
+            ),
+            Err(DispatchError::InvalidTransition {
+                state: CommandState::Failed,
+                event: "startResolved"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_failed_and_an_uncertain_start_close_the_command_with_the_declared_session() {
+        for (value, outcome, state) in [
+            (
+                "cmd.start-failed",
+                SessionStartOutcome::Failed {
+                    error: ProtocolError::new(ErrorCode::AdapterFailure, false),
+                },
+                CommandState::Failed,
+            ),
+            (
+                "cmd.start-uncertain",
+                SessionStartOutcome::OutcomeUnknown {
+                    reason: UnknownOutcomeReason::RuntimeUnobservable,
+                },
+                CommandState::OutcomeUnknown,
+            ),
+        ] {
+            let mut commands = Commands::new();
+            commands
+                .receive_start(
+                    &start_token("controller-1", value, "Spiega"),
+                    start_of(value, "Spiega"),
+                    1_000,
+                )
+                .expect("avvio accettato");
+            delivered(&mut commands, value);
+            assert!(commands.start_in_course("controller-1"));
+            assert!(!commands.start_in_course("controller-2"));
+            // La sessione che l'agente aveva creato si nomina anche con un
+            // esito non riuscito.
+            let session: SessionId = "totum.session.9".parse().expect("sessione");
+            commands
+                .mark_start_resolved(&command_id(value), Some(session.clone()), outcome)
+                .expect("esito");
+            let receipt = found(&commands, value);
+            assert_eq!(receipt.state, state);
+            assert!(receipt.outcome.is_some());
+            assert_eq!(receipt.session_id.as_ref(), Some(&session));
+            assert!(!commands.start_in_course("controller-1"));
+        }
+    }
+
+    #[test]
+    fn only_the_same_start_is_idempotent_and_ids_are_shared_with_decisions() {
+        let mut commands = Commands::new();
+        let token = start_token("controller-1", "cmd.start-1", "Spiega cosa cambia");
+        let first = commands
+            .receive_start(&token, start_of("cmd.start-1", "Spiega cosa cambia"), 1_000)
+            .expect("avvio accettato")
+            .receipt;
+        // Lo stesso prompt: stesso digest, stessa sottomissione.
+        let again = commands
+            .receive_start(&token, start_of("cmd.start-1", "Spiega cosa cambia"), 2_000)
+            .expect("ripetizione ammessa");
+        assert!(again.idempotent);
+        assert!(again.events.is_empty());
+        assert_eq!(again.receipt, first);
+        assert_eq!(commands.len(), 1);
+        // Un prompt diverso è un payload diverso: conflitto.
+        assert!(matches!(
+            commands.receive_start(&token, start_of("cmd.start-1", "Un altro prompt"), 2_000),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        // Un altro controller: conflitto, mai la ricevuta altrui.
+        assert!(matches!(
+            commands.receive_start(
+                &start_token("controller-2", "cmd.start-1", "Spiega cosa cambia"),
+                start_of("cmd.start-1", "Spiega cosa cambia"),
+                2_000
+            ),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            commands
+                .lookup_for("controller-2", &command_id("cmd.start-1"))
+                .result,
+            CommandLookupOutcome::NotFound
+        ));
+        // Il token di un altro comando non registra nulla.
+        assert!(matches!(
+            commands.receive_start(&token, start_of("cmd.start-9", "Spiega cosa cambia"), 2_000),
+            Err(DispatchError::AuthorizationMismatch)
+        ));
+        assert_eq!(commands.len(), 1);
+
+        // Gli identificatori sono condivisi con le decisioni: un avvio con
+        // l'identificativo di un comando registrato è un conflitto, in entrambe
+        // le direzioni, mentre ogni ripetizione legittima resta idempotente.
+        accepted(&mut commands, "cmd.decision");
+        assert!(matches!(
+            commands.registered_start(&start_of("cmd.decision", "Spiega"), "controller-1"),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        let mut decision = submit("cmd.start-1", None);
+        decision.session_id = session();
+        assert!(matches!(
+            commands.registered(&decision, "controller-1"),
+            Err(DispatchError::IdempotencyConflict)
+        ));
+        assert!(
+            commands
+                .registered(&submit("cmd.decision", None), "controller-1")
+                .is_ok_and(|found| found.is_some())
+        );
+        assert!(
+            commands
+                .registered_start(
+                    &start_of("cmd.start-1", "Spiega cosa cambia"),
+                    "controller-1"
+                )
+                .is_ok_and(|found| found.is_some())
+        );
+        assert_eq!(commands.len(), 2);
+    }
+
+    #[test]
+    fn an_expired_start_is_registered_without_an_operation() {
+        let mut commands = Commands::new();
+        let token = start_token("controller-1", "cmd.start-1", "Spiega");
+        let mut start = start_of("cmd.start-1", "Spiega");
+        start.expires_at_unix_ms = Some(500);
+        let outcome = commands
+            .receive_start(&token, start, 1_000)
+            .expect("scadenza registrata");
+        assert_eq!(outcome.receipt.state, CommandState::Expired);
+        assert_eq!(
+            outcome.receipt.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::RequestExpired)
+        );
+        assert!(outcome.receipt.session_id.is_none());
+        assert_eq!(outcome.events[0].name(), "expired");
+    }
+
+    #[test]
+    fn a_start_replays_and_the_decision_document_does_not_change() {
+        let mut live = Commands::new();
+        let token = start_token("controller-1", "cmd.start-1", "Spiega cosa cambia");
+        let mut journaled = vec![
+            live.receive_start(&token, start_of("cmd.start-1", "Spiega cosa cambia"), 1_000)
+                .expect("accettato")
+                .events
+                .remove(0),
+        ];
+        journaled.push(
+            live.mark_dispatched(
+                &command_id("cmd.start-1"),
+                "totum.op.cmd.start-1".parse().expect("operazione"),
+            )
+            .expect("consegnato"),
+        );
+        journaled.push(
+            live.mark_start_resolved(
+                &command_id("cmd.start-1"),
+                Some("totum.session.7".parse().expect("sessione")),
+                SessionStartOutcome::Started,
+            )
+            .expect("esito"),
+        );
+        // Un secondo avvio, concluso come incerto senza sessione.
+        journaled.extend(
+            live.receive_start(
+                &start_token("controller-2", "cmd.start-2", "Altro"),
+                start_of("cmd.start-2", "Altro"),
+                1_000,
+            )
+            .expect("accettato")
+            .events,
+        );
+        journaled.push(
+            live.mark_dispatched(
+                &command_id("cmd.start-2"),
+                "totum.op.cmd.start-2".parse().expect("operazione"),
+            )
+            .expect("consegnato"),
+        );
+        journaled.push(
+            live.mark_start_resolved(
+                &command_id("cmd.start-2"),
+                None,
+                SessionStartOutcome::OutcomeUnknown {
+                    reason: UnknownOutcomeReason::RuntimeUnobservable,
+                },
+            )
+            .expect("incerto"),
+        );
+
+        let mut replayed = Commands::new();
+        let mut texts = Vec::new();
+        for event in &journaled {
+            let payload = encode(event).expect("codifica");
+            texts.push(String::from_utf8(payload.clone()).expect("documento UTF-8"));
+            match decode(&payload).expect("decodifica") {
+                Decoded::Event(event) => replayed.apply(&event).expect("replay"),
+                Decoded::Foreign => panic!("un evento proprio è stato ignorato"),
+            }
+        }
+        assert_eq!(replayed, live);
+        // Nel journal non c'è il prompt: resta il suo digest.
+        let digest = prompt_digest("Spiega cosa cambia");
+        let document: serde_json::Value = serde_json::from_str(&texts[0]).expect("documento JSON");
+        assert_eq!(
+            document["event"]["submission"]["promptDigest"],
+            json_digest(&digest)
+        );
+        assert_eq!(document["event"]["submission"]["productId"], "gemini-cli");
+        assert!(document["event"]["submission"].get("prompt").is_none());
+        for text in &texts {
+            assert!(
+                !text.contains("Spiega") && !text.contains("Altro"),
+                "{text}"
+            );
+        }
+        let resolved: serde_json::Value = serde_json::from_str(&texts[2]).expect("documento JSON");
+        assert_eq!(resolved["event"]["kind"], "startResolved");
+        assert_eq!(resolved["event"]["sessionId"], "totum.session.7");
+        assert_eq!(resolved["event"]["outcome"]["outcome"], "started");
+        let uncertain: serde_json::Value = serde_json::from_str(&texts[5]).expect("documento JSON");
+        assert!(uncertain["event"].get("sessionId").is_none());
+        assert_eq!(
+            uncertain["event"]["outcome"]["reason"],
+            "runtimeUnobservable"
+        );
+
+        // La riconciliazione chiude ciò che era rimasto in corso.
+        let mut pending = Commands::new();
+        pending
+            .receive_start(
+                &start_token("controller-1", "cmd.start-3", "Spiega"),
+                start_of("cmd.start-3", "Spiega"),
+                1_000,
+            )
+            .expect("accettato");
+        delivered(&mut pending, "cmd.start-3");
+        assert!(pending.start_in_course("controller-1"));
+        assert_eq!(pending.reconcile().expect("riconciliazione").len(), 1);
+        assert_eq!(
+            pending
+                .get(&command_id("cmd.start-3"))
+                .map(|record| record.state()),
+            Some(CommandState::OutcomeUnknown)
+        );
+        assert!(!pending.start_in_course("controller-1"));
+    }
+
+    /// Un'azione come la scrive `serde_json`: gli identificativi opachi
+    /// viaggiano come testo.
+    fn json_digest(digest: &ActionDigest) -> serde_json::Value {
+        serde_json::Value::String(digest.as_str().to_owned())
     }
 }

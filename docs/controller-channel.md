@@ -223,6 +223,20 @@ nome del controller reale. Il modulo `channel::surface` ha due lati:
   stream. L'hub resta il solo proprietario di journal e stream: il modulo non
   introduce un secondo percorso di scrittura.
 
+Dal N3 ([AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller)) il
+canale accetta anche `startSession` e `listProjects`, soltanto a stream aperto
+e con le regole della conversazione di M3: l'avvio di una sessione ha come
+ricevuta `dispatched` oppure `rejected`, la vista della sessione nata arriva
+dal vivo come `sessionUpdate` a revisione zero — col `projectId` scelto e in
+modalità `managed` — e `commandLookup`, anche dopo una riconnessione, ritrova
+la ricevuta finale con il `sessionId`; `listProjects` riceve un `projectList`
+correlato con identificativi ed etichette, mai percorsi, vuoto per chi non ha
+l'azione. Una ricevuta di rifiuto dell'autorizzazione — `permissionDenied` con
+dettaglio `projectNotGranted`, `actionNotGranted`, `classAboveGrant` o
+`suspended` — non chiude la connessione; un `startSession` o un `listProjects`
+prima dello `streamOpen` la chiudono senza risposta. Tre prove in
+`src/channel/tests.rs` lo coprono con TLS reale e un adapter di prova.
+
 Riconoscimento e ricontrollo sono **letture** del registro
 (`administration::load_registry`): non occupano lo slot
 dell'amministrazione, che è singolo per radice, così più connessioni

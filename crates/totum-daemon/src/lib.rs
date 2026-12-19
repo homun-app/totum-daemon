@@ -100,8 +100,15 @@
 //! nel journal — e ai grant del registro le azioni concesse, con
 //! `controllers.json` allo schema 4 e gli schemi 2 e 3 riscritti in schema 4
 //! all'avvio; [`resident`] legge l'elenco dei progetti prima di aprire l'hub
-//! e un documento inutilizzabile ferma l'avvio. L'hub non usa ancora né
-//! l'elenco né le azioni: è N3.
+//! e un documento inutilizzabile ferma l'avvio. N3 (AD-059) li collega
+//! all'hub: [`hub`] riceve l'elenco con `HubOptions`, avvia una sessione per
+//! un controller che ha l'azione (`Hub::start_session`), risponde a
+//! `listProjects` (`Hub::list_projects`) e applica l'esito asincrono che
+//! [`adapter_host`] consegna come `AdapterEvent::SessionStartResult`;
+//! [`authz`] vi aggiunge le azioni nel grant e `authorize_start`,
+//! [`command_dispatch`] la sottomissione di un avvio con il solo digest del
+//! prompt, [`registry`] l'evento `SessionDeclared`, e [`controller`] e
+//! [`channel`] accettano `startSession` e `listProjects` a stream aperto.
 
 pub mod adapter_host;
 pub mod administration;

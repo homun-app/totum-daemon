@@ -56,6 +56,22 @@
 //! dell'avvio residente di un adapter di prodotto con `adapters.json` schema 2,
 //! senza un adapter di prodotto pubblico: gli argomenti arrivano dal file.
 //!
+//! La modalità `start [registro]` serve alle prove di N3 (AD-059): l'hello e i
+//! runtime dichiarano `startTask` e la discovery è quella di `normal`, ma
+//! l'adapter risponde a un `sessionStart`. Il comportamento dipende dalla
+//! cartella dell'operazione, riconosciuta dal nome dell'ultima cartella di
+//! `cwd` — perché l'identificativo di progetto dell'elenco locale è `prj.…` e
+//! non può essere scelto dalla prova: una cartella `proj.alpha`, o qualunque
+//! altra, riesce — accetta e conclude `started` con una sessione nuova in
+//! `working`, che al collegamento chiede un'approvazione —; `proj.refuse`
+//! risponde `operationRejected`; `proj.fail` conclude `failed` senza sessione;
+//! `proj.stray` conclude `started` nominando un altro progetto; `proj.slow`
+//! accetta e non conclude mai; `proj.uncertain` conclude con esito incerto;
+//! `proj.crash` accetta e poi esce. Con un registro, l'adapter vi scrive ogni
+//! `sessionStart` ricevuto, un documento per riga: è il secondo file che
+//! tocca, e serve alla prova per confrontare il `cwd` con quello dell'elenco
+//! senza che l'hub lo conservi.
+//!
 //! Dal M3.3 la modalità si può dichiarare anche col nome dell'eseguibile:
 //! `totum-reference-adapter-<modalità>` (con o senza `.exe`) è la modalità
 //! indicata, `totum-reference-adapter` senza suffisso è la predefinita e un
@@ -66,7 +82,9 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fs::OpenOptions;
 use std::io::{self, StdinLock, StdoutLock, Write};
+use std::path::Path;
 use std::process;
 use std::time::Duration;
 
@@ -77,6 +95,7 @@ use totum_contract::ids::{
     AdapterInstanceId, CapabilityId, ConversationId, ExecutionId, MessageId, OperationId,
     ProductId, ProjectId, RequestId, RuntimeInstanceId, SessionId, TechnicalSurfaceId,
 };
+
 use totum_contract::message::{AdapterMessage, AdminMessage, Body, Message};
 use totum_contract::surface_a::GetStatus;
 use totum_contract::surface_b::{ActionDigest, RequestKind, RiskClass, StructuredAction};
@@ -85,8 +104,8 @@ use totum_contract::surface_c::{
     DiscoveryResult, ExecutionRef, Operation, OperationAccepted, OperationBody, OperationOutcome,
     OperationRejected, OperationResult, Pong, ProjectDescriptor, RequestRaised, RequestResolution,
     RequestResolved, RuntimeInstance, RuntimeState, SessionDescriptor, SessionEvent,
-    SessionEventKind, SessionMode, SessionState, UnavailableCapability,
-    UnavailableCapabilityReason, UnknownOutcomeReason,
+    SessionEventKind, SessionMode, SessionStart, SessionStartOutcome, SessionStartResult,
+    SessionState, UnavailableCapability, UnavailableCapabilityReason, UnknownOutcomeReason,
 };
 use totum_contract::version::{
     ADAPTER_SUPPORTED_RANGE, ADAPTER_SURFACE_VERSION, ADMIN_SURFACE_VERSION, ProtocolRange, Version,
@@ -119,6 +138,28 @@ const LATE_DECLARED_CAPABILITIES: &[&str] = &[
 
 /// La sola sessione delle modalità `late-prepared` di M5.1.
 const LATE_SESSION: &str = "sess.late";
+
+/// Capability dichiarate dalla sessione nata da un avvio (N3, AD-059): non
+/// dichiara `startTask`, che è del runtime, e riceve e decide come una
+/// sessione preparata da Totum.
+const STARTED_CAPABILITIES: &[&str] = &[
+    "readStatus",
+    "receiveApproval",
+    "decideApproval",
+    "receiveInput",
+    "reply",
+    "stop",
+];
+
+/// Ciò che la sessione nata da un avvio non sa fare, col motivo di AD-027.
+const STARTED_UNAVAILABLE: &[&str] = &[
+    "readTimeline",
+    "readFiles",
+    "readDiff",
+    "pause",
+    "resume",
+    "retry",
+];
 
 /// Avvisi che `hint-before-pong` manda prima di ogni pong: più avvisi
 /// ravvicinati devono fondersi, nell'hub, in una sola discovery.
@@ -164,6 +205,7 @@ const MODES: &[&str] = &[
     "hint-before-pong",
     "hint-on-operation",
     "late-effect",
+    "start",
 ];
 
 /// Modalità deducibile dal nome dell'eseguibile.
@@ -227,6 +269,7 @@ fn main() {
     } else {
         None
     };
+    let start_log = if mode == "start" { args.next() } else { None };
     let declared = if mode == "declared" {
         match (args.next(), args.next()) {
             (Some(product), Some(surface)) => Some((product, surface)),
@@ -241,7 +284,7 @@ fn main() {
     let declared = declared
         .as_ref()
         .map(|(product, surface)| (product.as_str(), surface.as_str()));
-    match run(&mode, marker.as_deref(), declared) {
+    match run(&mode, marker.as_deref(), declared, start_log.as_deref()) {
         Ok(()) => {}
         Err(error) => {
             eprintln!("reference adapter: {error}");
@@ -250,20 +293,25 @@ fn main() {
     }
 }
 
-fn run(mode: &str, marker: Option<&str>, declared: Option<(&str, &str)>) -> Result<(), Failure> {
+fn run(
+    mode: &str,
+    marker: Option<&str>,
+    declared: Option<(&str, &str)>,
+    start_log: Option<&str>,
+) -> Result<(), Failure> {
     match mode {
         "exit-once" => {
             let marker = marker.ok_or("exit-once richiede il percorso del marcatore")?;
-            serve("normal", create_marker(marker)?, declared)
+            serve("normal", create_marker(marker)?, declared, None)
         }
         "incompatible-major" | "foreign-product" => hello_then_wait(mode, declared),
-        "declared" => serve("normal", false, declared),
+        "declared" => serve("normal", false, declared, None),
         "crash-before-hello" => process::exit(9),
         "admin-message" => admin_message(),
         "garbage" | "oversized" | "truncated" => emit_hostile_frame(mode),
         // Ogni altra modalità nota parla con l'hub dal primo messaggio, con
         // le varianti di guasto delle prove.
-        other if MODES.contains(&other) => serve(other, false, declared),
+        other if MODES.contains(&other) => serve(other, false, declared, start_log),
         other => {
             eprintln!("reference adapter: unknown mode `{other}`");
             process::exit(2);
@@ -345,11 +393,13 @@ impl Peer {
         Ok(())
     }
 
-    fn receive(&mut self) -> Result<AdapterMessage, Failure> {
+    /// Legge il prossimo messaggio dell'hub, con il suo envelope: serve alle
+    /// modalità che registrano ciò che ricevono.
+    fn receive(&mut self) -> Result<Message, Failure> {
         let document = read_frame(&mut self.reader)?;
         let message = totum_contract::decode(&document)?;
         match message.body {
-            Body::Adapter(body) => Ok(body),
+            Body::Adapter(_) => Ok(message),
             Body::Admin(_) => Err("admin-surface message on the adapter channel".into()),
             Body::Controller(_) => Err("controller-surface message on the adapter channel".into()),
         }
@@ -406,6 +456,13 @@ fn prepares_late(mode: &str) -> bool {
 /// Capability dichiarate dall'adapter. Nelle modalità con richieste si aggiunge
 /// `receiveInput`; nelle modalità `late-prepared` sono le quattro di
 /// [`LATE_DECLARED_CAPABILITIES`]; in `normal` l'elenco non cambia.
+/// Vero nella modalità `start` (N3, AD-059): l'hello e i runtime dichiarano
+/// `startTask`, la sessione nata chiede un'approvazione al collegamento e il
+/// processo risponde a un `sessionStart`.
+fn starts(mode: &str) -> bool {
+    mode == "start"
+}
+
 fn declared_capabilities(mode: &str) -> Vec<CapabilityId> {
     if prepares_late(mode) {
         return LATE_DECLARED_CAPABILITIES
@@ -419,6 +476,10 @@ fn declared_capabilities(mode: &str) -> Vec<CapabilityId> {
         .collect();
     if raises_requests(mode) {
         capabilities.push(ident::<CapabilityId>("receiveInput"));
+    }
+    if starts(mode) {
+        capabilities.push(ident::<CapabilityId>("receiveInput"));
+        capabilities.push(ident::<CapabilityId>("startTask"));
     }
     capabilities
 }
@@ -471,6 +532,7 @@ fn serve(
     mode: &str,
     exit_after_first_ping: bool,
     declared: Option<(&str, &str)>,
+    start_log: Option<&str>,
 ) -> Result<(), Failure> {
     if mode == "silent" {
         loop {
@@ -492,7 +554,10 @@ fn serve(
     }
 
     let hub = match peer.receive()? {
-        AdapterMessage::HubHello(hub) => hub,
+        Message {
+            body: Body::Adapter(AdapterMessage::HubHello(hub)),
+            ..
+        } => hub,
         _ => return Err("the first hub message must be hubHello".into()),
     };
     hello.verify_hub_hello(&hub)?;
@@ -504,6 +569,8 @@ fn serve(
     let mut discoveries = DiscoveryState {
         served: 0,
         prepared: false,
+        started: Vec::new(),
+        index: 0,
     };
     // In M5.1 la richiesta di `sess.late` si segnala una sola volta per processo.
     let mut late_request_sent = false;
@@ -520,7 +587,18 @@ fn serve(
             }
             Err(error) => return Err(error),
         };
-        match message {
+        // Un avvio di sessione (N3): il registro della prova riceve il
+        // documento com'è arrivato, poi la risposta dipende dalla cartella.
+        if let Body::Adapter(AdapterMessage::SessionStart(ref start)) = message.body {
+            let start = start.clone();
+            handle_session_start(&mut peer, &message, start, start_log, &mut discoveries)?;
+            continue;
+        }
+        let body = match message.body {
+            Body::Adapter(body) => body,
+            other => return Err(format!("unexpected hub message: {other:?}").into()),
+        };
+        match body {
             AdapterMessage::Discover(discover) => {
                 discoveries.served += 1;
                 peer.send(AdapterMessage::DiscoveryResult(discovery(
@@ -557,6 +635,41 @@ fn serve(
                             mode: None,
                         },
                     })?;
+                } else if starts(mode)
+                    && discoveries
+                        .started
+                        .iter()
+                        .any(|session| session.session_id == attach.session_id)
+                {
+                    // N3: la sessione nata da un avvio, al collegamento, passa
+                    // in `approval` e poco dopo chiede un'approvazione, che
+                    // il controller decide come per ogni altra sessione.
+                    peer.send(AdapterMessage::SessionEvent(SessionEvent {
+                        session_id: attach.session_id.clone(),
+                        revision: 1,
+                        event: SessionEventKind::Updated {
+                            state: SessionState::Approval,
+                            mode: None,
+                        },
+                    }))?;
+                    let request_id = attach
+                        .session_id
+                        .as_str()
+                        .strip_prefix("sess.")
+                        .unwrap_or("started");
+                    peer.send(AdapterMessage::RequestRaised(RequestRaised {
+                        session_id: attach.session_id.clone(),
+                        session_revision: 1,
+                        request_id: ident::<RequestId>(&format!("req.{request_id}")),
+                        kind: RequestKind::Approval,
+                        action: StructuredAction {
+                            description: "Run the synthetic started test command".to_owned(),
+                            digest: ident::<ActionDigest>(REQUEST_DIGEST),
+                        },
+                        explanation: None,
+                        expires_at_unix_ms: None,
+                        reported_risk: None,
+                    }))?;
                 } else {
                     for event in events_after_attach(mode, &attach) {
                         peer.send(AdapterMessage::SessionEvent(event))?;
@@ -616,13 +729,18 @@ struct DiscoveryState {
     /// Nelle modalità `late-prepared` di M5.1: `sess.late` è stata collegata
     /// e da ora ogni discovery la dichiara pronta a ricevere approvazioni.
     prepared: bool,
+    /// Le sessioni nate da un avvio (N3, AD-059): ogni discovery successiva
+    /// le ridichiara finché vivono, così restano nel catalogo.
+    started: Vec<SessionDescriptor>,
+    /// Numero dell'ultima sessione nata da un avvio.
+    index: u64,
 }
 
 fn discovery(mode: &str, request: &Discover, state: &DiscoveryState) -> DiscoveryResult {
     if prepares_late(mode) {
         return late_discovery(request, state.prepared);
     }
-    DiscoveryResult {
+    let mut result = DiscoveryResult {
         discovery_id: request.discovery_id.clone(),
         runtimes: vec![
             RuntimeInstance {
@@ -631,13 +749,7 @@ fn discovery(mode: &str, request: &Discover, state: &DiscoveryState) -> Discover
                 technical_surface_id: ident::<TechnicalSurfaceId>(SURFACE),
                 runtime_version: ADAPTER_VERSION.to_owned(),
                 state: RuntimeState::Available,
-                declared_capabilities: vec![
-                    ident::<CapabilityId>("discoverSessions"),
-                    ident::<CapabilityId>("readStatus"),
-                    ident::<CapabilityId>("receiveApproval"),
-                    ident::<CapabilityId>("decideApproval"),
-                    ident::<CapabilityId>("stop"),
-                ],
+                declared_capabilities: approval_runtime_capabilities(mode),
             },
             RuntimeInstance {
                 runtime_id: ident::<RuntimeInstanceId>("rt.beta"),
@@ -713,7 +825,25 @@ fn discovery(mode: &str, request: &Discover, state: &DiscoveryState) -> Discover
                 unavailable_capabilities: Vec::new(),
             },
         ],
+    };
+    // N3: le sessioni nate da un avvio sono dichiarate finché vivono, così una
+    // discovery successiva non le lascia `offline`; con loro i progetti
+    // dell'operazione, che il contratto pretende nell'elenco, senza etichetta
+    // perché quella del telefono viene dall'elenco locale e non dal catalogo.
+    for session in &state.started {
+        if !result
+            .projects
+            .iter()
+            .any(|project| project.project_id == session.project_id)
+        {
+            result.projects.push(ProjectDescriptor {
+                project_id: session.project_id.clone(),
+                label: None,
+            });
+        }
+        result.sessions.push(session.clone());
     }
+    result
 }
 
 /// La discovery delle modalità `late-prepared` di M5.1: una sola sessione,
@@ -784,6 +914,113 @@ fn late_discovery(request: &Discover, prepared: bool) -> DiscoveryResult {
     }
 }
 
+/// Il descrittore della sessione nata da un avvio (N3, AD-059): l'esecuzione
+/// `index` sul runtime `rt.alpha`, nel progetto indicato, in modalità
+/// `managed` e al lavoro dalla revisione zero.
+fn started_descriptor(index: u64, project_id: ProjectId) -> SessionDescriptor {
+    SessionDescriptor {
+        session_id: ident::<SessionId>(&format!("sess.started.{index}")),
+        project_id,
+        runtime_id: ident::<RuntimeInstanceId>("rt.alpha"),
+        mode: SessionMode::Managed,
+        state: SessionState::Working,
+        conversation: ConversationRef {
+            conversation_id: ident::<ConversationId>(&format!("conv.started.{index}")),
+        },
+        execution: ExecutionRef {
+            execution_id: ident::<ExecutionId>(&format!("exec.started.{index}")),
+        },
+        declared_capabilities: STARTED_CAPABILITIES
+            .iter()
+            .map(|capability| ident::<CapabilityId>(capability))
+            .collect(),
+        unavailable_capabilities: STARTED_UNAVAILABLE
+            .iter()
+            .map(|capability| UnavailableCapability {
+                capability: ident::<CapabilityId>(capability),
+                reason: UnavailableCapabilityReason::NotImplemented,
+            })
+            .collect(),
+    }
+}
+
+/// Servisce un avvio di sessione (N3, AD-059). Con un registro, l'adapter vi
+/// scrive il `sessionStart` ricevuto, un documento per riga. Entro i due
+/// secondi risponde `operationAccepted` oppure `operationRejected`; l'esito
+/// segue subito dopo, salvo `proj.slow`. Il comportamento dipende
+/// dall'ultima cartella di `cwd`: vedi il modulo.
+fn handle_session_start(
+    peer: &mut Peer,
+    message: &Message,
+    start: SessionStart,
+    start_log: Option<&str>,
+    state: &mut DiscoveryState,
+) -> Result<(), Failure> {
+    if let Some(path) = start_log {
+        let document = totum_contract::encode(message)?;
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(file, "{document}")?;
+    }
+    let folder = Path::new(&start.cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let SessionStart {
+        operation_id,
+        project_id,
+        ..
+    } = start;
+    if folder == "proj.refuse" {
+        // Come un adapter che trova `cwd` fuori dalla propria radice
+        // osservata: nulla è stato creato, e il dettaglio non nomina il
+        // percorso.
+        return peer.send(AdapterMessage::OperationRejected(OperationRejected {
+            operation_id,
+            error: ProtocolError::invalid_payload("cwd is outside the observed root"),
+        }));
+    }
+    peer.send(AdapterMessage::OperationAccepted(OperationAccepted {
+        operation_id: operation_id.clone(),
+    }))?;
+    if folder == "proj.crash" {
+        process::exit(9);
+    }
+    // L'esito segue subito dopo l'accettazione, con la sessione quando ne
+    // nasce una. `proj.stray` conclude `started` nominando un altro progetto;
+    // ogni altra cartella riesce col progetto dell'operazione.
+    let (outcome, session) = match folder {
+        "proj.slow" => return Ok(()),
+        "proj.fail" => (
+            SessionStartOutcome::Failed {
+                error: ProtocolError::new(ErrorCode::AdapterFailure, false),
+            },
+            None,
+        ),
+        "proj.uncertain" => (
+            SessionStartOutcome::OutcomeUnknown {
+                reason: UnknownOutcomeReason::RuntimeUnobservable,
+            },
+            None,
+        ),
+        _ => {
+            let project = if folder == "proj.stray" {
+                ident::<ProjectId>("proj.other")
+            } else {
+                project_id
+            };
+            state.index += 1;
+            let descriptor = started_descriptor(state.index, project);
+            state.started.push(descriptor.clone());
+            (SessionStartOutcome::Started, Some(Box::new(descriptor)))
+        }
+    };
+    peer.send(AdapterMessage::SessionStartResult(SessionStartResult {
+        operation_id,
+        outcome,
+        session,
+    }))
+}
+
 /// Un avviso di discovery per le sessioni indicate.
 fn discovery_hint(session_ids: &[&str]) -> DiscoveryHint {
     DiscoveryHint {
@@ -825,6 +1062,40 @@ fn input_runtime_capabilities(mode: &str) -> Vec<CapabilityId> {
         &["discoverSessions", "readStatus", "reply", "receiveInput"]
     } else {
         &["discoverSessions", "readStatus", "reply"]
+    };
+    let mut capabilities: Vec<CapabilityId> = names
+        .iter()
+        .map(|name| ident::<CapabilityId>(name))
+        .collect();
+    if starts(mode) {
+        capabilities.push(ident::<CapabilityId>("startTask"));
+    }
+    capabilities
+}
+
+/// Capability di `rt.alpha`, il runtime che in `start` crea le sessioni: in
+/// quella modalità riceve e decide approvazioni, risponde a input, si ferma
+/// e avvia sessioni; nelle altre è quella di `normal`.
+fn approval_runtime_capabilities(mode: &str) -> Vec<CapabilityId> {
+    let names: &[&str] = if starts(mode) {
+        &[
+            "discoverSessions",
+            "readStatus",
+            "receiveApproval",
+            "decideApproval",
+            "receiveInput",
+            "reply",
+            "stop",
+            "startTask",
+        ]
+    } else {
+        &[
+            "discoverSessions",
+            "readStatus",
+            "receiveApproval",
+            "decideApproval",
+            "stop",
+        ]
     };
     names
         .iter()

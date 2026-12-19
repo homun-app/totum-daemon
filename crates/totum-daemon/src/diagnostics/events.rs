@@ -99,6 +99,31 @@ pub enum Event {
     /// Modifica amministrativa applicata: abilitazione, disabilitazione,
     /// grant, policy, canale o — da N2 — elenco dei progetti.
     AdminChanged(Change),
+    /// Una sessione è nata da un avvio dal controller e il primo prompt è
+    /// stato preso in carico (N3, AD-059).
+    SessionStarted(SessionStart),
+    /// Un avvio dal controller è concluso con un fallimento certo (N3).
+    SessionStartFailed(SessionStart),
+    /// Un avvio dal controller è concluso con esito incerto: dichiarato
+    /// dall'adapter, per una violazione di provenienza o per la perdita
+    /// dell'adapter con l'avvio in corso (N3).
+    SessionStartUncertain(SessionStart),
+}
+
+/// Identificativi di un avvio di sessione dal controller (N3, AD-059): chi
+/// ha avviato, l'adapter, il progetto dell'elenco e la sessione, se è nata.
+/// Mai il percorso della cartella né il prompt, che non hanno un posto nel
+/// record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStart {
+    /// Identificativo opaco del controller nel registro.
+    pub controller: String,
+    /// Nome dell'adapter nella tabella chiusa.
+    pub adapter: String,
+    /// Identificativo `prj.…` del progetto nell'elenco.
+    pub project: String,
+    /// Identificatore Totum della sessione, quando l'esito ne dichiara una.
+    pub session: Option<String>,
 }
 
 /// Ciò che una modifica amministrativa ha cambiato. Gli identificativi sono
@@ -122,7 +147,7 @@ pub enum Change {
 
 impl Event {
     /// Un evento per ogni codice della tabella di D16, senza identificativi.
-    pub const ALL: [Event; 19] = [
+    pub const ALL: [Event; 22] = [
         Event::Started,
         Event::Stopped,
         Event::StopRequested,
@@ -142,6 +167,24 @@ impl Event {
         Event::PairingConfirmed(String::new()),
         Event::PairingDeclined,
         Event::PairingExpired,
+        Event::SessionStarted(SessionStart {
+            controller: String::new(),
+            adapter: String::new(),
+            project: String::new(),
+            session: None,
+        }),
+        Event::SessionStartFailed(SessionStart {
+            controller: String::new(),
+            adapter: String::new(),
+            project: String::new(),
+            session: None,
+        }),
+        Event::SessionStartUncertain(SessionStart {
+            controller: String::new(),
+            adapter: String::new(),
+            project: String::new(),
+            session: None,
+        }),
     ];
 
     pub const STARTED: &'static str = "daemon.started";
@@ -164,9 +207,12 @@ impl Event {
     pub const PAIRING_DECLINED: &'static str = "pairing.declined";
     pub const PAIRING_EXPIRED: &'static str = "pairing.expired";
     pub const ADMIN_CHANGED: &'static str = "admin.changed";
+    pub const SESSION_STARTED: &'static str = "session.started";
+    pub const SESSION_START_FAILED: &'static str = "session.start_failed";
+    pub const SESSION_START_UNCERTAIN: &'static str = "session.start_uncertain";
 
     /// I codici della tabella, per chi li confronta con un record letto.
-    pub const CODES: [&'static str; 19] = [
+    pub const CODES: [&'static str; 22] = [
         Self::STARTED,
         Self::STOPPED,
         Self::STOP_REQUESTED,
@@ -186,6 +232,9 @@ impl Event {
         Self::PAIRING_CONFIRMED,
         Self::PAIRING_DECLINED,
         Self::PAIRING_EXPIRED,
+        Self::SESSION_STARTED,
+        Self::SESSION_START_FAILED,
+        Self::SESSION_START_UNCERTAIN,
     ];
 
     /// Il codice stabile, come compare nel record.
@@ -211,13 +260,20 @@ impl Event {
             Self::PairingDeclined => Self::PAIRING_DECLINED,
             Self::PairingExpired => Self::PAIRING_EXPIRED,
             Self::AdminChanged(_) => Self::ADMIN_CHANGED,
+            Self::SessionStarted(_) => Self::SESSION_STARTED,
+            Self::SessionStartFailed(_) => Self::SESSION_START_FAILED,
+            Self::SessionStartUncertain(_) => Self::SESSION_START_UNCERTAIN,
         }
     }
 
     /// Il livello fissato dalla tabella.
     pub fn level(&self) -> Level {
         match self {
-            Self::AdapterExited(_) | Self::AdapterBackoff(_) | Self::UncleanStop => Level::Warn,
+            Self::AdapterExited(_)
+            | Self::AdapterBackoff(_)
+            | Self::UncleanStop
+            | Self::SessionStartFailed(_)
+            | Self::SessionStartUncertain(_) => Level::Warn,
             Self::Fatal | Self::JournalWriteFailed | Self::ChannelBindFailed => Level::Error,
             _ => Level::Info,
         }
@@ -230,6 +286,23 @@ impl Event {
     /// è rifiutato qui, prima di toccare il file.
     pub fn record(&self) -> Result<Record, DiagnosticsError> {
         let mut record = Record::new(self.level(), LogCode::new(self.code())?);
+        // Un avvio di sessione (N3) porta fino a quattro identificativi, uno
+        // per campo: controller, adapter, progetto e — se è nata — la sessione.
+        // Un identificativo fuori formato è rifiutato prima di toccare il file:
+        // un percorso o un prompt non possono diventare un record.
+        if let Self::SessionStarted(start)
+        | Self::SessionStartFailed(start)
+        | Self::SessionStartUncertain(start) = self
+        {
+            let record = record
+                .with_controller(Id::new(start.controller.clone())?)
+                .with_adapter(Id::new(start.adapter.clone())?)
+                .with_project(Id::new(start.project.clone())?);
+            return Ok(match &start.session {
+                Some(session) => record.with_session(Id::new(session.clone())?),
+                None => record,
+            });
+        }
         let (field, value) = match self {
             Self::AdapterStarted(name)
             | Self::AdapterReady(name)
@@ -809,6 +882,20 @@ mod tests {
         }
     }
 
+    /// Un avvio con tutti gli identificativi, come lo produce l'hub.
+    fn session_start() -> SessionStart {
+        SessionStart {
+            controller: "aa".repeat(16),
+            adapter: "reference".to_owned(),
+            project: "prj.5e1d9c4b7a3028f6".to_owned(),
+            session: Some("totum.session.4".to_owned()),
+        }
+    }
+
+    fn started(start: &SessionStart) -> Event {
+        Event::SessionStarted(start.clone())
+    }
+
     #[test]
     fn every_code_of_the_table_is_a_valid_log_code_with_its_level_and_identifier() {
         let mut codes = std::collections::BTreeSet::new();
@@ -849,13 +936,16 @@ mod tests {
                             | Event::ControllerRevoked(_)
                             | Event::PairingConfirmed(_)
                             | Event::AdminChanged(_)
+                            | Event::SessionStarted(_)
+                            | Event::SessionStartFailed(_)
+                            | Event::SessionStartUncertain(_)
                     ),
                     "{code}: rifiutato senza un identificativo da portare"
                 ),
                 Err(error) => panic!("{code}: {error}"),
             }
         }
-        assert_eq!(codes.len(), 19);
+        assert_eq!(codes.len(), 22);
 
         // Livelli e identificativi sono quelli della tabella.
         for (event, level) in [
@@ -894,9 +984,51 @@ mod tests {
                 Event::PairingConfirmed("local-test".to_owned()),
                 Level::Info,
             ),
+            (started(&session_start()), Level::Info),
+            (Event::SessionStartFailed(session_start()), Level::Warn),
+            (Event::SessionStartUncertain(session_start()), Level::Warn),
         ] {
             assert_eq!(event.level(), level, "{}", event.code());
         }
+
+        // N3: l'avvio nomina controller, adapter, progetto e sessione, ciascuno
+        // nel proprio campo, e non ammette un percorso o un prompt al posto di
+        // un identificativo.
+        for event in [
+            Event::SessionStarted(session_start()),
+            Event::SessionStartFailed(session_start()),
+            Event::SessionStartUncertain(session_start()),
+        ] {
+            let record = event.record().expect("record");
+            assert_eq!(
+                record.controller().map(Id::as_str),
+                Some("aa".repeat(16).as_str())
+            );
+            assert_eq!(record.adapter().map(Id::as_str), Some("reference"));
+            assert_eq!(
+                record.project().map(Id::as_str),
+                Some("prj.5e1d9c4b7a3028f6")
+            );
+            assert_eq!(record.session().map(Id::as_str), Some("totum.session.4"));
+            assert!(record.request().is_none(), "{}", event.code());
+        }
+        let mut without_session = session_start();
+        without_session.session = None;
+        let record = Event::SessionStartUncertain(without_session.clone())
+            .record()
+            .expect("record");
+        assert!(record.session().is_none());
+        without_session.project = "/Users/x/totum-daemon".to_owned();
+        assert!(matches!(
+            Event::SessionStarted(without_session.clone()).record(),
+            Err(DiagnosticsError::InvalidId)
+        ));
+        let mut prompted = session_start();
+        prompted.controller = "Spiega cosa cambia in questa branch.".to_owned();
+        assert!(matches!(
+            Event::SessionStartFailed(prompted).record(),
+            Err(DiagnosticsError::InvalidId)
+        ));
 
         for name in ["reference", "claude-code", "zcode"] {
             for event in [

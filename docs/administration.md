@@ -238,8 +238,10 @@ l'amministrazione locale; il file assente significa nessun progetto.
   o di schema futuro, ferma l'avvio del daemon con codice 1 e un messaggio che
   nomina `projects.json`, come `adapters.json`: non viene mai riparato né
   interpretato con valori predefiniti. Il daemon lo legge all'avvio, prima
-  dell'hub; risolvere un identificativo in un percorso per `sessionStart` è
-  N3.
+  dell'hub; dal N3 ([AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller))
+  l'elenco letto è consegnato all'hub all'apertura, che ne resta l'unico
+  proprietario e risolve da lì il `cwd` di un `sessionStart`, così una modifica
+  vale dal riavvio.
 - **Il percorso non sale mai.** Sulla superficie B ci sono soltanto
   `projectId` ed etichetta; nel journal e nei log soltanto l'identificativo.
   `totum projects list` è l'unica sede che lo mostra, sul computer dell'utente.

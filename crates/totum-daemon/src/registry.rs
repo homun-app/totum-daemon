@@ -24,8 +24,17 @@
 //! resta identico, perché applicare lo snapshot che non ha cambiato nulla non
 //! cambierebbe nulla nemmeno al replay.
 //!
+//! Un avvio di sessione dal controller (N3, AD-059) apprende la sessione
+//! nata dal descrittore del suo risultato, con il quarto evento del dominio,
+//! `RegistryEvent::SessionDeclared`: [`Registry::declare_session`] crea la
+//! sessione — e con lei progetto e runtime, se mancano — senza toccare le
+//! altre; se una discovery l'ha già dichiarata non cambia nulla e non si
+//! scrive. Anche questo evento viaggia nello stesso documento e con lo stesso
+//! schema, e il replay applica la stessa transizione.
+//!
 //! Non invia comandi, non legge file e non conosce policy o grant.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -191,6 +200,21 @@ pub enum RegistryEvent {
     /// L'adapter è stato perso: le sue sessioni non concluse passano a
     /// `unknown` e la loro revisione d'origine si azzera.
     AdapterLost { adapter_instance_id: String },
+    /// Una sessione nata da un avvio (N3, AD-059): il descrittore del
+    /// risultato la crea, con l'identificativo di progetto dell'elenco che
+    /// l'operazione portava. `runtime` e `project` sono presenti soltanto
+    /// quando il catalogo non li aveva e l'evento li ha creati. I corpi più
+    /// grandi stanno dietro un puntatore, come il descrittore del contratto:
+    /// sul filo del journal non cambia nulla.
+    SessionDeclared {
+        adapter: AdapterIdentity,
+        adapter_capabilities: Vec<CapabilityId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<Box<RuntimeSnapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSnapshot>,
+        session: Box<SessionSnapshot>,
+    },
 }
 
 /// Differenza di sessione normalizzata e serializzabile.
@@ -667,8 +691,178 @@ impl Registry {
             } => {
                 self.apply_loss(&adapter_instance_id);
             }
+            RegistryEvent::SessionDeclared {
+                adapter,
+                adapter_capabilities,
+                runtime,
+                project,
+                session,
+            } => {
+                self.apply_declared(
+                    &adapter,
+                    &adapter_capabilities,
+                    runtime.as_deref(),
+                    project.as_ref(),
+                    &session,
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Una sessione che il catalogo apprende da un `sessionStartResult` (N3,
+    /// AD-059): il descrittore del risultato la crea — con il progetto e il
+    /// runtime, se mancano — senza toccare le altre sessioni dell'adapter.
+    ///
+    /// Restituisce l'identificativo Totum della sessione e l'evento da
+    /// journalare, oppure `None` quando il catalogo conosce già quella
+    /// esecuzione: in quel caso non cambia nulla e non si scrive, come per una
+    /// discovery identica. Che il descrittore sia coerente con l'operazione
+    /// lo ha già verificato l'hub, che solo conosce l'operazione.
+    pub fn declare_session(
+        &mut self,
+        adapter: AdapterIdentity,
+        adapter_capabilities: Vec<CapabilityId>,
+        runtime: RuntimeSnapshot,
+        project: ProjectSnapshot,
+        session: SessionSnapshot,
+    ) -> (TotumSessionId, Option<RegistryEvent>) {
+        let key = ProviderKey {
+            adapter_instance_id: adapter.adapter_instance_id.clone(),
+            runtime_id: session.runtime_id.clone(),
+            session_id: session.session_id.clone(),
+            execution_id: session.execution_id.clone(),
+        };
+        if let Some(known) = self.by_provider.get(&key) {
+            return (known.clone(), None);
+        }
+        let instance = adapter.adapter_instance_id.as_str();
+        // Runtime e progetto entrano nell'evento soltanto se mancavano: al
+        // replay l'evento li crea nello stesso ordine.
+        let runtime = (!self
+            .runtimes
+            .contains_key(&(instance.to_owned(), runtime.runtime_id.clone())))
+        .then_some(runtime);
+        let project = (!self
+            .projects
+            .contains_key(&(instance.to_owned(), project.project_id.clone())))
+        .then_some(project);
+        self.apply_declared(
+            &adapter,
+            &adapter_capabilities,
+            runtime.as_ref(),
+            project.as_ref(),
+            &session,
+        );
+        let id = self
+            .by_provider
+            .get(&key)
+            .expect("the declared session is in the catalog")
+            .clone();
+        (
+            id,
+            Some(RegistryEvent::SessionDeclared {
+                adapter,
+                adapter_capabilities,
+                runtime: runtime.map(Box::new),
+                project,
+                session: Box::new(session),
+            }),
+        )
+    }
+
+    /// Applica una sessione dichiarata da un risultato di avvio: runtime e
+    /// progetto si creano soltanto se l'evento li porta, cioè se mancavano, e
+    /// la sessione nasce alla revisione zero come una scoperta.
+    fn apply_declared(
+        &mut self,
+        adapter: &AdapterIdentity,
+        adapter_capabilities: &[CapabilityId],
+        runtime: Option<&RuntimeSnapshot>,
+        project: Option<&ProjectSnapshot>,
+        session: &SessionSnapshot,
+    ) {
+        if self.adapters.get(&adapter.adapter_instance_id) != Some(adapter) {
+            self.adapters
+                .insert(adapter.adapter_instance_id.clone(), adapter.clone());
+        }
+        let instance = adapter.adapter_instance_id.as_str();
+        if let Some(runtime) = runtime
+            && let Entry::Vacant(entry) = self
+                .runtimes
+                .entry((instance.to_owned(), runtime.runtime_id.clone()))
+        {
+            // Un runtime che non dichiara capability proprie ha quelle
+            // dell'adapter, come nella discovery.
+            let capabilities = if runtime.declared_capabilities.is_empty() {
+                adapter_capabilities.to_vec()
+            } else {
+                deduplicate(&runtime.declared_capabilities)
+            };
+            entry.insert(RuntimeRecord {
+                adapter_instance_id: instance.to_owned(),
+                runtime_id: runtime.runtime_id.clone(),
+                product_id: runtime.product_id.clone(),
+                technical_surface_id: runtime.technical_surface_id.clone(),
+                runtime_version: runtime.runtime_version.clone(),
+                state: runtime.state,
+                capabilities,
+            });
+        }
+        if let Some(project) = project
+            && let Entry::Vacant(entry) = self
+                .projects
+                .entry((instance.to_owned(), project.project_id.clone()))
+        {
+            entry.insert(ProjectRecord {
+                adapter_instance_id: instance.to_owned(),
+                project_id: project.project_id.clone(),
+                label: project.label.clone(),
+            });
+        }
+        let key = ProviderKey {
+            adapter_instance_id: instance.to_owned(),
+            runtime_id: session.runtime_id.clone(),
+            session_id: session.session_id.clone(),
+            execution_id: session.execution_id.clone(),
+        };
+        if self.by_provider.contains_key(&key) {
+            // Al replay l'evento esiste soltanto perché ha creato la sessione:
+            // una ripetizione non crea nulla.
+            return;
+        }
+        let runtime_capabilities = self
+            .runtimes
+            .get(&(instance.to_owned(), session.runtime_id.clone()))
+            .map(|runtime| runtime.capabilities.as_slice())
+            .unwrap_or(&[]);
+        let capabilities = intersect(
+            adapter_capabilities,
+            runtime_capabilities,
+            &session.declared_capabilities,
+        );
+        self.next_session += 1;
+        let totum_id = TotumSessionId(format!("totum.session.{}", self.next_session));
+        self.by_provider.insert(key.clone(), totum_id.clone());
+        self.sessions.insert(
+            totum_id.clone(),
+            SessionRecord {
+                id: totum_id,
+                adapter_instance_id: key.adapter_instance_id.clone(),
+                runtime_id: key.runtime_id.clone(),
+                provider_session_id: key.session_id.clone(),
+                project_id: session.project_id.clone(),
+                conversation_id: session.conversation_id.clone(),
+                execution_id: key.execution_id.clone(),
+                mode: session.mode,
+                state: session.state,
+                ended: None,
+                revision: 0,
+                source_revision: 0,
+                capabilities,
+                unavailable_capabilities: session.unavailable_capabilities.clone(),
+            },
+        );
     }
 
     /// Ricostruisce il catalogo applicando gli eventi nell'ordine del journal.
@@ -1505,6 +1699,129 @@ mod tests {
                 .expect("sessione")
                 .revision,
             after.revision
+        );
+    }
+
+    fn started_runtime() -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            runtime_id: "rt.started".parse().expect("runtime"),
+            product_id: "reference".parse().expect("prodotto"),
+            technical_surface_id: "synthetic".parse().expect("superficie"),
+            runtime_version: "0.1.0".to_owned(),
+            state: RuntimeState::Available,
+            declared_capabilities: Vec::new(),
+        }
+    }
+
+    fn started_project() -> ProjectSnapshot {
+        ProjectSnapshot {
+            project_id: "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+            label: Some("Totum".to_owned()),
+        }
+    }
+
+    fn started_session() -> SessionSnapshot {
+        SessionSnapshot {
+            session_id: "sess.started.1".parse().expect("sessione"),
+            project_id: "prj.5e1d9c4b7a3028f6".parse().expect("progetto"),
+            runtime_id: "rt.started".parse().expect("runtime"),
+            mode: SessionMode::Managed,
+            state: SessionState::Working,
+            conversation_id: "conv.started.1".parse().expect("conversazione"),
+            execution_id: "exec.started.1".parse().expect("esecuzione"),
+            declared_capabilities: vec![capability("readStatus")],
+            unavailable_capabilities: Vec::new(),
+        }
+    }
+
+    /// N3 (AD-059): una sessione dichiarata da un avvio nasce alla revisione
+    /// zero col progetto dell'operazione, crea runtime e progetto se mancano,
+    /// non tocca le altre, una ripetizione non scrive nulla e il replay
+    /// ricostruisce lo stesso catalogo.
+    #[test]
+    fn a_declared_session_is_created_with_its_runtime_and_project_and_replays() {
+        let mut live = Registry::new();
+        let discovery = live
+            .apply_discovery(adapter(), adapter_capabilities(), discovery("ref.adapter"))
+            .expect("la prima discovery crea il catalogo");
+        let untouched: Vec<SessionRecord> = live.sessions().cloned().collect();
+
+        // Runtime e progetto nuovi: entrambi entrano nell'evento.
+        let (id, event) = live.declare_session(
+            adapter(),
+            adapter_capabilities(),
+            started_runtime(),
+            started_project(),
+            started_session(),
+        );
+        let event = event.expect("una sessione nuova si journala");
+        let RegistryEvent::SessionDeclared {
+            runtime, project, ..
+        } = &event
+        else {
+            panic!("attesta la dichiarazione di una sessione");
+        };
+        assert!(runtime.is_some() && project.is_some());
+        let record = live.session(&id).expect("sessione dichiarata").clone();
+        assert_eq!(record.id.as_str(), "totum.session.2");
+        assert_eq!(record.project_id, "prj.5e1d9c4b7a3028f6");
+        assert_eq!(record.mode, SessionMode::Managed);
+        assert_eq!(record.state, SessionState::Working);
+        assert_eq!((record.revision, record.source_revision), (0, 0));
+        // Il runtime creato senza capability proprie ha quelle dell'adapter, e
+        // le efficaci della sessione sono l'intersezione dei tre livelli.
+        let runtime = live
+            .runtimes()
+            .find(|runtime| runtime.runtime_id == "rt.started")
+            .expect("runtime creato")
+            .clone();
+        assert_eq!(runtime.capabilities.len(), adapter_capabilities().len());
+        let effective: Vec<&str> = record
+            .capabilities
+            .iter()
+            .map(CapabilityId::as_str)
+            .collect();
+        assert_eq!(effective, ["readStatus"]);
+        assert!(
+            live.projects()
+                .any(|project| project.project_id == "prj.5e1d9c4b7a3028f6"
+                    && project.label.as_deref() == Some("Totum")),
+            "il progetto dell'elenco è nel catalogo, con l'etichetta dell'evento"
+        );
+        // Le altre sessioni non sono toccate.
+        for before in untouched {
+            assert_eq!(live.session(&before.id), Some(&before));
+        }
+
+        // La stessa esecuzione dichiarata di nuovo: nulla cambia, nulla si scrive.
+        let (again, repeated) = live.declare_session(
+            adapter(),
+            adapter_capabilities(),
+            started_runtime(),
+            started_project(),
+            started_session(),
+        );
+        assert_eq!(again, id);
+        assert!(repeated.is_none());
+        assert_eq!(live.sessions().count(), 2);
+
+        // Il replay della discovery e della dichiarazione ricostruisce il
+        // medesimo catalogo, runtime e progetto compresi.
+        let mut replayed = Registry::new();
+        replayed
+            .replay([discovery, event])
+            .expect("replay coerente");
+        assert_eq!(
+            live.sessions().cloned().collect::<Vec<_>>(),
+            replayed.sessions().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            live.runtimes().cloned().collect::<Vec<_>>(),
+            replayed.runtimes().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            live.projects().cloned().collect::<Vec<_>>(),
+            replayed.projects().cloned().collect::<Vec<_>>()
         );
     }
 }

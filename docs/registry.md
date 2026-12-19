@@ -162,6 +162,24 @@ soltanto se cambia il catalogo; un evento di sessione solo quando produce una
 transizione; la perdita solo quando cambia almeno una sessione. Un journal
 scritto quando ogni discovery veniva journalata si rilegge senza migrazione.
 
+Dal N3 ([AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller))
+esiste un quarto evento, `RegistryEvent::SessionDeclared`
+(`{"kind":"sessionDeclared",…}`): la sessione nata da un avvio dal controller
+entra nel catalogo dal descrittore del suo risultato con
+`Registry::declare_session`, che la crea — alla revisione zero, con il modo e
+lo stato dichiarati dall'adapter e il `projectId` dell'elenco che l'operazione
+portava — e con lei, se mancano, il runtime e il progetto, senza toccare le
+altre. `runtime` e `project` stanno nell'evento soltanto quando li ha creati,
+e il replay li ricrea nello stesso ordine; i due corpi più grandi stanno dietro
+un puntatore, come il descrittore del contratto, e sul filo non cambia nulla.
+Se una discovery ha già dichiarato la stessa esecuzione, non cambia nulla e non
+si scrive, come per una discovery identica. Il progetto creato da un avvio
+nasce senza etichetta nel catalogo — quella del telefono viene dall'elenco
+locale —, così la discovery che lo ridichiara non cambia nulla. Stesso
+documento e stesso schema: nessun `SCHEMA_VERSION` nuovo e un journal scritto
+prima si rilegge; un journal con questo evento non si rilegge con un daemon
+precedente, come per `AdapterLost`.
+
 La `revision` di `RegistryEvent::Session` resta la revisione dell'adapter: il
 journal non cambia forma per gli eventi esistenti e il replay ricalcola entrambi
 i contatori. Nessuna migrazione e nessun `SCHEMA_VERSION` nuovo: un journal
