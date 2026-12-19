@@ -8,6 +8,9 @@
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -69,11 +72,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(scratch: &Scratch) -> Journal {
-    let verified = platform::prepare_root(&scratch.0.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.0.join("state"))
 }
 
 fn host_config(arguments: &[&str]) -> HostConfig {
@@ -162,6 +161,13 @@ fn records(supervisor: &Supervisor) -> Vec<SessionRecord> {
     records
 }
 
+/// Un giro di supervisione. Può avviare il processo dell'adapter — al primo
+/// giro e a ogni riavvio — e la `spawn` sta dentro la libreria: come ogni
+/// avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+fn tick(supervisor: &mut Supervisor, now: Instant) -> Result<Round, HubError> {
+    harness::spawning(|| supervisor.tick(now))
+}
+
 // --- prove ------------------------------------------------------------------
 
 #[test]
@@ -176,63 +182,47 @@ fn the_first_attempt_is_due_immediately_and_each_failure_doubles_the_wait() {
 
     // Il primo tentativo è dovuto subito e fallisce: un fallimento, un secondo
     // di attesa.
-    assert_eq!(supervisor.tick(start).expect("giro"), Round::Busy);
+    assert_eq!(tick(&mut supervisor, start).expect("giro"), Round::Busy);
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 1, 1));
     assert_eq!(sessions(&cell), (0, 0, Vec::new()));
 
     // Un millisecondo prima della scadenza nessun tentativo è dovuto.
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_millis(999))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_millis(999)).expect("giro"),
         Round::Idle
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 1, 1));
     // Alla scadenza il tentativo parte: due fallimenti, due secondi di attesa.
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_secs(1))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_secs(1)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 2, 2));
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_millis(2999))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_millis(2999)).expect("giro"),
         Round::Idle
     );
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_secs(3))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_secs(3)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 3, 3));
     // Il terzo fallimento attende quattro secondi, poi otto.
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_millis(6999))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_millis(6999)).expect("giro"),
         Round::Idle
     );
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_secs(7))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_secs(7)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 4, 4));
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_millis(14999))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_millis(14999)).expect("giro"),
         Round::Idle
     );
     assert_eq!(
-        supervisor
-            .tick(start + Duration::from_secs(15))
-            .expect("giro"),
+        tick(&mut supervisor, start + Duration::from_secs(15)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Backoff, 5, 5));
@@ -266,9 +256,7 @@ fn a_lost_adapter_is_restarted_after_the_backoff_and_its_revision_keeps_growing(
     while lost_at.is_none() {
         assert!(Instant::now() < deadline, "l'adapter non è stato perso");
         let now = Instant::now();
-        let _ = supervisor
-            .tick(now)
-            .expect("la perdita non è un errore dell'hub");
+        let _ = tick(&mut supervisor, now).expect("la perdita non è un errore dell'hub");
         if adapter(&cell).0 == AdapterSummaryState::Backoff {
             lost_at = Some(now);
         } else {
@@ -293,16 +281,12 @@ fn a_lost_adapter_is_restarted_after_the_backoff_and_its_revision_keeps_growing(
     // generazione, con lo stesso programma, si comporta come `normal`.
     let lost_at = lost_at.expect("istante della perdita");
     assert_eq!(
-        supervisor
-            .tick(lost_at + Duration::from_millis(999))
-            .expect("giro"),
+        tick(&mut supervisor, lost_at + Duration::from_millis(999)).expect("giro"),
         Round::Idle
     );
     assert_eq!(adapter(&cell).0, AdapterSummaryState::Backoff);
     assert_eq!(
-        supervisor
-            .tick(lost_at + Duration::from_secs(1))
-            .expect("giro"),
+        tick(&mut supervisor, lost_at + Duration::from_secs(1)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
@@ -329,31 +313,23 @@ fn a_lost_adapter_is_restarted_after_the_backoff_and_its_revision_keeps_growing(
     // si ripete ogni trenta secondi.
     let ready_at = lost_at + Duration::from_secs(1);
     assert_eq!(
-        supervisor
-            .tick(ready_at + Duration::from_secs(29))
-            .expect("giro"),
+        tick(&mut supervisor, ready_at + Duration::from_secs(29)).expect("giro"),
         Round::Idle
     );
     assert_eq!(
-        supervisor
-            .tick(ready_at + Duration::from_secs(30))
-            .expect("giro"),
+        tick(&mut supervisor, ready_at + Duration::from_secs(30)).expect("giro"),
         Round::Busy,
         "la discovery si ripete ogni trenta secondi"
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
     assert_eq!(sessions(&cell), (3, 0, vec![("input", 3)]));
     assert_eq!(
-        supervisor
-            .tick(ready_at + Duration::from_secs(59))
-            .expect("giro"),
+        tick(&mut supervisor, ready_at + Duration::from_secs(59)).expect("giro"),
         Round::Idle
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
     assert_eq!(
-        supervisor
-            .tick(ready_at + Duration::from_secs(60))
-            .expect("giro"),
+        tick(&mut supervisor, ready_at + Duration::from_secs(60)).expect("giro"),
         Round::Busy,
         "alla scadenza della stabilità i fallimenti si azzerano"
     );
@@ -403,9 +379,7 @@ fn a_failed_write_halts_the_supervisor_stops_the_adapter_and_reports_faulted() {
 
     // L'avvio journala la discovery: la scrittura è rifiutata e l'hub si blocca.
     let now = Instant::now();
-    let error = supervisor
-        .tick(now)
-        .expect_err("il journal rifiuta di crescere");
+    let error = tick(&mut supervisor, now).expect_err("il journal rifiuta di crescere");
     assert!(
         error.to_string().contains("journal"),
         "la causa è una scrittura rifiutata: {error}"
@@ -426,7 +400,7 @@ fn a_failed_write_halts_the_supervisor_stops_the_adapter_and_reports_faulted() {
     let after = sessions(&cell);
     for _ in 0..3 {
         assert!(matches!(
-            supervisor.tick(now),
+            tick(&mut supervisor, now),
             Err(HubError::Faulted { .. })
         ));
     }
@@ -504,9 +478,7 @@ fn a_loss_observed_by_the_supervisor_reaches_the_catalog_once() {
     while lost_at.is_none() {
         assert!(Instant::now() < deadline, "l'adapter non è stato perso");
         let now = Instant::now();
-        let _ = supervisor
-            .tick(now)
-            .expect("la perdita non è un errore dell'hub");
+        let _ = tick(&mut supervisor, now).expect("la perdita non è un errore dell'hub");
         if adapter(&cell).0 == AdapterSummaryState::Backoff {
             lost_at = Some(now);
         } else {
@@ -526,18 +498,14 @@ fn a_loss_observed_by_the_supervisor_reaches_the_catalog_once() {
     // Prima che l'adapter riparta i giri non hanno lavoro.
     let lost_at = lost_at.expect("istante della perdita");
     assert_eq!(
-        supervisor
-            .tick(lost_at + Duration::from_millis(999))
-            .expect("giro"),
+        tick(&mut supervisor, lost_at + Duration::from_millis(999)).expect("giro"),
         Round::Idle
     );
 
     // Alla scadenza dell'attesa riparte: la seconda generazione ridichiara le
     // sessioni e la discovery, che cambia il catalogo, si journala.
     assert_eq!(
-        supervisor
-            .tick(lost_at + Duration::from_secs(1))
-            .expect("giro"),
+        tick(&mut supervisor, lost_at + Duration::from_secs(1)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));
@@ -547,9 +515,7 @@ fn a_loss_observed_by_the_supervisor_reaches_the_catalog_once() {
     // lavoro, ma il journal non cresce (AD-030).
     let ready_at = lost_at + Duration::from_secs(1);
     assert_eq!(
-        supervisor
-            .tick(ready_at + Duration::from_secs(30))
-            .expect("giro"),
+        tick(&mut supervisor, ready_at + Duration::from_secs(30)).expect("giro"),
         Round::Busy
     );
     assert_eq!(adapter(&cell), (AdapterSummaryState::Ready, 2, 1));

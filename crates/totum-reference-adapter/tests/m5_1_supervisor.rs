@@ -13,6 +13,9 @@
 //! la prova non dipende dall'umask del processo.
 //! Specifica: `docs/m5-1-discovery-hint.md`.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -74,11 +77,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(scratch: &Scratch) -> Journal {
-    let verified = platform::prepare_root(&scratch.0.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.0.join("state"))
 }
 
 /// Supervisore con l'adapter di riferimento nella modalità indicata, come lo
@@ -141,9 +140,11 @@ fn hinted(supervisor: &Supervisor) -> bool {
     supervisor.hub().is_hinted(ADAPTER)
 }
 
+/// Un giro di supervisione. Può avviare il processo dell'adapter — al primo
+/// giro e a ogni riavvio — e la `spawn` sta dentro la libreria: come ogni
+/// avvio di un figlio, la chiamata passa dalla guardia dell'harness.
 fn tick(supervisor: &mut Supervisor, now: Instant) -> Round {
-    supervisor
-        .tick(now)
+    harness::spawning(|| supervisor.tick(now))
         .unwrap_or_else(|error| panic!("giro fallito: {error:?}"))
 }
 

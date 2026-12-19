@@ -7,6 +7,9 @@
 //! L'implementatore non modifica questo file; una prova che sembra sbagliata
 //! si segnala nella PR.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -76,11 +79,7 @@ fn skip_if_elevated() -> bool {
 /// La radice di stato è una sottocartella che la piattaforma crea con i
 /// permessi che esige, indipendentemente dall'umask del processo di prova.
 fn open_journal(scratch: &Path) -> Journal {
-    let verified = platform::prepare_root(&scratch.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.join("state"))
 }
 
 fn host_config(arguments: &[&str]) -> HostConfig {
@@ -159,7 +158,9 @@ fn adapter_stopped(hub: &Hub) -> bool {
 fn lost_hub(scratch: &Scratch) -> (Hub, Vec<SessionRecord>) {
     let arguments = exit_once(scratch);
     let mut hub = open_hub(open_journal(&scratch.0), &as_args(&arguments));
-    let attached = hub.start_adapter(ADAPTER).expect("adapter avviato");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     assert_eq!(attached, 3, "the three discovered sessions are attached");
     let before = records(&hub);
     pump_until(&mut hub, "the adapter to be lost", adapter_stopped);
@@ -257,7 +258,7 @@ fn m2_3_r03_the_controller_sees_the_unknown_views() {
     let scratch = Scratch::new();
     let arguments = exit_once(&scratch);
     let mut hub = open_hub(open_journal(&scratch.0), &as_args(&arguments));
-    hub.start_adapter(ADAPTER).expect("adapter avviato");
+    harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     let destinations: Vec<Destination> = PROVIDERS
         .iter()
         .map(|provider| Destination::session(totum(&hub, provider)))
@@ -293,8 +294,7 @@ fn m2_3_r04_a_restarted_adapter_brings_the_same_sessions_back_without_regression
 
     // Il marcatore esiste: la seconda generazione si comporta come `normal`
     // e ripresenta le revisioni dell'adapter da 1.
-    let attached = hub
-        .start_adapter(ADAPTER)
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER))
         .expect("the second generation starts without a regressive revision");
     assert_eq!(attached, 3);
     assert_eq!(hub.adapter_generation(ADAPTER), Some(2));
@@ -322,7 +322,7 @@ fn m2_3_r05_detached_sessions_become_unknown_once_after_reopening() {
     }
     let scratch = Scratch::new();
     let mut hub = open_hub(open_journal(&scratch.0), &[]);
-    hub.start_adapter(ADAPTER).expect("adapter avviato");
+    harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     let before = records(&hub);
     let journal = hub.close().expect("hub chiuso");
 
@@ -348,14 +348,13 @@ fn m2_3_r06_an_adapter_started_after_reopening_restores_the_sessions() {
     }
     let scratch = Scratch::new();
     let mut hub = open_hub(open_journal(&scratch.0), &[]);
-    hub.start_adapter(ADAPTER).expect("adapter avviato");
+    harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     let journal = hub.close().expect("hub chiuso");
 
     let mut hub = open_hub(journal, &[]);
     hub.mark_detached_unknown().expect("sessioni scollegate");
     let unknown = records(&hub);
-    let attached = hub
-        .start_adapter(ADAPTER)
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER))
         .expect("the adapter starts again without a regressive revision");
     assert_eq!(attached, 3);
     for (old, new) in unknown.iter().zip(records(&hub)) {
@@ -401,7 +400,10 @@ fn m2_3_r08_a_host_without_quarantine_keeps_retrying() {
     config.quarantine = false;
     let mut host = AdapterHost::new(config);
     for attempt in 1..=7u64 {
-        assert!(host.start().is_err(), "attempt {attempt} must fail");
+        assert!(
+            harness::spawning(|| host.start()).is_err(),
+            "attempt {attempt} must fail"
+        );
         assert_eq!(host.state(), HostState::Stopped, "attempt {attempt}");
         assert_eq!(host.generation(), attempt);
     }
@@ -411,7 +413,7 @@ fn m2_3_r08_a_host_without_quarantine_keeps_retrying() {
     assert!(config.quarantine, "HostConfig::new keeps the D6 quarantine");
     let mut host = AdapterHost::new(config);
     for _ in 0..5 {
-        let _ = host.start();
+        let _ = harness::spawning(|| host.start());
     }
     assert_eq!(host.state(), HostState::Quarantined);
 }
@@ -421,7 +423,7 @@ fn m2_3_r08_a_host_without_quarantine_keeps_retrying() {
 fn high_water_after_rediscoveries(rounds: usize) -> u64 {
     let scratch = Scratch::new();
     let mut hub = open_hub(open_journal(&scratch.0), &[]);
-    hub.start_adapter(ADAPTER).expect("adapter avviato");
+    harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     let before = records(&hub);
     for round in 0..rounds {
         let attached = hub.rediscover(ADAPTER).expect("discovery periodica");

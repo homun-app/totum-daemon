@@ -11,6 +11,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -86,7 +89,7 @@ impl Scratch {
 
     fn shared(&self) -> SharedRoot {
         let verified = platform::prepare_root(&self.state()).expect("radice verificata");
-        platform::lock(verified).expect("lock della radice").share()
+        harness::lock(verified).expect("lock della radice").share()
     }
 
     fn write_document(&self, name: &str, bytes: &[u8]) {
@@ -111,7 +114,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.totum().args(args).output().expect("totum eseguito")
+        harness::output(self.totum().args(args)).expect("totum eseguito")
     }
 }
 
@@ -247,14 +250,10 @@ impl Daemon {
         ));
         let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
         environment(&mut command, &scratch.path);
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                File::create(&stderr).expect("log standard error"),
-            ))
-            .spawn()
-            .expect("daemon avviato");
+        let child = harness::spawn(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(
+            Stdio::from(File::create(&stderr).expect("log standard error")),
+        ))
+        .expect("daemon avviato");
         Daemon { child, stderr }
     }
 
@@ -972,7 +971,7 @@ fn an_unusable_projects_file_stops_the_resident_with_code_1_naming_the_file() {
         scratch.write_document(PROJECTS_FILE, &document);
         let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
         environment(&mut command, &scratch.path);
-        let output = command.output().expect("daemon eseguito");
+        let output = harness::output(&mut command).expect("daemon eseguito");
         assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
         let reported = stderr(&output);
         assert!(reported.contains("avvio non riuscito"), "{reported}");
@@ -997,7 +996,7 @@ fn an_unusable_projects_file_stops_the_resident_with_code_1_naming_the_file() {
     .expect("protezione errata");
     let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
     environment(&mut command, &scratch.path);
-    let output = command.output().expect("daemon eseguito");
+    let output = harness::output(&mut command).expect("daemon eseguito");
     assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
     assert!(
         stderr(&output).contains(PROJECTS_FILE) && !stderr(&output).contains(" pronto:"),

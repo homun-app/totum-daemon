@@ -2,10 +2,12 @@
 //! sintetico: autorizzazione, ricevuta, deduplicazione, scadenza e
 //! riconciliazione dal journal.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use totum_contract::error::ErrorCode;
 use totum_contract::ids::{CommandId, ProductId, RequestId, SessionId, TechnicalSurfaceId};
@@ -18,12 +20,6 @@ use totum_daemon::adapter_host::{AdapterHost, HostConfig};
 use totum_daemon::authz::{Authorization, Authorizer, Grant, Policy, Provenance, RequestDraft};
 use totum_daemon::command_dispatch::{Commands, DispatchError, dispatch, replay};
 use totum_daemon::journal::Journal;
-use totum_daemon::platform::{self, LockedRoot, PlatformError};
-
-/// Pazienza con cui una prova ritrova libera la radice che ha appena
-/// rilasciato, e intervallo fra due tentativi.
-const REOPEN_PATIENCE: Duration = Duration::from_secs(5);
-const REOPEN_POLL: Duration = Duration::from_millis(10);
 
 struct Scratch(PathBuf);
 
@@ -67,47 +63,18 @@ fn host(mode: &str) -> AdapterHost {
         config.arguments.push(mode.into());
     }
     let mut host = AdapterHost::new(config);
-    host.start().expect("avvio dell'adapter di riferimento");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    harness::spawning(|| host.start()).expect("avvio dell'adapter di riferimento");
     host
 }
 
+/// Journal della radice di prova, con il lock che vive quanto il journal:
+/// la riapertura dopo un rilascio passa dalla guardia dell'harness, così un
+/// figlio nato da un'altra prova mentre questo thread teneva il lock non può
+/// trattenerlo oltre la chiusura.
 fn open_journal(root: &Path) -> Journal {
-    opened(
-        platform::lock(platform::prepare_root(root).expect("radice verificata"))
-            .expect("lock della radice"),
-    )
-}
-
-/// Riapre il journal di una radice che questa prova ha appena rilasciato.
-///
-/// Dal D15 (AD-051) l'host avvia gli adapter con una chiusura `pre_exec` —
-/// l'azzeramento della maschera dei segnali — e `Command` passa da
-/// `posix_spawn` a `fork`+`exec`. Fra `fork` ed `exec` il figlio avviato da
-/// **un'altra prova di questo stesso processo** possiede una copia di ogni
-/// descrittore, compreso il `state.lock` di questa radice: `CLOEXEC` lo chiude
-/// soltanto all'`exec` e fino a lì il lock resta tenuto, senza che nessuno
-/// stia usando la radice. La finestra si chiude da sola con l'`exec`, quindi
-/// qui `AlreadyRunning` si ritenta entro [`REOPEN_PATIENCE`] invece di essere
-/// letto come un'istanza viva. La prima apertura di una radice non lo teme:
-/// di quel lock non esisteva alcun descrittore prima.
-fn reopen_journal(root: &Path) -> Journal {
-    let deadline = Instant::now() + REOPEN_PATIENCE;
-    loop {
-        let verified = platform::prepare_root(root).expect("radice verificata");
-        match platform::lock(verified) {
-            Ok(locked) => return opened(locked),
-            Err(PlatformError::AlreadyRunning { .. }) if Instant::now() < deadline => {
-                thread::sleep(REOPEN_POLL);
-            }
-            Err(error) => panic!("lock della radice: {error}"),
-        }
-    }
-}
-
-fn opened(locked: LockedRoot) -> Journal {
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(root)
 }
 
 fn session(value: &str) -> SessionId {
@@ -255,13 +222,13 @@ fn d8_a_command_is_authorized_dispatched_and_not_repeated() {
         Some(ErrorCode::RequestExpired)
     );
 
-    host.restart().expect("riavvio dell'adapter");
+    harness::spawning(|| host.restart()).expect("riavvio dell'adapter");
     assert!(commands.reconcile().expect("riconciliazione").is_empty());
     host.stop().expect("arresto cooperativo");
 
     let live = commands.clone();
     drop(journal);
-    let journal = reopen_journal(&scratch.0.join("state"));
+    let journal = open_journal(&scratch.0.join("state"));
     let mut rebuilt = Commands::new();
     replay(&journal, &mut rebuilt).expect("replay del journal");
     assert_eq!(rebuilt, live);
@@ -345,12 +312,12 @@ fn d8_an_accepted_command_that_never_left_the_hub_is_cancelled_at_restart() {
         .expect("comando registrato");
     assert_eq!(record.state(), CommandState::Cancelled);
 
-    host.restart().expect("riavvio dell'adapter");
+    harness::spawning(|| host.restart()).expect("riavvio dell'adapter");
     host.stop().expect("arresto cooperativo");
 
     let live = commands.clone();
     drop(journal);
-    let journal = reopen_journal(&scratch.0.join("state"));
+    let journal = open_journal(&scratch.0.join("state"));
     let mut rebuilt = Commands::new();
     replay(&journal, &mut rebuilt).expect("replay del journal");
     assert_eq!(rebuilt, live);

@@ -24,6 +24,8 @@
 
 #[path = "support/channel_loopback.rs"]
 mod channel_loopback;
+#[path = "support/harness.rs"]
+mod harness;
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -145,7 +147,7 @@ impl Scratch {
     /// La radice di stato bloccata, a daemon fermo.
     fn shared(&self) -> platform::SharedRoot {
         let verified = platform::prepare_root(&self.state()).expect("radice verificata");
-        platform::lock(verified).expect("lock della radice").share()
+        harness::lock(verified).expect("lock della radice").share()
     }
 
     fn totum(&self) -> Command {
@@ -155,14 +157,14 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut child = self
-            .totum()
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("totum avviato");
+        let mut child = harness::spawn(
+            self.totum()
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("totum avviato");
         let deadline = Instant::now() + PATIENCE;
         loop {
             if child.try_wait().expect("stato del figlio").is_some() {
@@ -299,12 +301,13 @@ impl Daemon {
         ));
         let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
         environment(&mut command, &scratch.path);
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&stderr).expect("log")))
-            .spawn()
-            .expect("daemon avviato");
+        let child = harness::spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(File::create(&stderr).expect("log"))),
+        )
+        .expect("daemon avviato");
         Daemon {
             child,
             stderr,

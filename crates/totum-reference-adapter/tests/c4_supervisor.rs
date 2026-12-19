@@ -11,6 +11,9 @@
 //! le rimette e il primo giro le chiude. Specifica:
 //! `docs/c4-startup-reconciliation.md`.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -65,11 +68,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(root: &Path) -> Journal {
-    let verified = platform::prepare_root(&root.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&root.join("state"))
 }
 
 fn adapter(mode: &str) -> HubAdapter {
@@ -93,9 +92,11 @@ fn supervisor(journal: Journal, adapters: Vec<HubAdapter>, cell: &SummaryCell) -
     Supervisor::new(hub, cell.clone())
 }
 
+/// Un giro di supervisione. Può avviare il processo dell'adapter — al primo
+/// giro e a ogni riavvio — e la `spawn` sta dentro la libreria: come ogni
+/// avvio di un figlio, la chiamata passa dalla guardia dell'harness.
 fn tick(supervisor: &mut Supervisor) -> Round {
-    supervisor
-        .tick(Instant::now())
+    harness::spawning(|| supervisor.tick(Instant::now()))
         .unwrap_or_else(|error| panic!("giro fallito: {error:?}"))
 }
 

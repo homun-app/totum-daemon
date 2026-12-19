@@ -9,6 +9,9 @@
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -75,11 +78,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(scratch: &Scratch) -> Journal {
-    let verified = platform::prepare_root(&scratch.0.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.0.join("state"))
 }
 
 fn open_hub(journal: Journal, mode: &str) -> Hub {
@@ -106,8 +105,10 @@ fn open_hub(journal: Journal, mode: &str) -> Hub {
 /// devono essere quante la modalità dichiara.
 fn started_hub(scratch: &Scratch, mode: &str, attached: usize) -> Hub {
     let mut hub = open_hub(open_journal(scratch), mode);
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
     assert_eq!(
-        hub.start_adapter(ADAPTER).expect("adapter avviato"),
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato"),
         attached,
         "{mode}"
     );

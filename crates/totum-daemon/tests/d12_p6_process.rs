@@ -13,6 +13,8 @@
 mod channel_loopback;
 #[path = "support/controller.rs"]
 mod controller;
+#[path = "support/harness.rs"]
+mod harness;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -143,14 +145,10 @@ impl Running {
         ));
         let mut command = Command::new(env!("CARGO_BIN_EXE_totum-daemon"));
         environment(&mut command, scratch.base());
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                File::create(&stderr).expect("log standard error"),
-            ))
-            .spawn()
-            .expect("daemon avviato");
+        let child = harness::spawn(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(
+            Stdio::from(File::create(&stderr).expect("log standard error")),
+        ))
+        .expect("daemon avviato");
         Running { child, stderr }
     }
 
@@ -358,7 +356,7 @@ fn p6_08_the_resident_pairs_a_controller_and_registers_it_without_grants() {
     daemon.stop();
 
     let root = platform::prepare_root(&scratch.state()).expect("radice verificata");
-    let locked = platform::lock(root).expect("lock");
+    let locked = harness::lock(root).expect("lock");
     let shared = locked.share();
     let registry = Administration::open(&shared)
         .expect("amministrazione")

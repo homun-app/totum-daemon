@@ -1,10 +1,12 @@
 #![cfg(any(target_os = "macos", target_os = "linux", windows))]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use totum_daemon::config::{CoherenceInput, ComponentState, Store};
@@ -18,24 +20,6 @@ const COHERENT: CoherenceInput = CoherenceInput {
     identity: ComponentState::Initial,
     registry: ComponentState::Initial,
 };
-
-/// Coordinazione dell'harness fra avvio dei processi figli e transizioni del
-/// lock, come in `tests/lock.rs`.
-///
-/// Un figlio forchettato eredita i descrittori aperti del padre finché non
-/// esegue, e `flock` è legato alla open file description: un riferimento
-/// ereditato tiene il lock anche dopo che il padre ha chiuso il proprio
-/// descrittore. Il prodotto non crea processi; la finestra esiste soltanto qui,
-/// dove più test dello stesso binario forkano figli che a loro volta aprono
-/// journal. Chi rilascia e riacquisisce un lock prende questo mutex, che ogni
-/// `spawn` tiene finché `exec` non è avvenuto: nessun avvio può cadere fra il
-/// rilascio e la riacquisizione. Non è un'attesa e non disattiva il
-/// parallelismo delle prove.
-static FORKS: Mutex<()> = Mutex::new(());
-
-fn fork_window() -> MutexGuard<'static, ()> {
-    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 struct Scratch(PathBuf);
 
@@ -61,8 +45,10 @@ impl Scratch {
         self.0.join("state")
     }
 
+    /// La radice bloccata, sotto la guardia dell'harness: anche chi la
+    /// riprende dopo averla rilasciata passa da qui.
     fn lock(&self) -> LockedRoot {
-        platform::lock(platform::prepare_root(&self.root()).unwrap()).unwrap()
+        harness::lock(platform::prepare_root(&self.root()).unwrap()).unwrap()
     }
 
     fn shared(&self) -> SharedRoot {
@@ -110,20 +96,21 @@ impl Drop for Reap {
 
 /// Avvia un test ignorato dello stesso binario come processo separato.
 ///
-/// Il mutex delle fork è tenuto fino al ritorno di `spawn`, che attende
+/// La guardia dell'harness è tenuta fino al ritorno di `spawn`, che attende
 /// `exec`: nessun avvio può cadere fra il rilascio e la riacquisizione del
 /// lock di un altro test.
 fn spawn_child(test: &str, dir: &Scratch) -> Reap {
-    let _forks = fork_window();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     Reap(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", test])
-            .env("TOTUM_TEST_JOURNAL_ROOT", dir.root())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
+        harness::spawn(
+            command
+                .args(["--ignored", "--exact", test])
+                .env("TOTUM_TEST_JOURNAL_ROOT", dir.root())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .unwrap(),
     )
 }
 
@@ -131,15 +118,16 @@ fn spawn_child(test: &str, dir: &Scratch) -> Reap {
 /// attende l'uscita: serve alle riaperture dopo un rifiuto, dove il processo
 /// figlio deve terminare prima che il padre rilegga lo stato.
 fn run_child(test: &str, dir: &Scratch) -> std::process::ExitStatus {
-    let _forks = fork_window();
-    std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", test])
-        .env("TOTUM_TEST_JOURNAL_ROOT", dir.root())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    harness::status(
+        command
+            .args(["--ignored", "--exact", test])
+            .env("TOTUM_TEST_JOURNAL_ROOT", dir.root())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .unwrap()
 }
 
 /// Attende la barriera scritta dal figlio, senza attesa attiva sul lock.
@@ -186,7 +174,7 @@ fn journal_persists_batches_and_pages_across_reopen() {
         Err(PlatformError::AlreadyRunning { .. })
     ));
     let (mut journal, startup) = {
-        let _forks = fork_window();
+        let _forks = harness::fork_window();
         drop(journal);
         Journal::open(dir.lock()).unwrap()
     };
@@ -222,7 +210,7 @@ fn a_second_journal_on_the_same_root_is_refused_before_touching_the_file() {
     }
 
     let (mut second, startup) = {
-        let _forks = fork_window();
+        let _forks = harness::fork_window();
         drop(first);
         Journal::open(shared).unwrap()
     };
@@ -360,18 +348,20 @@ enum Probe {
 }
 
 fn probe(dir: &Scratch) -> Probe {
-    // `status` include `spawn`, che attende `exec`: tenendo il mutex fino al
-    // suo ritorno, nessun avvio di figlio può cadere fra il rilascio e la
-    // riacquisizione di un altro test.
-    let _forks = fork_window();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "lock_probe_child"])
-        .env("TOTUM_TEST_LOCK_ROOT", dir.root())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
+    // `status` copre la `spawn`, che attende `exec`: tenendo la guardia
+    // dell'harness fino al suo ritorno, nessun avvio di figlio può cadere fra
+    // il rilascio e la riacquisizione di un altro test.
+    let _forks = harness::fork_window();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    let status = harness::status(
+        command
+            .args(["--ignored", "--exact", "lock_probe_child"])
+            .env("TOTUM_TEST_LOCK_ROOT", dir.root())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+    .unwrap();
     match status.code() {
         Some(0) => Probe::Acquired,
         Some(3) => Probe::Refused,
@@ -592,7 +582,7 @@ fn positions_epoch_and_floor_survive_reopen() {
         }
     ));
     let (mut journal, _) = {
-        let _forks = fork_window();
+        let _forks = harness::fork_window();
         drop(journal);
         Journal::open(dir.lock()).unwrap()
     };
@@ -613,7 +603,7 @@ fn positions_epoch_and_floor_survive_reopen() {
     ));
     assert_eq!(journal.append(&[b"fresh"]).unwrap(), 1..=1);
     let (journal, _) = {
-        let _forks = fork_window();
+        let _forks = harness::fork_window();
         drop(journal);
         Journal::open(dir.lock()).unwrap()
     };

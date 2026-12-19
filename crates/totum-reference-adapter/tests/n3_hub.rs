@@ -21,6 +21,9 @@
 //! con il file system della piattaforma corrente e si risolvono con
 //! `resolve_directory`, mai come testo.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -107,12 +110,11 @@ fn skip_if_elevated() -> bool {
     elevated
 }
 
+/// Journal della radice di prova, con il lock che vive quanto l'hub: preso
+/// sotto la guardia dell'harness, così un figlio nato da un'altra prova mentre
+/// questo thread lo teneva non può trattenerlo oltre la riapertura.
 fn open_journal(scratch: &Scratch) -> Journal {
-    let verified = platform::prepare_root(&scratch.path.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.path.join("state"))
 }
 
 /// Una cartella di progetto esistente sotto la radice di prova, risolta
@@ -172,8 +174,10 @@ fn started_hub(scratch: &Scratch, projects: &[Project]) -> Hub {
         options(projects),
     )
     .expect("hub aperto");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
     assert_eq!(
-        hub.start_adapter(ADAPTER).expect("adapter avviato"),
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato"),
         3,
         "la discovery è quella di `normal`"
     );
@@ -775,7 +779,10 @@ fn payload_target_and_capability_refusals_are_not_registered() {
         options(std::slice::from_ref(&listed)),
     )
     .expect("hub aperto");
-    assert_eq!(hub.start_adapter(ADAPTER).expect("adapter avviato"), 3);
+    assert_eq!(
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato"),
+        3
+    );
     phone(&mut hub, CONTROLLER);
     let receipt = hub
         .start_session(
@@ -810,8 +817,14 @@ fn payload_target_and_capability_refusals_are_not_registered() {
         options(std::slice::from_ref(&listed)),
     )
     .expect("hub aperto");
-    assert_eq!(hub.start_adapter(ADAPTER).expect("primo adapter"), 3);
-    assert_eq!(hub.start_adapter(SECOND).expect("secondo adapter"), 3);
+    assert_eq!(
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("primo adapter"),
+        3
+    );
+    assert_eq!(
+        harness::spawning(|| hub.start_adapter(SECOND)).expect("secondo adapter"),
+        3
+    );
     phone(&mut hub, CONTROLLER);
     let receipt = hub
         .start_session(CONTROLLER, start("cmd.ambiguous", &listed, PROMPT, true))
