@@ -21,11 +21,17 @@
 //! mostrarlo alla prima consegna.
 //!
 //! Da DA5 il primo avvio ha una riga per il permesso, con «Allow…» che lo
-//! chiede al plugin ([`permission`], [`request_permission`]): il plugin lo
-//! riporta come [`Permission`]. Sui sistemi desktop la sua risposta è
-//! «concesso» — un'applicazione desktop non ha un permesso da chiedere, dice
-//! la sua documentazione — e su macOS è il sistema a chiederlo alla prima
-//! consegna.
+//! chiede ([`permission`], [`request_permission`]). Sui sistemi desktop il
+//! plugin risponde «concesso» — un'applicazione desktop non ha un permesso da
+//! chiedere, dice la sua documentazione —, che è quello che Linux e Windows
+//! mostrano. Da DA7e, su macOS in pacchetto, lo stato è quello vero del centro
+//! notifiche di Apple ([`macos`]): il plugin lo riporta sempre concesso, lì,
+//! mentre il sistema chiede alla prima consegna e l'utente può spegnere le
+//! notifiche da Impostazioni di Sistema. «Allow…» è la vera domanda, una volta
+//! sola; con il permesso negato è il sistema a scartare le notifiche del
+//! plugin, e ora l'applicazione lo sa e lo dice. Fuori da un pacchetto non si
+//! può chiedere — il centro notifiche esige un'applicazione — ed è
+//! «disponibile nell'app installata».
 //!
 //! Da DA7c c'è anche «Totum <v> is installed»: la prima esecuzione di una
 //! versione nuova, una volta per versione, la annuncia — soltanto se la
@@ -35,6 +41,9 @@
 //! al riavvio, e la notifica lo dice una volta per versione, finché resta da
 //! installare; un clic apre le impostazioni sugli aggiornamenti. DA3 non la
 //! prevedeva perché i dati non c'erano.
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
@@ -49,44 +58,134 @@ use crate::settings::NotificationPreferences;
 /// Dai fallimenti consecutivi in poi un agente «non riparte».
 pub const STUCK_FAILURES: u64 = 3;
 
-/// Il permesso delle notifiche come lo riporta il plugin.
+/// Il permesso delle notifiche: gli stati di `UNAuthorizationStatus` (DA7e),
+/// che sono anche quelli in cui entra la risposta del plugin sugli altri
+/// sistemi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Permission {
-    /// Concesso: le notifiche si possono mostrare.
-    Granted,
+    /// Da chiedere: il sistema non ha ancora una risposta dell'utente.
+    NotDetermined,
     /// Negato: l'utente le ha spente nelle impostazioni di sistema.
     Denied,
-    /// Da chiedere.
-    Prompt,
+    /// Concesso: le notifiche si possono mostrare.
+    Authorized,
+    /// Qui non si può sapere né chiedere: fuori da un pacchetto `.app`, su
+    /// macOS. L'interfaccia lo mostra come «Available in the installed app».
+    /// Sugli altri sistemi non si produce: la forma sul filo è la stessa
+    /// dovunque.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unavailable,
 }
 
 impl From<tauri::plugin::PermissionState> for Permission {
     fn from(state: tauri::plugin::PermissionState) -> Self {
         match state {
-            tauri::plugin::PermissionState::Granted => Self::Granted,
+            tauri::plugin::PermissionState::Granted => Self::Authorized,
             tauri::plugin::PermissionState::Denied => Self::Denied,
-            // «PromptWithRationale» è di Android: qui è una richiesta da fare.
+            // «PromptWithRationale» è di Android: qui è una domanda da fare.
             tauri::plugin::PermissionState::Prompt
-            | tauri::plugin::PermissionState::PromptWithRationale => Self::Prompt,
+            | tauri::plugin::PermissionState::PromptWithRationale => Self::NotDetermined,
         }
     }
 }
 
-/// Il permesso delle notifiche, come lo riporta il plugin.
-pub fn permission<R: Runtime>(app: &AppHandle<R>) -> Result<Permission, String> {
-    app.notification()
-        .permission_state()
-        .map(Permission::from)
-        .map_err(|error| error.to_string())
+/// Lo stato di `UNAuthorizationStatus`, dall'intero dell'SDK. `Provisional`
+/// vale come autorizzato — le notifiche arrivano senza suono né schermata, ma
+/// arrivano —; `Ephemeral` è delle App Clip e qui non esiste. Lo chiama il
+/// centro notifiche su macOS e le prove su ogni sistema.
+#[cfg(any(target_os = "macos", test))]
+pub fn permission_of(status: isize) -> Option<Permission> {
+    match status {
+        0 => Some(Permission::NotDetermined),
+        1 => Some(Permission::Denied),
+        2 | 3 => Some(Permission::Authorized),
+        _ => None,
+    }
 }
 
-/// Chiede il permesso delle notifiche al plugin e riporta la risposta.
+/// Su macOS, in pacchetto, il permesso è del centro notifiche di Apple. Fuori
+/// — `pnpm tauri dev`, un eseguibile di `cargo` — non c'è un'applicazione a
+/// cui chiederlo: lo stato è «non disponibile», perché la risposta del plugin,
+/// «concesso», sarebbe una menzogna (AD-055).
+#[cfg(target_os = "macos")]
+fn bundled() -> bool {
+    std::env::current_exe().is_ok_and(|executable| crate::autostart::bundle::in_bundle(&executable))
+}
+
+/// Il permesso delle notifiche: quello vero su macOS in pacchetto (DA7e),
+/// «non disponibile» su macOS fuori dal pacchetto, come lo riporta il plugin
+/// sugli altri sistemi, dove è quello vero.
+pub fn permission<R: Runtime>(app: &AppHandle<R>) -> Result<Permission, String> {
+    #[cfg(target_os = "macos")]
+    {
+        // Il plugin non si interroga: su macOS risponde sempre «concesso».
+        let _ = app;
+        if bundled() {
+            return macos::read();
+        }
+        Ok(Permission::Unavailable)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.notification()
+            .permission_state()
+            .map(Permission::from)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Chiede il permesso delle notifiche e riporta lo stato che ne segue: la vera
+/// domanda di sistema su macOS in pacchetto (DA7e), quella del plugin sugli
+/// altri sistemi. Su macOS fuori dal pacchetto non c'è nulla da chiedere.
 pub fn request_permission<R: Runtime>(app: &AppHandle<R>) -> Result<Permission, String> {
-    app.notification()
-        .request_permission()
-        .map(Permission::from)
-        .map_err(|error| error.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        if bundled() {
+            return macos::request();
+        }
+        Ok(Permission::Unavailable)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.notification()
+            .request_permission()
+            .map(Permission::from)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Il pannello delle notifiche di Impostazioni di Sistema, su macOS 13 e
+/// successivi.
+#[cfg(target_os = "macos")]
+const NOTIFICATIONS_PANE: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+/// «Open System Settings» (DA7e): apre il pannello delle notifiche con `open`,
+/// come «Show in Finder» apre il Finder. Su macOS soltanto; altrove non c'è
+/// nulla da aprire e non accade nulla.
+pub fn open_system_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let opened = std::process::Command::new("open")
+            .arg(NOTIFICATIONS_PANE)
+            .status();
+        match opened {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "open: {}",
+                status
+                    .code()
+                    .map_or("signal".to_owned(), |code| code.to_string())
+            )),
+            Err(error) => Err(crate::io_detail(&error)),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
 }
 
 /// Una notifica di DA3: i dati, senza testo.
@@ -233,7 +332,10 @@ pub fn show<R: Runtime>(app: &AppHandle<R>, notice: &Notice) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notice, Permission, STUCK_FAILURES, on_daemon_change, on_pairing_change, texts};
+    use super::{
+        Notice, Permission, STUCK_FAILURES, on_daemon_change, on_pairing_change, permission_of,
+        texts,
+    };
     use crate::daemon::{
         AdapterState, AdapterView, ChannelView, DaemonView, ErrorKind, HubState, HubView,
         IdentityView, SessionCountsView, SessionStateCountView,
@@ -297,18 +399,39 @@ mod tests {
     }
 
     #[test]
-    fn the_permission_of_the_plugin_is_reported_in_camel_case() {
+    fn the_permission_is_reported_in_the_states_of_the_system_center() {
         use tauri::plugin::PermissionState::*;
+        // Il plugin, sui sistemi desktop, risponde sempre «concesso»: entra
+        // negli stati del centro notifiche, che sono quelli dell'interfaccia.
         for (state, name) in [
-            (Granted, "granted"),
+            (Granted, "authorized"),
             (Denied, "denied"),
-            (Prompt, "prompt"),
-            // È di Android: qui è una richiesta da fare.
-            (PromptWithRationale, "prompt"),
+            // È di Android: qui è una domanda da fare.
+            (Prompt, "notDetermined"),
+            (PromptWithRationale, "notDetermined"),
         ] {
             let json = serde_json::to_value(Permission::from(state)).expect("serializzabile");
             assert_eq!(json, name);
         }
+        assert_eq!(
+            serde_json::to_value(Permission::Unavailable).expect("serializzabile"),
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn the_states_of_the_system_center_are_four_and_provisional_counts_as_authorized() {
+        // `UNAuthorizationStatus`: NotDetermined 0, Denied 1, Authorized 2,
+        // Provisional 3, Ephemeral 4.
+        assert_eq!(permission_of(0), Some(Permission::NotDetermined));
+        assert_eq!(permission_of(1), Some(Permission::Denied));
+        assert_eq!(permission_of(2), Some(Permission::Authorized));
+        // Provvisorie: arrivano in silenzio, ma arrivano.
+        assert_eq!(permission_of(3), Some(Permission::Authorized));
+        // `Ephemeral` è delle App Clip, e uno stato sconosciuto non si inventa.
+        assert_eq!(permission_of(4), None);
+        assert_eq!(permission_of(5), None);
+        assert_eq!(permission_of(-1), None);
     }
 
     #[test]

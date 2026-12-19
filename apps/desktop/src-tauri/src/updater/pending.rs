@@ -184,6 +184,12 @@ impl Consumed {
     pub fn updated(self) -> bool {
         matches!(self, Self::Updated { .. })
     }
+
+    /// C'era un segnaposto: il pacchetto doveva cambiare o è cambiato, e da
+    /// DA7e un agente di avvio registrato prima si registra di nuovo.
+    pub fn after_update(self) -> bool {
+        matches!(self, Self::Updated { .. } | Self::Stale { .. })
+    }
 }
 
 /// La decisione dell'avvio dal segnaposto trovato e dalla versione in
@@ -390,12 +396,13 @@ mod tests {
                 restart_daemon: false
             }
         );
-        for (consumed, updated, restart) in [
-            (Consumed::None, false, false),
+        for (consumed, updated, after_update, restart) in [
+            (Consumed::None, false, false, false),
             (
                 Consumed::Updated {
                     restart_daemon: true,
                 },
+                true,
                 true,
                 true,
             ),
@@ -405,9 +412,19 @@ mod tests {
                 },
                 false,
                 true,
+                true,
+            ),
+            (
+                Consumed::Stale {
+                    restart_daemon: false,
+                },
+                false,
+                true,
+                false,
             ),
         ] {
             assert_eq!(consumed.updated(), updated);
+            assert_eq!(consumed.after_update(), after_update);
             assert_eq!(consumed.restart_daemon(), restart);
         }
     }

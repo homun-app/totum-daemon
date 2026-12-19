@@ -9,7 +9,10 @@
       "binaries/totum-adapter-zcode"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "files": {
+        "Library/LaunchAgents/com.homun.totum.daemon.plist": "macos/com.homun.totum.daemon.plist"
+      }
     }
   }
 }

@@ -1,7 +1,8 @@
 // Le righe sotto l'interruttore dell'avvio al login (DA5): ciò che lo stato
 // letto dal sistema aggiunge alla nota di sempre — l'impostazione parziale con
 // «Repair», l'elemento spento nelle impostazioni di sistema con il pulsante
-// che le apre, la registrazione non disponibile qui, una diagnosi. Le usano le
+// che le apre, la registrazione non disponibile qui, l'elemento di una
+// versione precedente ancora al suo posto (DA7e), una diagnosi. Le usano le
 // impostazioni e il secondo passo del benvenuto.
 
 import { useTranslation } from "react-i18next";
@@ -64,6 +65,13 @@ export function AutostartNotes({ notes, busy, onRepair, onOpenLoginItems }: Auto
             return (
               <div className="autostart__line" key={`incompatible-${index}`}>
                 {t("autostart.incompatible")}
+                <span className="autostart__detail">{note.detail}</span>
+              </div>
+            );
+          case "legacy":
+            return (
+              <div className="autostart__line" key={`legacy-${index}`}>
+                {t("autostart.legacy")}
                 <span className="autostart__detail">{note.detail}</span>
               </div>
             );

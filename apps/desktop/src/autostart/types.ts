@@ -20,6 +20,11 @@ export type PartView =
   | { state: "unavailable"; reason: UnavailableReason }
   /** C'è, ma l'utente l'ha spenta nelle impostazioni di sistema. */
   | { state: "requiresApproval" }
+  /** DA7e, su macOS in pacchetto: c'è ancora l'elemento di avvio di una
+   * versione precedente — il Launch Agent fatto da `totum autostart` o
+   * dall'applicazione prima dell'agente — accanto all'agente. Funziona, ma va
+   * sostituito: l'interruttore è acceso e da riparare. */
+  | { state: "legacy"; detail: string }
   /** Leggerla non è riuscito: la categoria dice che cosa mostrare. */
   | { state: "failed"; kind: ErrorKind; message: string };
 
@@ -30,4 +35,8 @@ export type AutostartView = {
   partial: boolean;
   daemon: PartView;
   app: PartView;
+  /** DA7e, su macOS in pacchetto: registrare l'elemento del daemon lo avvia
+   * e toglierlo lo ferma, così spegnere l'interruttore ferma il daemon. La
+   * didascalia sotto l'interruttore lo dice; altrove non lo tocca. */
+  stopsDaemon: boolean;
 };

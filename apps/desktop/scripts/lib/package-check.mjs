@@ -15,8 +15,10 @@
 //   nella radice, un altro eseguibile, una cartella sotto `usr`, una risorsa
 //   fuori dalle note di rilascio —, non le librerie della macchina che ha
 //   costruito l'immagine;
-// - `Totum.app` ha gli stessi sei in `Contents/MacOS` e la versione in
-//   `Info.plist`;
+// - `Totum.app` ha gli stessi sei in `Contents/MacOS`, la versione in
+//   `Info.plist` e, in `Contents/Library/LaunchAgents/`, il plist dell'agente
+//   di avvio del daemon (DA7e) — quello del repository, e nient'altro in
+//   `Contents/Library`;
 // - la cartella d'installazione di Windows ha gli stessi sei con `.exe`,
 //   `uninstall.exe` del modello di Tauri e nient'altro.
 //
@@ -42,6 +44,15 @@ export const APP_BINARY = "totum-desktop";
 // `Contents/Resources` su macOS, `usr/lib/<prodotto>` su Linux.
 export const RELEASE_NOTES = ["en.json", "it.json"];
 export const RELEASE_NOTES_DIRECTORY = "release-notes";
+
+// L'agente di avvio del daemon su macOS (DA7e): il plist del repository —
+// `src-tauri/` più `AGENT_PLIST_SOURCE`, che l'overlay di DA7a dà a
+// `bundle.macOS.files` con la chiave `AGENT_PLIST`, relativa a `Contents` —
+// entra in `Contents/Library/LaunchAgents/`, dove `SMAppService.agent` lo
+// cerca. È l'unico file personalizzato del pacchetto: nella cartella `Library`
+// non c'è altro, e la firma del pacchetto lo copre.
+export const AGENT_PLIST = "Library/LaunchAgents/com.homun.totum.daemon.plist";
+export const AGENT_PLIST_SOURCE = "macos/com.homun.totum.daemon.plist";
 
 // I sei eseguibili del pacchetto: l'applicazione e i sidecar, col suffisso
 // del sistema.
@@ -355,11 +366,38 @@ export function checkReleaseNotes(entries, { directory = RELEASE_NOTES_DIRECTORY
   return problems;
 }
 
-// `Contents/MacOS` di `Totum.app`, con il testo di `Contents/Info.plist` e
-// l'elenco di `Contents/Resources/release-notes`.
-export function checkAppBundle(entries, { version, plist, notes }) {
+// `Contents/Library` di `Totum.app`: soltanto l'agente, ed è il plist del
+// repository byte per byte. `library` è l'albero della cartella — `null` se
+// non c'è —, `agentPlist` il testo del file nell'elenco, `expected` quello del
+// repository.
+export function checkAgent(library, agentPlist, expected) {
+  const name = `LaunchAgents/${AGENT_PLIST.slice(AGENT_PLIST.lastIndexOf("/") + 1)}`;
+  const present =
+    library !== null && library.some((entry) => entry.path === name && entry.kind === "file");
+  const problems = present ? [] : [`manca Contents/${AGENT_PLIST}`];
+  for (const entry of library ?? []) {
+    const known =
+      (entry.path === "LaunchAgents" && entry.kind === "dir") ||
+      (entry.path === name && entry.kind === "file");
+    if (!known) problems.push(`inaspettato in Contents/Library: ${entry.path} (${entry.kind})`);
+  }
+  if (present && agentPlist !== expected) {
+    problems.push(`Contents/${AGENT_PLIST} non è ${AGENT_PLIST_SOURCE} del repository`);
+  }
+  return problems;
+}
+
+// `Contents/MacOS` di `Totum.app`, con il testo di `Contents/Info.plist`,
+// l'elenco di `Contents/Resources/release-notes`, l'albero di
+// `Contents/Library` e il testo del plist dell'agente, che deve essere quello
+// del repository (`expectedAgentPlist`).
+export function checkAppBundle(
+  entries,
+  { version, plist, notes, library, agentPlist, expectedAgentPlist },
+) {
   const problems = checkExecutables(entries, { directory: null, names: executables() });
   problems.push(...checkReleaseNotes(notes).map((problem) => `${RELEASE_NOTES_DIRECTORY}: ${problem}`));
+  problems.push(...checkAgent(library, agentPlist, expectedAgentPlist));
   const found = plistVersion(plist);
   if (found === null) {
     problems.push("Info.plist non dice la versione (CFBundleShortVersionString)");

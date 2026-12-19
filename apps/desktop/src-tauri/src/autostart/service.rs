@@ -9,8 +9,9 @@
 //! esigono un pacchetto firmato: fuori da un pacchetto `.app`, come in
 //! sviluppo, la registrazione non si tenta affatto.
 //!
-//! Il daemon resta su un Launch Agent, scritto dalla libreria: il passaggio a
-//! `SMAppService.agent` con il plist nel pacchetto appartiene a DA7.
+//! Il daemon, da DA7e, ha il suo agente nello stesso servizio
+//! ([`super::agent`]); fuori da un pacchetto resta sul Launch Agent scritto
+//! dalla libreria, come in DA5.
 
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -98,7 +99,8 @@ impl Registration for MainApp {
             Part::Registered { .. }
             | Part::RequiresApproval
             | Part::Unavailable(_)
-            | Part::Incompatible { .. } => Ok(()),
+            | Part::Incompatible { .. }
+            | Part::Legacy { .. } => Ok(()),
             Part::Absent => {
                 // SAFETY: il metodo non prende argomenti; l'eventuale errore
                 // è un oggetto nuovo, che vive finché non ne è letto il testo.
@@ -112,7 +114,10 @@ impl Registration for MainApp {
     fn remove(&self) -> Result<(), Error> {
         super::refuse_elevated()?;
         match self.service_status()? {
-            Part::Absent | Part::Unavailable(_) | Part::Incompatible { .. } => Ok(()),
+            Part::Absent
+            | Part::Unavailable(_)
+            | Part::Incompatible { .. }
+            | Part::Legacy { .. } => Ok(()),
             Part::Registered { .. } | Part::RequiresApproval => {
                 // SAFETY: come `registerAndReturnError`.
                 unsafe { SMAppService::mainAppService().unregisterAndReturnError() }
@@ -134,8 +139,9 @@ pub(super) fn open_system_settings(executable: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Il sistema ha `SMAppService`.
-fn available() -> bool {
+/// Il sistema ha `SMAppService`: lo chiedono l'elemento di accesso
+/// dell'applicazione e, da DA7e, l'agente del daemon.
+pub(super) fn available() -> bool {
     // SAFETY: la stringa è un letterale terminato da NUL; la funzione legge
     // soltanto il registro delle classi e restituisce NULL se la classe manca.
     !unsafe { objc_getClass(c"SMAppService".as_ptr()) }.is_null()

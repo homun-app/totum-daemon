@@ -20,6 +20,9 @@ export type AutostartNote =
   | { key: "unsupportedSystem" }
   /** Al posto della registrazione c'è un oggetto che non si riconosce. */
   | { key: "incompatible"; detail: string }
+  /** DA7e: c'è ancora l'elemento di avvio di una versione precedente, da
+   * sostituire con quello dell'applicazione. */
+  | { key: "legacy"; detail: string }
   /** Leggere non è riuscito. */
   | { key: "failed"; error: CommandError };
 
@@ -36,6 +39,8 @@ export function notes(view: AutostartView): AutostartNote[] {
         return [{ key: part.reason }];
       case "incompatible":
         return [{ key: "incompatible", detail: part.detail }];
+      case "legacy":
+        return [{ key: "legacy", detail: part.detail }];
       case "failed":
         return [{ key: "failed", error: { kind: part.kind, message: part.message } }];
       default:

@@ -7,7 +7,17 @@ import {
   zcode,
 } from "../agents/fixtures";
 import { connectable, joinNames, notes } from "./format";
-import { development, failed, foreign, off, on, partial, requiresApproval } from "./fixtures";
+import {
+  bundled,
+  development,
+  failed,
+  foreign,
+  legacy,
+  off,
+  on,
+  partial,
+  requiresApproval,
+} from "./fixtures";
 
 describe("letture dell'avvio al login", () => {
   it("le righe sotto l'interruttore vengono dallo stato letto", () => {
@@ -36,6 +46,7 @@ describe("letture dell'avvio al login", () => {
       partial: true,
       daemon: { state: "incompatible", detail: "daemon" },
       app: { state: "incompatible", detail: "app" },
+      stopsDaemon: false,
     };
     expect(notes(twice)).toEqual([
       { key: "partial" },
@@ -47,8 +58,22 @@ describe("letture dell'avvio al login", () => {
       partial: false,
       daemon: { state: "unavailable", reason: "unsupportedSystem" },
       app: { state: "unavailable", reason: "unsupportedSystem" },
+      stopsDaemon: false,
     };
     expect(notes(unsupported)).toEqual([{ key: "unsupportedSystem" }]);
+    // L'elemento di avvio di una versione precedente (DA7e) è un'impostazione
+    // parziale, e la riga lo dice col suo percorso.
+    expect(legacy.partial).toBe(true);
+    expect(legacy.enabled).toBe(true);
+    const path = legacy.daemon.state === "legacy" ? legacy.daemon.detail : "";
+    expect(notes(legacy)).toEqual([{ key: "partial" }, { key: "legacy", detail: path }]);
+    // La didascalia dell'interruttore viene dallo stato, non dal sistema
+    // presumevole: la dà la registrazione del daemon, e soltanto in pacchetto.
+    expect([off, on, partial, development, requiresApproval, foreign, failed].map((view) => view.stopsDaemon)).toEqual(
+      [false, false, false, false, false, false, false],
+    );
+    expect(bundled.stopsDaemon).toBe(true);
+    expect(legacy.stopsDaemon).toBe(true);
   });
 
   it("sono collegabili gli agenti trovati, disponibili e non ancora collegati", () => {

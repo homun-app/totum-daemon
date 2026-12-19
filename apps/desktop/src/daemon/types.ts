@@ -46,6 +46,12 @@ export type ErrorKind =
   | "uninstall"
   /** N6: l'elenco dei progetti non è leggibile, o la cartella non è stata accettata. */
   | "projectsConfig"
+  /** DA7e: l'elemento di avvio del daemon non è nel pacchetto. */
+  | "agentMissing"
+  /** DA7e: l'utente ha spento Totum fra gli elementi di accesso di sistema. */
+  | "autostartApproval"
+  /** DA7e: la firma del pacchetto non è valida per il servizio di accesso. */
+  | "agentSignature"
   | "internal";
 
 export type DaemonView =

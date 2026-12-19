@@ -1,5 +1,5 @@
 //! I comandi Tauri della webview: ciò che le finestre possono chiedere al
-//! processo Rust (DA2, DA3, DA4, DA4b, DA5, DA6).
+//! processo Rust (DA2, DA3, DA4, DA4b, DA5, DA6, DA7e).
 //!
 //! `daemon_status`, `pairing_status` e `settings_get` restituiscono l'ultima
 //! vista senza toccare il canale; gli altri comandi parlano con il daemon e
@@ -31,7 +31,12 @@
 //! registrazioni dal sistema, `autostart_set` le accende o le spegne —, il
 //! permesso delle notifiche e i due comandi che chiudono o riaprono il
 //! benvenuto: `onboarding_finish` e `show_welcome` sono gli unici a cambiare
-//! `onboarding`, e lo fanno scrivendo il documento prima.
+//! `onboarding`, e lo fanno scrivendo il documento prima. Da DA7e, su macOS in
+//! pacchetto, `autostart_set` passa il monitor all'interruttore — registrare
+//! l'agente avvia il daemon e toglierlo lo termina, così un daemon che
+//! risponde è fermato prima in modo ordinato — e il permesso delle notifiche
+//! è quello vero del centro notifiche di Apple, con `open_notification_settings`
+//! che apre il suo pannello in Impostazioni di Sistema.
 //!
 //! La diagnostica e la disinstallazione (DA6) hanno `diagnostics_view` e
 //! `diagnostics_log`, che leggono i controlli e il log; `copy_text`, che porta
@@ -279,16 +284,36 @@ pub async fn autostart_status() -> Result<AutostartView, CommandError> {
     on_worker(|| Ok(autostart::Autostart::current(daemon::daemon_binary)?.status())).await
 }
 
-/// Accende o spegne l'avvio al login (DA5). Accendere registra il daemon con le
-/// primitive della libreria di `totum autostart` e l'applicazione con il
-/// meccanismo del sistema, rifacendo ciò che manca; spegnere toglie entrambe e
-/// non ferma il daemon in esecuzione. Al ritorno lo stato riletto; un errore è
-/// tipizzato, mai un codice grezzo.
+/// Accende o spegne l'avvio al login (DA5, DA7e). Accendere registra il
+/// daemon — con le primitive della libreria di `totum autostart`, o su macOS in
+/// pacchetto con l'agente di `SMAppService` — e l'applicazione con il
+/// meccanismo del sistema, rifacendo ciò che manca; spegnere toglie entrambe.
+/// Altrove l'interruttore non tocca il daemon in esecuzione; su macOS in
+/// pacchetto sì, perché registrare l'agente lo avvia subito e toglierlo lo
+/// termina: se risponde, è fermato prima in modo ordinato, se non si ferma la
+/// registrazione resta com'era, e se il cambio non riesce il daemon torna
+/// com'era. Al ritorno lo stato riletto; un errore è tipizzato, mai un codice
+/// grezzo.
 #[tauri::command]
-pub async fn autostart_set(enabled: bool) -> Result<AutostartView, CommandError> {
+pub async fn autostart_set(
+    monitor: State<'_, Arc<Monitor>>,
+    enabled: bool,
+) -> Result<AutostartView, CommandError> {
+    let monitor = monitor.inner().clone();
     on_worker(move || {
+        // Il daemon di questo processo per le registrazioni dell'avvio al
+        // login (DA7e): l'occupazione è la presenza dell'endpoint — un daemon
+        // che tiene ancora l'endpoint è da fermare —, l'arresto è quello di
+        // «Stop daemon» e l'avvio quello di DA2.
+        let binary = daemon::daemon_binary;
+        let mut daemon = autostart::ProcessDaemon {
+            monitor: &monitor,
+            binary: &binary,
+        };
         let autostart = autostart::Autostart::current(daemon::daemon_binary)?;
-        autostart.set(enabled).map_err(DaemonError::Autostart)?;
+        autostart
+            .set(enabled, &mut daemon)
+            .map_err(DaemonError::Autostart)?;
         Ok(autostart.status())
     })
     .await
@@ -303,16 +328,30 @@ pub fn autostart_open_login_items() -> Result<(), CommandError> {
         .map_err(CommandError::from)
 }
 
-/// Il permesso delle notifiche come lo riporta il plugin (DA5).
+/// Il permesso delle notifiche (DA5, DA7e): su macOS in pacchetto quello vero
+/// del centro notifiche, altrove come lo riporta il plugin. Su un thread di
+/// lavoro: il centro notifiche risponde con un completion handler, che si
+/// attende.
 #[tauri::command]
-pub fn notification_permission(app: AppHandle) -> Result<Permission, CommandError> {
-    notifications::permission(&app).map_err(CommandError::internal)
+pub async fn notification_permission(app: AppHandle) -> Result<Permission, CommandError> {
+    on_worker(move || notifications::permission(&app).map_err(CommandError::internal)).await
 }
 
-/// Chiede il permesso delle notifiche al plugin (DA5) e riporta la risposta.
+/// Chiede il permesso delle notifiche (DA5, DA7e) e riporta lo stato che ne
+/// segue: su macOS in pacchetto è la vera domanda di sistema, e attende la
+/// risposta dell'utente — su un thread di lavoro, mai su quello
+/// dell'interfaccia.
 #[tauri::command]
-pub fn notification_request(app: AppHandle) -> Result<Permission, CommandError> {
-    notifications::request_permission(&app).map_err(CommandError::internal)
+pub async fn notification_request(app: AppHandle) -> Result<Permission, CommandError> {
+    on_worker(move || notifications::request_permission(&app).map_err(CommandError::internal)).await
+}
+
+/// «Open System Settings» (DA7e): apre il pannello delle notifiche in
+/// Impostazioni di Sistema, come «Show in Finder» apre il Finder. Altrove non
+/// c'è nulla da aprire e non accade nulla.
+#[tauri::command]
+pub async fn open_notification_settings() -> Result<(), CommandError> {
+    on_worker(|| notifications::open_system_settings().map_err(CommandError::internal)).await
 }
 
 /// Il primo avvio è concluso (DA5): «Skip for now» oppure il telefono

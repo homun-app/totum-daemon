@@ -111,6 +111,14 @@ pub enum ErrorKind {
     /// Un passo della disinstallazione non è riuscito su un file
     /// dell'applicazione (DA6): il dettaglio lo dice.
     Uninstall,
+    /// L'agente di avvio del daemon non è nel pacchetto (DA7e): Totum va
+    /// installato di nuovo.
+    AgentMissing,
+    /// L'utente ha spento Totum fra gli elementi di accesso di sistema e il
+    /// servizio non registra l'agente (DA7e).
+    AutostartApproval,
+    /// La firma del pacchetto non è valida per il servizio di accesso (DA7e).
+    AgentSignature,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }

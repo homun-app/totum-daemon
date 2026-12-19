@@ -17,6 +17,7 @@ import type { NotificationPermission } from "../notifications/types";
 import { selectableLanguage } from "../settings/format";
 import type { Language, SettingsView } from "../settings/types";
 import { AutostartNotes } from "./AutostartNotes";
+import { PermissionControl } from "./PermissionControl";
 import {
   AgentsIcon,
   BellIcon,
@@ -47,10 +48,13 @@ export type SetupProps = {
   /** L'errore dell'ultimo avvio, se c'è. */
   daemonError: CommandError | null;
   onStart: () => void;
-  /** Il permesso delle notifiche; `null` finché il processo non lo ha detto. */
+  /** Il permesso delle notifiche (DA5, DA7e); `null` finché il processo non
+   * lo ha detto. */
   permission: NotificationPermission | null;
   permissionBusy: boolean;
   onAllow: () => void;
+  /** «Open System Settings», con il permesso negato (DA7e). */
+  onOpenNotificationSettings: () => void;
   /** L'interruttore dell'avvio al login, acceso di default. */
   login: boolean;
   onLogin: (on: boolean) => void;
@@ -188,28 +192,20 @@ function Setup(props: SetupProps) {
     <>
       {props.error !== null && <ErrorNotice error={props.error} />}
       <div className="setup">
+        {/* Il permesso nei suoi quattro stati (DA7e), con la via per
+            riaccenderlo quando è negato. */}
         <SetupRow
           icon={<BellIcon />}
-          label={t("welcome.setup.notifications.label")}
-          note={t("welcome.setup.notifications.note")}
+          label={t("notificationPermission.label")}
+          note={t("notificationPermission.note")}
         >
-          {props.permission === "granted" ? (
-            <State tone="done">
-              <CheckIcon />
-              {t("welcome.setup.notifications.allowed")}
-            </State>
-          ) : props.permission === "denied" ? (
-            <State tone="off">{t("welcome.setup.notifications.denied")}</State>
-          ) : (
-            <button
-              type="button"
-              className="button button--small button--primary"
-              disabled={props.busy || props.permissionBusy}
-              onClick={props.onAllow}
-            >
-              {t("welcome.setup.notifications.allow")}
-            </button>
-          )}
+          <PermissionControl
+            permission={props.permission}
+            busy={props.busy || props.permissionBusy}
+            onAllow={props.onAllow}
+            onOpenSettings={props.onOpenNotificationSettings}
+            classes={{ state: "setup__state", done: "setup__state--done", off: "setup__state--off" }}
+          />
         </SetupRow>
 
         <SetupRow
@@ -218,6 +214,9 @@ function Setup(props: SetupProps) {
           note={
             <>
               {t("autostart.note")}
+              {/* Su macOS in pacchetto l'interruttore porta con sé il daemon
+                  (DA7e): lo dice la didascalia, quando lo stato è letto. */}
+              {props.autostart?.stopsDaemon === true && <div>{t("autostart.stopsDaemon")}</div>}
               {props.autostart !== null && (
                 <AutostartNotes
                   notes={notes(props.autostart)}

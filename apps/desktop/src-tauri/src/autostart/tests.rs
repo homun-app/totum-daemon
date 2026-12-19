@@ -8,12 +8,17 @@
 //! girano sui sistemi Unix, dove sta il codice dei due meccanismi.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 use totum_daemon::autostart::AutostartError;
 use totum_daemon::platform::PlatformError;
 
-use super::{AutostartView, Error, Part, PartView, Unavailable, combine};
+use super::{
+    AskedDaemon, Autostart, AutostartView, DaemonControl, Error, NoDaemon, Part, PartView,
+    Registration, Unavailable, combine,
+};
 use crate::daemon::{CommandError, DaemonError, ErrorKind};
 
 fn registered(program: &str) -> Result<Part, Error> {
@@ -72,6 +77,29 @@ fn the_switch_is_on_if_anything_is_registered_and_partial_if_one_is_missing() {
     );
     assert!(!nothing.enabled && !nothing.partial);
 
+    // La registrazione di una versione precedente (DA7e): presente — l'interruttore
+    // è acceso — e da riparare.
+    let legacy = || {
+        Ok(Part::Legacy {
+            detail: "/d/app.homun.totum.daemon.plist".to_owned(),
+        })
+    };
+    let old = combine(&legacy(), &absent());
+    assert!(old.enabled && old.partial, "{old:?}");
+    assert_eq!(
+        old.daemon,
+        PartView::Legacy {
+            detail: "/d/app.homun.totum.daemon.plist".to_owned()
+        }
+    );
+    // Con l'altra registrazione presente non smette di essere da riparare.
+    let both = combine(&legacy(), &registered("/a"));
+    assert!(both.enabled && both.partial, "{both:?}");
+    assert!(
+        !both.stops_daemon,
+        "lo dice la registrazione, non il confronto"
+    );
+
     // Al posto di una registrazione c'è un oggetto che non si riconosce —
     // estraneo, o di Totum ma incompleto: manca quanto basta perché accendere
     // lo rifaccia, e la diagnosi arriva alla webview.
@@ -125,6 +153,7 @@ fn the_view_is_serialized_in_camel_case() {
         json!({
             "enabled": true,
             "partial": false,
+            "stopsDaemon": false,
             "daemon": { "state": "registered" },
             "app": {
                 "state": "failed",
@@ -157,12 +186,22 @@ fn the_view_is_serialized_in_camel_case() {
             },
             json!({ "state": "incompatible", "detail": "/x: manca la riga" }),
         ),
+        (
+            PartView::Legacy {
+                detail: "/x/app.homun.totum.daemon.plist".to_owned(),
+            },
+            json!({
+                "state": "legacy",
+                "detail": "/x/app.homun.totum.daemon.plist"
+            }),
+        ),
     ] {
         let view = AutostartView {
             enabled: false,
             partial: false,
             daemon: PartView::Registered,
             app: part,
+            stops_daemon: false,
         };
         assert_eq!(
             serde_json::to_value(&view).expect("serializzabile")["app"],
@@ -288,6 +327,26 @@ fn every_error_takes_its_category_and_its_diagnosis() {
             ErrorKind::Platform,
             "detiene il lock",
         ),
+        (
+            Error::AgentMissing,
+            ErrorKind::AgentMissing,
+            "com.homun.totum.daemon.plist",
+        ),
+        (
+            Error::AgentDenied,
+            ErrorKind::AutostartApproval,
+            "elementi di accesso",
+        ),
+        (Error::AgentSignature, ErrorKind::AgentSignature, "firma"),
+        (
+            Error::Stop(Box::new(DaemonError::StillRunning {
+                timeout: Duration::from_secs(15),
+            })),
+            // La categoria è quella dell'arresto fallito, non quella dell'avvio
+            // al login: dice che cosa non ha funzionato.
+            ErrorKind::StillRunning,
+            "15 s",
+        ),
     ];
     for (error, kind, text) in cases {
         let command = CommandError::from(DaemonError::Autostart(error));
@@ -296,6 +355,211 @@ fn every_error_takes_its_category_and_its_diagnosis() {
         assert_eq!(command.reason, None);
         assert_eq!(command.step, None);
     }
+}
+
+/// Una registrazione che ricorda ciò che le si chiede: se il daemon le è
+/// stato passato, e che cosa le è stato fatto.
+struct Probe {
+    shared: Arc<Log>,
+    /// Il cambio della registrazione non riesce.
+    refuse: bool,
+    /// Se la registrazione, togliendosi, ferma il daemon (DA7e).
+    stops: bool,
+}
+
+#[derive(Default)]
+struct Log {
+    changes: Mutex<Vec<(bool, bool)>>,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl Probe {
+    fn new(shared: Arc<Log>, refuse: bool) -> Self {
+        Self {
+            shared,
+            refuse,
+            stops: false,
+        }
+    }
+
+    fn stopping(shared: Arc<Log>) -> Self {
+        Self {
+            shared,
+            refuse: false,
+            stops: true,
+        }
+    }
+
+    fn calls(shared: &Arc<Log>) -> Vec<&'static str> {
+        shared.calls.lock().expect("registro").clone()
+    }
+}
+
+impl Registration for Probe {
+    fn status(&self) -> Result<Part, Error> {
+        Ok(Part::Absent)
+    }
+
+    fn install(&self) -> Result<(), Error> {
+        self.shared.calls.lock().expect("registro").push("install");
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<(), Error> {
+        self.shared.calls.lock().expect("registro").push("remove");
+        Ok(())
+    }
+
+    fn set(&self, enabled: bool, daemon: &mut dyn DaemonControl) -> Result<(), Error> {
+        self.shared
+            .changes
+            .lock()
+            .expect("registro")
+            .push((enabled, daemon.occupied()));
+        if self.refuse {
+            return Err(Error::Detail("il cambio non riesce".to_owned()));
+        }
+        if enabled {
+            self.install()
+        } else {
+            self.remove()
+        }
+    }
+
+    fn stops_daemon(&self) -> bool {
+        self.stops
+    }
+}
+
+#[test]
+fn the_switch_hands_the_daemon_to_the_daemon_registration_when_it_changes() {
+    let daemon_log = Arc::new(Log::default());
+    let app_log = Arc::new(Log::default());
+    let autostart = Autostart::new(
+        Box::new(Probe::new(Arc::clone(&daemon_log), false)),
+        Box::new(Probe::new(Arc::clone(&app_log), false)),
+    );
+
+    // Il daemon risponde: la registrazione del daemon lo sa mentre cambia, e
+    // cambia davvero. Quella dell'applicazione non lo sa — non tocca il
+    // daemon — e cambia lo stesso.
+    let mut running = AskedDaemon::new(true);
+    autostart.set(true, &mut running).expect("accensione");
+    assert_eq!(
+        daemon_log.changes.lock().expect("registro").as_slice(),
+        [(true, true)]
+    );
+    assert!(app_log.changes.lock().expect("registro").is_empty());
+    assert_eq!(Probe::calls(&daemon_log), ["install"]);
+    assert_eq!(Probe::calls(&app_log), ["install"]);
+
+    // Non risponde: lo sa lo stesso.
+    autostart.set(false, &mut NoDaemon).expect("spegnimento");
+    assert_eq!(
+        daemon_log.changes.lock().expect("registro").as_slice(),
+        [(true, true), (false, false)]
+    );
+    assert_eq!(Probe::calls(&daemon_log), ["install", "remove"]);
+    assert_eq!(Probe::calls(&app_log), ["install", "remove"]);
+
+    // Una registrazione del daemon che non cambia: l'errore è quello — la
+    // categoria del servizio — e l'altra registrazione è tentata lo stesso,
+    // come sempre.
+    let app_log = Arc::new(Log::default());
+    let autostart = Autostart::new(
+        Box::new(Probe::new(Arc::default(), true)),
+        Box::new(Probe::new(Arc::clone(&app_log), false)),
+    );
+    let error = autostart
+        .set(false, &mut running)
+        .expect_err("il cambio non riesce");
+    assert_eq!(
+        CommandError::from(DaemonError::Autostart(error)).kind,
+        ErrorKind::Autostart
+    );
+    assert_eq!(Probe::calls(&app_log), ["remove"]);
+    assert_eq!(
+        running.stops(),
+        0,
+        "fermarlo è il compito della registrazione che lo chiede"
+    );
+
+    // La didascalia dell'interruttore viene dalla registrazione del daemon.
+    let plain = Autostart::new(
+        Box::new(Probe::new(Arc::default(), false)),
+        Box::new(Probe::stopping(Arc::default())),
+    );
+    assert!(!plain.status().stops_daemon);
+    let stopping = Autostart::new(
+        Box::new(Probe::stopping(Arc::default())),
+        Box::new(Probe::new(Arc::default(), false)),
+    );
+    assert!(stopping.status().stops_daemon);
+}
+
+#[test]
+fn a_change_that_carries_the_daemon_stops_it_first_and_puts_it_back_if_nothing_changed() {
+    use super::change_with_daemon;
+
+    let refused = || Err::<(), Error>(Error::Detail("firma non valida".to_owned()));
+    // Il daemon risponde: è fermato prima, in modo ordinato, poi il cambio.
+    let mut daemon = AskedDaemon::new(true);
+    change_with_daemon(true, &mut daemon, || Ok(())).expect("cambio");
+    assert_eq!((daemon.stops(), daemon.starts()), (1, 0));
+
+    // Non risponde: non c'è nulla da fermare.
+    let mut daemon = AskedDaemon::new(false);
+    change_with_daemon(true, &mut daemon, refused).expect_err("cambio");
+    assert_eq!((daemon.stops(), daemon.starts()), (0, 0));
+
+    // Il cambio non riesce dopo averlo fermato: la registrazione è com'era, e
+    // il daemon torna com'era.
+    let mut daemon = AskedDaemon::new(true);
+    let error = change_with_daemon(true, &mut daemon, refused).expect_err("cambio");
+    assert!(matches!(error, Error::Detail(_)));
+    assert_eq!((daemon.stops(), daemon.starts()), (1, 1));
+
+    // Un cambio che non porta con sé il daemon non lo tocca, riesca o no.
+    let mut daemon = AskedDaemon::new(true);
+    change_with_daemon(false, &mut daemon, refused).expect_err("cambio");
+    assert_eq!((daemon.stops(), daemon.starts()), (0, 0));
+
+    // Se non si ferma, nulla cambia — nemmeno si prova — e l'errore è quello
+    // dell'arresto.
+    struct Stubborn;
+    impl DaemonControl for Stubborn {
+        fn occupied(&self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> Result<(), DaemonError> {
+            Err(DaemonError::StillRunning {
+                timeout: Duration::from_secs(15),
+            })
+        }
+        fn start(&mut self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+        fn await_occupied(&mut self, _timeout: Duration) -> bool {
+            true
+        }
+    }
+    let mut called = false;
+    let error = change_with_daemon(true, &mut Stubborn, || {
+        called = true;
+        Ok(())
+    })
+    .expect_err("il daemon non si ferma");
+    assert!(matches!(error, Error::Stop(_)));
+    assert!(!called);
+}
+
+#[test]
+fn no_daemon_governs_nothing() {
+    let mut none = NoDaemon;
+    assert!(!none.occupied());
+    none.stop().expect("nulla da fermare");
+    assert!(!none.await_occupied(Duration::from_secs(15)));
+    assert!(none.start().is_err());
 }
 
 /// I flussi con i file veri, sui sistemi in cui vivono i due meccanismi
@@ -311,7 +575,9 @@ mod flows {
 
     use totum_daemon::autostart::Layout;
 
-    use super::super::{Autostart, Error, PartView, daemon::Daemon, desktop::DesktopFile};
+    use super::super::{
+        Autostart, Error, NoDaemon, PartView, daemon::Daemon, desktop::DesktopFile,
+    };
     use crate::daemon::{CommandError, DaemonError, ErrorKind};
 
     const DAEMON: &str = "/Applications/Totum.app/Contents/MacOS/totum-daemon";
@@ -411,7 +677,7 @@ mod flows {
             assert!(!daemon_file(&scratch, mechanism).exists());
             assert!(!app_file(&scratch).exists());
 
-            autostart.set(true).expect("accensione");
+            autostart.set(true, &mut NoDaemon).expect("accensione");
             let view = autostart.status();
             assert!(view.enabled && !view.partial, "{view:?}");
             assert_eq!(view.daemon, PartView::Registered);
@@ -427,19 +693,23 @@ mod flows {
 
             // Ripetere non cambia nulla.
             let before = fs::read(daemon_file(&scratch, mechanism)).expect("daemon");
-            autostart.set(true).expect("seconda accensione");
+            autostart
+                .set(true, &mut NoDaemon)
+                .expect("seconda accensione");
             assert_eq!(
                 fs::read(daemon_file(&scratch, mechanism)).expect("daemon"),
                 before
             );
             assert!(!autostart.status().partial);
 
-            autostart.set(false).expect("spegnimento");
+            autostart.set(false, &mut NoDaemon).expect("spegnimento");
             assert!(!daemon_file(&scratch, mechanism).exists());
             assert!(!app_file(&scratch).exists());
             let view = autostart.status();
             assert!(!view.enabled && !view.partial);
-            autostart.set(false).expect("secondo spegnimento");
+            autostart
+                .set(false, &mut NoDaemon)
+                .expect("secondo spegnimento");
         }
     }
 
@@ -448,7 +718,7 @@ mod flows {
         for mechanism in MECHANISMS {
             let scratch = Scratch::new();
             let autostart = pair(&scratch, mechanism);
-            autostart.set(true).expect("accensione");
+            autostart.set(true, &mut NoDaemon).expect("accensione");
 
             // L'utente ha tolto il file dell'applicazione a mano.
             fs::remove_file(app_file(&scratch)).expect("via");
@@ -457,7 +727,7 @@ mod flows {
             assert_eq!(view.daemon, PartView::Registered);
             assert_eq!(view.app, PartView::Absent);
             let daemon_before = fs::read(daemon_file(&scratch, mechanism)).expect("daemon");
-            autostart.set(true).expect("riparazione");
+            autostart.set(true, &mut NoDaemon).expect("riparazione");
             let view = autostart.status();
             assert!(view.enabled && !view.partial, "{view:?}");
             assert_eq!(
@@ -484,7 +754,7 @@ mod flows {
             }
             assert_eq!(view.app, PartView::Registered);
             let app_before = fs::read(app_file(&scratch)).expect("app");
-            autostart.set(true).expect("riparazione");
+            autostart.set(true, &mut NoDaemon).expect("riparazione");
             assert!(!autostart.status().partial);
             assert!(daemon_file(&scratch, mechanism).is_file());
             assert_eq!(fs::read(app_file(&scratch)).expect("app"), app_before);
@@ -502,7 +772,9 @@ mod flows {
 
             // Accendere: il daemon si registra, l'applicazione no, e l'errore
             // lo dice.
-            let error = autostart.set(true).expect_err("file estraneo");
+            let error = autostart
+                .set(true, &mut NoDaemon)
+                .expect_err("file estraneo");
             assert_eq!(kind(error), ErrorKind::AutostartForeign);
             // L'oggetto non riconosciuto conta come mancante: da riparare, e
             // la diagnosi dice che cosa c'è al suo posto.
@@ -520,7 +792,9 @@ mod flows {
 
             // Spegnere: il daemon si toglie, il file estraneo resta e
             // l'errore lo dice.
-            let error = autostart.set(false).expect_err("file estraneo");
+            let error = autostart
+                .set(false, &mut NoDaemon)
+                .expect_err("file estraneo");
             assert_eq!(kind(error), ErrorKind::AutostartForeign);
             assert!(!daemon_file(&scratch, mechanism).exists());
             assert_eq!(
@@ -538,7 +812,9 @@ mod flows {
             fs::create_dir_all(file.parent().expect("cartella")).expect("cartella");
             fs::write(&file, "non è un plist di Totum").expect("oggetto estraneo");
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("modalità");
-            let error = autostart.set(true).expect_err("oggetto estraneo");
+            let error = autostart
+                .set(true, &mut NoDaemon)
+                .expect_err("oggetto estraneo");
             assert_eq!(kind(error), ErrorKind::AutostartForeign);
             assert!(app_file(&scratch).is_file());
             let view = autostart.status();
@@ -547,7 +823,9 @@ mod flows {
                 matches!(&view.daemon, PartView::Incompatible { .. }),
                 "{view:?}"
             );
-            let error = autostart.set(false).expect_err("oggetto estraneo");
+            let error = autostart
+                .set(false, &mut NoDaemon)
+                .expect_err("oggetto estraneo");
             assert_eq!(kind(error), ErrorKind::AutostartForeign);
             assert!(!app_file(&scratch).exists());
             assert_eq!(
@@ -581,7 +859,9 @@ mod flows {
             let app = DesktopFile::new(scratch.path.join(".config/autostart"), Path::new(APP));
             let autostart = Autostart::new(Box::new(daemon), Box::new(app));
 
-            let error = autostart.set(true).expect_err("senza il binario");
+            let error = autostart
+                .set(true, &mut NoDaemon)
+                .expect_err("senza il binario");
             assert_eq!(kind(error), ErrorKind::BinaryMissing);
             // Niente viene scritto per il daemon; l'applicazione sì, e lo
             // stato è quello da riparare.
@@ -592,7 +872,7 @@ mod flows {
             assert_eq!(view.daemon, PartView::Absent);
 
             // Spegnere toglie ciò che c'è.
-            autostart.set(false).expect("spegnimento");
+            autostart.set(false, &mut NoDaemon).expect("spegnimento");
             assert!(!app_file(&scratch).exists());
         }
     }

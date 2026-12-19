@@ -196,7 +196,9 @@ fn child() {
         agents::connect(&monitor, &places, *agent, &binary_of).expect("collegamento");
     }
     let autostart = autostart::Autostart::current(daemon::daemon_binary).expect("registrazioni");
-    autostart.set(true).expect("avvio al login");
+    autostart
+        .set(true, &mut autostart::NoDaemon)
+        .expect("avvio al login");
     let login_before = autostart.status().enabled;
     write_settings(&settings);
     println!(

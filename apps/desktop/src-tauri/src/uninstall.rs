@@ -366,17 +366,29 @@ impl Actions for Removal<'_> {
     }
 
     /// Le due registrazioni dell'avvio al login (DA5): toglierle è idempotente
-    /// e non ferma il daemon — che qui è già fermo.
+    /// e non ferma il daemon — che qui è già fermo dal passo prima. Se pure
+    /// rispondesse — su macOS in pacchetto togliere l'agente lo terminerebbe
+    /// (DA7e) — è fermato in modo ordinato, dallo stesso monitor.
     fn remove_login_item(&mut self) -> Result<(), DaemonError> {
         let current = autostart::Autostart::current(daemon::daemon_binary)?;
-        current.set(false).map_err(DaemonError::Autostart)?;
+        let binary = daemon::daemon_binary;
+        let mut daemon = autostart::ProcessDaemon {
+            monitor: self.monitor,
+            binary: &binary,
+        };
+        current
+            .set(false, &mut daemon)
+            .map_err(DaemonError::Autostart)?;
         let status = current.status();
+        // Una registrazione di una versione precedente (DA7e) va via come le
+        // altre: avvia davvero il daemon all'accesso.
         let left = |part: &PartView| {
             matches!(
                 part,
                 PartView::Registered
                     | PartView::RequiresApproval
                     | PartView::Incompatible { .. }
+                    | PartView::Legacy { .. }
                     | PartView::Failed { .. }
             )
         };
