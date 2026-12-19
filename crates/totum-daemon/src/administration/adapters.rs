@@ -5,7 +5,8 @@
 //! schema 1, di D10, ammette il solo adapter di riferimento sintetico, senza
 //! argomenti; lo schema 2 (M7.1, AD-035) aggiunge prodotto, superficie tecnica
 //! e argomenti a ogni voce. I nomi ammessi sono quelli di [`declared_identity`]:
-//! `reference`, `claude-code` e `zcode` (AD-049).
+//! `reference`, `claude-code`, `zcode` (AD-049) e `gemini-cli` (N4, AD-059),
+//! l'adapter ACP con il profilo di Gemini CLI.
 //!
 //! Il file non è il catalogo di D7 e non dichiara capacità: abilitare un
 //! percorso non dimostra che il programma esista, che sia eseguibile o che
@@ -35,6 +36,10 @@ pub const CLAUDE_CODE_ADAPTER: &str = "claude-code";
 /// Adapter di prodotto di ZCode, privato: il repository pubblico lo avvia
 /// soltanto e non ne contiene il sorgente.
 pub const ZCODE_ADAPTER: &str = "zcode";
+/// Adapter ACP con il profilo di Gemini CLI (AD-056, AD-059): nel repository
+/// pubblico, dichiara `gemini-cli` sulla superficie `acp` e dal N4 avvia
+/// sessioni per conto di un controller.
+pub const GEMINI_CLI_ADAPTER: &str = "gemini-cli";
 /// Massima lunghezza di un percorso di programma.
 pub const MAX_PROGRAM_CHARS: usize = 4096;
 /// Massimo numero di argomenti di una voce.
@@ -48,6 +53,16 @@ const CLAUDE_CODE_PRODUCT: &str = "claude-code";
 const CLAUDE_CODE_SURFACE: &str = "cli";
 const ZCODE_PRODUCT: &str = "zcode";
 const ZCODE_SURFACE: &str = "app-server";
+const GEMINI_CLI_PRODUCT: &str = "gemini-cli";
+const GEMINI_CLI_SURFACE: &str = "acp";
+
+/// I nomi ammessi, in ordine: la tabella chiusa di [`declared_identity`].
+pub const ADMITTED_ADAPTERS: [&str; 4] = [
+    REFERENCE_ADAPTER,
+    CLAUDE_CODE_ADAPTER,
+    ZCODE_ADAPTER,
+    GEMINI_CLI_ADAPTER,
+];
 
 /// Prodotto e superficie tecnica che un adapter ammesso dichiara nel proprio
 /// `adapterHello`. Un nome fuori da questa tabella non è abilitabile e non
@@ -57,8 +72,16 @@ pub fn declared_identity(name: &str) -> Option<(&'static str, &'static str)> {
         REFERENCE_ADAPTER => Some((REFERENCE_PRODUCT, REFERENCE_SURFACE)),
         CLAUDE_CODE_ADAPTER => Some((CLAUDE_CODE_PRODUCT, CLAUDE_CODE_SURFACE)),
         ZCODE_ADAPTER => Some((ZCODE_PRODUCT, ZCODE_SURFACE)),
+        GEMINI_CLI_ADAPTER => Some((GEMINI_CLI_PRODUCT, GEMINI_CLI_SURFACE)),
         _ => None,
     }
+}
+
+/// I nomi ammessi come elenco — `a, b, c e d` — per i messaggi d'uso e di
+/// diagnosi che li nominano.
+pub fn admitted_names() -> String {
+    let (last, head) = ADMITTED_ADAPTERS.split_last().expect("almeno un adapter");
+    format!("{} e {last}", head.join(", "))
 }
 
 /// Voce di un adapter abilitato, normalizzata: prodotto e superficie sono
@@ -132,8 +155,8 @@ impl Adapters {
         if declared_identity(name).is_none() {
             return Err(AdminError::Adapters {
                 detail: format!(
-                    "adapter {name:?} non ammesso: esistono soltanto \
-                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}"
+                    "adapter {name:?} non ammesso: esistono soltanto {}",
+                    admitted_names()
                 ),
             });
         }
@@ -189,8 +212,8 @@ impl Adapters {
         if declared_identity(name).is_none() {
             return Err(AdminError::Adapters {
                 detail: format!(
-                    "adapter {name:?} non ammesso: esistono soltanto \
-                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}"
+                    "adapter {name:?} non ammesso: esistono soltanto {}",
+                    admitted_names()
                 ),
             });
         }
@@ -423,9 +446,9 @@ fn parse_v2(bytes: &[u8]) -> Result<Adapters, AdminError> {
         let Some((product, surface)) = declared_identity(&entry.name) else {
             return Err(AdminError::Adapters {
                 detail: format!(
-                    "adapter {:?} non ammesso: esistono soltanto \
-                     {REFERENCE_ADAPTER:?}, {CLAUDE_CODE_ADAPTER:?} e {ZCODE_ADAPTER:?}",
-                    entry.name
+                    "adapter {:?} non ammesso: esistono soltanto {}",
+                    entry.name,
+                    admitted_names()
                 ),
             });
         };

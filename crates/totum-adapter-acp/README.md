@@ -25,6 +25,14 @@ vivo.
 - **Mutazioni**: `approve`/`reject` sui permessi, con le sole opzioni
   `allow_once` e `reject_once` (mai `allow_always`); `reply` con un prompt di
   testo; `stop` con `session/cancel`.
+- **Avvio di una sessione** (N4, AD-059): su `sessionStart` dell'hub l'adapter
+  verifica `cwd` sotto la radice osservata, il prompt e l'agente pronto,
+  crea la sessione con `session/new` (`cwd` ricevuto, `mcpServers: []`) e le
+  manda il primo prompt con `session/prompt`. La sessione nasce già
+  collegata all'agente, in modalità `managed` e col progetto dell'operazione;
+  l'esito arriva con `sessionStartResult` e da lì approvazioni, input,
+  `reply` e `stop` valgono come sulle altre. Il prompt e il percorso non
+  arrivano mai all'hub.
 - **Sessioni del terminale** (AD-057): con `--hook-socket` l'adapter riceve
   gli hook di Gemini CLI e dichiara anche le sessioni avviate a mano nel
   terminale, con la sola lettura dello stato — `unknown`, `working`,
@@ -37,9 +45,12 @@ vivo.
   prova dal vivo contro Gemini CLI è ignorata e la esegue a mano il
   proprietario.
 
-Il processo parla la superficie C su stdin/stdout. In questo passo non è
-ancora abilitato nel daemon: `adapters.json`, la CLI e l'applicazione desktop
-arrivano con un passo successivo.
+Il processo parla la superficie C su stdin/stdout. Dal N4 (AD-059) è
+ammesso nella tabella chiusa di `adapters.json` come `gemini-cli`, prodotto
+`gemini-cli` e superficie `acp`, e si abilita con `totum agents enable
+gemini-cli --program <percorso di totum-adapter-acp> --arg <profilo, agente
+e radice>... --confirm`: il daemon residente lo avvia con gli argomenti della
+voce. L'applicazione desktop lo collega in un passo successivo.
 
 ## Argomenti
 
@@ -102,8 +113,45 @@ Specifica, limiti e prove: [docs/adapter-acp-gemini-hooks.md](../../docs/adapter
   risponde `-32000`, il runtime è `degraded` con il motivo dichiarato.
 - Non dichiara capacità `fs` né `terminal`: le richieste `fs/*` e `terminal/*`
   dell'agente ricevono `-32601`.
-- Non collega server MCP (`mcpServers` è sempre `[]`), non avvia sessioni
-  (`startTask` non è disponibile) e non legge cronologia, file o diff.
+- Non collega server MCP (`mcpServers` è sempre `[]`) e non legge
+  cronologia, file o diff. `startTask` è del runtime: il runtime la dichiara
+  soltanto con l'agente pronto — `initialize` risposto, figlio vivo, nessuna
+  autenticazione richiesta — e altrimenti `health.detail` lo dice.
+
+## Avvio di una sessione
+
+`sessionStart { operationId, projectId, cwd, prompt, expiresAtUnixMs? }`
+arriva dall'hub. Entro i due secondi che l'host concede, l'adapter risponde
+`operationRejected` — `requestExpired` se l'operazione è scaduta,
+`targetUnavailable` se l'agente non è pronto a creare sessioni,
+`invalidPayload` se `cwd` sta fuori dalla radice osservata o il prompt è
+fuori limite — oppure `operationAccepted`, senza ancora aver creato nulla.
+Poi:
+
+1. `session/new` con il `cwd` ricevuto e `mcpServers: []`, entro dieci
+   secondi. Una risposta d'errore — per esempio `auth_required`, che rende
+   il runtime `degraded` — è `failed` senza sessione; nessuna risposta è
+   `outcomeUnknown` con `noAcknowledgement`; il figlio perso è
+   `outcomeUnknown` con `connectionLost`, sempre senza sessione.
+2. La sessione nasce collegata all'agente, in modalità `managed`, col
+   `projectId` dell'operazione al posto di quello ricavato dal percorso, in
+   stato `unknown`; un `discoveryHint` la rende visibile all'hub e ogni
+   discovery successiva la dichiara, anche senza `session/list`, finché vive
+   il figlio.
+3. `session/prompt` con un solo blocco di testo. Entro dieci secondi il
+   primo `session/update` del turno, una richiesta di permesso o la risposta
+   del prompt sono `started`; un errore JSON-RPC al prompt è `failed`, con la
+   sessione in `error`; nessun segno è `outcomeUnknown` con
+   `runtimeUnobservable`, con la sessione in `unknown`. Una scrittura
+   fallita è `failed`, con la sessione in `error`.
+
+Prima che l'hub colleghi la sessione l'adapter non le manda né `sessionEvent`
+né `requestRaised`: ne aggiorna lo stato al proprio interno e tiene in
+sospeso le richieste dell'agente, senza far correre la scadenza delle
+decisioni. Alla perdita del figlio la sessione passa a `unknown` e, non più
+dichiarata, a `offline` nel catalogo; dopo un riavvio l'adapter non ne conosce
+l'identificatore e non la ricarica. Il prompt resta in memoria: non arriva
+mai all'hub né allo standard error.
 
 ## Limiti dichiarati
 
@@ -117,7 +165,12 @@ Specifica, limiti e prove: [docs/adapter-acp-gemini-hooks.md](../../docs/adapter
 - L'adapter non riavvia l'agente: se il figlio termina, il runtime resta
   `unavailable` finché l'hub non riavvia l'adapter — `degraded` con
   `--hook-socket`, quando le sessioni osservate dal terminale restano
-  dichiarate e le sessioni ACP non sono disponibili.
+  dichiarate e le sessioni ACP non sono disponibili. Una sessione nata da un
+  avvio vive quanto il figlio che l'ha creata: persa quella, non si dichiara
+  più e non si ricarica.
+- Dopo `auth_required` su `session/new` il runtime resta `degraded` e non
+  avvia più sessioni finché l'adapter non riparte: l'adapter non autentica
+  mai l'agente.
 - Delle sessioni del terminale l'adapter sa soltanto lo stato, dal processo e
   dagli hook: con più strumenti in parallelo lo stato può tornare `working`
   mentre un'autorizzazione è ancora aperta, e un processo terminato senza

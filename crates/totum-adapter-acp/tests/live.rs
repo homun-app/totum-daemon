@@ -1,9 +1,10 @@
-//! Prova dal vivo contro un agente ACP reale — Gemini CLI — in una radice
-//! temporanea. È ignorata e la esegue a mano il proprietario.
+//! Prove dal vivo contro un agente ACP reale — Gemini CLI — in una radice
+//! temporanea. Sono ignorate e le esegue a mano il proprietario.
 //!
-//! Legge soltanto percorsi e opzioni dalle variabili d'ambiente; non legge,
-//! non stampa e non passa chiavi API né credenziali: l'agente trova da sé,
-//! nel `HOME` che riceve, quelle che il proprietario ha già salvato.
+//! Leggono soltanto percorsi e opzioni dalle variabili d'ambiente; non
+//! leggono, non stampano e non passano chiavi API né credenziali: l'agente
+//! trova da sé, nel `HOME` che riceve, quelle che il proprietario ha già
+//! salvato.
 //!
 //! - `TOTUM_ACP_AGENT` (obbligatoria): eseguibile dell'agente, con percorso
 //!   assoluto (`gemini` oppure `node`);
@@ -14,9 +15,16 @@
 //! - `TOTUM_ACP_HOME`: `HOME` del figlio;
 //! - `TOTUM_ACP_PATH`: `PATH` del figlio (a `gemini` serve la directory di
 //!   `node`);
-//! - `TOTUM_ACP_PROMPT`: se impostata, la prova risponde con questo testo al
-//!   primo input e decide le approvazioni secondo `TOTUM_ACP_DECISION`
-//!   (`approve` oppure `reject`, predefinito `reject`).
+//! - `TOTUM_ACP_PROMPT`: se impostata, la prima prova risponde con questo
+//!   testo al primo input; per la seconda, l'avvio di una sessione (N4), è
+//!   obbligatoria ed è il primo prompt della sessione nuova. Le approvazioni
+//!   si decidono secondo `TOTUM_ACP_DECISION` (`approve` oppure `reject`,
+//!   predefinito `reject`).
+//!
+//! `live_acp_session_start` (N4, AD-059) avvia una sessione nuova con un
+//! `sessionStart` sul canale dell'adapter, con `cwd` nella radice osservata —
+//! che deve essere una cartella temporanea —, ne attende l'esito e, se la
+//! sessione nasce, la collega e ne segue il turno come la prima prova.
 
 use std::io::BufReader;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -24,9 +32,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use totum_contract::ids::{OperationId, ProjectId};
 use totum_contract::message::{AdapterMessage, Body, Message};
 use totum_contract::surface_b::RequestKind;
-use totum_contract::surface_c::{DiscoveryResult, OperationBody, OperationOutcome, RequestRaised};
+use totum_contract::surface_c::{
+    Attach, DiscoveryResult, OperationAccepted, OperationBody, OperationOutcome, OperationRejected,
+    RequestRaised, SessionStart, SessionStartOutcome, SessionStartResult,
+};
 
 struct Harness {
     child: Child,
@@ -132,6 +144,35 @@ impl Harness {
             }
         }
         None
+    }
+
+    /// Invia un avvio di sessione e attende l'accettazione o il rifiuto
+    /// dell'adapter (N4), entro i due secondi che l'hub concede.
+    fn session_start(
+        &mut self,
+        cwd: &str,
+        prompt: &str,
+    ) -> Result<OperationAccepted, OperationRejected> {
+        let operation_id = OperationId::new("totum.op.live-start-1").expect("id");
+        self.send(AdapterMessage::SessionStart(SessionStart {
+            operation_id: operation_id.clone(),
+            // Un identificativo dell'elenco locale: la prova non ha un elenco,
+            // e l'adapter non lo verifica.
+            project_id: ProjectId::new("prj.livesession00001").expect("id"),
+            cwd: cwd.to_owned(),
+            prompt: prompt.to_owned(),
+            expires_at_unix_ms: None,
+        }));
+        self.wait_for(Duration::from_secs(5), |message| {
+            matches!(message, AdapterMessage::OperationAccepted(accepted) if accepted.operation_id == operation_id)
+                || matches!(message, AdapterMessage::OperationRejected(rejected) if rejected.operation_id == operation_id)
+        })
+        .map(|message| match message {
+            AdapterMessage::OperationAccepted(accepted) => Ok(accepted),
+            AdapterMessage::OperationRejected(rejected) => Err(rejected),
+            _ => unreachable!(),
+        })
+        .unwrap_or_else(|| panic!("l'avvio non ha avuto accettazione né rifiuto"))
     }
 
     /// Invia un'operazione e ne restituisce l'esito.
@@ -326,6 +367,157 @@ fn live_acp_discovery_and_turn() {
             }
             AdapterMessage::SessionEvent(event) => {
                 eprintln!("stato: {:?}", event.event);
+            }
+            other => eprintln!("altro: {other:?}"),
+        }
+    }
+}
+
+/// Avvio di una sessione dal canale dell'adapter (N4, AD-059), con Gemini CLI
+/// reale: `session/new`, il primo prompt, l'esito, poi il turno.
+#[test]
+#[ignore = "richiede un agente ACP reale (Gemini CLI), una radice temporanea e TOTUM_ACP_PROMPT"]
+fn live_acp_session_start() {
+    let Some(mut harness) = Harness::start() else {
+        eprintln!("prova dal vivo saltata: variabili d'ambiente assenti");
+        return;
+    };
+    let Ok(root) = std::env::var("TOTUM_ACP_OBSERVE_ROOT") else {
+        unreachable!("richiesta da Harness::start")
+    };
+    let Ok(prompt) = std::env::var("TOTUM_ACP_PROMPT") else {
+        eprintln!("prova dal vivo saltata: manca TOTUM_ACP_PROMPT, il primo prompt");
+        return;
+    };
+    let Some(AdapterMessage::AdapterHello(hello)) = harness.recv(Duration::from_secs(10)) else {
+        panic!("adapterHello mancato");
+    };
+    let hub_hello = totum_contract::surface_c::negotiate_adapter_handshake(
+        &hello,
+        totum_contract::version::ADAPTER_SUPPORTED_RANGE,
+    )
+    .expect("hub hello");
+    harness.send(AdapterMessage::HubHello(hub_hello));
+    // L'agente vero può impiegare qualche secondo a rispondere a
+    // `initialize`: l'avvio passa soltanto quando il runtime dichiara
+    // `startTask`, quindi si ripete la discovery finché non lo dichiara.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        harness.send(AdapterMessage::Discover(
+            totum_contract::surface_c::Discover {
+                discovery_id: totum_contract::ids::DiscoveryId::new(format!(
+                    "live-start-d{attempt}"
+                ))
+                .expect("id"),
+            },
+        ));
+        let discovery = harness
+            .wait_for(Duration::from_secs(20), |message| {
+                matches!(message, AdapterMessage::DiscoveryResult(_))
+            })
+            .unwrap_or_else(|| panic!("discovery result {} mancato", attempt));
+        let AdapterMessage::DiscoveryResult(DiscoveryResult { runtimes, .. }) = discovery else {
+            unreachable!()
+        };
+        let mut ready = false;
+        for runtime in &runtimes {
+            let starts = runtime
+                .declared_capabilities
+                .iter()
+                .any(|capability| capability.as_str() == "startTask");
+            ready |= starts;
+            eprintln!(
+                "runtime {} stato {:?}: {}avvia sessioni",
+                runtime.runtime_id,
+                runtime.state,
+                if starts { "" } else { "non " }
+            );
+        }
+        if ready || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    // L'avvio: accettazione entro due secondi, poi l'esito senza attesa
+    // dell'hub. Il prompt non si stampa.
+    let accepted = harness.session_start(&root, &prompt);
+    let accepted = match accepted {
+        Ok(accepted) => accepted,
+        Err(rejected) => panic!("avvio rifiutato: {}", rejected.error),
+    };
+    eprintln!("avvio accettato: {}", accepted.operation_id);
+    let result = harness
+        .wait_for(Duration::from_secs(40), |message| {
+            matches!(message, AdapterMessage::SessionStartResult(_))
+        })
+        .expect("sessionStartResult mancato");
+    let AdapterMessage::SessionStartResult(SessionStartResult {
+        operation_id,
+        outcome,
+        session,
+    }) = result
+    else {
+        unreachable!()
+    };
+    match &outcome {
+        SessionStartOutcome::Started => eprintln!("esito: started"),
+        SessionStartOutcome::Failed { error } => eprintln!("esito: failed, {error}"),
+        SessionStartOutcome::OutcomeUnknown { reason } => {
+            eprintln!("esito: outcomeUnknown, {reason:?}")
+        }
+    }
+    let Some(session) = session else {
+        eprintln!("nessuna sessione dichiarata dall'esito {operation_id}");
+        return;
+    };
+    let session_id = session.session_id.clone();
+    eprintln!(
+        "sessione nata: progetto {} modalità {:?} stato {:?}",
+        session.project_id, session.mode, session.state
+    );
+    harness.send(AdapterMessage::Attach(Attach {
+        session_id: session_id.clone(),
+    }));
+
+    // Il turno della sessione nuova: le approvazioni si decidono come chiede
+    // il proprietario; il rifiuto è il predefinito, perché un'approvazione
+    // esegue davvero lo strumento sulla macchina.
+    let approve = std::env::var("TOTUM_ACP_DECISION").is_ok_and(|value| value == "approve");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(message) = harness.recv(remaining) else {
+            break;
+        };
+        match message {
+            AdapterMessage::RequestRaised(raised) if raised.kind == RequestKind::Approval => {
+                let RequestRaised {
+                    request_id, action, ..
+                } = raised;
+                eprintln!("approvazione: {}", action.description);
+                let body = if approve {
+                    OperationBody::Approve {
+                        request_id,
+                        request_revision: 1,
+                    }
+                } else {
+                    OperationBody::Reject {
+                        request_id,
+                        request_revision: 1,
+                        reason: None,
+                    }
+                };
+                eprintln!(
+                    "decisione: {:?}",
+                    harness.operate("decision-born", &session_id, body)
+                );
+            }
+            AdapterMessage::SessionEvent(event) => eprintln!("stato: {:?}", event.event),
+            AdapterMessage::RequestRaised(raised) => {
+                eprintln!("richiesta: {:?}", raised.kind)
             }
             other => eprintln!("altro: {other:?}"),
         }

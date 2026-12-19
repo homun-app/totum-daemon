@@ -777,7 +777,9 @@ fn the_extension_drives_the_sequence_through_the_shell() {
     assert_eq!(descriptor.mode, SessionMode::Observed);
     assert_eq!(strings(&descriptor.declared_capabilities), ["readStatus"]);
     let missing = unavailable(descriptor);
-    assert_eq!(missing.len(), 12);
+    // Le sei letture e le operazioni assenti: `startTask` non è più fra le
+    // assenti, perché dal N4 è una capacità del runtime (AD-059).
+    assert_eq!(missing.len(), 11);
     for capability in OPERATIONS {
         assert!(
             missing.contains(&(capability, UnavailableCapabilityReason::SessionNotPrepared)),
@@ -916,7 +918,7 @@ fn signals_outside_the_root_and_from_the_adapter_child_are_ignored() {
     let alpha = session(&result, "s-alpha");
     assert_eq!(alpha.state, SessionState::Unknown);
     assert_eq!(strings(&alpha.declared_capabilities), SESSION_CAPABILITIES);
-    assert_eq!(unavailable(alpha).len(), 7);
+    assert_eq!(unavailable(alpha).len(), 6);
     assert_eq!(alpha.mode, SessionMode::Observed);
 }
 
@@ -1459,7 +1461,7 @@ fn terminal_observed_without_agent(scene: &mut Scene, detail: &str) {
     assert_eq!(descriptor.state, SessionState::Unknown);
     assert_eq!(descriptor.mode, SessionMode::Observed);
     assert_eq!(strings(&descriptor.declared_capabilities), ["readStatus"]);
-    assert_eq!(unavailable(descriptor).len(), 12);
+    assert_eq!(unavailable(descriptor).len(), 11);
     let seen = attach(h, G1);
     wait_state(h, "al collegamento", &seen, SessionState::Unknown);
     for (event, detail, expected) in [

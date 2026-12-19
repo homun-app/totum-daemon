@@ -1,10 +1,10 @@
 //! Tipi dell'Agent Client Protocol (ACP) v1, scritti a mano con `serde`.
 //!
 //! Sono i soli messaggi che l'adapter scambia con l'agente: `initialize`,
-//! `session/list`, `session/resume`, `session/load`, `session/prompt`,
-//! `session/update`, `session/request_permission` e `session/cancel`. Il
-//! trasporto è JSON-RPC 2.0 con una riga per messaggio; ogni messaggio in
-//! uscita porta `"jsonrpc":"2.0"`. In ingresso il campo è facoltativo — la crate
+//! `session/list`, `session/resume`, `session/load`, `session/new`,
+//! `session/prompt`, `session/update`, `session/request_permission` e
+//! `session/cancel`. Il trasporto è JSON-RPC 2.0 con una riga per messaggio;
+//! ogni messaggio in uscita porta `"jsonrpc":"2.0"`. In ingresso il campo è facoltativo — la crate
 //! di riferimento del protocollo non lo scrive — ma, se c'è, deve valere
 //! esattamente `"2.0"`.
 //!
@@ -32,6 +32,7 @@ pub const INITIALIZE: &str = "initialize";
 pub const SESSION_LIST: &str = "session/list";
 pub const SESSION_LOAD: &str = "session/load";
 pub const SESSION_RESUME: &str = "session/resume";
+pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
 pub const SESSION_UPDATE: &str = "session/update";
@@ -378,6 +379,35 @@ impl SessionSetupParams {
     }
 }
 
+// --- session/new --------------------------------------------------------------
+
+/// Parametri di `session/new` (N4, AD-059): la directory di lavoro ricevuta
+/// dall'hub e nessun server MCP. Come per `session/resume` e `session/load`,
+/// `mcpServers` è sempre una lista vuota.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionParams {
+    pub cwd: String,
+    pub mcp_servers: Vec<Value>,
+}
+
+impl NewSessionParams {
+    pub fn new(cwd: &str) -> Self {
+        Self {
+            cwd: cwd.to_owned(),
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+/// Risposta di `session/new`. Di tutto il documento si legge il solo
+/// identificatore della sessione nata: `_meta` e gli altri campi non servono.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionResult {
+    pub session_id: String,
+}
+
 // --- session/prompt e session/cancel -----------------------------------------
 
 /// Blocco di contenuto di un prompt. L'adapter manda soltanto testo.
@@ -679,6 +709,9 @@ mod tests {
             setup,
             json!({"sessionId": "s", "cwd": "/work", "mcpServers": []})
         );
+        // `session/new` porta la directory ricevuta e nessun server MCP.
+        let new = to_value(&NewSessionParams::new("/work"));
+        assert_eq!(new, json!({"cwd": "/work", "mcpServers": []}));
         let prompt = to_value(&PromptParams::text("s", "ciao"));
         assert_eq!(
             prompt,
@@ -885,6 +918,19 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_session_answer_reads_only_its_id() {
+        let born: NewSessionResult = serde_json::from_value(json!({
+            "sessionId": "n-1",
+            "_meta": {"totum": {"title": "TITLE-SECRET"}}
+        }))
+        .expect("risposta valida");
+        assert_eq!(born.session_id, "n-1");
+        // Senza identificatore non è la risposta a `session/new`.
+        assert!(serde_json::from_value::<NewSessionResult>(json!({"_meta": {}})).is_err());
+        assert!(serde_json::from_value::<NewSessionResult>(json!({"sessionId": 7})).is_err());
     }
 
     #[test]

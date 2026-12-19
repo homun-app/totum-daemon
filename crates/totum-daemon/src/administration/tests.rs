@@ -291,6 +291,74 @@ fn the_zcode_adapter_declares_product_and_app_server_surface() {
 }
 
 #[test]
+fn the_gemini_cli_adapter_declares_product_and_acp_surface() {
+    // Dal N4 (AD-059) l'adapter ACP entra nella tabella chiusa: `gemini-cli`
+    // dichiara `gemini-cli` sulla superficie `acp`.
+    assert_eq!(
+        declared_identity(GEMINI_CLI_ADAPTER),
+        Some(("gemini-cli", "acp"))
+    );
+    assert_eq!(
+        ADMITTED_ADAPTERS,
+        [
+            REFERENCE_ADAPTER,
+            CLAUDE_CODE_ADAPTER,
+            ZCODE_ADAPTER,
+            GEMINI_CLI_ADAPTER
+        ]
+    );
+    assert_eq!(
+        admitted_names(),
+        "reference, claude-code, zcode e gemini-cli"
+    );
+    let mut adapters = Adapters::empty();
+    let arguments = vec![
+        "--profile".to_owned(),
+        "gemini".to_owned(),
+        "--agent".to_owned(),
+        absolute("gemini"),
+        "--observe-root".to_owned(),
+        absolute("project"),
+    ];
+    let change = adapters
+        .enable(
+            GEMINI_CLI_ADAPTER,
+            &absolute("totum-adapter-acp"),
+            &arguments,
+        )
+        .expect("abilitazione gemini-cli");
+    assert!(change.changed);
+    assert_eq!(adapters.schema_version(), ADAPTERS_SCHEMA_VERSION_PRODUCT);
+    let entry = adapters.get(GEMINI_CLI_ADAPTER).expect("voce gemini-cli");
+    assert_eq!(
+        (entry.product.as_str(), entry.surface.as_str()),
+        ("gemini-cli", "acp")
+    );
+    assert_eq!(entry.arguments, arguments);
+    let bytes = adapters::serialize(&adapters).expect("serializzazione");
+    assert!(String::from_utf8_lossy(&bytes).contains("\"surface\":\"acp\""));
+    assert_eq!(adapters::parse(&bytes).expect("revisione"), adapters);
+
+    // Il documento che gli attribuisce un altro prodotto o un'altra
+    // superficie non si legge, e lo schema 1 non lo ammette.
+    for document in [
+        br#"{"schemaVersion":2,"adapters":[{"name":"gemini-cli","program":"/x","product":"gemini-cli","surface":"cli","arguments":[],"revision":1}]}"#.as_slice(),
+        br#"{"schemaVersion":2,"adapters":[{"name":"gemini-cli","program":"/x","product":"zcode","surface":"acp","arguments":[],"revision":1}]}"#.as_slice(),
+        br#"{"schemaVersion":1,"adapters":[{"name":"gemini-cli","program":"/x","revision":1}]}"#.as_slice(),
+    ] {
+        assert!(adapters::parse(document).is_err(), "{}", String::from_utf8_lossy(document));
+    }
+
+    // E si toglie come gli altri.
+    let removed = adapters
+        .disable(GEMINI_CLI_ADAPTER)
+        .expect("disabilitazione gemini-cli");
+    assert!(removed.changed);
+    assert!(adapters.get(GEMINI_CLI_ADAPTER).is_none());
+    assert_eq!(admitted_names().matches(GEMINI_CLI_ADAPTER).count(), 1);
+}
+
+#[test]
 fn the_schema_1_document_stays_exactly_as_d10_wrote_it() {
     let program = absolute("reference");
     let document = serde_json::to_vec(&serde_json::json!({

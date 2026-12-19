@@ -400,6 +400,100 @@ fn agents_enable_claude_code_writes_schema_2_with_its_arguments() {
     assert!(stderr(&output).contains("superficie"));
 }
 
+/// N4 (AD-059): `gemini-cli`, l'adapter ACP, entra nella tabella chiusa.
+/// `totum agents enable` scrive la voce con prodotto `gemini-cli` e
+/// superficie `acp`, che sono impliciti nel nome.
+#[test]
+fn agents_enable_gemini_cli_writes_schema_2_with_the_acp_surface() {
+    let scratch = Scratch::new("agents-gemini-cli");
+    let state = scratch.initialize();
+    let program = scratch.path.join("totum adapter acp");
+    let program = program.to_str().expect("percorso UTF-8");
+
+    let enable = [
+        "agents",
+        "enable",
+        "gemini-cli",
+        "--program",
+        program,
+        "--product",
+        "gemini-cli",
+        "--surface",
+        "acp",
+        "--arg",
+        "--profile",
+        "--arg",
+        "gemini",
+        "--arg",
+        "--agent",
+        "--arg",
+        "/opt/gemini test/cli.js",
+        "--confirm",
+    ];
+    let output = scratch.run(&enable);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter gemini-cli abilitato"));
+
+    let document = fs::read_to_string(state.join("adapters.json")).expect("adapters.json");
+    assert!(document.contains("\"schemaVersion\":2"), "{document}");
+    assert!(
+        document.contains("\"product\":\"gemini-cli\""),
+        "{document}"
+    );
+    assert!(document.contains("\"surface\":\"acp\""), "{document}");
+    assert!(
+        document.contains(
+            "\"arguments\":[\"--profile\",\"gemini\",\"--agent\",\"/opt/gemini test/cli.js\"]"
+        ),
+        "gli argomenti passano verbatim, spazi compresi: {document}"
+    );
+
+    let output = scratch.run(&["agents"]);
+    let listing = stdout(&output);
+    for needle in [
+        "gemini-cli configured",
+        "product=gemini-cli",
+        "surface=acp",
+        "arguments=4",
+    ] {
+        assert!(listing.contains(needle), "{needle} assente: {listing}");
+    }
+
+    // Una voce identica non richiede conferma e non cambia nulla.
+    let output = scratch.run(&enable[..enable.len() - 1]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("Adapter gemini-cli già configurato"));
+
+    // Una superficie in contraddizione col nome: uso non valido.
+    let output = scratch.run(&[
+        "agents",
+        "enable",
+        "gemini-cli",
+        "--program",
+        program,
+        "--surface",
+        "cli",
+        "--confirm",
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("superficie"));
+
+    // E si toglie come gli altri.
+    let output = scratch.run(&["agents", "disable", "gemini-cli"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Adapter gemini-cli disabilitato, revisione 2."),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        scratch
+            .run(&["agents", "disable", "gemini-cli"])
+            .status
+            .success()
+    );
+}
+
 /// AD-054: `totum agents disable <nome>` toglie la voce dal documento, non
 /// richiede conferma, pubblica un solo `adapterChanged` e ripeterlo non
 /// cambia nulla.
