@@ -712,6 +712,9 @@
     "logUnavailable": "The daemon log can't be read",
     "registry": "The phone registry can't be used",
     "uninstall": "A file couldn't be removed",
+    "agentMissing": "Totum's start-at-login item isn't in this copy of the app. Install Totum again.",
+    "autostartApproval": "Totum is turned off in System Settings › Login Items",
+    "agentSignature": "Totum's signature isn't valid. Install Totum again.",
     "internal": "Something went wrong"
   },
   "common": {
@@ -728,7 +731,18 @@
     "notInBundle": "Available in the installed app",
     "requiresApproval": "Turned off in System Settings › Login Items",
     "openLoginItems": "Open Login Items",
-    "incompatible": "Not recognized as set up by Totum"
+    "incompatible": "Not recognized as set up by Totum",
+    "stopsDaemon": "Turning it off also stops the daemon on this Mac.",
+    "legacy": "Start at login still goes through the item of an earlier Totum. Repair replaces it."
+  },
+  "notificationPermission": {
+    "label": "Allow notifications",
+    "note": "So you know when a phone wants to connect",
+    "allow": "Allow…",
+    "allowed": "Allowed",
+    "denied": "Turned off in System Settings",
+    "openSettings": "Open System Settings",
+    "unavailable": "Available in the installed app"
   },
   "uninstall": {
     "label": "Uninstall Totum",
@@ -807,13 +821,6 @@
     "setup": {
       "title": "Set up this computer",
       "intro": "Three things, then your phone.",
-      "notifications": {
-        "label": "Allow notifications",
-        "note": "So you know when a phone wants to connect",
-        "allow": "Allow…",
-        "allowed": "Allowed",
-        "denied": "Turned off in System Settings"
-      },
       "daemon": {
         "label": "Start the daemon",
         "note": "Running on this computer"

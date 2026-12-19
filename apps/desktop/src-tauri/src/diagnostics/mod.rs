@@ -619,7 +619,11 @@ fn login_check(login: &Result<AutostartView, ErrorKind>) -> Check<LoginDetail> {
     if view.partial {
         return warning(LoginDetail::Partial);
     }
-    if matches!(view.app, PartView::RequiresApproval) {
+    // Anche l'agente del daemon, su macOS in pacchetto (DA7e), si spegne
+    // dalle impostazioni di sistema, e separatamente dall'applicazione.
+    if matches!(view.daemon, PartView::RequiresApproval)
+        || matches!(view.app, PartView::RequiresApproval)
+    {
         return warning(LoginDetail::RequiresApproval);
     }
     if view.enabled {

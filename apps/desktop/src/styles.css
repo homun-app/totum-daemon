@@ -858,6 +858,11 @@ body {
   color: var(--color-running);
 }
 
+/* Uno stato che soltanto dice qualcosa: nel colore delle note. */
+.state--muted {
+  color: var(--color-text-secondary);
+}
+
 .confirm {
   display: inline-flex;
   flex-wrap: wrap;

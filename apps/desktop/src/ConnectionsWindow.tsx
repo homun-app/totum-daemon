@@ -18,7 +18,9 @@
 // come vista: il puntino della barra laterale sparisce. Da DA7d Settings ha la
 // sezione Updates, collegata alla vista che il processo degli aggiornamenti
 // emette: controllo, download e installazione, che è un'azione lunga della
-// pagina come quelle che fermano il daemon.
+// pagina come quelle che fermano il daemon. Da DA7e Settings ha la riga
+// «Allow notifications», col permesso vero letto dal processo a ogni apertura
+// e chiesto da «Allow…», e «Open System Settings» quando è negato.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -39,6 +41,12 @@ import { useDaemon } from "./daemon/useDaemon";
 import { fetchDiagnostics, fetchLog, copyText, exportReport } from "./diagnostics/api";
 import { reportFileName, summaryText } from "./diagnostics/format";
 import type { DiagnosticsView, LogFilter, LogView } from "./diagnostics/types";
+import {
+  fetchNotificationPermission,
+  openNotificationSettings,
+  requestNotificationPermission,
+} from "./notifications/api";
+import type { NotificationPermission } from "./notifications/types";
 import { fetchPage, showPage, type Page } from "./navigation";
 import {
   addProject as addFolderToList,
@@ -135,6 +143,10 @@ export function ConnectionsWindow() {
   const [picked, setPicked] = useState<PickedProject | null>(null);
   const [projectsBusy, setProjectsBusy] = useState<ProjectsBusy>(null);
   const [projectsNotice, setProjectsNotice] = useState<{ name: string } | null>(null);
+  // Il permesso delle notifiche (DA7e), letto all'apertura: `null` finché il
+  // processo non lo ha detto, e allora la riga offre soltanto «Allow…».
+  const [permission, setPermission] = useState<NotificationPermission | null>(null);
+  const [permissionBusy, setPermissionBusy] = useState(false);
 
   const failed = useCallback((failure: unknown) => console.error(failure), []);
 
@@ -309,6 +321,39 @@ export function ConnectionsWindow() {
     }
   };
 
+  // Il permesso delle notifiche si rilegge a ogni apertura: l'utente lo
+  // cambia da Impostazioni di Sistema. Una lettura che non riesce non è un
+  // errore della pagina: la riga offre «Allow…», che è anche il modo di
+  // riprovare, come nel benvenuto.
+  const readPermission = useCallback(async () => {
+    try {
+      setPermission(await fetchNotificationPermission());
+    } catch {
+      setPermission(null);
+    }
+  }, []);
+
+  // «Allow…» fa la vera domanda di sistema, una volta sola; lo stato che ne
+  // segue è quello che la riga mostra.
+  const allowNotifications = async () => {
+    setPermissionBusy(true);
+    setPageError(null);
+    try {
+      setPermission(await requestNotificationPermission());
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    } finally {
+      setPermissionBusy(false);
+    }
+  };
+
+  const notificationSettings = () => {
+    setPageError(null);
+    void openNotificationSettings().catch((failure: unknown) =>
+      setPageError(toCommandError(failure)),
+    );
+  };
+
   // La pagina, l'ascolto e l'avvio al login si rileggono a ogni apertura: una
   // finestra mostrata prima del suo caricamento avrebbe perso l'evento, la
   // pagina può essere cambiata dal menu dell'icona o dal popover, e le
@@ -341,6 +386,7 @@ export function ConnectionsWindow() {
       void readChannel();
       void readAgents();
       void readAutostart();
+      void readPermission();
     };
     onWindowShown(shown).then(keep, failed);
     shown();
@@ -350,7 +396,16 @@ export function ConnectionsWindow() {
         unlisten();
       }
     };
-  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics, openWhatsNew, readProjects]);
+  }, [
+    failed,
+    readChannel,
+    readAgents,
+    readAutostart,
+    readPermission,
+    refreshDiagnostics,
+    openWhatsNew,
+    readProjects,
+  ]);
 
   // Le note stanno nel pacchetto in una lingua per file: cambiar lingua le
   // rilegge, se la pagina è aperta.
@@ -711,6 +766,10 @@ export function ConnectionsWindow() {
         onAutostart={(enabled) => void applyAutostart(enabled)}
         onOpenLoginItems={loginItems}
         onShowWelcome={replayWelcome}
+        permission={permission}
+        permissionBusy={permissionBusy}
+        onAllowNotifications={() => void allowNotifications()}
+        onOpenNotificationSettings={notificationSettings}
         onChannel={(enabled) => void applyChannel(enabled)}
         onRestart={() => void daemon.restart()}
         onReset={() => void reset()}

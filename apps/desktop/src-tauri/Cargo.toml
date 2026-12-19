@@ -70,10 +70,36 @@ tauri = { version = "2.13", features = ["test"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-service-management = { version = "0.3", default-features = false, features = [
     "SMAppService",
+    "SMErrors",
     "objc2",
     "objc2-foundation",
     "std",
 ] }
+# DA7e (AD-065): il permesso delle notifiche letto davvero, dal
+# `UNUserNotificationCenter` di Apple, e chiesto con la sua domanda di sistema:
+# il plugin delle notifiche, sui sistemi desktop, lo riporta sempre concesso.
+# La crate è della stessa famiglia `objc2` e `block2` 0.6.2 è già nel grafo,
+# usato da `tao` e `wry`. Senza i valori predefiniti, che attiverebbero ogni
+# file del framework e `objc2-core-location`: bastano il centro notifiche, le
+# sue impostazioni e i blocchi.
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "UNUserNotificationCenter",
+    "UNNotificationSettings",
+    "block2",
+    "std",
+] }
+# Le firme delle due crate di sopra nominano i tipi di base della famiglia —
+# `NSString` per il nome del plist dell'agente, `NSError` per i rifiuti, il
+# `Bool` e i blocchi dei completion handler — e Rust li lascia nominare solo
+# alle dipendenze dirette. Sono le stesse crate già nel grafo, alle stesse
+# versioni, con le sole parti servite: `Cargo.lock` non cambia per loro.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSError",
+] }
+block2 = { version = "0.6", default-features = false, features = ["alloc"] }
 
 # DA5: su Windows il valore `Totum` della chiave `Run` dell'utente si scrive
 # con `windows-sys`, alla stessa versione del daemon e con le sole parti che

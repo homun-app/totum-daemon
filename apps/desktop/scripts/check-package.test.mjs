@@ -29,11 +29,14 @@ import { Failure } from "./lib/cli.mjs";
 import { controlFields, readAr, readDeb, readTar } from "./lib/deb.mjs";
 import { listDirectory, listTree } from "./lib/listing.mjs";
 import {
+  AGENT_PLIST,
+  AGENT_PLIST_SOURCE,
   APP_BINARY,
   DEB_PLUGIN,
   PRODUCT_NAME,
   RELEASE_NOTES,
   RELEASE_NOTES_DIRECTORY,
+  checkAgent,
   checkAppDir,
   checkAppBundle,
   checkDeb,
@@ -561,7 +564,7 @@ test("nell'AppImage estratta ci sono le note di rilascio, e nient'altro accanto"
   );
 });
 
-test("Totum.app ha i sei in Contents/MacOS, la versione in Info.plist e le note in Resources", () => {
+test("Totum.app ha i sei in Contents/MacOS, la versione in Info.plist, le note in Resources e l'agente in Library", () => {
   const PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -576,29 +579,91 @@ test("Totum.app ha i sei in Contents/MacOS, la versione in Info.plist e le note 
 </plist>
 `;
   const macos = executables().map((name) => file(name, true));
+  // L'agente di avvio del daemon (DA7e): `Contents/Library` contiene soltanto
+  // `LaunchAgents/` col plist, che è quello del repository, byte per byte.
+  const AGENT = readFileSync(join(tauriDir, AGENT_PLIST_SOURCE), "utf8");
+  const LIBRARY = [directory("LaunchAgents"), file("LaunchAgents/com.homun.totum.daemon.plist")];
+  const bundle = (overrides) => ({
+    version: VERSION,
+    plist: PLIST,
+    notes: notes(),
+    library: LIBRARY,
+    agentPlist: AGENT,
+    expectedAgentPlist: AGENT,
+    ...overrides,
+  });
   assert.equal(plistVersion(PLIST), VERSION);
   assert.equal(plistVersion("<plist version=\"1.0\"/>"), null);
-  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: notes() }), []);
-  assert.deepEqual(checkAppBundle(macos, { version: "9.9.9", plist: PLIST, notes: notes() }), [
+  assert.deepEqual(checkAppBundle(macos, bundle({})), []);
+  assert.deepEqual(checkAppBundle(macos, bundle({ version: "9.9.9" })), [
     'la versione in Info.plist è "0.1.0", non "9.9.9"',
   ]);
-  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: "<plist/>", notes: notes() }), [
+  assert.deepEqual(checkAppBundle(macos, bundle({ plist: "<plist/>" })), [
     "Info.plist non dice la versione (CFBundleShortVersionString)",
   ]);
   const withoutHook = macos.filter((entry) => entry.path !== "totum-claude-hook");
-  assert.deepEqual(checkAppBundle(withoutHook, { version: VERSION, plist: PLIST, notes: notes() }), [
-    "manca totum-claude-hook",
-  ]);
+  assert.deepEqual(checkAppBundle(withoutHook, bundle({})), ["manca totum-claude-hook"]);
   // Le note di rilascio in `Contents/Resources/release-notes`: si cercano
   // da `resource_dir()`, che sul pacchetto è `Contents/Resources`.
-  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: [] }), [
+  assert.deepEqual(checkAppBundle(macos, bundle({ notes: [] })), [
     "release-notes: manca release-notes/en.json",
     "release-notes: manca release-notes/it.json",
   ]);
   assert.deepEqual(
-    checkAppBundle(macos, { version: VERSION, plist: PLIST, notes: [file("en.json"), file("de.json")] }),
+    checkAppBundle(macos, bundle({ notes: [file("en.json"), file("de.json")] })),
     ["release-notes: inaspettato in release-notes: de.json", "release-notes: manca release-notes/it.json"],
   );
+  // L'agente: dopo le note e prima della versione, e tutti i problemi insieme.
+  assert.deepEqual(
+    checkAppBundle(
+      withoutHook,
+      bundle({ notes: [], library: null, agentPlist: null, version: "9.9.9" }),
+    ),
+    [
+      "manca totum-claude-hook",
+      "release-notes: manca release-notes/en.json",
+      "release-notes: manca release-notes/it.json",
+      `manca Contents/${AGENT_PLIST}`,
+      'la versione in Info.plist è "0.1.0", non "9.9.9"',
+    ],
+  );
+});
+
+test("l'agente in Contents/Library: il plist del repository, e nient'altro accanto", () => {
+  const AGENT = readFileSync(join(tauriDir, AGENT_PLIST_SOURCE), "utf8");
+  const name = "LaunchAgents/com.homun.totum.daemon.plist";
+  const LIBRARY = [directory("LaunchAgents"), file(name)];
+  // Il plist del repository è quello dell'agente: l'etichetta e il programma
+  // relativo al pacchetto, senza `KeepAlive`.
+  assert.match(AGENT, /<key>Label<\/key>\s*<string>com\.homun\.totum\.daemon<\/string>/);
+  assert.match(AGENT, /<key>BundleProgram<\/key>\s*<string>Contents\/MacOS\/totum-daemon<\/string>/);
+  assert.doesNotMatch(AGENT, /KeepAlive/);
+  assert.equal(AGENT_PLIST, `Library/${name}`);
+  assert.deepEqual(checkAgent(LIBRARY, AGENT, AGENT), []);
+  // Senza la cartella, o col file che manca.
+  assert.deepEqual(checkAgent(null, null, AGENT), [`manca Contents/${AGENT_PLIST}`]);
+  assert.deepEqual(checkAgent([directory("LaunchAgents")], null, AGENT), [
+    `manca Contents/${AGENT_PLIST}`,
+  ]);
+  assert.deepEqual(checkAgent([], null, AGENT), [`manca Contents/${AGENT_PLIST}`]);
+  // Un altro file o una cartella accanto, o al posto dell'agente.
+  assert.deepEqual(checkAgent([...LIBRARY, file("LaunchAgents/other.plist")], AGENT, AGENT), [
+    "inaspettato in Contents/Library: LaunchAgents/other.plist (file)",
+  ]);
+  assert.deepEqual(checkAgent([...LIBRARY, directory("Frameworks")], AGENT, AGENT), [
+    "inaspettato in Contents/Library: Frameworks (dir)",
+  ]);
+  assert.deepEqual(
+    checkAgent([directory("LaunchAgents"), symlink(name, "Info.plist")], AGENT, AGENT),
+    [`manca Contents/${AGENT_PLIST}`, `inaspettato in Contents/Library: ${name} (symlink)`],
+  );
+  // C'è, ma non è quello del repository.
+  assert.deepEqual(checkAgent(LIBRARY, `${AGENT}\n`, AGENT), [
+    `Contents/${AGENT_PLIST} non è ${AGENT_PLIST_SOURCE} del repository`,
+  ]);
+  assert.deepEqual(checkAgent(LIBRARY, null, AGENT), [
+    `Contents/${AGENT_PLIST} non è ${AGENT_PLIST_SOURCE} del repository`,
+  ]);
 });
 
 test("la cartella d'installazione di Windows: i sei con .exe, uninstall.exe e le note accanto", () => {
@@ -975,16 +1040,24 @@ test("la configurazione di Tauri è quella da cui nascono le regole", () => {
   assert.equal(base.productName, PRODUCT_NAME);
   // L'unica risorsa è la cartella delle note di rilascio (DA7c), nella forma a
   // mappa che la mette in `release-notes/` della cartella delle risorse: il
-  // controllo dei pacchetti le pretende lì. Né altre risorse né file
-  // personalizzati né changelog: il bundler scrive nel pacchetto soltanto gli
-  // eseguibili, il file `.desktop`, le icone, il plugin e le note, e
-  // `check-package.mjs` rifiuta il resto. Chi ne aggiunge uno aggiunge là la
-  // regola, e la prova sta qui a dirlo.
+  // controllo dei pacchetti le pretende lì. Né altre risorse né changelog: il
+  // bundler scrive nel pacchetto soltanto gli eseguibili, il file `.desktop`,
+  // le icone, il plugin e le note, e `check-package.mjs` rifiuta il resto. Chi
+  // ne aggiunge uno aggiunge là la regola, e la prova sta qui a dirlo.
   assert.deepEqual(base.bundle.resources, {
     [`resources/${RELEASE_NOTES_DIRECTORY}`]: RELEASE_NOTES_DIRECTORY,
   });
   // L'overlay non la copre: nel pacchetto valgono le risorse della base.
   assert.equal(overlay.bundle.resources, undefined);
+  // L'unico file personalizzato è il plist dell'agente di avvio del daemon
+  // (DA7e), nell'overlay — vale soltanto per `tauri build` —, con la chiave
+  // relativa a `Contents` e il valore relativo a `src-tauri`: è così che il
+  // bundler lo copia (`copy_custom_files_to_bundle`), e `check-package.mjs`
+  // lo pretende in `Contents/Library/LaunchAgents/`, uguale al repository.
+  // Chi ne aggiunge un altro aggiunge là la regola.
+  assert.deepEqual(overlay.bundle.macOS.files, { [AGENT_PLIST]: AGENT_PLIST_SOURCE });
+  const agent = readFileSync(join(tauriDir, AGENT_PLIST_SOURCE), "utf8");
+  assert.equal(agent.includes("<string>com.homun.totum.daemon</string>"), true);
   // L'overlay del rilascio (DA7b) accende soltanto gli artefatti dell'updater.
   const release = read(join(appDir, releaseConfig));
   assert.deepEqual(release, { bundle: { createUpdaterArtifacts: true } });

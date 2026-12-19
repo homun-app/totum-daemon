@@ -1,4 +1,4 @@
-//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5, DA6):
+//! Applicazione desktop di Totum (DA1, DA2, DA3, DA4, DA4b, DA5, DA6, DA7e):
 //! l'applicazione Tauri 2 che vive nella barra dei menu e governa il daemon
 //! dal canale amministrativo.
 //!
@@ -47,6 +47,12 @@
 //!   «Show the welcome again» torna. L'avvio al login è un interruttore solo,
 //!   che registra il daemon con le primitive della libreria e l'applicazione
 //!   con il meccanismo del sistema ([`autostart`]).
+//! - Su macOS in pacchetto (DA7e) il daemon è un agente di `SMAppService`, col
+//!   plist in `Totum.app`: registrarlo lo avvia e toglierlo lo ferma, così
+//!   l'interruttore ferma prima il daemon in modo ordinato; all'avvio il
+//!   Launch Agent di DA5 migra nell'agente e, dopo un aggiornamento, l'agente
+//!   si registra di nuovo ([`autostart::resume`]). Il permesso delle notifiche
+//!   è quello vero del centro notifiche di Apple.
 //! - La diagnostica e la disinstallazione (DA6) sono [`diagnostics`] e
 //!   [`uninstall`]: i controlli sono composti nel processo da letture
 //!   tipizzate — del `totum doctor` entrano i livelli, mai i dettagli con i
@@ -185,6 +191,7 @@ pub fn run() {
             commands::autostart_open_login_items,
             commands::notification_permission,
             commands::notification_request,
+            commands::open_notification_settings,
             commands::onboarding_finish,
             commands::show_welcome,
             commands::channel_config,
@@ -251,19 +258,6 @@ pub fn run() {
                 eprintln!("totum-desktop: updates: segnaposto non compreso: {detail}");
             }
             eprintln!("totum-desktop: updates: {consumed:?}");
-            if consumed.restart_daemon() {
-                // Il daemon era acceso prima dell'aggiornamento: torna acceso
-                // con l'avvio di DA2, su un thread di lavoro — l'avvio attende
-                // la prontezza.
-                let monitor = Arc::clone(&monitor);
-                tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(error) = daemon::start_with(&monitor, &daemon::daemon_binary) {
-                        eprintln!(
-                            "totum-desktop: updates: il daemon non è ripartito dopo l'aggiornamento: {error}"
-                        );
-                    }
-                });
-            }
             // DA7c: a ogni avvio la versione in esecuzione è confrontata con
             // quella nota. La prima esecuzione in assoluto la scrive soltanto;
             // la prima di una versione nuova ha da annunciarla, in fondo.
@@ -299,6 +293,13 @@ pub fn run() {
             let controller = updater::controller(app, Arc::clone(&store));
             app.manage(Arc::clone(&controller));
             controller.spawn_scheduler(now_ms());
+
+            // Il daemon dopo un aggiornamento di DA7d e la migrazione dell'avvio
+            // al login (DA7e), su un thread di lavoro — fermare e avviare il
+            // daemon attendono — e dopo l'icona, così i cambi di vista che
+            // provocano trovano tutto al suo posto.
+            let resumed = Arc::clone(&monitor);
+            tauri::async_runtime::spawn_blocking(move || autostart::resume(&consumed, &resumed));
 
             // Il primo avvio (DA5): finché il benvenuto è in attesa, ogni
             // avvio lo mostra — anche se la volta prima è stato chiuso a

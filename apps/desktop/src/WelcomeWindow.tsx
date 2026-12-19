@@ -34,7 +34,11 @@ import { canStart } from "./components/status";
 import { onWindowShown, openConnections, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
-import { fetchNotificationPermission, requestNotificationPermission } from "./notifications/api";
+import {
+  fetchNotificationPermission,
+  openNotificationSettings,
+  requestNotificationPermission,
+} from "./notifications/api";
 import type { NotificationPermission } from "./notifications/types";
 import { showPage } from "./navigation";
 import { usePairing } from "./pairing/usePairing";
@@ -214,6 +218,12 @@ function WelcomeFlow() {
     void openLoginItems().catch(failed);
   };
 
+  // «Open System Settings» (DA7e): il pannello delle notifiche, dove
+  // l'utente riaccende quelle di Totum.
+  const notificationSettings = () => {
+    void openNotificationSettings().catch(failed);
+  };
+
   // «Skip for now», o «Done» dopo l'associazione: lo dice al processo, che
   // scrive `onboarding` e chiude la finestra.
   const finish = useCallback(() => void finishOnboarding().catch(failed), [failed]);
@@ -257,6 +267,7 @@ function WelcomeFlow() {
     permission,
     permissionBusy,
     onAllow: () => void allow(),
+    onOpenNotificationSettings: notificationSettings,
     login,
     onLogin: setLogin,
     autostart,

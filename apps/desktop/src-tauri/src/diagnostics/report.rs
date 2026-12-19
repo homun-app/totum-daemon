@@ -338,6 +338,7 @@ mod tests {
                 kind: crate::daemon::ErrorKind::Platform,
                 message: SENTINELS[2].to_owned(),
             },
+            stops_daemon: false,
         });
         inputs.log = Ok(vec![
             record("daemon.started", "SENTINELCONTROLLER", "SENTINELSESSION"),

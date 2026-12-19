@@ -2,7 +2,7 @@ import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ReactNode } from "react";
 import { claudeCode, connectedZCode, missingClaudeCode, zcode } from "../agents/fixtures";
-import { development, foreign, partial } from "../autostart/fixtures";
+import { bundled, development, foreign, legacy, on, partial } from "../autostart/fixtures";
 import { running, stopped } from "../daemon/fixtures";
 import type { DaemonView } from "../daemon/types";
 import i18n from "../i18n";
@@ -24,6 +24,7 @@ const setup: SetupProps = {
   permission: null,
   permissionBusy: false,
   onAllow: noop,
+  onOpenNotificationSettings: noop,
   login: true,
   onLogin: noop,
   autostart: null,
@@ -158,17 +159,65 @@ describe("finestra di benvenuto", () => {
     expect(html).not.toContain('role="alert"');
   });
 
-  it("la riga delle notifiche dice «Allowed» oppure «Turned off in System Settings»", () => {
-    const allowed = welcome(2, { permission: "granted" });
+  // DA7e: i quattro stati del centro notifiche di Apple.
+  it("la riga delle notifiche dice «Allowed», «Turned off in System Settings» o «Available in the installed app»", () => {
+    const allowed = welcome(2, { permission: "authorized" });
     expect(allowed).toContain("Allowed</span>");
     expect(allowed).not.toContain(">Allow…</button>");
+    expect(allowed).not.toContain("System Settings");
     const denied = welcome(2, { permission: "denied" });
-    expect(denied).toContain(">Turned off in System Settings</span>");
+    expect(denied).toContain(">Turned off in System Settings");
+    expect(denied).toContain(">Open System Settings</button>");
     expect(denied).not.toContain(">Allow…</button>");
     expect(denied).not.toContain("Allowed");
-    // Mentre chiede, il pulsante attende.
-    const asking = welcome(2, { permissionBusy: true });
-    expect(asking).toContain('class="button button--small button--primary" disabled="">Allow…</button>');
+    const outside = welcome(2, { permission: "unavailable" });
+    expect(outside).toContain(">Available in the installed app</span>");
+    expect(outside).not.toContain(">Allow…</button>");
+    expect(outside).not.toContain("System Settings");
+  });
+
+  it("«Allow…» finché il permesso non è chiesto, anche prima che il processo lo dica", () => {
+    for (const permission of ["notDetermined", null] as const) {
+      const html = welcome(2, { permission });
+      expect(html).toContain('class="button button--small button--primary">Allow…</button>');
+      expect(html).not.toContain("Allowed</span>");
+    }
+    // Mentre chiede, o durante «Continue», il pulsante attende.
+    const waiting: Partial<SetupProps>[] = [
+      { permissionBusy: true },
+      { permission: "notDetermined", permissionBusy: true },
+      { busy: true },
+    ];
+    for (const overrides of waiting) {
+      expect(welcome(2, overrides)).toContain(
+        'class="button button--small button--primary" disabled="">Allow…</button>',
+      );
+    }
+    // E con il permesso negato attende «Open System Settings».
+    const busy = welcome(2, { permission: "denied", busy: true });
+    expect(busy).toContain('class="linkbutton" disabled="">Open System Settings</button>');
+  });
+
+  // DA7e: su macOS in pacchetto l'interruttore porta con sé il daemon.
+  it("la riga dell'avvio al login porta la didascalia di macOS soltanto in pacchetto", () => {
+    const html = welcome(2, { autostart: bundled });
+    expect(html).toContain("Turning it off also stops the daemon on this Mac.");
+    expect(html.indexOf("Keeps your phone in touch after a restart")).toBeLessThan(
+      html.indexOf("Turning it off also stops the daemon on this Mac."),
+    );
+    for (const autostart of [null, on, partial, development, foreign]) {
+      expect(welcome(2, { autostart }), JSON.stringify(autostart)).not.toContain(
+        "Turning it off also stops the daemon",
+      );
+    }
+    // L'elemento di avvio di una versione precedente: parziale, con la sua
+    // riga; senza «Repair», che nel benvenuto fa «Continue».
+    const old = welcome(2, { autostart: legacy });
+    expect(old).toContain("Only partly set up");
+    expect(old).toContain("Start at login still goes through the item of an earlier Totum. Repair replaces it.");
+    expect(old).toContain("/Users/a/Library/LaunchAgents/app.homun.totum.daemon.plist");
+    expect(old).not.toContain(">Repair</button>");
+    expect(old).toContain("Turning it off also stops the daemon on this Mac.");
   });
 
   it("la riga del daemon segue la vista e l'errore ha «Try again»", () => {
@@ -386,7 +435,8 @@ describe("finestra di benvenuto in italiano", () => {
       "Tre cose, poi il tuo telefono.",
       "Consenti le notifiche",
       "Per sapere quando un telefono vuole collegarsi",
-      "Disattivate nelle Impostazioni di Sistema</span>",
+      "Disattivate nelle Impostazioni di Sistema",
+      ">Apri Impostazioni di Sistema</button>",
       "Avvia Totum all'accesso",
       "Mantiene il telefono in contatto dopo un riavvio",
       "Disponibile nell'app installata",

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { Failure } from "./lib/cli.mjs";
+import { AGENT_PLIST, AGENT_PLIST_SOURCE } from "./lib/package-check.mjs";
 import {
   decodeBase64,
   parsePublicKey,
@@ -349,10 +350,15 @@ test("l'overlay del rilascio accende gli artefatti dell'updater, e soltanto lui"
   assert.deepEqual(overlay, { bundle: { createUpdaterArtifacts: true } });
   assert.equal(releaseConfig, "src-tauri/tauri.release.conf.json");
   // L'overlay di DA7a non lo accende: costruisce anche i pacchetti della CI,
-  // senza segreti; e porta l'identità della firma ad hoc di macOS.
+  // senza segreti; porta l'identità della firma ad hoc di macOS e, da DA7e, il
+  // plist dell'agente di avvio del daemon, che il controllo dei pacchetti
+  // pretende in `Contents/Library/LaunchAgents/` com'è nel repository.
   const package_ = JSON.parse(readFileSync(join(appDir, "src-tauri/tauri.package.conf.json"), "utf8"));
   assert.equal(package_.bundle.createUpdaterArtifacts, undefined);
-  assert.deepEqual(package_.bundle.macOS, { signingIdentity: "-" });
+  assert.deepEqual(package_.bundle.macOS, {
+    signingIdentity: "-",
+    files: { [AGENT_PLIST]: AGENT_PLIST_SOURCE },
+  });
 });
 
 test("la riga di comando: un modo per volta, con le opzioni del modo", (t) => {

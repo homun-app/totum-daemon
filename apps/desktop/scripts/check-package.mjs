@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // I controlli sui pacchetti (DA7a), per la CI: in ogni pacchetto ci sono
 // l'applicazione e i cinque sidecar, eseguibili, e nient'altro dove Totum li
-// mette; e, dove `resource_dir()` li cerca su quel sistema, le note di rilascio
-// (DA7c). La riga di comando, con una o più opzioni:
+// mette; dove `resource_dir()` li cerca su quel sistema, le note di rilascio
+// (DA7c); e in `Totum.app`, in `Contents/Library/LaunchAgents/`, il plist
+// dell'agente di avvio del daemon (DA7e), uguale a quello del repository. La
+// riga di comando, con una o più opzioni:
 //
 //   node scripts/check-package.mjs --deb src-tauri/target/release/bundle/deb/Totum_0.1.0_amd64.deb
 //   node scripts/check-package.mjs --appdir squashfs-root
@@ -16,18 +18,23 @@
 // nome, i campi di `control` e il contenuto di `data.tar`: gli eseguibili, le
 // note di rilascio e soltanto ciò che il bundler scrive da sé — il file
 // `.desktop`, le icone e il plugin di GStreamer. Su `Totum.app` anche la
-// versione di `Info.plist`: la versione è quella dei quattro posti che
-// `check-versions.mjs` confronta. Uscita 0 se ogni pacchetto è come atteso, 1
+// versione di `Info.plist` — la versione è quella dei quattro posti che
+// `check-versions.mjs` confronta — e l'agente: `Contents/Library` contiene
+// soltanto `LaunchAgents/com.homun.totum.daemon.plist`, ed è il file di
+// `src-tauri/macos/`. Uscita 0 se ogni pacchetto è come atteso, 1
 // altrimenti, 2 per uso scorretto. Con più pacchetti i problemi si dicono
 // tutti, di tutti. Le regole sono pure, in `lib/package-check.mjs`, e provate
 // da `check-package.test.mjs`.
 
+import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { Failure, parseArguments, runScript, showUsage } from "./lib/cli.mjs";
 import { readDeb } from "./lib/deb.mjs";
 import { listDirectory, listTree, readText } from "./lib/listing.mjs";
 import {
+  AGENT_PLIST,
+  AGENT_PLIST_SOURCE,
   RELEASE_NOTES_DIRECTORY,
   checkAppDir,
   checkAppBundle,
@@ -37,12 +44,16 @@ import {
   fromArchive,
 } from "./lib/package-check.mjs";
 import { commonVersion } from "./lib/versions.mjs";
+import { tauriDir } from "./lib/workspace.mjs";
 
 const USAGE = `Uso: node scripts/check-package.mjs (--deb <pacchetto> | --appdir <cartella> | --app <Totum.app> | --installdir <cartella>)...
   --deb <pacchetto>        il .deb: nome, campi di control e contenuto di data.tar
   --appdir <cartella>      l'AppImage estratta con --appimage-extract (squashfs-root)
   --app <Totum.app>        il pacchetto di macOS, per esempio dal DMG montato
-  --installdir <cartella>  la cartella d'installazione di Windows`;
+  --installdir <cartella>  la cartella d'installazione di Windows
+
+In Totum.app c'è anche l'agente di avvio del daemon (DA7e): Contents/Library contiene
+soltanto LaunchAgents/com.homun.totum.daemon.plist, ed è il file src-tauri/macos/ del repository.`;
 
 const OPTIONS = {
   "--deb": { name: "deb", value: true, many: true },
@@ -50,6 +61,26 @@ const OPTIONS = {
   "--app": { name: "app", value: true, many: true },
   "--installdir": { name: "installdir", value: true, many: true },
 };
+
+// L'albero di una cartella che nel pacchetto dovrebbe esserci, oppure `null`
+// se manca: lo dice il controllo, insieme agli altri problemi.
+function optionalTree(root) {
+  try {
+    return listTree(root);
+  } catch (error) {
+    if (error instanceof Failure) return null;
+    throw error;
+  }
+}
+
+// Il testo di un file che nel pacchetto dovrebbe esserci, oppure `null`.
+function optionalText(file) {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
 
 function main(argv, usage) {
   const options = parseArguments(argv, OPTIONS);
@@ -97,6 +128,9 @@ function main(argv, usage) {
       version,
       plist,
       notes: listDirectory(notes),
+      library: optionalTree(join(bundle, "Contents", "Library")),
+      agentPlist: optionalText(join(bundle, "Contents", AGENT_PLIST)),
+      expectedAgentPlist: readText(join(tauriDir, AGENT_PLIST_SOURCE)),
     });
     for (const problem of checked) problems.push(`${bundle}: ${problem}`);
   }

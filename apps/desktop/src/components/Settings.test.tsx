@@ -1,6 +1,17 @@
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { failed, foreign, off, on, partial, requiresApproval, development } from "../autostart/fixtures";
+import {
+  agentMissing,
+  bundled,
+  failed,
+  foreign,
+  legacy,
+  off,
+  on,
+  partial,
+  requiresApproval,
+  development,
+} from "../autostart/fixtures";
 import { running, stopped } from "../daemon/fixtures";
 import i18n from "../i18n";
 import { initial, italian, systemEnglish, systemItalian } from "../settings/fixtures";
@@ -13,7 +24,7 @@ import { Settings, type SettingsProps } from "./Settings";
 
 const noop = () => {};
 
-const handlers = {
+const handlers: Omit<SettingsProps, "settings"> = {
   view: running(),
   channel: { enabled: true, port: 7777 },
   autostart: on,
@@ -29,6 +40,10 @@ const handlers = {
   onAutostart: noop,
   onOpenLoginItems: noop,
   onShowWelcome: noop,
+  permission: "authorized",
+  permissionBusy: false,
+  onAllowNotifications: noop,
+  onOpenNotificationSettings: noop,
   onChannel: noop,
   onRestart: noop,
   onReset: noop,
@@ -78,6 +93,9 @@ describe("pagina delle impostazioni", () => {
       "Light",
       "Dark",
       "Notifications",
+      "Allow notifications",
+      "So you know when a phone wants to connect",
+      "Allowed</span>",
       "A phone wants to connect",
       "Always on: pairing needs you here",
       "An agent won't start",
@@ -419,5 +437,110 @@ describe("avvio al login nelle impostazioni (DA5)", () => {
     expect(failedHtml).toContain("The state folder cannot be used");
     expect(failedHtml).toContain("protezione non verificabile: xattr");
     expect(failedHtml).not.toContain(">Repair</button>");
+  });
+
+  // DA7e: su macOS in pacchetto il daemon è un agente di `SMAppService`.
+  it("in pacchetto su macOS la didascalia dice che spegnere ferma il daemon, e altrove no", () => {
+    const html = page(initial, { autostart: bundled });
+    expect(html).toContain("Turning it off also stops the daemon on this Mac.");
+    // Sta con la nota dell'interruttore, dopo quella di sempre.
+    expect(html.indexOf("Keeps your phone in touch after a restart")).toBeLessThan(
+      html.indexOf("Turning it off also stops the daemon on this Mac."),
+    );
+    expect(page(initial, { autostart: on })).not.toContain("Turning it off also stops the daemon");
+    expect(page(initial, { autostart: null })).not.toContain("Turning it off also stops the daemon");
+  });
+
+  it("l'elemento di avvio di una versione precedente è un'impostazione parziale, da riparare", () => {
+    const html = page(initial, { autostart: legacy });
+    expect(switchState(html, "autostart-login")).toEqual({ checked: true, disabled: false });
+    expect(html).toContain("Only partly set up");
+    expect(html).toContain(">Repair</button>");
+    expect(html).toContain("Start at login still goes through the item of an earlier Totum. Repair replaces it.");
+    expect(html).toContain("/Users/a/Library/LaunchAgents/app.homun.totum.daemon.plist");
+    expect(html).toContain("Turning it off also stops the daemon on this Mac.");
+  });
+
+  it("senza l'agente nel pacchetto lo dice, con la via d'uscita e il dettaglio tecnico, e senza nulla da riparare", () => {
+    const html = page(initial, { autostart: agentMissing });
+    expect(html).toContain("Totum's start-at-login item isn't in this copy of the app. Install Totum again.");
+    // La riga è quella dell'errore, col dettaglio del processo sotto.
+    expect(html).toContain("autostart__line--error");
+    expect(html).toContain(
+      '<span class="autostart__detail">SMAppService.agent: il plist com.homun.totum.daemon.plist non è nel pacchetto</span>',
+    );
+    expect(html).not.toContain(">Repair</button>");
+  });
+});
+
+describe("il permesso delle notifiche nelle impostazioni (DA7e)", () => {
+  const row = (overrides: Partial<SettingsProps>) => plain(renderToString(<Settings settings={initial} {...handlers} {...overrides} />));
+
+  it("«Allow…» finché non c'è una risposta dell'utente, anche prima che il processo la dica", () => {
+    for (const permission of ["notDetermined", null] as const) {
+      const html = page(initial, { permission });
+      expect(html).toContain('class="button button--small button--primary">Allow…</button>');
+      expect(html).not.toContain("Allowed</span>");
+      expect(html).not.toContain("System Settings");
+      expect(html).not.toContain("Available in the installed app");
+    }
+  });
+
+  it("«Allowed» con il permesso concesso, senza alcun pulsante", () => {
+    const html = page(initial, { permission: "authorized" });
+    expect(html).toContain('class="state state--active" role="status">');
+    expect(html).toContain("Allowed</span>");
+    expect(html).not.toContain(">Allow…</button>");
+    expect(html).not.toContain("System Settings");
+  });
+
+  it("negato: lo dice, con «Open System Settings» che apre il pannello delle notifiche", () => {
+    const html = page(initial, { permission: "denied" });
+    expect(html).toContain('class="state state--muted" role="status">Turned off in System Settings<button');
+    expect(html).toContain(">Open System Settings</button>");
+    expect(html).not.toContain(">Allow…</button>");
+    expect(html).not.toContain("Allowed");
+  });
+
+  it("fuori dall'applicazione installata non si può sapere né chiedere", () => {
+    const html = page(initial, { permission: "unavailable" });
+    expect(html).toContain(">Available in the installed app</span>");
+    expect(html).not.toContain(">Allow…</button>");
+    expect(html).not.toContain("Open System Settings");
+  });
+
+  it("mentre chiede, o durante un'azione lunga, i pulsanti attendono", () => {
+    expect(page(initial, { permission: "notDetermined", permissionBusy: true })).toContain(
+      'class="button button--small button--primary" disabled="">Allow…</button>',
+    );
+    expect(page(initial, { permission: "notDetermined", busy: "channel" })).toContain(
+      'class="button button--small button--primary" disabled="">Allow…</button>',
+    );
+    expect(page(initial, { permission: "denied", busy: "reset" })).toContain(
+      'class="linkbutton" disabled="">Open System Settings</button>',
+    );
+    expect(row({ permission: "denied" })).toContain('class="linkbutton">Open System Settings</button>');
+  });
+
+  it("rende i testi dell'altra lingua inclusa", async () => {
+    await i18n.changeLanguage("it");
+    const denied = page(italian, { permission: "denied" });
+    for (const text of [
+      "Consenti le notifiche",
+      "Per sapere quando un telefono vuole collegarsi",
+      "Disattivate nelle Impostazioni di Sistema",
+      ">Apri Impostazioni di Sistema</button>",
+    ]) {
+      expect(denied, text).toContain(text);
+    }
+    expect(denied).not.toContain("System Settings");
+    expect(page(italian, { permission: "unavailable" })).toContain(">Disponibile nell'app installata</span>");
+    expect(page(italian, { permission: "authorized" })).toContain("Consentite</span>");
+    expect(page(italian, { permission: "notDetermined" })).toContain(">Consenti…</button>");
+    // La didascalia dell'interruttore in pacchetto.
+    expect(page(italian, { autostart: bundled })).toContain("Spegnendolo si ferma anche il daemon su questo Mac.");
+    expect(page(italian, { autostart: legacy })).toContain(
+      "L'avvio all'accesso passa ancora dall'elemento di una versione precedente di Totum. «Ripara» lo sostituisce.",
+    );
   });
 });

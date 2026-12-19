@@ -9,7 +9,9 @@
 // dal sistema, con le righe che lo spiegano — e «Show the welcome again».
 // Da DA6, accanto al reset, «Uninstall Totum»: apre il foglio della
 // disinstallazione, che la finestra mostra sopra la pagina. Da DA7d la sezione
-// Updates, con la vista del processo degli aggiornamenti.
+// Updates, con la vista del processo degli aggiornamenti. Da DA7e, su macOS in
+// pacchetto, la didascalia dell'interruttore che dice che spegnerlo ferma il
+// daemon, e in Notifiche la riga «Allow notifications» con il permesso vero.
 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -29,10 +31,12 @@ import type {
 } from "../settings/types";
 import { notes } from "../autostart/format";
 import type { AutostartView } from "../autostart/types";
+import type { NotificationPermission } from "../notifications/types";
 import { AutostartNotes } from "./AutostartNotes";
 import { ChannelDialog } from "./ChannelDialog";
 import { CloseIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
+import { PermissionControl } from "./PermissionControl";
 import { ResetDialog } from "./ResetDialog";
 import { Row, Section } from "./Setting";
 import { Shell } from "./Shell";
@@ -71,6 +75,13 @@ export type SettingsProps = {
   /** «Open Login Items» e «Show the welcome again» (DA5). */
   onOpenLoginItems: () => void;
   onShowWelcome: () => void;
+  /** Il permesso delle notifiche (DA5, DA7e), letto dal processo a ogni
+   * apertura; `null` finché non è letto — e allora si può soltanto chiedere. */
+  permission: NotificationPermission | null;
+  permissionBusy: boolean;
+  onAllowNotifications: () => void;
+  /** «Open System Settings», con il permesso negato (DA7e). */
+  onOpenNotificationSettings: () => void;
   /** L'utente ha confermato: accende o spegne l'ascolto. */
   onChannel: (enabled: boolean) => void;
   onRestart: () => void;
@@ -110,6 +121,10 @@ export function Settings({
   onAutostart,
   onOpenLoginItems,
   onShowWelcome,
+  permission,
+  permissionBusy,
+  onAllowNotifications,
+  onOpenNotificationSettings,
   onChannel,
   onRestart,
   onReset,
@@ -138,6 +153,9 @@ export function Settings({
   // La sezione Updates attende le altre azioni lunghe; la sua installazione è
   // essa stessa l'azione lunga `update` e dice da sé ciò che resta spento.
   const updatesLocked = busy !== null && busy !== "update";
+  // Il permesso delle notifiche è dell'applicazione: attende le azioni lunghe
+  // e la sua stessa domanda.
+  const permissionLocked = busy !== null || permissionBusy;
   // Senza radice di stato non c'è nulla da accendere né da azzerare: il daemon
   // va avviato una volta.
   const unset = view?.state === "error" && view.kind === "stateAbsent";
@@ -271,6 +289,9 @@ export function Settings({
                 note={
                   <>
                     {t("autostart.note")}
+                    {/* Su macOS in pacchetto l'interruttore porta con sé il
+                        daemon (DA7e): lo dice la didascalia. */}
+                    {autostart?.stopsDaemon === true && <div>{t("autostart.stopsDaemon")}</div>}
                     {autostart !== null && (
                       <AutostartNotes
                         notes={notes(autostart)}
@@ -325,6 +346,21 @@ export function Settings({
 
           <div className="settings__column">
             <Section id="settings-notifications" title={t("settings.notifications.label")}>
+              {/* Il permesso vero (DA7e): da chiedere, concesso, negato con la
+                  via per riaccenderlo, o non disponibile fuori
+                  dall'applicazione installata. */}
+              <Row
+                label={t("notificationPermission.label")}
+                note={t("notificationPermission.note")}
+              >
+                <PermissionControl
+                  permission={permission}
+                  busy={permissionLocked}
+                  onAllow={onAllowNotifications}
+                  onOpenSettings={onOpenNotificationSettings}
+                  classes={{ state: "state", done: "state--active", off: "state--muted" }}
+                />
+              </Row>
               <Row
                 label={t("settings.notifications.phoneWaiting")}
                 note={t("settings.notifications.phoneWaitingNote")}

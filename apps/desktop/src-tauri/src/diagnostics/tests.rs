@@ -111,6 +111,7 @@ pub(super) fn on() -> AutostartView {
         partial: false,
         daemon: PartView::Registered,
         app: PartView::Registered,
+        stops_daemon: false,
     }
 }
 
@@ -701,6 +702,7 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
             detail: "/Users/SENTINELPATH/Library/LaunchAgents/x.plist".to_owned(),
         },
         app: PartView::Registered,
+        stops_daemon: false,
     });
     let diagnostics = compose(&inputs);
     assert_eq!(
@@ -717,11 +719,60 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
             .contains("SENTINELPATH")
     );
 
+    // Il Launch Agent di DA5 accanto all'agente (DA7e) è un'impostazione
+    // parziale, e il suo percorso resta fuori dal rapporto come l'altro.
+    inputs.login = Ok(AutostartView {
+        enabled: true,
+        partial: true,
+        daemon: PartView::Legacy {
+            detail: "/Users/SENTINELPATH/Library/LaunchAgents/app.homun.totum.daemon.plist"
+                .to_owned(),
+        },
+        app: PartView::Registered,
+        stops_daemon: true,
+    });
+    let diagnostics = compose(&inputs);
+    assert_eq!(
+        diagnostics.view.checks.login,
+        Check {
+            status: Status::Warning,
+            detail: super::LoginDetail::Partial
+        }
+    );
+    assert!(
+        !serde_json::to_string(&diagnostics.report())
+            .expect("serializzabile")
+            .contains("SENTINELPATH")
+    );
+
+    // Spento nelle impostazioni di sistema: vale per l'applicazione e per
+    // l'agente del daemon, che da DA7e si spegne separatamente.
+    for (daemon, app) in [
+        (PartView::Registered, PartView::RequiresApproval),
+        (PartView::RequiresApproval, PartView::Registered),
+    ] {
+        inputs.login = Ok(AutostartView {
+            enabled: true,
+            partial: false,
+            daemon: daemon.clone(),
+            app: app.clone(),
+            stops_daemon: false,
+        });
+        assert_eq!(
+            compose(&inputs).view.checks.login,
+            Check {
+                status: Status::Warning,
+                detail: super::LoginDetail::RequiresApproval
+            }
+        );
+    }
+
     inputs.login = Ok(AutostartView {
         enabled: true,
         partial: false,
         daemon: PartView::Registered,
         app: PartView::RequiresApproval,
+        stops_daemon: false,
     });
     assert_eq!(
         compose(&inputs).view.checks.login.detail,
@@ -734,6 +785,7 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
         partial: false,
         daemon: PartView::Absent,
         app: PartView::Absent,
+        stops_daemon: false,
     });
     assert_eq!(
         compose(&inputs).view.checks.login,
@@ -752,6 +804,7 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
         app: PartView::Unavailable {
             reason: Unavailable::UnsupportedSystem,
         },
+        stops_daemon: false,
     });
     assert_eq!(
         compose(&inputs).view.checks.login.detail,
@@ -770,6 +823,7 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
         app: PartView::Unavailable {
             reason: Unavailable::NotInBundle,
         },
+        stops_daemon: false,
     });
     assert_eq!(
         compose(&inputs).view.checks.login,
@@ -789,6 +843,7 @@ fn the_login_item_is_the_combined_state_of_da5_as_it_shows_in_settings() {
         app: PartView::Unavailable {
             reason: Unavailable::NotInBundle,
         },
+        stops_daemon: false,
     });
     assert_eq!(
         compose(&inputs).view.checks.login,
