@@ -2,13 +2,14 @@
 
 Applicazione desktop di [Totum](https://homun.app/): vive nella barra dei menu e governa il daemon attraverso il suo canale amministrativo. È un'applicazione Tauri 2 — interfaccia React e TypeScript con Vite, processo Rust in `src-tauri/` — ed è un processo separato dal daemon, che continua a funzionare ad applicazione chiusa.
 
-I primi sette passi: DA1, lo scheletro (icona nella barra dei menu con popover, istanza singola e lingue); DA2, il popover e la finestra Connections con lo stato reale del daemon; DA3, il pairing con il QR e le notifiche di sistema; DA4, le impostazioni (lingua, aspetto, notifiche, canale del controller e azzeramento dell'identità); DA4b, la pagina Agents, che collega Claude Code e ZCode; DA5, il primo avvio e l'avvio al login; DA6, la diagnostica con il log del daemon e la disinstallazione. La specifica è in [`docs/desktop.md`](../../docs/desktop.md), le decisioni in AD-052, AD-054, AD-055 e AD-060 di [`docs/decisions.md`](../../docs/decisions.md).
+I primi otto passi: DA1, lo scheletro (icona nella barra dei menu con popover, istanza singola e lingue); DA2, il popover e la finestra Connections con lo stato reale del daemon; DA3, il pairing con il QR e le notifiche di sistema; DA4, le impostazioni (lingua, aspetto, notifiche, canale del controller e azzeramento dell'identità); DA4b, la pagina Agents, che collega Claude Code e ZCode; DA5, il primo avvio e l'avvio al login; DA6, la diagnostica con il log del daemon e la disinstallazione. DA7a aggiunge i pacchetti, con i sidecar accanto all'applicazione. La specifica è in [`docs/desktop.md`](../../docs/desktop.md), le decisioni in AD-052, AD-054, AD-055, AD-060 e AD-061 di [`docs/decisions.md`](../../docs/decisions.md).
 
 ## Prerequisiti
 
 - Node 22.12 o successivo e pnpm 9; la versione esatta di pnpm è fissata nel campo `packageManager` di `package.json`.
 - La toolchain Rust del repository (`rust-toolchain.toml` alla radice: Rust 1.95.0 con `rustfmt` e `clippy`).
-- Su Linux, le librerie della webview: `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`.
+- Su Linux, le librerie della webview: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf file` (i prerequisiti di Tauri 2; `libappindicator3-dev` è in conflitto con la libreria di Ayatana e non va installato insieme).
+- Per il pacchetto universale di macOS, i due target di rustup: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
 Il crate `src-tauri` è un workspace Cargo a sé, escluso da quello del daemon: le dipendenze di Tauri non entrano nel `Cargo.lock` della radice. Da DA2 dipende per percorso dai crate `totum-daemon` e `totum-contract`: il processo Rust parla con il daemon soltanto con la libreria del canale amministrativo e con l'avvio staccato condiviso con `totum daemon start`. Da DA3 aggiunge `tauri-plugin-notification` 2, per le notifiche di sistema, e `qrcodegen` 1.8.0, la stessa versione della CLI, per disegnare il QR del pairing. Da DA5 aggiunge, solo su macOS, `objc2-service-management` 0.3 con le sole parti di `SMAppService` — della famiglia `objc2` che Tauri già usa — e, solo su Windows, `windows-sys` 0.61.2 alla versione del daemon con le parti del registro; su Linux nessuna dipendenza. Da DA6 aggiunge `tauri-plugin-dialog` 2 e `tauri-plugin-clipboard-manager` 2 (AD-060), per la finestra di salvataggio del report e gli appunti: li usa il processo Rust, quindi la webview non ne ha il permesso.
 
@@ -40,6 +41,35 @@ TOTUM_DAEMON_BIN="$CARGO_TARGET_DIR/debug/totum-daemon" TOTUM_ADAPTERS_DIR="$CAR
 - Le notifiche di sistema riguardano soltanto il computer: un telefono che aspetta la conferma (se la finestra non ha il focus), un agente alla terza caduta di fila e il daemon che si ferma da solo — non dopo «Stop daemon» o «Restart». Il permesso lo chiede il sistema alla prima notifica. I testi vengono dagli stessi file di lingua dell'interfaccia.
 - L'icona nella barra ha tre aspetti: normale; in attesa, con un puntino ambra quando ci sono sessioni in approvazione o domanda oppure un telefono in conferma; spento al 40% quando il daemon è fermo.
 
+## Pacchetto
+
+DA7a (AD-061) costruisce il pacchetto di ogni sistema con i cinque sidecar accanto all'applicazione — `totum-daemon`, `totum`, `totum-adapter-claude-code`, `totum-claude-hook` e `totum-adapter-zcode` —, dove DA2 e DA4b li cercano senza `TOTUM_DAEMON_BIN` e `TOTUM_ADAPTERS_DIR`:
+
+```sh
+pnpm package                                   # il pacchetto del sistema
+pnpm package -- --target aarch64-apple-darwin  # un solo target
+pnpm package -- --debug                        # binari e pacchetti di debug
+pnpm stage-sidecars                            # soltanto i sidecar
+```
+
+`pnpm package` prepara i sidecar (`scripts/stage-sidecars.mjs`) e poi chiama `tauri build` con l'overlay `src-tauri/tauri.package.conf.json` (`scripts/package.mjs`):
+
+- Lo staging costruisce i cinque binari nel workspace della radice con `cargo build --release --locked` e li copia in `src-tauri/binaries/<nome>-<target>`, con `.exe` sui target Windows, nella forma che Tauri cerca; la cartella non entra in Git.
+- L'overlay elenca i sidecar come `externalBin` e i pacchetti dei tre sistemi. Sta fuori da `tauri.conf.json` perché il build script di Tauri copia i sidecar a ogni compilazione — anche per `pnpm tauri dev`, `cargo clippy` e `cargo test` — e fallisce se un file dell'elenco manca: la configurazione di base non li vede.
+
+| Sistema | Pacchetto | Dove stanno i sidecar |
+| --- | --- | --- |
+| macOS | `Totum_<v>_universal.dmg`, con `Totum.app` | `Totum.app/Contents/MacOS/` |
+| Windows | `Totum_<v>_x64-setup.exe` (NSIS, per l'utente corrente) | `%LOCALAPPDATA%\Totum\` |
+| Linux | `Totum_<v>_amd64.deb` (pacchetto `totum`) e `Totum_<v>_amd64.AppImage` | `usr/bin/`, accanto a `totum-desktop` |
+
+- Su macOS il pacchetto è universale (`universal-apple-darwin`) e servono i due target di rustup: lo staging costruisce per `aarch64-apple-darwin` e per `x86_64-apple-darwin` e unisce ogni binario con `lipo -create`. Di ogni sidecar restano tre file in `binaries/`: i due per architettura, che le due compilazioni dell'applicazione cercano, e quello universale, che il bundler copia nel `.app`.
+- I prodotti stanno nella cartella dei prodotti di cargo — `src-tauri/target/`, se `CARGO_TARGET_DIR` non c'è — in `<profilo>/bundle/` (`release` oppure `debug`), o in `<target>/<profilo>/bundle/` con `--target`, nelle cartelle `dmg`, `nsis`, `deb` e `appimage`.
+- `totum` finisce nel `PATH` soltanto con il `.deb`; su macOS e su Windows sta accanto all'applicazione: `/Applications/Totum.app/Contents/MacOS/totum` e `%LOCALAPPDATA%\Totum\totum.exe`.
+- In DA7a nessuna firma: il pacchetto locale non è firmato (l'eseguibile ha la sola firma del linker, e si apre perché non è in quarantena) e l'installer di Windows non è firmato; la CI, sul macOS, chiede la firma ad hoc con `APPLE_SIGNING_IDENTITY=-`, che non ha bisogno di segreti, per poterla verificare. La firma con il certificato, la notarizzazione e il rilascio arrivano con DA7b.
+- `node scripts/check-versions.mjs` confronta le quattro versioni che devono coincidere — `[workspace.package]` del `Cargo.toml` della radice (è quella che il daemon riporta), il `Cargo.toml` dell'applicazione, `version` di `tauri.conf.json` e `version` di `package.json` — e, con `--tag <tag>`, verifica che un tag sia `v` più la versione; `--print` stampa la versione. La CI lo esegue nel job `desktop`.
+- `node scripts/check-package.mjs` controlla un pacchetto costruito — `--deb <pacchetto>`, `--appdir <cartella estratta dall'AppImage>`, `--app <Totum.app>`, `--installdir <cartella di Windows>` — e lo fa anche la CI nei job `desktop-bundle`: l'applicazione e i cinque sidecar, eseguibili, e nient'altro dove Totum li mette. Fuori da `usr/bin` il `.deb` ammette soltanto ciò che il bundler scrive da sé — il file `.desktop`, le icone e il plugin di GStreamer in `usr/lib/Totum/gstreamer-1.0/` —; nell'AppImage estratta, dopo i sei e lo scheletro della radice e di `usr`, ciò che il bundler e linuxdeploy vi portano non si elenca.
+
 ## Prove
 
 Nella directory dell'applicazione:
@@ -67,6 +97,8 @@ La prova d'integrazione `tests/daemon_flow.rs` avvia il vero `totum-daemon` in u
 ```sh
 TOTUM_DAEMON_BIN="$CARGO_TARGET_DIR/debug/totum-daemon" TOTUM_REQUIRE_DAEMON_FLOW=1 cargo test --locked
 ```
+
+Dentro `pnpm test`, dopo Vitest, `node --test` esegue le prove degli script di pacchetto (`scripts/*.test.mjs`): le quattro versioni — allineate, diverse, con un tag che non corrisponde — anche sul repository vero; i nomi dei sidecar per ogni target, con e senza `.exe`, i file del target universale, gli argomenti di `cargo` e di `tauri build` e l'overlay che elenca i cinque sidecar; i controlli sui pacchetti — un `.deb` completo, col plugin di GStreamer che il bundler vi scrive da sé, uno a cui manca un sidecar, uno con un file estraneo, l'AppImage estratta com'è la fanno il bundler e linuxdeploy e con ciò che non ci deve essere, `Totum.app`, la cartella di Windows —, l'elenco di una cartella e il lettore del `.deb`, su pacchetti che la prova stessa scrive.
 
 `tests/pairing_flow.rs` fa lo stesso con la finestra di pairing: l'apertura restituisce l'URI del QR, il codice breve e la scadenza, lo stato è `listening`, una seconda apertura e una conferma senza telefono sono rifiutate col loro motivo.
 

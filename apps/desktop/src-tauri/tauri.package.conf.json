@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["app", "dmg", "deb", "appimage", "nsis"],
+    "externalBin": [
+      "binaries/totum-daemon",
+      "binaries/totum",
+      "binaries/totum-adapter-claude-code",
+      "binaries/totum-claude-hook",
+      "binaries/totum-adapter-zcode"
+    ]
+  }
+}

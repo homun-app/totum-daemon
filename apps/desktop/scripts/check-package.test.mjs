@@ -1,0 +1,856 @@
+// Prove della parte pura di `check-package.mjs` (DA7a): un elenco di `.deb`
+// completo — con il plugin di GStreamer che il bundler scrive da sé —, uno a
+// cui manca un sidecar e uno con un file estraneo; poi l'AppImage estratta,
+// com'è la compongono il bundler, linuxdeploy e appimagetool e con ciò che
+// non ci deve essere; `Totum.app` e la cartella d'installazione di Windows;
+// poi il lettore del `.deb` — archivio `ar` e tar — su pacchetti che la prova
+// stessa scrive, nei tre stili di `ar` e con le compressioni che Node legge;
+// poi l'elenco di una cartella su un albero vero e la configurazione di Tauri,
+// da cui le regole nascono.
+
+import assert from "node:assert/strict";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import * as zlib from "node:zlib";
+
+import { Failure } from "./lib/cli.mjs";
+import { controlFields, readAr, readDeb, readTar } from "./lib/deb.mjs";
+import { listDirectory, listTree } from "./lib/listing.mjs";
+import {
+  APP_BINARY,
+  DEB_PLUGIN,
+  PRODUCT_NAME,
+  checkAppDir,
+  checkAppBundle,
+  checkDeb,
+  checkExecutables,
+  checkInstallDir,
+  debName,
+  executables,
+  fromArchive,
+  plistVersion,
+} from "./lib/package-check.mjs";
+import { SIDECAR_NAMES } from "./lib/sidecars.mjs";
+import { appDir, packageConfig, tauriDir } from "./lib/workspace.mjs";
+
+const VERSION = "0.1.0";
+
+const file = (path, executable = false) => ({ path, kind: "file", executable });
+const directory = (path) => ({ path, kind: "dir", executable: false });
+const symlink = (path, link) => ({ path, kind: "symlink", executable: false, link });
+// L'elenco senza alcune voci.
+const without = (listing, ...paths) => listing.filter((entry) => !paths.includes(entry.path));
+// L'elenco con una voce al posto di quella con lo stesso percorso.
+const replaced = (listing, entry) => listing.map((old) => (old.path === entry.path ? entry : old));
+
+// L'elenco di un `.deb` completo: i sei eseguibili in `usr/bin`, il file
+// `.desktop`, un'icona e il plugin di GStreamer, che il bundler scrive da sé.
+function complete() {
+  return [
+    directory("usr"),
+    directory("usr/bin"),
+    file(`usr/bin/${APP_BINARY}`, true),
+    ...SIDECAR_NAMES.map((name) => file(`usr/bin/${name}`, true)),
+    directory("usr/lib"),
+    directory("usr/lib/Totum"),
+    directory("usr/lib/Totum/gstreamer-1.0"),
+    file(DEB_PLUGIN),
+    directory("usr/share"),
+    directory("usr/share/applications"),
+    file("usr/share/applications/Totum.desktop"),
+    directory("usr/share/icons"),
+    directory("usr/share/icons/hicolor/128x128/apps"),
+    file("usr/share/icons/hicolor/128x128/apps/totum-desktop.png"),
+  ];
+}
+
+// L'albero di un'AppImage estratta com'è la compongono `tauri-bundler` 2.11.1,
+// linuxdeploy `07333c6` col suo plugin GTK e `appimagetool`, per Totum — che
+// non accende `bundleMediaFramework` —. Le librerie sono quelle della macchina
+// che costruisce l'immagine: qui poche e a campione.
+const ICONS = "usr/share/icons/hicolor";
+// Le icone di Totum: `32x32.png`, `128x128.png` e `128x128@2x.png`, che ha
+// 256 pixel, con il nome dell'eseguibile dell'applicazione.
+const ICON_SIZES = ["32x32", "128x128", "256x256@2"];
+const icon = (size) => `${ICONS}/${size}/apps/totum-desktop.png`;
+
+function appImage() {
+  const webkit = "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1";
+  return [
+    symlink(".DirIcon", "Totum.png"),
+    file("AppRun", true),
+    file("AppRun.wrapped", true),
+    file("Totum.png"),
+    symlink("Totum.desktop", "usr/share/applications/Totum.desktop"),
+    // Il collegamento di linuxdeploy all'icona che preferisce.
+    symlink("totum-desktop.png", icon("128x128")),
+    directory("apprun-hooks"),
+    file("apprun-hooks/linuxdeploy-plugin-gtk.sh", true),
+    directory("usr"),
+    directory("usr/bin"),
+    ...executables().map((name) => file(`usr/bin/${name}`, true)),
+    directory("usr/lib"),
+    file("usr/lib/libgtk-3.so.0.2409.4"),
+    symlink("usr/lib/libgtk-3.so.0", "libgtk-3.so.0.2409.4"),
+    symlink("usr/lib/imwayland.so", "gtk-3.0/3.0.0/immodules/imwayland.so"),
+    directory("usr/lib/gio/modules"),
+    file("usr/lib/gio/modules/giognutls.so"),
+    file("usr/lib/gio/modules/giomodule.cache"),
+    directory("usr/lib/x86_64-linux-gnu"),
+    directory(webkit),
+    directory(`${webkit}/injected-bundle`),
+    file(`${webkit}/WebKitNetworkProcess`, true),
+    file(`${webkit}/WebKitWebProcess`, true),
+    file(`${webkit}/injected-bundle/libwebkit2gtkinjectedbundle.so`),
+    directory("usr/share"),
+    directory("usr/share/applications"),
+    file("usr/share/applications/Totum.desktop"),
+    directory("usr/share/doc"),
+    directory("usr/share/doc/libgtk-3-0t64"),
+    file("usr/share/doc/libgtk-3-0t64/copyright"),
+    symlink("usr/share/doc/libgtk-3-0t64/libgtk-3.so.0", "copyright"),
+    directory("usr/share/glib-2.0"),
+    directory("usr/share/glib-2.0/schemas"),
+    file("usr/share/glib-2.0/schemas/gschemas.compiled"),
+    directory("usr/share/icons"),
+    directory(ICONS),
+    ...ICON_SIZES.flatMap((size) => [
+      directory(`${ICONS}/${size}`),
+      directory(`${ICONS}/${size}/apps`),
+      file(icon(size)),
+    ]),
+    directory("usr/share/pixmaps"),
+  ];
+}
+
+const CONTROL = { Package: "totum", Version: VERSION, Architecture: "amd64" };
+
+// Il messaggio dell'errore che `fn` deve sollevare, `null` se non lo fa.
+function message(fn) {
+  try {
+    fn();
+    return null;
+  } catch (error) {
+    return error instanceof Failure ? error.message : `non è un Failure: ${error}`;
+  }
+}
+
+test("un .deb completo, col plugin di GStreamer del bundler, non ha problemi", () => {
+  assert.deepEqual(checkDeb(complete(), { version: VERSION, control: CONTROL }), []);
+  assert.equal(debName(VERSION), "Totum_0.1.0_amd64.deb");
+  assert.deepEqual(executables(".exe").slice(0, 2), ["totum-desktop.exe", "totum-daemon.exe"]);
+  assert.equal(DEB_PLUGIN, "usr/lib/Totum/gstreamer-1.0/libgsttauriasset.so");
+});
+
+test("il plugin di GStreamer nel .deb lo mette il bundler: il controllo lo ammette, non lo pretende", () => {
+  // Senza il plugin — un target per cui il bundler non ne ha uno precompilato —
+  // il pacchetto è come atteso: con le sue cartelle e senza il file.
+  assert.deepEqual(checkDeb(without(complete(), DEB_PLUGIN), { version: VERSION }), []);
+  assert.deepEqual(
+    checkDeb(
+      complete().filter((entry) => !entry.path.startsWith("usr/lib")),
+      { version: VERSION },
+    ),
+    [],
+  );
+});
+
+test("nel .deb il plugin è ammesso soltanto nel suo percorso, come file: usr/lib non è ammesso", () => {
+  const plus = (entry) => checkDeb([...complete(), entry], { version: VERSION });
+  assert.deepEqual(plus(file("usr/lib/gstreamer-1.0/libgsttauriasset.so")), [
+    // Il percorso dell'AppImage, in un `.deb`, non è quello del bundler.
+    "inaspettato nel pacchetto: usr/lib/gstreamer-1.0/libgsttauriasset.so (file)",
+  ]);
+  assert.deepEqual(
+    plus(file("usr/lib/Other/gstreamer-1.0/libgsttauriasset.so")),
+    ["inaspettato nel pacchetto: usr/lib/Other/gstreamer-1.0/libgsttauriasset.so (file)"],
+  );
+  assert.deepEqual(plus(file("usr/lib/Totum/gstreamer-1.0/libgstother.so")), [
+    "inaspettato nel pacchetto: usr/lib/Totum/gstreamer-1.0/libgstother.so (file)",
+  ]);
+  assert.deepEqual(plus(file("usr/lib/libgsttauriasset.so")), [
+    "inaspettato nel pacchetto: usr/lib/libgsttauriasset.so (file)",
+  ]);
+  assert.deepEqual(
+    checkDeb(replaced(complete(), symlink(DEB_PLUGIN, "libgstother.so")), { version: VERSION }),
+    [`inaspettato nel pacchetto: ${DEB_PLUGIN} (symlink)`],
+  );
+  assert.deepEqual(plus(directory("usr/lib/Totum/gstreamer-1.0/extra")), []);
+});
+
+test("a un .deb a cui manca un sidecar manca il sidecar", () => {
+  const listing = complete().filter((entry) => entry.path !== "usr/bin/totum-claude-hook");
+  assert.deepEqual(checkDeb(listing, { version: VERSION }), ["manca usr/bin/totum-claude-hook"]);
+  const withoutApp = complete().filter((entry) => entry.path !== `usr/bin/${APP_BINARY}`);
+  assert.deepEqual(checkDeb(withoutApp, { version: VERSION }), ["manca usr/bin/totum-desktop"]);
+});
+
+test("un file estraneo nel .deb è un problema, dentro e fuori usr/bin", () => {
+  assert.deepEqual(
+    checkDeb([...complete(), file("usr/bin/helper", true)], { version: VERSION }),
+    ["inaspettato: usr/bin/helper"],
+  );
+  assert.deepEqual(
+    checkDeb([...complete(), file("usr/lib/totum/leftover")], { version: VERSION }),
+    ["inaspettato nel pacchetto: usr/lib/totum/leftover (file)"],
+  );
+  assert.deepEqual(
+    checkDeb([...complete(), file("usr/lib/Totum/notes.md")], { version: VERSION }),
+    ["inaspettato nel pacchetto: usr/lib/Totum/notes.md (file)"],
+  );
+  assert.deepEqual(
+    checkDeb(
+      [...complete(), { path: "usr/share/icons/link.png", kind: "symlink" }],
+      { version: VERSION },
+    ),
+    ["inaspettato nel pacchetto: usr/share/icons/link.png (symlink)"],
+  );
+  assert.deepEqual(
+    checkDeb([...complete(), file("usr/share/applications/other.sh")], { version: VERSION }),
+    ["inaspettato nel pacchetto: usr/share/applications/other.sh (file)"],
+  );
+});
+
+test("un sidecar o l'applicazione che non sono eseguibili lo dicono", () => {
+  const listing = complete().map((entry) =>
+    entry.path === "usr/bin/totum-daemon" || entry.path === `usr/bin/${APP_BINARY}`
+      ? { ...entry, executable: false }
+      : entry,
+  );
+  assert.deepEqual(checkDeb(listing, { version: VERSION }), [
+    "usr/bin/totum-desktop non è eseguibile",
+    "usr/bin/totum-daemon non è eseguibile",
+  ]);
+  const link = complete().map((entry) =>
+    entry.path === "usr/bin/totum" ? { ...entry, kind: "symlink" } : entry,
+  );
+  assert.deepEqual(checkDeb(link, { version: VERSION }), ["usr/bin/totum non è un file (symlink)"]);
+});
+
+test("i campi di control: pacchetto totum, versione e architettura", () => {
+  assert.deepEqual(
+    checkDeb(complete(), {
+      version: VERSION,
+      control: { Package: "Totum", Version: "9.9.9", Architecture: "arm64" },
+    }),
+    [
+      'il campo Package del pacchetto è "Totum", non "totum"',
+      'il campo Version del pacchetto è "9.9.9", non "0.1.0"',
+      'il campo Architecture del pacchetto è "arm64", non "amd64"',
+    ],
+  );
+  assert.deepEqual(
+    controlFields(
+      "Package: totum\nVersion: 0.1.0\nVersion: 9.9.9\n continuazione\nInstalled-Size: 4\n",
+    ),
+    {
+      Package: "totum",
+      Version: "0.1.0",
+      "Installed-Size": "4",
+    },
+  );
+});
+
+test("una cartella con una sottocartella o un nome non atteso lo dice", () => {
+  assert.deepEqual(
+    checkExecutables(
+      [{ path: "usr/bin/sub/x", kind: "file", executable: true }],
+      { directory: "usr/bin", names: ["a"] },
+    ),
+    ["inaspettato sotto usr/bin: usr/bin/sub/x (file)", "manca usr/bin/a"],
+  );
+});
+
+test("l'AppImage estratta, com'è la fanno il bundler e linuxdeploy, non ha problemi", () => {
+  assert.deepEqual(checkAppDir(appImage()), []);
+  // `appimagetool` rifà `.DirIcon` verso l'icona che linuxdeploy ha collegato.
+  assert.deepEqual(checkAppDir(replaced(appImage(), symlink(".DirIcon", "totum-desktop.png"))), []);
+  // Con `bundleMediaFramework`: il plugin di Tauri e quelli di GStreamer del
+  // sistema, gli aiutanti e l'hook del plugin di linuxdeploy.
+  const gstreamer = "usr/lib/gstreamer1.0/gstreamer-1.0";
+  assert.deepEqual(
+    checkAppDir([
+      ...appImage(),
+      directory("usr/lib/gstreamer-1.0"),
+      file("usr/lib/gstreamer-1.0/libgsttauriasset.so"),
+      file("usr/lib/gstreamer-1.0/libgstmatroska.so"),
+      directory("usr/lib/gstreamer1.0"),
+      directory(gstreamer),
+      file(`${gstreamer}/gst-plugin-scanner`, true),
+      file("apprun-hooks/linuxdeploy-plugin-gstreamer.sh", true),
+    ]),
+    [],
+  );
+  // Dove la distribuzione tiene i processi della webview in `/usr/lib64` o in
+  // `/usr/libexec`, il bundler li copia allo stesso percorso relativo.
+  assert.deepEqual(
+    checkAppDir([
+      ...appImage(),
+      directory("usr/libexec"),
+      directory("usr/libexec/webkit2gtk-4.1"),
+      file("usr/libexec/webkit2gtk-4.1/WebKitWebProcess", true),
+      directory("usr/lib64"),
+      directory("usr/lib64/webkit2gtk-4.1"),
+      file("usr/lib64/webkit2gtk-4.1/WebKitWebProcess", true),
+    ]),
+    [],
+  );
+  // I metadati AppStream che `appimagetool` può scrivere, e senza il
+  // collegamento all'icona, senza `AppRun.wrapped` e senza gli hook — quando
+  // nessun plugin ne lascia uno: sono aggiunte, non richieste.
+  assert.deepEqual(checkAppDir([...appImage(), file("usr/share/metainfo/Totum.appdata.xml")]), []);
+  assert.deepEqual(
+    checkAppDir(
+      without(
+        appImage(),
+        "AppRun.wrapped",
+        "apprun-hooks",
+        "apprun-hooks/linuxdeploy-plugin-gtk.sh",
+        "totum-desktop.png",
+      ),
+    ),
+    [],
+  );
+});
+
+test("all'AppImage estratta manca ciò che deve esserci", () => {
+  assert.deepEqual(
+    checkAppDir(
+      without(
+        appImage(),
+        "AppRun",
+        ".DirIcon",
+        "Totum.desktop",
+        "usr/share/applications/Totum.desktop",
+        "usr/bin/totum",
+      ),
+    ),
+    [
+      "manca usr/bin/totum",
+      "manca AppRun",
+      "manca .DirIcon",
+      "manca Totum.desktop",
+      "manca usr/share/applications/Totum.desktop",
+    ],
+  );
+  // L'ordine dell'elenco non cambia l'ordine dei problemi.
+  assert.deepEqual(
+    checkAppDir(without(appImage().reverse(), "usr/bin/totum", "AppRun")),
+    ["manca usr/bin/totum", "manca AppRun"],
+  );
+});
+
+test("nella radice dell'AppImage ciò che non è atteso lo dice", () => {
+  assert.deepEqual(checkAppDir([...appImage(), file("leftover", true)]), [
+    "inaspettato nella radice: leftover (file)",
+  ]);
+  assert.deepEqual(checkAppDir([...appImage(), directory("bin")]), [
+    "inaspettato nella radice: bin (dir)",
+  ]);
+  assert.deepEqual(
+    checkAppDir(replaced(appImage(), file("AppRun"))),
+    ["AppRun non è eseguibile"],
+  );
+  assert.deepEqual(checkAppDir(replaced(appImage(), symlink("AppRun", "usr/bin/totum-desktop"))), [
+    "AppRun non è un file (symlink)",
+  ]);
+  assert.deepEqual(checkAppDir(replaced(appImage(), file("apprun-hooks"))), [
+    "apprun-hooks non è una cartella (file)",
+  ]);
+  assert.deepEqual(checkAppDir(replaced(appImage(), directory("Totum.png"))), [
+    "Totum.png non è un file (dir)",
+  ]);
+});
+
+test("i collegamenti nella radice dell'AppImage puntano dove devono", () => {
+  const relink = (path, link) => replaced(appImage(), symlink(path, link));
+  assert.deepEqual(checkAppDir(relink(".DirIcon", icon("128x128"))), [
+    `.DirIcon punta a "${icon("128x128")}", non a un'icona della radice`,
+  ]);
+  // L'icona di linuxdeploy manca: quella di `.DirIcon` non c'è.
+  assert.deepEqual(
+    checkAppDir(without(relink(".DirIcon", "totum-desktop.png"), "totum-desktop.png")),
+    ['.DirIcon punta a "totum-desktop.png", non a un\'icona della radice'],
+  );
+  assert.deepEqual(checkAppDir(relink("Totum.desktop", "usr/bin/totum-desktop")), [
+    'Totum.desktop punta a "usr/bin/totum-desktop", non a "usr/share/applications/Totum.desktop"',
+  ]);
+  const other = "usr/share/icons/hicolor/128x128/apps/other.png";
+  assert.deepEqual(checkAppDir(relink("totum-desktop.png", other)), [
+    `totum-desktop.png punta a "${other}", non a un'icona in usr/share/icons/hicolor`,
+  ]);
+  // Un'icona che va bene come forma ma che non c'è.
+  const missing = "usr/share/icons/hicolor/64x64/apps/totum-desktop.png";
+  assert.deepEqual(checkAppDir(relink("totum-desktop.png", missing)), [
+    `totum-desktop.png punta a "${missing}", che non c'è`,
+  ]);
+});
+
+test("sotto usr dell'AppImage ci sono soltanto bin, lib, share, lib64 e libexec", () => {
+  assert.deepEqual(checkAppDir([...appImage(), directory("usr/lib32")]), [
+    "inaspettato sotto usr: usr/lib32 (dir)",
+  ]);
+  assert.deepEqual(checkAppDir([...appImage(), directory("usr/games")]), [
+    "inaspettato sotto usr: usr/games (dir)",
+  ]);
+  assert.deepEqual(checkAppDir([...appImage(), file("usr/README")]), [
+    "inaspettato sotto usr: usr/README (file)",
+  ]);
+  assert.deepEqual(
+    checkAppDir([...appImage(), directory("usr/local"), directory("usr/local/bin")]),
+    ["inaspettato sotto usr: usr/local (dir)"],
+  );
+  assert.deepEqual(
+    checkAppDir([...appImage(), directory("usr/local"), file("usr/local/bin/x", true)]),
+    ["inaspettato sotto usr: usr/local (dir)", "inaspettato nell'AppImage: usr/local/bin/x (file)"],
+  );
+});
+
+test("in usr/bin e in usr/share/applications dell'AppImage ci sono soltanto quelli di Totum", () => {
+  assert.deepEqual(
+    checkAppDir([...appImage(), file("usr/bin/totum-daemon-x86_64-unknown-linux-gnu", true)]),
+    ["inaspettato: usr/bin/totum-daemon-x86_64-unknown-linux-gnu"],
+  );
+  assert.deepEqual(
+    checkAppDir(replaced(appImage(), file("usr/bin/totum"))),
+    ["usr/bin/totum non è eseguibile"],
+  );
+  assert.deepEqual(
+    checkAppDir([...appImage(), file("usr/share/applications/other.desktop")]),
+    ["inaspettato in usr/share/applications: usr/share/applications/other.desktop (file)"],
+  );
+  assert.deepEqual(
+    checkAppDir(without(appImage(), "usr/share/applications/Totum.desktop")),
+    ["manca usr/share/applications/Totum.desktop"],
+  );
+  assert.deepEqual(
+    checkAppDir(
+      replaced(appImage(), symlink("usr/share/applications/Totum.desktop", "Totum.desktop")),
+    ),
+    ["usr/share/applications/Totum.desktop non è un file (symlink)"],
+  );
+});
+
+test("in un'AppImage è inaspettato ciò che è di Totum e non sta nelle regole, non le librerie", () => {
+  assert.deepEqual(
+    checkAppDir([
+      ...appImage(),
+      directory("usr/lib/Totum"),
+      file("usr/lib/Totum/notes.md"),
+      directory("usr/share/Totum"),
+      file("usr/share/Totum/leftover"),
+      directory("usr/share/doc/Totum"),
+      file("usr/share/doc/Totum/changelog.gz"),
+    ]),
+    [
+      "inaspettato nell'AppImage: usr/lib/Totum/notes.md (file)",
+      "inaspettato nell'AppImage: usr/share/Totum/leftover (file)",
+      "inaspettato nell'AppImage: usr/share/doc/Totum/changelog.gz (file)",
+    ],
+  );
+  // Il plugin nel percorso del `.deb`, in un'AppImage, non è al suo posto.
+  assert.deepEqual(
+    checkAppDir([...appImage(), directory("usr/lib/Totum/gstreamer-1.0"), file(DEB_PLUGIN)]),
+    [`inaspettato nell'AppImage: ${DEB_PLUGIN} (file)`],
+  );
+});
+
+test("Totum.app ha i sei in Contents/MacOS e la versione in Info.plist", () => {
+  const PLIST = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+</dict>
+</plist>
+`;
+  const macos = executables().map((name) => file(name, true));
+  assert.equal(plistVersion(PLIST), VERSION);
+  assert.equal(plistVersion("<plist version=\"1.0\"/>"), null);
+  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: PLIST }), []);
+  assert.deepEqual(checkAppBundle(macos, { version: "9.9.9", plist: PLIST }), [
+    'la versione in Info.plist è "0.1.0", non "9.9.9"',
+  ]);
+  assert.deepEqual(checkAppBundle(macos, { version: VERSION, plist: "<plist/>" }), [
+    "Info.plist non dice la versione (CFBundleShortVersionString)",
+  ]);
+  const withoutHook = macos.filter((entry) => entry.path !== "totum-claude-hook");
+  assert.deepEqual(checkAppBundle(withoutHook, { version: VERSION, plist: PLIST }), [
+    "manca totum-claude-hook",
+  ]);
+});
+
+test("la cartella d'installazione di Windows: i sei con .exe, uninstall.exe e nient'altro", () => {
+  const installed = () => [...executables(".exe"), "uninstall.exe"].map((name) => file(name, true));
+  assert.deepEqual(checkInstallDir(installed()), []);
+  assert.deepEqual(checkInstallDir([...installed(), file("leftover.dll", true)]), [
+    "inaspettato: leftover.dll",
+  ]);
+  assert.deepEqual(
+    checkInstallDir([...installed(), { path: "runtime", kind: "dir", executable: false }]),
+    ["inaspettato: runtime"],
+  );
+  assert.deepEqual(
+    checkInstallDir(installed().filter((entry) => entry.path !== "totum.exe")),
+    ["manca totum.exe"],
+  );
+});
+
+// Da qui: il lettore del `.deb`, su pacchetti che la prova scrive.
+
+const octal = (value, width) => value.toString(8).padStart(width, "0");
+
+function scratch(t) {
+  const root = mkdtempSync(join(tmpdir(), "totum-check-package-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+// Un'intestazione tar GNU.
+function tarHeader(name, data, entry = {}) {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, "latin1");
+  header.write(`${octal(entry.mode ?? 0o644, 7)}\0`, 100);
+  header.write("0000000\0", 108);
+  header.write("0000000\0", 116);
+  if (entry.base256) {
+    // La dimensione in base 256, come fanno tar e dpkg per i valori grandi.
+    header[124] = 0x80;
+    header.writeUInt32BE(data.length, 132);
+  } else {
+    header.write(`${octal(data.length, 11)}\0`, 124);
+  }
+  header.write("00000000000\0", 136);
+  header.write("        ", 148);
+  header.write(entry.type ?? "0", 156);
+  if (entry.link !== undefined) header.write(entry.link, 157, "latin1");
+  if (entry.ustar !== false) {
+    header.write("ustar ", 257, "latin1");
+    header.write(" \0", 263, "latin1");
+  }
+  if (entry.prefix !== undefined) header.write(entry.prefix, 345, "latin1");
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${octal(sum, 6)}\0 `, 148, "latin1");
+  return header;
+}
+
+const padded = (data) =>
+  Buffer.concat([data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+
+// Un archivio tar con intestazioni GNU; una voce con `long` è preceduta dal
+// nome lungo (`././@LongLink`), una con `pax` da un'intestazione estesa.
+function tar(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    const data = entry.data ?? Buffer.alloc(0);
+    if (entry.pax !== undefined) {
+      const record = `path=${entry.pax}\n`;
+      let length = record.length + 2;
+      while (length !== String(length).length + 1 + record.length) length += 1;
+      const pax = Buffer.from(`${length} ${record}`, "utf8");
+      blocks.push(tarHeader("PaxHeaders/x", pax, { type: "x" }), padded(pax));
+    }
+    if (entry.long !== undefined) {
+      const long = Buffer.from(`${entry.long}\0`, "utf8");
+      blocks.push(tarHeader("././@LongLink", long, { type: "L" }), padded(long));
+    }
+    const name =
+      entry.type === "5" && !entry.path.endsWith("/") ? `${entry.path}/` : entry.path;
+    blocks.push(tarHeader(entry.name ?? name, data, entry), padded(data));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return Buffer.concat(blocks);
+}
+
+// Un archivio `ar` nei tre stili: GNU con i soli nomi corti (la barra
+// finale), GNU con la tabella dei nomi lunghi (`//` e `/offset`), BSD (i nomi
+// lunghi in testa ai dati, `#1/lunghezza`).
+function ar(members, style) {
+  const parts = [Buffer.from("!<arch>\n", "latin1")];
+  const header = (name, size) => {
+    const field = Buffer.alloc(60, 0x20);
+    field.write(name, 0, "latin1");
+    field.write("0", 16);
+    field.write("0", 28);
+    field.write("0", 34);
+    field.write("100644", 40);
+    field.write(String(size), 48);
+    field.write("`\n", 58, "latin1");
+    return field;
+  };
+  const member = (name, chunks) => {
+    const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    parts.push(header(name, size), ...chunks);
+    if (size % 2 === 1) parts.push(Buffer.from("\n"));
+  };
+  if (style === "gnu-long") {
+    const long = members.filter((each) => each.name.length > 15);
+    member("//", [Buffer.from(long.map((each) => `${each.name}/\n`).join(""), "latin1")]);
+    let offset = 0;
+    for (const each of members) {
+      if (each.name.length > 15) {
+        member(`/${offset}`, [each.data]);
+        offset += each.name.length + 2;
+      } else member(`${each.name}/`, [each.data]);
+    }
+  } else if (style === "bsd") {
+    for (const each of members) {
+      if (each.name.length > 15) {
+        const name = Buffer.from(each.name, "latin1");
+        member(`#1/${name.length}`, [name, each.data]);
+      } else member(each.name, [each.data]);
+    }
+  } else {
+    for (const each of members) member(`${each.name}/`, [each.data]);
+  }
+  return Buffer.concat(parts);
+}
+
+const LONG_PATH = `usr/share/icons/hicolor/128x128@2/apps/${"totum-desktop-with-a-very-long-name/".repeat(3)}icon.png`;
+const PAX_PATH = `usr/share/icons/hicolor/pax/${"yet-another-long-part/".repeat(5)}icon.png`;
+const LONG_MEMBER = "totum-member-with-a-very-long-name.txt";
+const CONTROL_TEXT =
+  "Package: totum\nVersion: 0.1.0\nArchitecture: amd64\nInstalled-Size: 1\nMaintainer: Homun\n";
+
+const dataEntries = () => [
+  { path: "usr", type: "5", mode: 0o755 },
+  { path: "usr/bin", type: "5", mode: 0o755 },
+  { path: `usr/bin/${APP_BINARY}`, mode: 0o755, data: Buffer.from("app") },
+  ...SIDECAR_NAMES.map((name) => ({
+    path: `usr/bin/${name}`,
+    mode: 0o755,
+    data: Buffer.from(name),
+  })),
+  { path: "usr/share/applications/Totum.desktop", data: Buffer.from("[Desktop Entry]\n") },
+  { path: "cut", long: LONG_PATH, data: Buffer.from("png") },
+  { path: "cut", pax: PAX_PATH, data: Buffer.from("png") },
+  {
+    path: "apps/totum-desktop.png",
+    prefix: "usr/share/icons/hicolor/32x32",
+    data: Buffer.from("png"),
+  },
+  // Il plugin di GStreamer, come lo scrive il bundler: senza il bit di esecuzione.
+  { path: "usr/lib/Totum/gstreamer-1.0/libgsttauriasset.so", data: Buffer.from("plugin") },
+];
+
+const PATHS = [
+  "usr",
+  "usr/bin",
+  `usr/bin/${APP_BINARY}`,
+  ...SIDECAR_NAMES.map((name) => `usr/bin/${name}`),
+  "usr/share/applications/Totum.desktop",
+  LONG_PATH,
+  PAX_PATH,
+  "usr/share/icons/hicolor/32x32/apps/totum-desktop.png",
+  DEB_PLUGIN,
+];
+
+function debBytes({ style = "gnu", extension = "", compress = (data) => data } = {}) {
+  const members = [
+    { name: "debian-binary", data: Buffer.from("2.0\n") },
+    {
+      name: `control.tar${extension}`,
+      data: compress(tar([{ path: "./", type: "5" }, { path: "control", data: Buffer.from(CONTROL_TEXT) }])),
+    },
+    { name: `data.tar${extension}`, data: compress(tar(dataEntries())) },
+  ];
+  if (style !== "gnu") members.push({ name: LONG_MEMBER, data: Buffer.from("extra") });
+  return ar(members, style);
+}
+
+const COMPRESSORS = { "": (data) => data, ".gz": zlib.gzipSync };
+if (typeof zlib.zstdCompressSync === "function") COMPRESSORS[".zst"] = zlib.zstdCompressSync;
+
+for (const style of ["gnu", "gnu-long", "bsd"]) {
+  for (const [extension, compress] of Object.entries(COMPRESSORS)) {
+    test(`il lettore di .deb: ar ${style}, data.tar${extension || " senza compressione"}`, (t) => {
+      const root = scratch(t);
+      const path = join(root, debName(VERSION));
+      writeFileSync(path, debBytes({ style, extension, compress }));
+      const names = readAr(readFileSync(path)).map((member) => member.name);
+      assert.deepEqual(names, [
+        "debian-binary",
+        `control.tar${extension}`,
+        `data.tar${extension}`,
+        ...(style === "gnu" ? [] : [LONG_MEMBER]),
+      ]);
+      const { entries, control } = readDeb(path);
+      assert.deepEqual(entries.map((entry) => entry.path), PATHS);
+      assert.deepEqual(
+        entries.map((entry) => entry.kind),
+        ["dir", "dir", ...Array(PATHS.length - 2).fill("file")],
+      );
+      assert.deepEqual(control, {
+        Package: "totum",
+        Version: VERSION,
+        Architecture: "amd64",
+        "Installed-Size": "1",
+        Maintainer: "Homun",
+      });
+      assert.deepEqual(checkDeb(fromArchive(entries), { version: VERSION, control }), []);
+      assert.equal(entries[7].size, "totum-adapter-zcode".length);
+      assert.equal(entries[2].data.toString(), "app");
+      assert.equal(fromArchive(entries)[0].executable, false);
+      assert.equal(fromArchive(entries)[2].executable, true);
+    });
+  }
+}
+
+test("un file che non è un pacchetto .deb è un errore chiaro", (t) => {
+  const root = scratch(t);
+  const path = join(root, "x.deb");
+  assert.match(message(() => readDeb(path)), /non si legge/);
+  writeFileSync(path, "non è un archivio ar");
+  assert.match(message(() => readDeb(path)), /non è un archivio ar/);
+  writeFileSync(path, ar([{ name: "data.tar", data: tar([]) }], "gnu"));
+  assert.match(message(() => readDeb(path)), /non è un pacchetto \.deb/);
+  writeFileSync(
+    path,
+    ar(
+      [
+        { name: "debian-binary", data: Buffer.from("2.0\n") },
+        { name: "data.tar", data: tar([]) },
+      ],
+      "gnu",
+    ),
+  );
+  assert.match(message(() => readDeb(path)), /manca control\.tar/);
+  writeFileSync(
+    path,
+    debBytes({ extension: ".gz", compress: zlib.gzipSync }).subarray(0, 120),
+  );
+  assert.match(message(() => readDeb(path)), /troncat/);
+});
+
+test("le compressioni che Node non legge passano da dpkg-deb, che lo dice quando manca", (t) => {
+  const root = scratch(t);
+  const path = join(root, debName(VERSION));
+  // Il contenuto non è davvero compresso con xz: dpkg-deb, se c'è, rifiuta.
+  writeFileSync(path, debBytes({ extension: ".xz" }));
+  assert.match(message(() => readDeb(path)), /dpkg-deb/);
+});
+
+test("il lettore di tar: formati, nomi lunghi e tipi", () => {
+  const late = `usr/bin/${"x".repeat(120)}`;
+  const buffer = tar([
+    { path: "old/", ustar: false },
+    { path: "old/file", ustar: false, data: Buffer.from("old") },
+    { path: "usr/bin/totum", mode: 0o755, data: Buffer.from("totum"), base256: true },
+    { path: "usr/hard", type: "1", link: "usr/bin/totum" },
+    { path: "usr/soft", type: "2", link: "../bin/totum", mode: 0o777 },
+    { path: "dev/zero", type: "3" },
+    { path: "usr/bin/late", long: late, data: Buffer.from("late") },
+  ]);
+  const entries = readTar(buffer);
+  assert.deepEqual(
+    entries.map((entry) => [entry.path, entry.kind, entry.size]),
+    [
+      ["old", "dir", 0],
+      ["old/file", "file", 3],
+      ["usr/bin/totum", "file", 5],
+      ["usr/hard", "hardlink", 0],
+      ["usr/soft", "symlink", 0],
+      ["dev/zero", "other", 0],
+      [late, "file", 4],
+    ],
+  );
+  assert.equal(entries[2].mode, 0o755);
+  assert.equal(entries[3].link, "usr/bin/totum");
+  assert.equal(entries[2].data.toString(), "totum");
+  // Senza i due blocchi finali manca la fine dell'archivio; senza la fine
+  // dei dati è troncata la voce.
+  assert.match(
+    message(() => readTar(buffer.subarray(0, buffer.length - 1024 - 300))),
+    /fine dell'archivio/,
+  );
+  assert.match(
+    message(() => readTar(buffer.subarray(0, buffer.length - 1024 - 512 + 2))),
+    /voce troncata/,
+  );
+});
+
+// Da qui: l'elenco di una cartella su un albero vero e la configurazione di
+// Tauri.
+
+test(
+  "l'elenco di una cartella scende nelle cartelle, non nei collegamenti, e legge le destinazioni",
+  { skip: process.platform === "win32" && "su Windows i collegamenti chiedono privilegi" },
+  (t) => {
+    const root = scratch(t);
+    const write = (path, mode) => {
+      writeFileSync(join(root, path), path);
+      chmodSync(join(root, path), mode);
+    };
+    mkdirSync(join(root, "usr/bin"), { recursive: true });
+    mkdirSync(join(root, "usr/lib"));
+    mkdirSync(join(root, "usr/share/pixmaps"), { recursive: true });
+    write("AppRun", 0o755);
+    write("Totum.png", 0o644);
+    symlinkSync("Totum.png", join(root, ".DirIcon"));
+    write("usr/bin/totum", 0o755);
+    write("usr/bin/helper", 0o644);
+    symlinkSync("totum", join(root, "usr/bin/current"));
+    write("usr/lib/liba.so.1.0", 0o644);
+    symlinkSync("liba.so.1.0", join(root, "usr/lib/liba.so.1"));
+    symlinkSync("../bin", join(root, "usr/lib/binlink"));
+    assert.deepEqual(listTree(root), [
+      symlink(".DirIcon", "Totum.png"),
+      file("AppRun", true),
+      file("Totum.png"),
+      directory("usr"),
+      directory("usr/bin"),
+      symlink("usr/bin/current", "totum"),
+      file("usr/bin/helper"),
+      file("usr/bin/totum", true),
+      directory("usr/lib"),
+      // Un collegamento a una cartella è una voce: non si scende.
+      symlink("usr/lib/binlink", "../bin"),
+      symlink("usr/lib/liba.so.1", "liba.so.1.0"),
+      file("usr/lib/liba.so.1.0"),
+      directory("usr/share"),
+      directory("usr/share/pixmaps"),
+    ]);
+    // Senza discendere e con i soli nomi, per `Contents/MacOS` e la cartella
+    // di Windows.
+    assert.deepEqual(listDirectory(join(root, "usr/bin")), [
+      symlink("current", "totum"),
+      file("helper"),
+      file("totum", true),
+    ]);
+    assert.match(message(() => listTree(join(root, "missing"))), /la cartella non si legge/);
+  },
+);
+
+test("la configurazione di Tauri è quella da cui nascono le regole", () => {
+  const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+  const base = read(join(tauriDir, "tauri.conf.json"));
+  const overlay = read(join(appDir, packageConfig));
+  assert.equal(base.productName, PRODUCT_NAME);
+  // Né risorse né file personalizzati né changelog: il bundler scrive nel
+  // pacchetto soltanto gli eseguibili, il file `.desktop`, le icone e il
+  // plugin, e `check-package.mjs` rifiuta il resto. Chi ne aggiunge uno
+  // aggiunge là la regola, e la prova sta qui a dirlo.
+  for (const { bundle } of [base, overlay]) {
+    assert.equal(bundle.resources, undefined);
+    assert.equal(bundle.resourcesMap, undefined);
+    assert.equal(bundle.linux?.deb?.files, undefined);
+    assert.equal(bundle.linux?.deb?.changelog, undefined);
+    assert.equal(bundle.linux?.appimage?.files, undefined);
+  }
+});

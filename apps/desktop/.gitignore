@@ -5,3 +5,6 @@ dist/
 # Sorgenti di Rust: prodotti della compilazione e schemi generati da tauri-build
 src-tauri/target/
 src-tauri/gen/schemas/
+# Sidecar preparati da `pnpm stage-sidecars` (DA7a): binari compilati, non
+# entrano in Git
+src-tauri/binaries/
