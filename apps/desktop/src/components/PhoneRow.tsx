@@ -1,6 +1,11 @@
 // Una riga della tabella «Phones»: nome, stato, impronta a gruppi di 4,
 // permessi, prima connessione e la revoca con la sua conferma. La conferma è
 // inline: un clic su «Revoke» chiede, il secondo conferma.
+//
+// Da N6 (AD-059) fra i permessi c'è anche l'azione `startSession`, e un
+// telefono attivo che non è il controller di prova può riceverla o perderla: la
+// conferma sta nel foglio che la finestra apre, perché entrambe le modifiche
+// fermano e riavviano il daemon.
 
 import { useTranslation } from "react-i18next";
 import type { ControllerEntry } from "../daemon/types";
@@ -15,6 +20,10 @@ export type PhoneRowProps = {
   onRevoke: () => void;
   onConfirm: () => void;
   onCancel: () => void;
+  /** Apre il foglio che concede al telefono l'avvio delle sessioni. */
+  onAllowStart: () => void;
+  /** Apre il foglio che glielo toglie. */
+  onWithholdStart: () => void;
   /** La lingua con cui si scrivono le date; nelle prove è fissata. */
   locale?: string;
 };
@@ -26,13 +35,17 @@ export function PhoneRow({
   onRevoke,
   onConfirm,
   onCancel,
+  onAllowStart,
+  onWithholdStart,
   locale,
 }: PhoneRowProps) {
   const { t, i18n } = useTranslation();
   const revoked = phone.state === "revoked";
   // Il controller di prova locale non è un telefono e non si revoca con il
-  // daemon acceso: il daemon lo rifiuterebbe.
+  // daemon acceso: il daemon lo rifiuterebbe. Ai suoi grant fissi non si
+  // tocca un'azione, come a quelli di un telefono revocato.
   const revocable = !revoked && !phone.localTest;
+  const starting = phone.actions.includes("startSession");
   const permissions = revoked ? null : tablePermissions(phone, t);
 
   return (
@@ -60,6 +73,18 @@ export function PhoneRow({
           <>
             <div>{permissions.headline}</div>
             {permissions.detail !== "" && <div className="table__note">{permissions.detail}</div>}
+            {revocable && (
+              <div className="table__note">
+                <button
+                  type="button"
+                  className="linkbutton"
+                  disabled={busy}
+                  onClick={starting ? onWithholdStart : onAllowStart}
+                >
+                  {starting ? t("phones.startSessions.withhold") : t("phones.startSessions.allow")}
+                </button>
+              </div>
+            )}
           </>
         )}
       </td>

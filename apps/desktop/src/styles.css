@@ -1482,6 +1482,36 @@ body {
   line-height: 1.5;
 }
 
+/* --- pagina Projects (N6) -------------------------------------------- */
+
+/* Il percorso si copia, a differenza del resto della tabella. */
+.projectRow__path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* L'avviso di un agente che da quella cartella non può partire. */
+.projectRow__note {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--color-attention-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.projectRow__note .icon--warning {
+  flex: none;
+  margin-top: 3px;
+}
+
+.sheet__marker--warning {
+  color: var(--color-attention-text);
+}
+
 /* --- finestra di pairing (420×560) ---------------------------------------- */
 
 .pairing {

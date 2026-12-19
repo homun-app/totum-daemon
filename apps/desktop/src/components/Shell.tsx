@@ -2,7 +2,9 @@
 // con il marchio, la navigazione interna e lo stato del daemon, e il contenuto
 // della pagina corrente. Da DA6 la barra ha anche Diagnostics, prima delle
 // impostazioni; da DA7c «What's new», fra Agents e Diagnostics, con il puntino
-// ambra quando la pagina aspetta di essere vista per la versione in esecuzione.
+// ambra quando la pagina aspetta di essere vista per la versione in esecuzione;
+// da N6 «Projects», dopo Agents: le cartelle da cui i telefoni avviano gli
+// agenti.
 // I dialoghi modali passano da `dialog` e stanno fuori dalla cornice, che
 // diventa `inert` finché sono aperti: il focus resta nel dialogo.
 
@@ -13,6 +15,7 @@ import type { Page } from "../navigation";
 import {
   AgentsIcon,
   ConnectionsIcon,
+  FolderIcon,
   Mascot,
   PulseIcon,
   SettingsIcon,
@@ -73,6 +76,15 @@ export function Shell({
             >
               <AgentsIcon />
               {t("agentsPage.title")}
+            </button>
+            <button
+              type="button"
+              className={`nav${page === "projects" ? " nav--active" : ""}`}
+              aria-current={page === "projects" ? "page" : undefined}
+              onClick={() => onNavigate("projects")}
+            >
+              <FolderIcon />
+              {t("projectsPage.title")}
             </button>
             <button
               type="button"

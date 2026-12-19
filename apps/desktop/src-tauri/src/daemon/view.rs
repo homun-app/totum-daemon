@@ -18,6 +18,7 @@ use totum_contract::surface_a::{
     AdapterSummary, ChannelSummary, ControllerList, ControllerView, ControllerViewState,
     HubSummary, SessionCounts, StatusReport,
 };
+use totum_contract::surface_b::ControllerAction;
 use totum_contract::surface_c::SessionState;
 use totum_contract::{IdentityState, RequestKind, RiskClass};
 
@@ -88,6 +89,10 @@ pub enum ErrorKind {
     HookSocketPath,
     /// `adapters.json` non è leggibile o la voce non è stata accettata (DA4b).
     AdaptersConfig,
+    /// `projects.json` non è leggibile, oppure la cartella o la voce non è
+    /// stata accettata (N6): il dettaglio è il testo della libreria, che
+    /// resta sul computer dell'utente come i percorsi dell'elenco.
+    ProjectsConfig,
     /// La cartella locale del plugin di Claude Code non si è composta (DA4b).
     Marketplace,
     /// Un comando `claude plugin` non ha dato l'esito atteso (DA4b).
@@ -320,6 +325,9 @@ pub struct ControllerEntry {
     pub destination_count: u64,
     /// Tipi di richiesta che il controller può decidere.
     pub kinds: Vec<RequestKind>,
+    /// Azioni concesse al controller fuori da una richiesta dell'agente
+    /// (N2): oggi il solo `startSession`.
+    pub actions: Vec<ControllerAction>,
     /// Impronta della chiave, in 16 esadecimali; assente per le voci senza
     /// chiave.
     pub fingerprint: Option<String>,
@@ -366,6 +374,7 @@ impl ControllerEntry {
             destinations: controller.destinations.clone(),
             destination_count: controller.destination_count,
             kinds: controller.kinds.clone(),
+            actions: controller.actions.clone(),
             fingerprint: controller.fingerprint.clone(),
             first_contact_ms: controller.first_contact_ms,
             local_test: local_test(&controller.controller_id),
@@ -435,6 +444,7 @@ mod tests {
         AdapterState, ChannelView, ControllerEntry, ControllerListView, ControllerState,
         DaemonView, ErrorKind, HubState, IdentityView, phase, reconcile,
     };
+    use totum_contract::surface_b::ControllerAction;
 
     fn identity() -> IdentityState {
         IdentityState::Present {
@@ -603,10 +613,12 @@ mod tests {
 
     #[test]
     fn a_controller_list_becomes_the_view_of_the_phones() {
+        let mut starter = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Fabio's iPhone");
+        starter.actions = vec![ControllerAction::StartSession];
         let list = ControllerList {
             grant_revision: 4,
             controllers: vec![
-                controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Fabio's iPhone"),
+                starter,
                 controller(
                     "77be0c19a2f45d61ea77be0c19a2f4",
                     "Old iPad",
@@ -641,6 +653,7 @@ mod tests {
             destinations,
             destination_count,
             kinds,
+            actions,
             fingerprint,
             first_contact_ms,
             local_test,
@@ -652,6 +665,9 @@ mod tests {
         assert_eq!(destinations, &["hub".to_owned()]);
         assert_eq!(*destination_count, 1);
         assert_eq!(*kinds, vec![RequestKind::Approval, RequestKind::Input]);
+        // L'azione concessa (N2) arriva alla webview, che la mostra fra i
+        // permessi e sa se offrirla.
+        assert_eq!(*actions, vec![ControllerAction::StartSession]);
         assert_eq!(fingerprint.as_deref(), Some("a41c9e0733d2f810"));
         assert_eq!(*first_contact_ms, Some(1_765_800_000_000));
         assert!(!*local_test);
@@ -661,6 +677,7 @@ mod tests {
         assert_eq!(view.controllers[2].fingerprint, None);
         assert_eq!(view.controllers[2].first_contact_ms, None);
         assert_eq!(view.controllers[2].kinds, Vec::<RequestKind>::new());
+        assert_eq!(view.controllers[2].actions, Vec::<ControllerAction>::new());
 
         let json = serde_json::to_value(&view).expect("serializzabile");
         assert_eq!(json["grantRevision"], 4);
@@ -672,6 +689,10 @@ mod tests {
         assert_eq!(
             json["controllers"][0]["kinds"],
             serde_json::json!(["approval", "input"])
+        );
+        assert_eq!(
+            json["controllers"][0]["actions"],
+            serde_json::json!(["startSession"])
         );
         assert_eq!(
             json["controllers"][0]["firstContactMs"],

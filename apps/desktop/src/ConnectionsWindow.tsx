@@ -1,7 +1,7 @@
-// La finestra Connections: il contenitore che collega le cinque pagine —
-// Connections, gli agenti (DA4b), le novità (DA7c), la diagnostica (DA6) e le
-// impostazioni (DA4) — allo stato del daemon, alle preferenze dell'applicazione
-// e ai comandi del processo Rust.
+// La finestra Connections: il contenitore che collega le sei pagine —
+// Connections, gli agenti (DA4b), i progetti (N6), le novità (DA7c), la
+// diagnostica (DA6) e le impostazioni (DA4) — allo stato del daemon, alle
+// preferenze dell'applicazione e ai comandi del processo Rust.
 //
 // La pagina corrente è decisa dal processo, che ne fa il titolo nativo: la
 // barra laterale la chiede a lui e la webview la rilegge a ogni apertura. Le
@@ -30,6 +30,7 @@ import type { AutostartView } from "./autostart/types";
 import { Agents, type AgentFailure, type AgentsBusy } from "./components/Agents";
 import { Connections } from "./components/Connections";
 import { Diagnostics, type DiagnosticsNotice } from "./components/Diagnostics";
+import { Projects, type ProjectsBusy } from "./components/Projects";
 import { Settings, type SettingsBusy } from "./components/Settings";
 import { UninstallDialog, type UninstallPhase } from "./components/UninstallDialog";
 import { onWindowShown, quitApp, toCommandError } from "./daemon/api";
@@ -39,6 +40,13 @@ import { fetchDiagnostics, fetchLog, copyText, exportReport } from "./diagnostic
 import { reportFileName, summaryText } from "./diagnostics/format";
 import type { DiagnosticsView, LogFilter, LogView } from "./diagnostics/types";
 import { fetchPage, showPage, type Page } from "./navigation";
+import {
+  addProject as addFolderToList,
+  fetchProjects,
+  pickFolder,
+  removeProject as removeFromList,
+} from "./projects/api";
+import type { PickedProject, ProjectsView } from "./projects/types";
 import { fetchWhatsNew, markWhatsNewSeen } from "./whatsnew/api";
 import type { WhatsNewView } from "./whatsnew/types";
 import { WhatsNew } from "./components/WhatsNew";
@@ -121,6 +129,12 @@ export function ConnectionsWindow() {
   const [uninstall, setUninstall] = useState<Uninstall | null>(null);
   // Le note di rilascio (DA7c), letta all'apertura della pagina.
   const [whatsNew, setWhatsNew] = useState<WhatsNewView | null>(null);
+  // I progetti (N6), letti all'apertura della pagina e dopo ogni modifica; la
+  // cartella scelta col selettore attende la conferma nel foglio.
+  const [projects, setProjects] = useState<ProjectsView | null>(null);
+  const [picked, setPicked] = useState<PickedProject | null>(null);
+  const [projectsBusy, setProjectsBusy] = useState<ProjectsBusy>(null);
+  const [projectsNotice, setProjectsNotice] = useState<{ name: string } | null>(null);
 
   const failed = useCallback((failure: unknown) => console.error(failure), []);
 
@@ -230,6 +244,71 @@ export function ConnectionsWindow() {
     }
   }, [readWhatsNew]);
 
+  // I progetti si leggono senza lock, anche a daemon fermo: all'apertura della
+  // pagina, dopo ogni scelta e dopo ogni modifica, così dicono com'è rimasto
+  // l'elenco. Una lettura che non riesce è un errore della pagina.
+  const readProjects = useCallback(async () => {
+    try {
+      setProjects(await fetchProjects());
+    } catch (failure: unknown) {
+      setProjects(null);
+      setPageError(toCommandError(failure));
+    }
+  }, []);
+
+  // «Add…»: il selettore di sistema sceglie la cartella e il processo la
+  // risolve; il foglio la mostra prima di aggiungerla. Una cartella già in
+  // elenco non ha nulla da confermare: lo dice una nota.
+  const chooseFolder = async () => {
+    setProjectsNotice(null);
+    setPageError(null);
+    try {
+      const chosen = await pickFolder();
+      if (chosen === null) {
+        return;
+      }
+      if (chosen.listed) {
+        setProjectsNotice({ name: chosen.label });
+        await readProjects();
+        return;
+      }
+      setPicked(chosen);
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    }
+  };
+
+  // Aggiungere e togliere passano dallo schema di DA4: la conferma è già stata
+  // data — nel foglio, sulla riga — e all'esito l'elenco è riletto.
+  const addFolder = async (path: string) => {
+    setPicked(null);
+    setProjectsNotice(null);
+    setProjectsBusy({ action: "add" });
+    setPageError(null);
+    try {
+      await addFolderToList(path);
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    } finally {
+      await readProjects();
+      setProjectsBusy(null);
+    }
+  };
+
+  const removeFolder = async (projectId: string) => {
+    setProjectsNotice(null);
+    setProjectsBusy({ action: "remove", projectId });
+    setPageError(null);
+    try {
+      await removeFromList(projectId);
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+    } finally {
+      await readProjects();
+      setProjectsBusy(null);
+    }
+  };
+
   // La pagina, l'ascolto e l'avvio al login si rileggono a ogni apertura: una
   // finestra mostrata prima del suo caricamento avrebbe perso l'evento, la
   // pagina può essere cambiata dal menu dell'icona o dal popover, e le
@@ -254,6 +333,9 @@ export function ConnectionsWindow() {
           if (next === "whatsNew") {
             void openWhatsNew();
           }
+          if (next === "projects") {
+            void readProjects();
+          }
         })
         .catch(failed);
       void readChannel();
@@ -268,7 +350,7 @@ export function ConnectionsWindow() {
         unlisten();
       }
     };
-  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics, openWhatsNew]);
+  }, [failed, readChannel, readAgents, readAutostart, refreshDiagnostics, openWhatsNew, readProjects]);
 
   // Le note stanno nel pacchetto in una lingua per file: cambiar lingua le
   // rilegge, se la pagina è aperta.
@@ -291,6 +373,9 @@ export function ConnectionsWindow() {
     }
     if (next === "whatsNew") {
       void openWhatsNew();
+    }
+    if (next === "projects") {
+      void readProjects();
     }
   };
 
@@ -561,6 +646,28 @@ export function ConnectionsWindow() {
     );
   }
 
+  if (page === "projects") {
+    return (
+      <Projects
+        view={daemon.view}
+        projects={projects}
+        picked={picked}
+        busy={projectsBusy}
+        daemonBusy={daemon.busy !== null}
+        error={pageError ?? daemon.error}
+        notice={projectsNotice}
+        onAdd={() => void chooseFolder()}
+        onConfirmAdd={(path) => void addFolder(path)}
+        onCancelAdd={() => setPicked(null)}
+        onRemove={(projectId) => void removeFolder(projectId)}
+        onStart={() => void daemon.start()}
+        onNavigate={navigate}
+        onDismissError={dismiss}
+        unseen={settings.whatsNewUnseen}
+      />
+    );
+  }
+
   if (page === "diagnostics") {
     return (
       <Diagnostics
@@ -656,6 +763,7 @@ export function ConnectionsWindow() {
       onRestart={() => void daemon.restart()}
       onPair={() => void showPairingWindow()}
       onRevoke={daemon.revoke}
+      onStartSessions={daemon.setStartSessions}
       onNavigate={navigate}
       onDismissError={daemon.dismissError}
       unseen={settings.whatsNewUnseen}

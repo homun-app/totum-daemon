@@ -2,7 +2,9 @@
 //! dell'ascolto del canale del controller e l'azzeramento dell'identità, con
 //! le stesse funzioni della libreria di `totum channel enable|disable` e di
 //! `totum identity reset --confirm`. Da DA4b anche le voci degli adapter in
-//! `adapters.json`, con le stesse funzioni di `totum agents enable|disable`.
+//! `adapters.json`, con le stesse funzioni di `totum agents enable|disable`;
+//! da N6 le azioni concesse a un telefono, con quella di `totum controllers
+//! grants --actions`.
 //!
 //! Le modifiche avvengono sotto il lock esclusivo della radice di stato, che il
 //! daemon residente detiene per tutta la sua vita: [`paused`] lo ferma se
@@ -22,8 +24,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
+use totum_contract::surface_b::ControllerAction;
 use totum_daemon::administration::{self, Administration, Confirmation};
 use totum_daemon::channel;
+use totum_daemon::controller_registry::{self, ControllerState, RegistryError};
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
 use totum_daemon::platform::{self, SharedRoot, VerifiedRoot};
@@ -231,12 +235,103 @@ pub fn revoke_stopped(controller_id: &str) -> Result<bool, DaemonError> {
     Ok(applied.change.changed)
 }
 
+/// Concede a un telefono un'azione o gliela toglie (N6), come `totum
+/// controllers grants --actions`: è l'intero insieme dei grant a essere
+/// riscritto, con l'azione aggiunta o tolta e tutto il resto com'era. La
+/// modifica è scritta sotto lock con il daemon fermato, se era in esecuzione,
+/// e il daemon è riavviato. Concedere è un ampliamento e la conferma esplicita
+/// — che la libreria pretenderebbe — è già stata data dall'utente nella
+/// webview; togliere è una riduzione e non la chiede. Un telefono che non si
+/// può cambiare — `local-test`, dai grant fissi; uno revocato; uno
+/// sconosciuto — è rifiutato prima di fermare chiunque, come un'azione già
+/// nello stato richiesto, che non cambia nulla. Al ritorno il daemon è com'era
+/// prima.
+pub fn set_controller_action(
+    monitor: &Monitor,
+    binary: impl FnOnce() -> Result<PathBuf, DaemonError>,
+    controller_id: &str,
+    action: ControllerAction,
+    allowed: bool,
+) -> Result<DaemonView, DaemonError> {
+    if controller_action(controller_id, action)? == Some(allowed) {
+        return Ok(monitor.current());
+    }
+    paused(monitor, binary, || {
+        let shared = lock_root(true)?;
+        let (mut journal, _) = Journal::open(shared.clone())
+            .map_err(|error| DaemonError::Registry(administration::AdminError::Journal(error)))?;
+        let admin = Administration::open(&shared).map_err(DaemonError::Registry)?;
+        let registry = admin.registry().map_err(DaemonError::Registry)?;
+        let controller = registry
+            .get(controller_id)
+            .ok_or_else(|| unknown(controller_id))?;
+        let mut grants = controller.grants.clone();
+        if allowed {
+            grants.actions.insert(action);
+        } else {
+            grants.actions.remove(&action);
+        }
+        let confirmation = if allowed {
+            Confirmation::Confirmed
+        } else {
+            Confirmation::Missing
+        };
+        let applied = admin
+            .set_grants(controller_id, grants, confirmation, &mut journal)
+            .map_err(DaemonError::Registry)?;
+        if applied.durability == Some(administration::Durability::Unknown) {
+            eprintln!(
+                "totum-desktop: controllers.json: durabilità della voce di directory non confermata"
+            );
+        }
+        Ok(())
+    })
+    .map(|(_, view)| view)
+}
+
+/// Se il telefono ha l'azione, dal registro su disco e senza lock; `None` se
+/// non c'è registro. Un telefono che non si può cambiare è rifiutato qui,
+/// prima di fermare il daemon.
+fn controller_action(
+    controller_id: &str,
+    action: ControllerAction,
+) -> Result<Option<bool>, DaemonError> {
+    controller_registry::check_fixed(controller_id).map_err(registry_error)?;
+    let Some(root) = open_state_root()? else {
+        return Ok(None);
+    };
+    let registry = administration::load_registry(&root).map_err(DaemonError::Registry)?;
+    let controller = registry
+        .get(controller_id)
+        .ok_or_else(|| unknown(controller_id))?;
+    if controller.state == ControllerState::Revoked {
+        return Err(registry_error(RegistryError::Revoked {
+            id: controller_id.to_owned(),
+        }));
+    }
+    Ok(Some(controller.grants.actions.contains(&action)))
+}
+
+/// Un telefono che non c'è nel registro.
+fn unknown(controller_id: &str) -> DaemonError {
+    registry_error(RegistryError::Unknown {
+        id: controller_id.to_owned(),
+    })
+}
+
+/// Un rifiuto del registro dei controller, nella categoria che la webview
+/// conosce.
+fn registry_error(error: RegistryError) -> DaemonError {
+    DaemonError::Registry(administration::AdminError::Registry(error))
+}
+
 /// Ferma il daemon se risponde, esegue la modifica sotto lock e, se era in
-/// esecuzione, lo riavvia. Il binario si cerca prima di fermare: senza, il
-/// daemon non si fermerebbe per non ripartire. Se dopo una modifica scritta il
-/// riavvio fallisce, l'errore è quello — la modifica c'è, il daemon no; se
+/// esecuzione, lo riavvia: è lo schema di DA4, che da N6 riusa anche la pagina
+/// Projects ([`crate::projects`]). Il binario si cerca prima di fermare: senza,
+/// il daemon non si fermerebbe per non ripartire. Se dopo una modifica scritta
+/// il riavvio fallisce, l'errore è quello — la modifica c'è, il daemon no; se
 /// falliscono entrambi, vale il rifiuto con il riavvio nel dettaglio.
-fn paused<T>(
+pub(crate) fn paused<T>(
     monitor: &Monitor,
     binary: impl FnOnce() -> Result<PathBuf, DaemonError>,
     change: impl FnOnce() -> Result<T, DaemonError>,

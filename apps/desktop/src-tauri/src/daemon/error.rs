@@ -88,6 +88,9 @@ pub enum DaemonError {
     /// `adapters.json` non è leggibile oppure la voce non è stata accettata
     /// (DA4b).
     Adapters(administration::AdminError),
+    /// `projects.json` non è leggibile, la cartella o la voce non è stata
+    /// accettata dall'amministrazione dei progetti (N6).
+    Projects(administration::AdminError),
     /// La cartella locale del plugin non si è composta (DA4b).
     Marketplace(String),
     /// Un comando `claude plugin` non ha dato l'esito atteso (DA4b).
@@ -189,6 +192,10 @@ impl DaemonError {
             Self::Adapters(error) => match error {
                 administration::AdminError::Platform(error) => platform_error(error),
                 other => CommandError::new(ErrorKind::AdaptersConfig, other.to_string()),
+            },
+            Self::Projects(error) => match error {
+                administration::AdminError::Platform(error) => platform_error(error),
+                other => CommandError::new(ErrorKind::ProjectsConfig, other.to_string()),
             },
             Self::Marketplace(detail) => CommandError::new(ErrorKind::Marketplace, detail.clone()),
             Self::Claude(detail) => CommandError::new(ErrorKind::PluginCommand, detail.clone()),
@@ -776,5 +783,52 @@ mod tests {
         });
         assert_eq!(both.kind, ErrorKind::NotInitialized);
         assert_eq!(both.message, "mai avviato; pid 7");
+    }
+
+    #[test]
+    fn a_refused_project_keeps_its_category_and_the_platform_its_own() {
+        use totum_daemon::administration::AdminError;
+        use totum_daemon::journal::JournalError;
+
+        // Un percorso o un documento rifiutato dall'amministrazione dei
+        // progetti: la categoria è quella dell'elenco, il dettaglio è il
+        // testo della libreria com'è.
+        let detail = "il percorso del progetto deve essere assoluto";
+        let shown = AdminError::Projects {
+            detail: detail.to_owned(),
+        }
+        .to_string();
+        assert_eq!(shown, format!("progetti non validi: {detail}"));
+        let refused = CommandError::from(DaemonError::Projects(AdminError::Projects {
+            detail: detail.to_owned(),
+        }));
+        assert_eq!(refused.kind, ErrorKind::ProjectsConfig);
+        assert_eq!(refused.message, shown);
+        assert_eq!(
+            serde_json::to_value(&refused).expect("serializzabile")["kind"],
+            "projectsConfig"
+        );
+        let schema = CommandError::from(DaemonError::Projects(AdminError::UnsupportedSchema {
+            file: "projects.json".to_owned(),
+            schema_version: 2,
+        }));
+        assert_eq!(schema.kind, ErrorKind::ProjectsConfig);
+        assert!(
+            schema.message.contains("projects.json"),
+            "{}",
+            schema.message
+        );
+        let journal = CommandError::from(DaemonError::Projects(AdminError::Journal(
+            JournalError::InvalidBatch,
+        )));
+        assert_eq!(journal.kind, ErrorKind::ProjectsConfig);
+        // Ciò che è della piattaforma — il lock di un altro programma —
+        // mantiene la sua categoria.
+        let locked = CommandError::from(DaemonError::Projects(AdminError::Platform(
+            totum_daemon::platform::PlatformError::AlreadyRunning {
+                path: Path::new("/stato/state.lock").to_path_buf(),
+            },
+        )));
+        assert_eq!(locked.kind, ErrorKind::StateLocked);
     }
 }

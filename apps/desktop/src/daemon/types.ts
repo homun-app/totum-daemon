@@ -44,6 +44,8 @@ export type ErrorKind =
   | "registry"
   /** DA6: la disinstallazione non ha potuto togliere un file. */
   | "uninstall"
+  /** N6: l'elenco dei progetti non è leggibile, o la cartella non è stata accettata. */
+  | "projectsConfig"
   | "internal";
 
 export type DaemonView =
@@ -99,6 +101,10 @@ export type SessionCounts = {
   byState: { state: SessionState; count: number }[];
 };
 
+/** Le azioni concesse a un telefono fuori da una richiesta dell'agente (N2):
+ * oggi il solo `startSession`. */
+export type ControllerAction = "startSession";
+
 export type ControllerEntry = {
   controllerId: string;
   name: string;
@@ -108,6 +114,7 @@ export type ControllerEntry = {
   destinations: string[];
   destinationCount: number;
   kinds: ("approval" | "input")[];
+  actions: ControllerAction[];
   fingerprint: string | null;
   firstContactMs: number | null;
   /** Il controller di prova locale: non è un telefono e non si revoca qui. */

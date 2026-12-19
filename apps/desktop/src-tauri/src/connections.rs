@@ -34,6 +34,8 @@ pub enum Page {
     Connections,
     /// Gli agenti che Totum collega (DA4b).
     Agents,
+    /// Le cartelle da cui i telefoni possono avviare gli agenti (N6).
+    Projects,
     /// Le note di rilascio (DA7c).
     WhatsNew,
     /// La diagnostica e il log del daemon (DA6).
@@ -48,6 +50,7 @@ impl Page {
         match name {
             "connections" => Some(Self::Connections),
             "agents" => Some(Self::Agents),
+            "projects" => Some(Self::Projects),
             "whatsNew" => Some(Self::WhatsNew),
             "diagnostics" => Some(Self::Diagnostics),
             "settings" => Some(Self::Settings),
@@ -104,6 +107,7 @@ fn page_title(page: Page, labels: &Labels) -> &str {
     match page {
         Page::Connections => &labels.windows.connections,
         Page::Agents => &labels.windows.agents,
+        Page::Projects => &labels.windows.projects,
         Page::WhatsNew => &labels.windows.whats_new,
         Page::Diagnostics => &labels.windows.diagnostics,
         Page::Settings => &labels.windows.settings,
@@ -172,6 +176,7 @@ mod tests {
     fn a_page_is_named_as_the_webview_and_the_menu_name_it() {
         assert_eq!(Page::parse("connections"), Some(Page::Connections));
         assert_eq!(Page::parse("agents"), Some(Page::Agents));
+        assert_eq!(Page::parse("projects"), Some(Page::Projects));
         assert_eq!(Page::parse("whatsNew"), Some(Page::WhatsNew));
         assert_eq!(Page::parse("diagnostics"), Some(Page::Diagnostics));
         assert_eq!(Page::parse("settings"), Some(Page::Settings));
@@ -186,6 +191,8 @@ mod tests {
             "connection",
             "Diagnostics",
             "diagnostica",
+            "Project",
+            "progetti",
             "whatsnew",
             "whats_new",
             "whats-new",

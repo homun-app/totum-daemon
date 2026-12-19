@@ -9,6 +9,7 @@
   "windows": {
     "connections": "Connessioni",
     "agents": "Agenti",
+    "projects": "Progetti",
     "whatsNew": "Novità",
     "diagnostics": "Diagnostica",
     "settings": "Impostazioni",
@@ -118,13 +119,24 @@
     "confirmYes": "Revoca",
     "confirmNo": "Annulla",
     "truncated": "Alcuni telefoni non sono mostrati.",
-    "never": "Mai"
+    "never": "Mai",
+    "startSessions": {
+      "allow": "Consenti l'avvio di sessioni…",
+      "withhold": "Non consentire l'avvio di sessioni…",
+      "allowTitle": "Permettere a “{{name}}” di avviare sessioni?",
+      "allowBody": "Il telefono può avviare nuove sessioni degli agenti nelle cartelle elencate in Progetti, fra quelle che può vedere. Ogni avvio conta come azione a rischio alto.",
+      "allowConfirm": "Consenti",
+      "withholdTitle": "Impedire a “{{name}}” di avviare sessioni?",
+      "withholdBody": "Il telefono non può più avviare sessioni degli agenti da questo computer. Le sessioni già avviate continuano.",
+      "withholdConfirm": "Non consentire"
+    }
   },
   "permissions": {
     "none": "Nessun accesso",
     "viewOnly": "Sola lettura",
     "approve": "Approva fino a rischio {{class}}",
     "reply": "Risponde fino a rischio {{class}}",
+    "startSessions": "Può avviare sessioni",
     "scope": {
       "hub": "Tutto l'hub",
       "projects_one": "{{count}} progetto",
@@ -250,6 +262,38 @@
       "plugin": "il plugin di Claude Code",
       "adapter": "l'adapter in Totum",
       "restart": "il riavvio del daemon"
+    }
+  },
+  "projectsPage": {
+    "title": "Progetti",
+    "intro": "Le cartelle da cui i telefoni possono avviare agenti. Il telefono sceglie una di queste cartelle e non vede mai il percorso.",
+    "reading": "Leggo i progetti…",
+    "unavailableNow": "I progetti non sono disponibili adesso.",
+    "list": "Cartelle consentite",
+    "column": {
+      "name": "Progetto",
+      "folder": "Cartella",
+      "actions": "Azioni"
+    },
+    "none": "Ancora nessun progetto.",
+    "noneHint": "Aggiungi una cartella per consentire ai telefoni di avviare un agente al suo interno.",
+    "pathNote": "Il percorso resta su questo computer: i telefoni vedono soltanto il nome.",
+    "full": "L'elenco è pieno: rimuovi un progetto prima di aggiungerne un altro.",
+    "unset": "Avvia una volta il daemon prima di aggiungere un progetto.",
+    "add": "Aggiungi…",
+    "adding": "Aggiunta…",
+    "remove": "Rimuovi",
+    "removing": "Rimozione…",
+    "confirmRemove": "Rimuovere questa cartella?",
+    "alreadyListed": "“{{name}}” è già nell'elenco.",
+    "outside": "{{agent}} non può avviare da questa cartella: vede soltanto {{root}}.",
+    "sheet": {
+      "title": "Aggiungere “{{name}}”?",
+      "body": "I telefoni che possono avviare sessioni possono avviare un agente in questa cartella.",
+      "folder": "Cartella",
+      "warning": "Gli agenti che da qui non possono avviare",
+      "add": "Aggiungi",
+      "adding": "Aggiunta…"
     }
   },
   "whatsNewPage": {
@@ -660,6 +704,7 @@
     "agentUnsupported": "Questo agente non si può collegare su questo sistema",
     "hookSocketPath": "Il percorso del socket degli hook è troppo lungo per questo account",
     "adaptersConfig": "Le impostazioni degli adapter non sono utilizzabili",
+    "projectsConfig": "L'elenco dei progetti non è utilizzabile",
     "marketplace": "La cartella locale del plugin non si è potuta preparare",
     "pluginCommand": "Claude Code non ha completato il comando",
     "autostart": "Impossibile impostare l'avvio all'accesso",

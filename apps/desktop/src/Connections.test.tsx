@@ -18,6 +18,7 @@ const handlers = {
   onRestart: noop,
   onPair: noop,
   onRevoke: async () => true,
+  onStartSessions: async () => true,
   onNavigate: noop,
   onDismissError: noop,
 };
@@ -82,12 +83,32 @@ describe("Connections", () => {
   it("la conferma della revoca è inline, sulla riga del telefono", () => {
     const asked = plain(
       renderToString(
-        <PhoneRow phone={activePhone} confirming busy={false} onRevoke={noop} onConfirm={noop} onCancel={noop} locale="en" />,
+        <PhoneRow
+          phone={activePhone}
+          confirming
+          busy={false}
+          onRevoke={noop}
+          onConfirm={noop}
+          onCancel={noop}
+          onAllowStart={noop}
+          onWithholdStart={noop}
+          locale="en"
+        />,
       ),
     );
     const idle = plain(
       renderToString(
-        <PhoneRow phone={activePhone} confirming={false} busy={false} onRevoke={noop} onConfirm={noop} onCancel={noop} locale="en" />,
+        <PhoneRow
+          phone={activePhone}
+          confirming={false}
+          busy={false}
+          onRevoke={noop}
+          onConfirm={noop}
+          onCancel={noop}
+          onAllowStart={noop}
+          onWithholdStart={noop}
+          locale="en"
+        />,
       ),
     );
 
@@ -168,11 +189,12 @@ describe("Connections", () => {
     expect(html).not.toContain("open ·");
   });
 
-  it("la barra laterale ha le cinque pagine della finestra, con Connections in rilievo", () => {
+  it("la barra laterale ha le sei pagine della finestra, con Connections in rilievo", () => {
     const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
 
     expect(html).toContain(">Connections</button>");
     expect(html).toContain(">Agents</button>");
+    expect(html).toContain(">Projects</button>");
     expect(html).toContain(">What's new</button>");
     expect(html).toContain(">Diagnostics</button>");
     expect(html).toContain(">Settings</button>");

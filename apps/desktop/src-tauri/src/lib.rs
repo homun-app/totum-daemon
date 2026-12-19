@@ -33,6 +33,13 @@
 //!   ufficiali di `claude plugin` e scrive le voci di `adapters.json` con lo
 //!   schema di DA4, fermando e riavviando il daemon; la webview riceve le
 //!   righe e le modifiche esatte.
+//! - La pagina Projects (N6, AD-059) è [`projects`]: le cartelle da cui un
+//!   telefono con l'azione `startSession` può avviare un agente, lette e
+//!   cambiate con le funzioni della libreria di `totum projects` — il daemon
+//!   fermato, la modifica sotto lock, il riavvio — con lo stesso schema di
+//!   DA4. La cartella la sceglie l'utente col selettore di sistema, dal
+//!   processo Rust; una fuori dalla radice osservata di un adapter riceve
+//!   l'avviso. L'azione si concede a un telefono dalla tabella di Connections.
 //! - Il primo avvio (DA5) è la finestra `welcome`, in tre passi: il benvenuto
 //!   con la lingua, la preparazione del computer — notifiche, avvio al login,
 //!   daemon e agenti — e il telefono. Si apre all'avvio finché `onboarding` è
@@ -94,6 +101,7 @@ mod location;
 mod notifications;
 pub mod pairing;
 mod popover;
+pub mod projects;
 pub mod release_notes;
 mod settings;
 mod tray;
@@ -185,6 +193,11 @@ pub fn run() {
             commands::agents_scan,
             commands::agents_connect,
             commands::agents_disconnect,
+            commands::projects_list,
+            commands::projects_pick_folder,
+            commands::projects_add,
+            commands::projects_remove,
+            commands::set_controller_action,
             commands::open_pairing,
             commands::pairing_open,
             commands::pairing_status,
