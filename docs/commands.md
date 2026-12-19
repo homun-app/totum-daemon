@@ -69,6 +69,38 @@ Un errore dell'host in attesa dell'esito lascia il comando `dispatched`: la
 riconciliazione all'avvio lo chiuderà come `outcomeUnknown`. La scrittura nel
 journal segue l'applicazione in memoria, come per le richieste di D8-P3.
 
+## Avvio di una sessione (N3, [AD-059](decisions.md#ad-059--avvio-di-una-sessione-dal-controller))
+
+Un `startSession` riusa tutto ciò che sta sopra — identificativi, ricevute,
+consultazione, idempotenza, riconciliazione e dominio del journal — senza
+nominare una sessione che all'avvio non esiste ancora:
+
+- la parte deduplicabile è `StartSubmission`: agente, progetto dell'elenco,
+  scadenza e **digest SHA-256** del primo prompt (`prompt_digest`), mai il
+  testo. `Submission` la affianca alla decisione nello stesso documento: le due
+  forme si distinguono dai campi obbligati, il documento di una decisione resta
+  byte per byte quello di prima e un journal scritto prima si rilegge senza
+  migrazione. Gli avvii condividono con i comandi lo spazio degli
+  identificativi: un `commandId` già usato è un conflitto di idempotenza in
+  entrambe le direzioni, e `Commands::registered_start` lo dice prima di ogni
+  altra informazione;
+- `start` pretende `StartAuthorization`, il token di
+  `Authorizer::authorize_start`, e verifica che corrisponda al comando
+  consegnato; registra `accepted` — oppure `expired`, con `requestExpired` e
+  senza operazione — poi invia il `sessionStart` con il `cwd` risolto dall'hub
+  e attende al più i due secondi di sempre: `dispatched` oppure `rejected`,
+  journalati. L'esito non si attende;
+- `mark_start_resolved` chiude il comando con `CommandEvent::StartResolved
+  { commandId, sessionId?, outcome }`, e la ricevuta — anche alla
+  consultazione — nomina la sessione nata soltanto negli stati `succeeded`,
+  `failed` e `outcomeUnknown`, quando l'adapter l'ha dichiarata;
+- `Commands::start_in_course` dice se un controller ha un avvio in corso, cioè
+  un comando `dispatched` non ancora concluso: è il limite di uno per
+  controller. Un comando `accepted` la cui consegna non ha avuto risposta non
+  conta, perché l'adapter non ha accettato nulla. Un avvio in corso alla
+  perdita dell'adapter è `outcomeUnknown` con `connectionLost`; alla riapertura
+  valgono le regole di riconciliazione di sopra.
+
 ## Limiti
 
 - Il comando `stop` non è autorizzabile e non raggiunge l'adapter.

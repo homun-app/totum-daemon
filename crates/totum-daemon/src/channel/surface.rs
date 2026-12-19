@@ -15,7 +15,9 @@
 //!
 //! - il primo frame della superficie deve essere `streamOpen`, poi valgono le
 //!   regole della conversazione di M3 (un solo stream aperto, comandi soltanto
-//!   su uno stream aperto, `resyncRequired` non correlato a una chiusura);
+//!   su uno stream aperto, `resyncRequired` non correlato a una chiusura), e
+//!   da N3 (AD-059) anche `startSession` e `listProjects` viaggiano
+//!   soltanto a stream aperto, con una ricevuta di rifiuto che non chiude;
 //! - una connessione porta l'identità riconosciuta dallo SPKI: il broker la
 //!   registra nell'hub con i grant correnti del registro o li aggiorna se la
 //!   voce è già nota, senza mai duplicarla;
@@ -100,6 +102,16 @@ pub enum Request {
     Submit {
         conn: Connection,
         submit: totum_contract::surface_b::CommandSubmit,
+    },
+    /// L'avvio di una sessione dal controller (N3, AD-059).
+    Start {
+        conn: Connection,
+        start: totum_contract::surface_b::StartSession,
+    },
+    /// L'elenco dei progetti in cui il controller può avviare (N3, AD-059).
+    Projects {
+        conn: Connection,
+        request: totum_contract::ids::MessageId,
     },
     /// La consultazione di un comando.
     Lookup {
@@ -349,6 +361,32 @@ impl Broker {
                     now,
                 )
             }
+            Request::Start { conn, start } => {
+                let Some(entry) = self.links.get_mut(&conn.id()) else {
+                    return Ok(());
+                };
+                entry.service.serve(
+                    hub,
+                    ServiceRequest::Start {
+                        conn: conn.id(),
+                        start,
+                    },
+                    now,
+                )
+            }
+            Request::Projects { conn, request } => {
+                let Some(entry) = self.links.get_mut(&conn.id()) else {
+                    return Ok(());
+                };
+                entry.service.serve(
+                    hub,
+                    ServiceRequest::Projects {
+                        conn: conn.id(),
+                        request,
+                    },
+                    now,
+                )
+            }
             Request::Lookup { conn, lookup } => {
                 let Some(entry) = self.links.get_mut(&conn.id()) else {
                     return Ok(());
@@ -474,6 +512,15 @@ pub fn serve_connection(
                     }
                     (true, Body::Controller(ControllerMessage::CommandSubmit(submit))) => {
                         Request::Submit { conn, submit }
+                    }
+                    (true, Body::Controller(ControllerMessage::StartSession(start))) => {
+                        Request::Start { conn, start }
+                    }
+                    (true, Body::Controller(ControllerMessage::ListProjects(_))) => {
+                        Request::Projects {
+                            conn,
+                            request: message.envelope.message_id,
+                        }
                     }
                     (true, Body::Controller(ControllerMessage::CommandLookup(lookup))) => {
                         Request::Lookup { conn, lookup }

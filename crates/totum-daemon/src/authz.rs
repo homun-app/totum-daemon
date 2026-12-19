@@ -19,17 +19,30 @@
 //! `hub` copre ogni sessione, `project:<p>` copre le sessioni del progetto
 //! `<p>` e `session:<s>` copre la sola sessione `<s>`. È la stessa regola con
 //! cui [`crate::streaming`] decide la visibilità degli eventi.
+//!
+//! N3 (AD-059) aggiunge le azioni concesse, che non sono decisioni su una
+//! richiesta dell'agente — oggi il solo `startSession` — e
+//! [`Authorizer::authorize_start`]: un avvio di sessione è sempre di classe
+//! `high`, con conferma esplicita, richiede l'azione nel grant e la copertura
+//! di `hub` oppure `project:<projectId>`, e non passa da
+//! [`Authorizer::admit`] perché non c'è una richiesta da classificare. Come
+//! [`Authorization`], anche [`StartAuthorization`] si ottiene soltanto
+//! dall'authorizer e il dispatcher la pretende per firma.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use totum_contract::ids::{ProjectId, RequestId, SessionId};
+use totum_contract::ids::{CommandId, ProductId, ProjectId, RequestId, SessionId};
 use totum_contract::surface_b::{
-    ActionDigest, RequestDescriptor, RequestKind, RiskBasis, RiskClass, StructuredAction,
+    ActionDigest, ControllerAction, RequestDescriptor, RequestKind, RiskBasis, RiskClass,
+    StructuredAction,
 };
 
 use crate::streaming::Destination;
+
+/// Classe di un avvio di sessione: sempre `high`, per costruzione (AD-059).
+pub const START_RISK: RiskClass = RiskClass::High;
 
 /// Finestra delle discrepanze di classe: dieci minuti (AD-019).
 pub const DISCREPANCY_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -255,16 +268,20 @@ pub struct Grant {
     controller_id: String,
     destinations: BTreeSet<Destination>,
     kinds: BTreeSet<RequestKind>,
+    /// Azioni concesse che non sono decisioni su una richiesta dell'agente
+    /// (N3, AD-059). Un insieme vuoto non consente nulla.
+    actions: BTreeSet<ControllerAction>,
     max_class: RiskClass,
 }
 
 impl Grant {
-    /// Grant senza destinazioni e senza tipi consentiti.
+    /// Grant senza destinazioni, senza tipi consentiti e senza azioni.
     pub fn new(controller_id: impl Into<String>, max_class: RiskClass) -> Self {
         Self {
             controller_id: controller_id.into(),
             destinations: BTreeSet::new(),
             kinds: BTreeSet::new(),
+            actions: BTreeSet::new(),
             max_class,
         }
     }
@@ -288,6 +305,13 @@ impl Grant {
         self
     }
 
+    /// Concede l'azione indicata, che non è una decisione su una richiesta
+    /// (N3, AD-059).
+    pub fn with_action(mut self, action: ControllerAction) -> Self {
+        self.actions.insert(action);
+        self
+    }
+
     /// Identificativo opaco del controller titolare del grant.
     pub fn controller_id(&self) -> &str {
         &self.controller_id
@@ -296,6 +320,28 @@ impl Grant {
     /// Classe massima che il grant consente di decidere.
     pub fn max_class(&self) -> RiskClass {
         self.max_class
+    }
+
+    /// Azioni concesse, in ordine.
+    pub fn actions(&self) -> &BTreeSet<ControllerAction> {
+        &self.actions
+    }
+
+    /// Vero se il grant concede l'azione indicata (N3, AD-059). Un insieme
+    /// vuoto non concede nulla.
+    pub fn permits(&self, action: ControllerAction) -> bool {
+        self.actions.contains(&action)
+    }
+
+    /// Vero se il grant copre un progetto dell'elenco locale, con la regola
+    /// gerarchica di AD-031: contiene `hub` oppure `project:<p>`. È la
+    /// copertura che un avvio di sessione richiede (N3): la sessione non
+    /// esiste ancora, dunque `session:<s>` non può coprirla.
+    pub fn covers_project(&self, project: &ProjectId) -> bool {
+        self.destinations.contains(&Destination::Hub)
+            || self
+                .destinations
+                .contains(&Destination::Project(project.clone()))
     }
 
     /// Vero se il grant copre una sessione, con la regola gerarchica di
@@ -354,6 +400,58 @@ impl Authorization {
     }
 }
 
+/// Avvio di una sessione come l'hub lo presenta all'authorizer (N3,
+/// AD-059): il comando, l'agente, il progetto dell'elenco e il digest del
+/// prompt. Il prompt non entra nell'autorizzazione: nel token e nel journal
+/// resta il suo digest SHA-256, mai il testo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartDraft {
+    pub command_id: CommandId,
+    pub product_id: ProductId,
+    pub project_id: ProjectId,
+    pub prompt_digest: ActionDigest,
+}
+
+/// Autorizzazione di un avvio di sessione (N3, AD-059). Si ottiene
+/// soltanto da [`Authorizer::authorize_start`]: il dispatcher la pretende
+/// per firma, come [`Authorization`] per le decisioni, e verifica che
+/// corrisponda al comando consegnato.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartAuthorization {
+    controller_id: String,
+    command_id: CommandId,
+    product_id: ProductId,
+    project_id: ProjectId,
+    prompt_digest: ActionDigest,
+}
+
+impl StartAuthorization {
+    /// Controller che ha ottenuto l'autorizzazione.
+    pub fn controller_id(&self) -> &str {
+        &self.controller_id
+    }
+
+    /// Comando dell'avvio.
+    pub fn command_id(&self) -> &CommandId {
+        &self.command_id
+    }
+
+    /// Agente da avviare.
+    pub fn product_id(&self) -> &ProductId {
+        &self.product_id
+    }
+
+    /// Progetto dell'elenco in cui avviare.
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
+    }
+
+    /// Digest del primo prompt: è tutto dell'avvio che si journala.
+    pub fn prompt_digest(&self) -> &ActionDigest {
+        &self.prompt_digest
+    }
+}
+
 /// Motivo della sospensione delle decisioni remote di un adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspensionReason {
@@ -400,6 +498,12 @@ pub enum AuthzError {
     Suspended { reason: SuspensionReason },
     /// Il grant non copre la sessione della richiesta.
     SessionNotGranted,
+    /// Il grant non copre il progetto dell'elenco in cui avviare una sessione
+    /// (N3, AD-059).
+    ProjectNotGranted,
+    /// Il grant non concede l'azione: un avvio non è una decisione su una
+    /// richiesta e vive nell'insieme `actions` (N3, AD-059).
+    ActionNotGranted,
     /// Il grant non copre il tipo di richiesta.
     KindNotGranted(RequestKind),
     /// La classe effettiva supera quella massima del grant.
@@ -418,6 +522,8 @@ impl fmt::Display for AuthzError {
                 write!(formatter, "decisioni remote sospese: {reason}")
             }
             Self::SessionNotGranted => formatter.write_str("sessione non coperta dal grant"),
+            Self::ProjectNotGranted => formatter.write_str("progetto non coperto dal grant"),
+            Self::ActionNotGranted => formatter.write_str("azione non concessa"),
             Self::KindNotGranted(kind) => write!(formatter, "richiesta non consentita: {kind:?}"),
             Self::ClassAboveGrant { risk, granted } => {
                 write!(
@@ -603,6 +709,48 @@ impl Authorizer {
             session_id: request.session_id.clone(),
             digest: request.action.digest.clone(),
             risk,
+        })
+    }
+
+    /// Autorizza un avvio di sessione (N3, AD-059). Rifiuta quando
+    /// l'adapter è sospeso, quando il grant non copre il progetto — `hub`
+    /// oppure `project:<p>`, mai `session:<s>` —, non concede l'azione, non
+    /// raggiunge la classe `high` che un avvio ha sempre, o quando la
+    /// conferma esplicita manca. Non passa da [`Self::admit`]: non c'è una
+    /// richiesta dell'agente da classificare, e i tipi `kinds` non c'entrano.
+    pub fn authorize_start(
+        &self,
+        adapter: &str,
+        grant: &Grant,
+        draft: &StartDraft,
+        confirmed: bool,
+    ) -> Result<StartAuthorization, AuthzError> {
+        if let Some(suspension) = self.suspension(adapter) {
+            return Err(AuthzError::Suspended {
+                reason: suspension.reason,
+            });
+        }
+        if !grant.covers_project(&draft.project_id) {
+            return Err(AuthzError::ProjectNotGranted);
+        }
+        if !grant.permits(ControllerAction::StartSession) {
+            return Err(AuthzError::ActionNotGranted);
+        }
+        if START_RISK > grant.max_class {
+            return Err(AuthzError::ClassAboveGrant {
+                risk: START_RISK,
+                granted: grant.max_class,
+            });
+        }
+        if !confirmed {
+            return Err(AuthzError::ConfirmationRequired);
+        }
+        Ok(StartAuthorization {
+            controller_id: grant.controller_id.clone(),
+            command_id: draft.command_id.clone(),
+            product_id: draft.product_id.clone(),
+            project_id: draft.project_id.clone(),
+            prompt_digest: draft.prompt_digest.clone(),
         })
     }
 
@@ -1048,5 +1196,116 @@ mod tests {
         assert_eq!(classification.risk(), RiskClass::High);
         assert_eq!(classification.basis(), RiskBasis::Reported);
         assert!(!classification.has_discrepancy());
+    }
+
+    fn start_draft(project: &str) -> StartDraft {
+        StartDraft {
+            command_id: "cmd.start-1".parse().expect("comando"),
+            product_id: "gemini-cli".parse().expect("prodotto"),
+            project_id: project.parse().expect("progetto"),
+            prompt_digest: digest(),
+        }
+    }
+
+    /// N3 (AD-059): la copertura di un progetto è `hub` oppure `project:<p>`,
+    /// mai `session:<s>`, e un'azione concessa sta nel suo insieme, fuori
+    /// dai `kinds`.
+    #[test]
+    fn a_project_is_covered_by_hub_or_by_its_own_grant_and_actions_are_their_own_set() {
+        let listed: ProjectId = "prj.5e1d9c4b7a3028f6".parse().expect("progetto");
+        let hub = Grant::new("controller-1", RiskClass::High).with_destination(Destination::hub());
+        assert!(hub.covers_project(&listed));
+        let scoped = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::project(listed.clone()));
+        assert!(scoped.covers_project(&listed));
+        assert!(
+            !scoped.covers_project(&"prj.0000000000000000".parse().expect("progetto")),
+            "un altro progetto non è coperto"
+        );
+        let session_only = Grant::new("controller-1", RiskClass::High)
+            .with_session("totum.session.1".parse().expect("sessione"));
+        assert!(
+            !session_only.covers_project(&listed),
+            "`session:<s>` non copre un avvio, che non nomina una sessione"
+        );
+        assert!(session_only.covers_session(&"totum.session.1".parse().expect("sessione"), None));
+
+        // Un insieme vuoto non concede nulla; l'azione è indipendente dai tipi.
+        let mut grant = Grant::new("controller-1", RiskClass::High);
+        assert!(!grant.permits(ControllerAction::StartSession));
+        grant = grant.with_kind(RequestKind::Approval);
+        assert!(!grant.permits(ControllerAction::StartSession));
+        grant = grant.with_action(ControllerAction::StartSession);
+        assert!(grant.permits(ControllerAction::StartSession));
+        assert_eq!(grant.actions().len(), 1);
+        assert!(grant.kinds.contains(&RequestKind::Approval));
+    }
+
+    /// N3 (AD-059): un avvio richiede il progetto, l'azione, la classe `high`
+    /// e la conferma esplicita, e un adapter sospeso non riceve avvii.
+    #[test]
+    fn a_start_needs_the_project_the_action_the_top_class_and_the_confirmation() {
+        let mut authz = authorizer();
+        let full = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::hub())
+            .with_action(ControllerAction::StartSession);
+        let draft = start_draft("prj.5e1d9c4b7a3028f6");
+
+        // Il progetto precede ogni altra informazione.
+        let elsewhere = Grant::new("controller-1", RiskClass::High)
+            .with_destination(Destination::project(
+                "prj.0000000000000000".parse().expect("progetto"),
+            ))
+            .with_action(ControllerAction::StartSession);
+        assert_eq!(
+            authz.authorize_start("ref.adapter", &elsewhere, &draft, true),
+            Err(AuthzError::ProjectNotGranted)
+        );
+        // Poi l'azione.
+        let actionless =
+            Grant::new("controller-1", RiskClass::High).with_destination(Destination::hub());
+        assert_eq!(
+            authz.authorize_start("ref.adapter", &actionless, &draft, true),
+            Err(AuthzError::ActionNotGranted)
+        );
+        // Poi la classe: sempre `high`, qualunque sia il minimo della policy.
+        let low = Grant::new("controller-1", RiskClass::Low)
+            .with_destination(Destination::hub())
+            .with_action(ControllerAction::StartSession);
+        assert_eq!(
+            authz.authorize_start("ref.adapter", &low, &draft, true),
+            Err(AuthzError::ClassAboveGrant {
+                risk: RiskClass::High,
+                granted: RiskClass::Low
+            })
+        );
+        // Poi la conferma esplicita.
+        assert_eq!(
+            authz.authorize_start("ref.adapter", &full, &draft, false),
+            Err(AuthzError::ConfirmationRequired)
+        );
+
+        // Autorizzato: il token porta il controller e l'avvio, mai il prompt.
+        let token = authz
+            .authorize_start("ref.adapter", &full, &draft, true)
+            .expect("avvio autorizzato");
+        assert_eq!(token.controller_id(), "controller-1");
+        assert_eq!(token.command_id(), &draft.command_id);
+        assert_eq!(token.product_id(), &draft.product_id);
+        assert_eq!(token.project_id(), &draft.project_id);
+        assert_eq!(token.prompt_digest(), &draft.prompt_digest);
+
+        // Un adapter sospeso non riceve avvii, nemmeno conferiti.
+        authz.suspend_for_provenance("ref.adapter", Instant::now());
+        assert!(matches!(
+            authz.authorize_start("ref.adapter", &full, &draft, true),
+            Err(AuthzError::Suspended {
+                reason: SuspensionReason::ProvenanceViolation
+            })
+        ));
+        // Un altro adapter non è toccato dalla sospensione.
+        authz
+            .authorize_start("ref.other", &full, &draft, true)
+            .expect("la sospensione è per adapter");
     }
 }

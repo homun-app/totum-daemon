@@ -201,9 +201,9 @@ pub fn configured_adapters(root: &VerifiedRoot) -> Result<Vec<HubAdapter>, Resid
 /// [`configured_adapters`]: un file assente è un elenco vuoto; un documento
 /// presente ma inutilizzabile — malformato, incoerente, con protezioni
 /// errate — o di schema futuro è un errore che nomina il file, e il file non
-/// viene mai riparato né interpretato con valori predefiniti. In N2 la
-/// lettura è soltanto il cancello dell'avvio: l'elenco diventa dell'hub —
-/// che lo risolve in un `cwd` per `sessionStart` — in N3.
+/// viene mai riparato né interpretato con valori predefiniti. Da N3 (AD-059)
+/// l'elenco letto è quello che l'hub riceve all'apertura e di cui resta
+/// l'unico proprietario: lo risolve nel `cwd` di un `sessionStart`.
 pub fn check_projects(root: &VerifiedRoot) -> Result<administration::Projects, ResidentError> {
     administration::load_projects(root).map_err(ResidentError::Projects)
 }
@@ -713,6 +713,10 @@ impl Supervisor {
             }
             Ok(())
         });
+        // N3: gli esiti degli avvii letti dal giro — o dalla perdita che il
+        // giro ha applicato — arrivano al log con gli altri eventi, a giro
+        // concluso e anche quando il giro fallisce.
+        events.extend(hub.take_log_events());
         if let Some(log) = log {
             for event in events {
                 log.record(event);
@@ -1641,6 +1645,8 @@ pub fn start(
     // resta l'unico proprietario.
     check_projects(startup.verified_root())?;
     let settings = channel::load(startup.verified_root()).map_err(ResidentError::Channel)?;
+    // N3: l'elenco dei progetti è dell'hub, che lo riceve all'apertura.
+    let projects = check_projects(startup.verified_root())?;
     let channel = match settings {
         Some(settings) if settings.enabled() => {
             let certificate = channel::cert::load_or_create(startup.verified_root())
@@ -1670,8 +1676,15 @@ pub fn start(
     let journal = startup
         .take_journal()
         .ok_or(ResidentError::AlreadyStarted)?;
-    let mut hub =
-        Hub::open(journal, adapters, HubOptions::default()).map_err(ResidentError::Hub)?;
+    let mut hub = Hub::open(
+        journal,
+        adapters,
+        HubOptions {
+            projects,
+            ..HubOptions::default()
+        },
+    )
+    .map_err(ResidentError::Hub)?;
     hub.mark_detached_unknown().map_err(ResidentError::Hub)?;
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     if controller.is_some() {

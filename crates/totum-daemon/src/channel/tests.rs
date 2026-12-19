@@ -2406,3 +2406,485 @@ fn p4_a_peer_that_disappears_without_close_notify_is_closed() {
         SurfaceOutcome::Closed
     );
 }
+
+// ---------------------------------------------------------------------------
+// N3 (AD-059): avvio di una sessione dal canale.
+// ---------------------------------------------------------------------------
+
+use crate::administration::{Project, Projects, resolve_directory};
+use totum_contract::ids::{CommandId, ProjectId};
+use totum_contract::surface_b::{
+    CommandLookup, CommandLookupOutcome, CommandLookupResult, ListProjects, ProjectList,
+    SessionUpdate, StartSession,
+};
+use totum_contract::surface_c::OperationOutcome;
+
+const N3_GRANTS_START: &str = r#"{"maxClass":"high","destinations":[{"kind":"hub"}],"kinds":["approval","input"],"actions":["startSession"]}"#;
+const N3_PROMPT: &str = "Spiega cosa cambia in questa branch.";
+
+/// Registro schema 4 — quello che l'hub legge da N2 — con le voci indicate:
+/// identificativo, nome, chiave, stato e grant, azioni comprese.
+fn registry_v4(entries: &[(&str, &str, &Controller, &str, &str)]) -> Vec<u8> {
+    let controllers: Vec<String> = entries
+        .iter()
+        .map(|(id, name, controller, state, grants)| {
+            format!(
+                "{{\"id\":\"{id}\",\"name\":\"{name}\",\"state\":\"{state}\",\"revision\":0,\"grants\":{grants},\"publicKey\":\"{}\"}}",
+                hex(&controller.spki)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"schemaVersion\":4,\"grantRevision\":0,\"controllers\":[{}]}}\n",
+        controllers.join(",")
+    )
+    .into_bytes()
+}
+
+/// Capability dichiarate dall'adapter di prova e dal suo runtime: la sessione
+/// riceve e decide approvazioni e il runtime può avviare sessioni.
+fn n3_capabilities() -> Vec<CapabilityId> {
+    [
+        "readStatus",
+        "receiveApproval",
+        "decideApproval",
+        "reply",
+        "startTask",
+    ]
+    .iter()
+    .map(|name| name.parse().expect("capability sintetica"))
+    .collect()
+}
+
+fn n3_discovery() -> FakeDiscovery {
+    let capabilities = n3_capabilities();
+    FakeDiscovery {
+        runtimes: vec![RuntimeInstance {
+            runtime_id: "rt.one".parse().expect("runtime sintetico"),
+            product_id: "reference".parse().expect("prodotto sintetico"),
+            technical_surface_id: "synthetic".parse().expect("superficie sintetica"),
+            runtime_version: "0.1.0".to_owned(),
+            state: RuntimeState::Available,
+            declared_capabilities: capabilities.clone(),
+        }],
+        projects: vec![ProjectDescriptor {
+            project_id: "proj.one".parse().expect("progetto sintetico"),
+            label: None,
+        }],
+        sessions: vec![SessionDescriptor {
+            session_id: "sess.one".parse().expect("sessione sintetica"),
+            project_id: "proj.one".parse().expect("progetto sintetico"),
+            runtime_id: "rt.one".parse().expect("runtime sintetico"),
+            mode: SessionMode::Observed,
+            state: SessionState::Working,
+            conversation: ConversationRef {
+                conversation_id: "conv.one".parse().expect("conversazione sintetica"),
+            },
+            execution: ExecutionRef {
+                execution_id: "exec.one".parse().expect("esecuzione sintetica"),
+            },
+            declared_capabilities: capabilities,
+            unavailable_capabilities: Vec::new(),
+        }],
+    }
+}
+
+/// Radice con il registro scritto, journal aperto, l'elenco dei progetti che
+/// conta la cartella della prova e un adapter di prova che dichiara
+/// `startTask` e risponde a ogni `sessionStart` con una sessione nuova.
+fn n3_fixture(
+    hub: &Hub,
+    controllers: &[(&str, &str, &Controller, &str, &str)],
+) -> (
+    CoreHub,
+    FakePeer,
+    SharedRoot,
+    Sink,
+    Receiver<SurfaceRequest>,
+    Project,
+) {
+    write_root_document(hub, "controllers.json", &registry_v4(controllers));
+    let shared = shared_root(hub);
+    let journal = Journal::open(shared.clone()).expect("journal aperto").0;
+    let project = resolve_directory(
+        hub.scratch.path.to_str().expect("percorso UTF-8"),
+        Some("Progetto di prova"),
+    )
+    .expect("cartella della prova nell'elenco");
+    let mut projects = Projects::empty();
+    projects.add(project.clone()).expect("progetto nell'elenco");
+    let mut core = CoreHub::open(
+        journal,
+        Vec::new(),
+        HubOptions {
+            projects,
+            ..HubOptions::default()
+        },
+    )
+    .expect("hub aperto");
+    let (host, peer) = fake_adapter_with("ref.n3", n3_capabilities(), n3_discovery());
+    let lifecycle = AdapterLifecycle::started(host).expect("adapter di prova avviato");
+    core.add_started_adapter("ref".to_owned(), lifecycle)
+        .expect("adapter di prova installato");
+    assert_eq!(core.rediscover("ref").expect("discovery"), 1);
+    let (sender, receiver) = sync_channel(16);
+    (core, peer, shared, Sink::new(sender), receiver, project)
+}
+
+/// Un giro: le richieste in coda, la lettura dell'adapter — che applica i
+/// risultati degli avvii — e le consegne. Vero se ha fatto progresso.
+fn n3_step(broker: &mut Broker, core: &mut CoreHub, receiver: &Receiver<SurfaceRequest>) -> bool {
+    let mut progress = false;
+    while let Ok(request) = receiver.recv_timeout(Duration::from_millis(10)) {
+        broker
+            .serve(core, request, Instant::now())
+            .expect("richiesta servita");
+        progress = true;
+    }
+    progress |= core
+        .pump(Duration::from_millis(20))
+        .expect("lettura dell'adapter")
+        > 0;
+    progress |= broker.poll(core, Instant::now());
+    progress
+}
+
+/// Fa girare il broker finché il client non ha finito. La scadenza è ampia e
+/// riparte a ogni progresso — una richiesta servita, un messaggio
+/// dell'adapter, una consegna — così un client lento sotto carico non la
+/// esaurisce e un client fermo sì, senza sonni fissi.
+fn n3_serve<T>(
+    broker: &mut Broker,
+    core: &mut CoreHub,
+    receiver: &Receiver<SurfaceRequest>,
+    client: std::thread::ScopedJoinHandle<'_, T>,
+) -> T {
+    let patience = Duration::from_secs(30);
+    let mut deadline = Instant::now() + patience;
+    while !client.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "tempo esaurito in attesa del client"
+        );
+        if n3_step(broker, core, receiver) {
+            deadline = Instant::now() + patience;
+        }
+    }
+    client.join().expect("client terminato senza panico")
+}
+
+fn start_message(command_id: &str, project: &Project) -> Message {
+    Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new(format!("totum.n3.start.{command_id}")).expect("identificativo"),
+            MessageType::StartSession,
+        ),
+        body: Body::Controller(ControllerMessage::StartSession(StartSession {
+            command_id: CommandId::new(command_id).expect("comando"),
+            product_id: "reference".parse().expect("prodotto"),
+            project_id: ProjectId::new(project.project_id.clone()).expect("progetto"),
+            prompt: N3_PROMPT.to_owned(),
+            confirmed: true,
+            expires_at_unix_ms: None,
+        })),
+    }
+}
+
+fn lookup_message(command_id: &str) -> Message {
+    Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new(format!("totum.n3.lookup.{command_id}")).expect("identificativo"),
+            MessageType::CommandLookup,
+        ),
+        body: Body::Controller(ControllerMessage::CommandLookup(CommandLookup {
+            command_id: CommandId::new(command_id).expect("comando"),
+        })),
+    }
+}
+
+/// Invia un `listProjects` e restituisce il messaggio `projectList` che lo
+/// risponde, envelope compreso.
+fn ask_projects(stream: &mut StreamOwned, id: &str) -> Message {
+    let message = Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new(id).expect("identificativo"),
+            MessageType::ListProjects,
+        ),
+        body: Body::Controller(ControllerMessage::ListProjects(ListProjects {})),
+    };
+    send_message(stream, &message);
+    loop {
+        let message = receive_message(stream);
+        match message.body {
+            Body::Controller(ControllerMessage::ProjectList(_)) => return message,
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("risposta inattesa a listProjects: {other:?}"),
+        }
+    }
+}
+
+fn project_list(message: &Message) -> &ProjectList {
+    match &message.body {
+        Body::Controller(ControllerMessage::ProjectList(list)) => list,
+        other => panic!("atteso un projectList: {other:?}"),
+    }
+}
+
+fn lookup_result(stream: &mut StreamOwned, command_id: &str) -> CommandLookupResult {
+    send_message(stream, &lookup_message(command_id));
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::CommandLookupResult(result)) => return result,
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("risposta inattesa alla consultazione: {other:?}"),
+        }
+    }
+}
+
+/// Attende la vista di una sessione che soddisfa la condizione, da una
+/// consegna dal vivo o da una parte di snapshot, e la restituisce.
+fn wait_for_session_view(
+    stream: &mut StreamOwned,
+    matching: impl Fn(&SessionUpdate) -> bool,
+) -> SessionUpdate {
+    loop {
+        match receive_message(stream).body {
+            Body::Controller(ControllerMessage::SessionUpdate(update)) => {
+                if matching(&update) {
+                    return update;
+                }
+            }
+            Body::Controller(ControllerMessage::StreamDelivery(delivery)) => {
+                if let Body::Controller(ControllerMessage::SessionUpdate(update)) =
+                    delivery.message.body
+                    && matching(&update)
+                {
+                    return update;
+                }
+            }
+            Body::Controller(ControllerMessage::StreamSnapshot(snapshot)) => {
+                for event in snapshot.events {
+                    if let Body::Controller(ControllerMessage::SessionUpdate(update)) = event.body
+                        && matching(&update)
+                    {
+                        return update;
+                    }
+                }
+            }
+            Body::Controller(ControllerMessage::Heartbeat(_)) => {}
+            other => panic!("messaggio inatteso mentre si attende la vista: {other:?}"),
+        }
+    }
+}
+
+/// Con TLS reale, un controller con l'azione vede l'elenco dei progetti, avvia
+/// una sessione dal percorso del telefono, ne riceve la vista dal vivo e,
+/// dopo una riconnessione, ritrova la ricevuta finale con l'identificatore
+/// della sessione nata.
+#[test]
+fn n3_a_controller_with_the_action_starts_a_session_and_sees_it_live() {
+    let hub = Hub::new("n3-start");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, _peer, shared, sink, receiver, project) = n3_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            N3_GRANTS_START,
+        )],
+    );
+    let mut broker = Broker::new();
+    let (bound, worker) = spawn_connection(&hub, shared.clone(), sink.clone());
+    let (bound_again, worker_again) = spawn_connection(&hub, shared, sink);
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(bound, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.n3.open.alice");
+
+            // L'elenco dice dove il telefono può avviare: identificativi ed
+            // etichette, mai percorsi.
+            let list = ask_projects(&mut stream, "totum.n3.list.1");
+            assert_eq!(
+                list.envelope.correlation_id.as_ref().map(|id| id.as_str()),
+                Some("totum.n3.list.1"),
+                "projectList risponde al listProjects"
+            );
+            let list = project_list(&list);
+            assert_eq!(list.projects.len(), 1, "{list:?}");
+            assert_eq!(
+                list.projects[0].project_id.as_str(),
+                project.project_id.as_str()
+            );
+            assert_eq!(list.projects[0].label.as_deref(), Some("Progetto di prova"));
+            assert_eq!(list.projects[0].agents.len(), 1);
+            assert_eq!(list.projects[0].agents[0].as_str(), "reference");
+            assert!(!list.truncated);
+
+            // L'avvio dal telefono: la ricevuta è `dispatched`, senza sessione.
+            send_message(&mut stream, &start_message("cmd-n3-1", &project));
+            let receipt = wait_for_receipt(&mut stream);
+            assert_eq!(receipt.state, CommandState::Dispatched, "{receipt:?}");
+            assert!(receipt.session_id.is_none());
+
+            // La vista della sessione nata arriva dal vivo: porta il progetto
+            // scelto, in modalità `managed`, alla revisione zero.
+            let view = wait_for_session_view(&mut stream, |view| {
+                view.session.project_id.as_str() == project.project_id.as_str()
+                    && view.session.mode == SessionMode::Managed
+            });
+            assert_eq!(view.session.revision, 0);
+            assert_eq!(view.session.state, SessionState::Working);
+            assert_eq!(view.session.product_id.as_str(), "reference");
+            let started = view.session.session_id.clone();
+            drop(stream);
+
+            // Dopo una riconnessione la consultazione ritrova il comando,
+            // concluso, con l'identificatore della sessione che la vista ha
+            // mostrato.
+            let mut stream = connect(bound_again, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.n3.open.again");
+            let result = lookup_result(&mut stream, "cmd-n3-1");
+            assert_eq!(result.command_id.as_str(), "cmd-n3-1");
+            let CommandLookupOutcome::Found { receipt } = result.result else {
+                panic!("il comando deve essere trovato dopo la riconnessione");
+            };
+            assert_eq!(receipt.state, CommandState::Succeeded, "{receipt:?}");
+            assert_eq!(
+                receipt.outcome,
+                Some(OperationOutcome::Succeeded { summary: None })
+            );
+            assert_eq!(receipt.session_id.as_ref(), Some(&started));
+        });
+        n3_serve(&mut broker, &mut core, &receiver, client);
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+    assert_eq!(
+        worker_again
+            .join()
+            .expect("thread")
+            .expect("seconda connessione"),
+        SurfaceOutcome::Closed
+    );
+}
+
+/// Un controller senza l'azione riceve `permissionDenied` per un avvio e un
+/// elenco vuoto, e la connessione resta aperta: i rifiuti dell'autorizzazione
+/// non la chiudono.
+#[test]
+fn n3_a_controller_without_the_action_is_refused_and_sees_an_empty_list() {
+    let hub = Hub::new("n3-no-action");
+    let bob = controller_certificate();
+    let bob_id = "bb".repeat(16);
+    let (mut core, _peer, shared, sink, receiver, project) = n3_fixture(
+        &hub,
+        &[(bob_id.as_str(), "Tablet", &bob, "active", P4_HUB_GRANTS)],
+    );
+    let mut broker = Broker::new();
+    let (bound, worker) = spawn_connection(&hub, shared, sink);
+
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(bound, &hub, &bob);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.n3.open.bob");
+
+            let answer = ask_projects(&mut stream, "totum.n3.list.bob");
+            let list = project_list(&answer);
+            assert!(list.projects.is_empty() && !list.truncated, "{list:?}");
+
+            send_message(&mut stream, &start_message("cmd-n3-refused", &project));
+            let receipt = wait_for_receipt(&mut stream);
+            assert_eq!(receipt.state, CommandState::Rejected, "{receipt:?}");
+            let error = receipt.error.expect("motivo del rifiuto");
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(error.detail.as_deref(), Some("actionNotGranted"));
+            assert!(!error.retryable);
+            assert!(receipt.session_id.is_none());
+
+            // La connessione resta aperta: una richiesta successiva ha risposta.
+            let answer = ask_projects(&mut stream, "totum.n3.list.again");
+            let list = project_list(&answer);
+            assert!(list.projects.is_empty() && !list.truncated, "{list:?}");
+        });
+        n3_serve(&mut broker, &mut core, &receiver, client);
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+    assert!(matches!(
+        core.lookup(&"cmd-n3-refused".parse().expect("comando"))
+            .result,
+        CommandLookupOutcome::NotFound
+    ));
+}
+
+/// `startSession` e `listProjects` viaggiano soltanto a stream aperto: per
+/// primo frame chiudono la connessione senza risposta.
+#[test]
+fn n3_a_start_or_a_list_before_the_stream_closes_the_connection() {
+    let hub = Hub::new("n3-conversation");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &registry_v4(&[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            N3_GRANTS_START,
+        )]),
+    );
+    let project = resolve_directory(
+        hub.scratch.path.to_str().expect("percorso UTF-8"),
+        Some("Progetto di prova"),
+    )
+    .expect("cartella della prova");
+    let start = start_message("cmd-n3-early", &project);
+    let list = Message {
+        envelope: Envelope::new(
+            ApiSurface::Controller,
+            ADMIN_SURFACE_VERSION,
+            MessageId::new("totum.n3.list.early").expect("identificativo"),
+            MessageType::ListProjects,
+        ),
+        body: Body::Controller(ControllerMessage::ListProjects(ListProjects {})),
+    };
+    for (what, message) in [("startSession", &start), ("listProjects", &list)] {
+        let shared = shared_root(&hub);
+        let (sender, _receiver) = sync_channel::<SurfaceRequest>(16);
+        let (bound, worker) = spawn_surface_only(&hub, shared, Sink::new(sender));
+        let mut stream = connect(bound, &hub, &alice);
+        send_message(&mut stream, message);
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        assert!(
+            response.is_empty(),
+            "{what}: nessuna risposta: {response:?}"
+        );
+        assert!(
+            matches!(
+                worker.join().expect("thread"),
+                Err(super::surface::SurfaceError::Conversation)
+            ),
+            "{what}: esito inatteso"
+        );
+    }
+}

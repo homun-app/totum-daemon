@@ -472,6 +472,15 @@ Le 23 prove passano. GLM nel rapporto e DeepSeek nella revisione indipendente ha
 
 - **Revisione di Claude dopo la seconda tornata.** Una discovery che cambiava modo o capability di una sessione nota la journalava senza far avanzare la revisione Totum: il controller avrebbe ricevuto due viste diverse con la stessa revisione. Ora ogni cambio della vista fa avanzare la revisione una volta per discovery; prova unitaria `a_discovery_that_changes_the_view_advances_the_totum_revision_once` in `registry.rs`.
 
+## Avvio di una sessione dal controller (N3, AD-059)
+
+Dal 19 dicembre 2026 l'hub ha `Hub::start_session`, `Hub::list_projects` e `Hub::take_log_events`, specificati in [new-session.md](new-session.md), di cui ripetiamo le regole che toccano il nucleo:
+
+- l'elenco dei progetti arriva con `HubOptions::projects` ed è dell'hub: è l'unico a risolvere un `projectId` in un `cwd`, che va soltanto all'adapter;
+- un avvio segue l'ordine fissato: grant, comando già registrato, progetto e prodotto, conferma, scadenza e limite di uno in corso, e soltanto alla fine `accepted` e il `sessionStart`; l'esito non si attende;
+- gli avvii in corso vivono in memoria per adapter e per operazione: una perdita li chiude come `outcomeUnknown` con `connectionLost` prima di toccare il catalogo, anche se nessuna sessione cambia;
+- `AdapterEvent::SessionStartResult` si applica dopo la verifica di provenienza: catalogo e comando si chiudono in un solo `append`, la sessione nuova è collegata e pubblicata a revisione zero; una violazione sospende l'adapter, un risultato per un'operazione non in corso lo perde.
+
 ## Regole per l'implementatore (tutte le fasi)
 
 1. Non modificare le prove di accettazione della fase né le loro fixture. Se una prova sembra sbagliata, scriverlo nel rapporto.

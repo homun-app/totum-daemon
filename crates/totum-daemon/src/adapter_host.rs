@@ -34,6 +34,16 @@
 //!   fetta di lettura serve a ricontrollare standard error e scadenza, non a
 //!   interrompere l'attesa, e [`HostError::Timeout`] porta il limite richiesto;
 //!   un'attesa zero è un sondaggio della coda, che non blocca mai;
+//! - l'avvio di una sessione (N3, AD-059) è [`AdapterHost::session_start`]:
+//!   l'host non lo manda a un adapter che non ha dichiarato `startTask`
+//!   nell'hello, attende al più i due secondi di sempre l'accettazione o il
+//!   rifiuto e **non attende l'esito**, che l'adapter comunica più tardi con
+//!   `sessionStartResult` e che [`AdapterHost::next_adapter_event`] consegna
+//!   come [`AdapterEvent::SessionStartResult`], senza interpretarlo; un
+//!   risultato che precede l'accettazione è rifiutato come per le operazioni;
+//!   [`AdapterHost::declare_session`] rende collegabile una sessione che il
+//!   catalogo ha appreso da quel risultato, con la stessa verifica delle
+//!   capability dichiarate che vale per una discovery;
 //! - i limiti di prova, il backoff e la quarantena sono costanti di questo
 //!   incremento, non default di prodotto.
 //!
@@ -62,18 +72,24 @@ use totum_contract::envelope::{ApiSurface, Envelope};
 use totum_contract::error::{DecodeError, EncodeError, ProtocolError};
 use totum_contract::frame::{read_frame, write_frame};
 use totum_contract::ids::{
-    DiscoveryId, MessageId, OperationId, ProductId, SessionId, TechnicalSurfaceId,
+    CapabilityId, DiscoveryId, MessageId, OperationId, ProductId, SessionId, TechnicalSurfaceId,
 };
 use totum_contract::message::{AdapterMessage, Body, Message};
 use totum_contract::surface_c::{
     AdapterHello, Attach, Detach, Discover, DiscoveryHint, DiscoveryResult, Health, Operation,
     OperationBody, OperationOutcome, Ping, Pong, RequestRaised, RequestResolved, SessionEvent,
-    Shutdown, ShutdownReason,
+    SessionStart, SessionStartResult, Shutdown, ShutdownReason,
 };
 use totum_contract::version::ADAPTER_SURFACE_VERSION;
 
 #[cfg(test)]
-use totum_contract::surface_c::{OperationAccepted, OperationResult};
+use totum_contract::surface_c::{
+    OperationAccepted, OperationResult, ProjectDescriptor, SessionStartOutcome,
+};
+
+/// Capability con cui un adapter può ricevere un `sessionStart` (N3, AD-059):
+/// va dichiarata nell'hello, altrimenti l'host non glielo manda.
+const START_TASK: &str = "startTask";
 
 /// Limite per il primo `adapterHello`.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -136,6 +152,11 @@ pub enum AdapterEvent {
     /// sessioni sono cambiati. `sessionIds` è informativo e nessuno lo
     /// verifica.
     DiscoveryHint(DiscoveryHint),
+    /// Esito di un avvio di sessione, comunicato più tardi dall'adapter (N3,
+    /// AD-059): non è interpretato dall'host. Che l'operazione sia in corso
+    /// e che il descrittore sia coerente con l'operazione lo verifica l'hub,
+    /// che solo conosce il catalogo.
+    SessionStartResult(SessionStartResult),
 }
 
 /// Configurazione dell'host.
@@ -712,6 +733,7 @@ impl AdapterHost {
             AdapterMessage::RequestRaised(raised) => AdapterEvent::RequestRaised(raised),
             AdapterMessage::RequestResolved(resolved) => AdapterEvent::RequestResolved(resolved),
             AdapterMessage::DiscoveryHint(hint) => AdapterEvent::DiscoveryHint(hint),
+            AdapterMessage::SessionStartResult(result) => AdapterEvent::SessionStartResult(result),
             AdapterMessage::Health(health) => {
                 self.last_health = Some(health);
                 return Ok(None);
@@ -858,6 +880,85 @@ impl AdapterHost {
                 other => self.park(other, "operationResult")?,
             }
         }
+    }
+
+    /// Invia un avvio di sessione e attende, entro i due secondi di sempre,
+    /// l'accettazione o il rifiuto dell'adapter (N3, AD-059).
+    ///
+    /// L'host rifiuta di mandare un `sessionStart` a un adapter che non ha
+    /// dichiarato `startTask` nell'hello. L'esito non si attende: arriva più
+    /// tardi come `sessionStartResult` e la lettura degli eventi lo consegna
+    /// come [`AdapterEvent::SessionStartResult`]. Un risultato che precede
+    /// l'accettazione è rifiutato, come per le operazioni; i messaggi che
+    /// l'adapter produce da sé mentre l'host attende restano in coda.
+    pub fn session_start(&mut self, start: SessionStart) -> Result<OperationResolution, HostError> {
+        self.require_ready()?;
+        let declared = self.hello.as_ref().is_some_and(|hello| {
+            hello
+                .declared_capabilities
+                .iter()
+                .any(|capability| capability.as_str() == START_TASK)
+        });
+        if !declared {
+            return Err(HostError::UnsupportedCapability {
+                capability: START_TASK,
+            });
+        }
+        let operation_id = start.operation_id.clone();
+        self.send(AdapterMessage::SessionStart(start))?;
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            let message = self.receive(deadline, "sessionStart", RESPONSE_TIMEOUT)?;
+            match message {
+                AdapterMessage::OperationAccepted(accepted)
+                    if accepted.operation_id == operation_id =>
+                {
+                    return Ok(OperationResolution::Accepted);
+                }
+                AdapterMessage::OperationRejected(rejected)
+                    if rejected.operation_id == operation_id =>
+                {
+                    return Ok(OperationResolution::Rejected(rejected.error));
+                }
+                AdapterMessage::SessionStartResult(result)
+                    if result.operation_id == operation_id =>
+                {
+                    return Err(HostError::ResultBeforeAcceptance {
+                        operation_id: result.operation_id.to_string(),
+                    });
+                }
+                other => self.park(other, "operationAccepted o operationRejected")?,
+            }
+        }
+    }
+
+    /// Dichiara all'host una sessione che il catalogo ha appreso da un
+    /// `sessionStartResult` (N3, AD-059): da qui è collegabile, e riceve
+    /// eventi e operazioni, come una sessione scoperta. È una modifica della
+    /// sola contabilità dell'host: l'hub la chiude nel catalogo e la journala
+    /// subito dopo. Le capability dichiarate devono essere state dichiarate
+    /// nell'handshake, come per una discovery: una capability sconosciuta è
+    /// rifiutata prima che la sessione entri nel catalogo. Ripeterla non
+    /// cambia nulla.
+    pub fn declare_session(
+        &mut self,
+        session_id: &SessionId,
+        declared: &[CapabilityId],
+    ) -> Result<(), HostError> {
+        let mut capabilities = HashSet::new();
+        for capability in declared {
+            if !self.recognized.contains(capability.as_str()) {
+                return Err(HostError::UnexpectedMessage {
+                    expected: "capability dichiarate nell'handshake",
+                    found: capability.to_string(),
+                });
+            }
+            capabilities.insert(capability.as_str().to_owned());
+        }
+        self.discovered.insert(session_id.as_str().to_owned());
+        self.session_capabilities
+            .insert(session_id.as_str().to_owned(), capabilities);
+        Ok(())
     }
 
     /// Invia un ping e attende il pong con lo stesso nonce.
@@ -1318,6 +1419,11 @@ pub(crate) struct FakeDiscovery {
     pub sessions: Vec<totum_contract::surface_c::SessionDescriptor>,
 }
 
+#[cfg(test)]
+pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
+    fake_adapter_with(instance, Vec::new(), FakeDiscovery::default())
+}
+
 /// Host pronto senza processo, che dichiara l'istanza data e le capability
 /// indicate, e il lato che recita l'adapter ([`FakePeer`]): per le prove del
 /// crate — hub e supervisore — che hanno bisogno di un adapter già pronto senza
@@ -1326,20 +1432,15 @@ pub(crate) struct FakeDiscovery {
 /// L'hello è già ricevuto e la generazione è la prima. Al posto del processo,
 /// un thread risponde a ogni discovery con il catalogo dato (vuoto per
 /// [`fake_adapter`]) e a ogni ping con il pong, contando le discovery; accetta
-/// ogni operazione e la chiude con esito `succeeded`, senza toccare nulla.
-/// Termina quando l'host viene rilasciato.
-#[cfg(test)]
-pub(crate) fn fake_adapter(instance: &str) -> (AdapterHost, FakePeer) {
-    fake_adapter_with(instance, Vec::new(), FakeDiscovery::default())
-}
-
-/// Come [`fake_adapter`], con le capability dichiarate nell'hello e il catalogo
-/// che la discovery risponde: le capability dichiarate devono coprire quelle
-/// delle sessioni, altrimenti l'host rifiuta la discovery.
+/// ogni operazione e la chiude con esito `succeeded`, senza toccare nulla. A un
+/// `sessionStart` (N3, AD-059) risponde con l'accettazione e subito dopo con
+/// l'esito `started` e una sessione nuova, che ogni discovery successiva
+/// ridichiara con il suo progetto, come un adapter che l'ha creata. Termina
+/// quando l'host viene rilasciato.
 #[cfg(test)]
 pub(crate) fn fake_adapter_with(
     instance: &str,
-    capabilities: Vec<totum_contract::ids::CapabilityId>,
+    capabilities: Vec<CapabilityId>,
     discovery: FakeDiscovery,
 ) -> (AdapterHost, FakePeer) {
     let config = HostConfig::new(
@@ -1353,6 +1454,10 @@ pub(crate) fn fake_adapter_with(
     let discoveries = Arc::new(AtomicUsize::new(0));
     let answering = feed.clone();
     let counted = Arc::clone(&discoveries);
+    // Gli avvii serviti e i loro progetti: ogni discovery successiva li
+    // ridichiara, finché vive.
+    let mut started: Vec<totum_contract::surface_c::SessionDescriptor> = Vec::new();
+    let mut started_projects: Vec<totum_contract::ProjectId> = Vec::new();
     thread::spawn(move || {
         for job in jobs {
             let answers: Vec<AdapterMessage> = match totum_contract::decode(&job.document)
@@ -1361,11 +1466,22 @@ pub(crate) fn fake_adapter_with(
             {
                 Some(Body::Adapter(AdapterMessage::Discover(discover))) => {
                     counted.fetch_add(1, Ordering::SeqCst);
+                    let mut projects = discovery.projects.clone();
+                    for project in &started_projects {
+                        if !projects.iter().any(|known| known.project_id == *project) {
+                            projects.push(ProjectDescriptor {
+                                project_id: project.clone(),
+                                label: None,
+                            });
+                        }
+                    }
+                    let mut sessions = discovery.sessions.clone();
+                    sessions.extend(started.iter().cloned());
                     vec![AdapterMessage::DiscoveryResult(DiscoveryResult {
                         discovery_id: discover.discovery_id,
                         runtimes: discovery.runtimes.clone(),
-                        projects: discovery.projects.clone(),
-                        sessions: discovery.sessions.clone(),
+                        projects,
+                        sessions,
                     })]
                 }
                 Some(Body::Adapter(AdapterMessage::Operation(operation))) => vec![
@@ -1377,6 +1493,33 @@ pub(crate) fn fake_adapter_with(
                         outcome: OperationOutcome::Succeeded { summary: None },
                     }),
                 ],
+                Some(Body::Adapter(AdapterMessage::SessionStart(start))) => {
+                    // Come un adapter che crea la sessione: la dichiara nel
+                    // progetto dell'operazione, sul primo runtime, in modalità
+                    // `managed`, senza `startTask` fra le proprie capability.
+                    let index = started.len() + 1;
+                    let declared: Vec<CapabilityId> = discovery
+                        .runtimes
+                        .first()
+                        .map(|runtime| runtime.declared_capabilities.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|capability| capability.as_str() != START_TASK)
+                        .collect();
+                    let descriptor = started_descriptor(index, start.project_id.clone(), declared);
+                    started_projects.push(start.project_id);
+                    started.push(descriptor.clone());
+                    vec![
+                        AdapterMessage::OperationAccepted(OperationAccepted {
+                            operation_id: start.operation_id.clone(),
+                        }),
+                        AdapterMessage::SessionStartResult(SessionStartResult {
+                            operation_id: start.operation_id,
+                            outcome: SessionStartOutcome::Started,
+                            session: Some(Box::new(descriptor)),
+                        }),
+                    ]
+                }
                 Some(Body::Adapter(AdapterMessage::Ping(ping))) => {
                     vec![AdapterMessage::Pong(Pong { nonce: ping.nonce })]
                 }
@@ -1415,6 +1558,36 @@ pub(crate) fn fake_adapter_with(
     host.inbound = Some(inbound);
     host.outbound = Some(outbound);
     (host, FakePeer { feed, discoveries })
+}
+
+/// Il descrittore della sessione che l'adapter di prova dichiara per un
+/// `sessionStart` servito (N3): l'esecuzione numero `index` del runtime
+/// `rt.one`, nel progetto dell'operazione, in modalità `managed`.
+#[cfg(test)]
+fn started_descriptor(
+    index: usize,
+    project: totum_contract::ProjectId,
+    declared: Vec<CapabilityId>,
+) -> totum_contract::surface_c::SessionDescriptor {
+    totum_contract::surface_c::SessionDescriptor {
+        session_id: format!("sess.started.{index}")
+            .parse()
+            .expect("sessione sintetica"),
+        project_id: project,
+        runtime_id: "rt.one".parse().expect("runtime sintetico"),
+        mode: totum_contract::surface_c::SessionMode::Managed,
+        state: totum_contract::surface_c::SessionState::Working,
+        conversation: totum_contract::surface_c::ConversationRef {
+            conversation_id: format!("conv.started.{index}")
+                .parse()
+                .expect("conversazione"),
+        },
+        execution: totum_contract::surface_c::ExecutionRef {
+            execution_id: format!("exec.started.{index}").parse().expect("esecuzione"),
+        },
+        declared_capabilities: declared,
+        unavailable_capabilities: Vec::new(),
+    }
 }
 
 #[cfg(test)]

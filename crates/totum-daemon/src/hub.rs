@@ -73,6 +73,33 @@
 //!   discovery era in corso lo rialza, perché annuncia un cambiamento
 //!   successivo al suo snapshot.
 //!
+//! Regole dell'avvio di una sessione dal controller (N3, AD-059):
+//!
+//! - [`Hub::start_session`] segue l'ordine della specifica: grant — progetto,
+//!   azione, classe massima — prima di ogni altra informazione, poi il
+//!   comando già registrato, poi progetto dell'elenco e prodotto risolto a un
+//!   solo adapter `ready` con `startTask` efficace, poi conferma, scadenza e
+//!   limite di un avvio in corso per controller, e soltanto alla fine
+//!   `accepted` e il `sessionStart` all'adapter: l'esito non si attende;
+//! - l'hub è l'unico proprietario dell'elenco dei progetti e l'unico a
+//!   conoscerne i percorsi: al telefono [`Hub::list_projects`] dà
+//!   identificativi ed etichette, all'adapter il solo `cwd` dell'operazione,
+//!   e nel journal resta il digest del prompt;
+//! - un `sessionStartResult` letto da `pump` si applica dopo la verifica di
+//!   provenienza — operazione in corso su quell'adapter, descrittore che
+//!   nomina il progetto dell'operazione, un runtime di quell'adapter e una
+//!   sessione che il catalogo non conosce con altri riferimenti —; una
+//!   violazione sospende l'adapter e chiude il comando come incerto, un
+//!   risultato per un'operazione che non è in corso perde l'adapter; catalogo
+//!   e comando si chiudono in un solo `append`, e la sessione nuova è
+//!   collegata e pubblicata a revisione zero;
+//! - un adapter che si perde con un avvio in corso chiude subito quel comando
+//!   come `outcomeUnknown` con `connectionLost`; alla riapertura valgono le
+//!   regole di D8 P4. Gli eventi del log (D16) prodotti dall'hub —
+//!   `session.started`, `session.start_failed`, `session.start_uncertain` —
+//!   restano in memoria finché chi lo supervisiona non li ritira con
+//!   [`Hub::take_log_events`].
+//!
 //! Il modulo non apre canali e non parla il protocollo dei controller; il
 //! thread che lo usa in modo esclusivo è nel modulo `resident`.
 
@@ -83,32 +110,40 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use totum_contract::envelope::{ApiSurface, Envelope, MessageType};
 use totum_contract::error::{EncodeError, ErrorCode, ProtocolError};
 use totum_contract::ids::{
-    CommandId, ConversationId, ExecutionId, InvalidValue, MessageId, ProductId, ProjectId,
-    RequestId, SessionId,
+    CommandId, ConversationId, ExecutionId, InvalidValue, MessageId, OperationId, ProductId,
+    ProjectId, RequestId, SessionId,
 };
+use totum_contract::limits::{MAX_LISTED_PROJECTS, MAX_MESSAGE_BYTES, MAX_PROJECT_AGENTS};
 use totum_contract::message::{Body, ControllerMessage, Message};
 use totum_contract::surface_b::{
-    CommandBody, CommandLookupResult, CommandReceipt, CommandState, CommandSubmit, RequestKind,
-    RequestState, RequestUpdate, SessionUpdate, SessionView,
+    CommandBody, CommandLookupResult, CommandReceipt, CommandState, CommandSubmit,
+    ControllerAction, ProjectList, ProjectView, RequestKind, RequestState, RequestUpdate,
+    SessionUpdate, SessionView, StartSession,
 };
 use totum_contract::surface_c::{
-    ConversationRef, ExecutionRef, RequestRaised, RequestResolved, SessionEvent,
+    ConversationRef, ExecutionRef, RequestRaised, RequestResolved, RuntimeState, SessionEvent,
+    SessionStartOutcome, SessionStartResult, UnknownOutcomeReason,
 };
 use totum_contract::version::ADMIN_SURFACE_VERSION;
 
 use crate::adapter_host::{
     AdapterEvent, AdapterHost, HostConfig, HostError, HostState, RESPONSE_TIMEOUT,
 };
+use crate::administration::Projects;
 use crate::authz::{
     Admission, Authorization, Authorizer, AuthzError, Grant, Policy, Provenance, ProvenanceFault,
-    RequestDraft, Suspension,
+    RequestDraft, START_RISK, StartAuthorization, StartDraft, Suspension,
 };
 use crate::command_dispatch::{self, Commands, DispatchError};
 use crate::controller_registry::ControllerGrants;
+use crate::diagnostics::events::{Event, SessionStart as SessionStartLog};
 use crate::event_normalizer::{self, NormalizerError};
 use crate::journal::{Journal, JournalError};
 use crate::lifecycle::{AdapterLifecycle, DiscoveryOutcome, LifecycleError};
-use crate::registry::{Registry, RegistryError, SessionRecord, TotumSessionId};
+use crate::registry::{
+    ProjectSnapshot, Registry, RegistryError, RegistryEvent, RuntimeRecord, RuntimeSnapshot,
+    SessionRecord, SessionSnapshot, TotumSessionId,
+};
 use crate::requests::{self, Decision, RequestError, RequestEvent, RequestKey, Requests};
 use crate::streaming::{
     self, Destination, Heartbeat, HubStream, Poll, Resume, Snapshot, StreamError, StreamEvent,
@@ -127,6 +162,16 @@ const DECIDE_APPROVAL: &str = "decideApproval";
 /// Capability effettiva con cui una sessione può ricevere una risposta a una
 /// richiesta di input.
 const REPLY: &str = "reply";
+
+/// Capability effettiva con cui un runtime di un adapter può avviare una
+/// sessione (N3, AD-059): `listProjects` e `startSession` usano la stessa
+/// regola.
+const START_TASK: &str = "startTask";
+
+/// Margine, in byte, che un `projectList` lascia all'involucro del messaggio
+/// che lo porta: identificativi dell'hub e della richiesta, fino a 128 byte
+/// ciascuno, superficie, versione e tipo.
+const PROJECT_LIST_MARGIN: usize = 1024;
 
 /// Capability effettiva con cui una sessione può far aprire una richiesta del
 /// tipo indicato, e dichiararne chiusa quella stessa richiesta: la provenienza
@@ -152,6 +197,10 @@ pub struct HubAdapter {
 #[derive(Default)]
 pub struct HubOptions {
     pub policy: Policy,
+    /// L'elenco dei progetti consentiti (N3, AD-059), letto dal residente
+    /// all'avvio: l'hub ne è l'unico proprietario e risolve da qui il `cwd`
+    /// di un avvio. L'elenco vuoto non consente avvii.
+    pub projects: Projects,
 }
 
 /// Errore dell'hub. Incapsula gli errori dei moduli sottostanti e aggiunge i
@@ -170,8 +219,13 @@ pub enum HubError {
     DuplicateController,
     /// Una destinazione di sessione dei grant non è nel catalogo.
     UnknownDestination,
-    /// L'autorizzazione ha rifiutato la decisione.
+    /// L'autorizzazione ha rifiutato la decisione o l'avvio.
     Denied(AuthzError),
+    /// Un `sessionStartResult` nomina un'operazione che non è in corso su
+    /// quell'adapter (N3, AD-059): l'adapter non è affidabile e viene perso.
+    StartNotInProgress {
+        operation_id: String,
+    },
     /// Una scrittura precedente è fallita e l'hub si è bloccato: lo stato in
     /// memoria può essere avanti rispetto al journal e ogni mutazione è
     /// rifiutata fino alla riapertura. `detail` descrive il primo errore.
@@ -209,6 +263,10 @@ impl fmt::Display for HubError {
                 formatter.write_str("destinazione di sessione assente dal catalogo")
             }
             Self::Denied(error) => write!(formatter, "decisione negata: {error}"),
+            Self::StartNotInProgress { operation_id } => write!(
+                formatter,
+                "risultato di avvio per un'operazione non in corso: {operation_id}"
+            ),
             Self::Faulted { detail } => {
                 write!(formatter, "hub bloccato da una scrittura fallita: {detail}")
             }
@@ -310,7 +368,10 @@ fn failed(fault: &mut Option<String>, error: HubError) -> HubError {
 fn is_adapter_fault(error: &HubError) -> bool {
     matches!(
         error,
-        HubError::Host(_) | HubError::Lifecycle(LifecycleError::Host(_)) | HubError::Registry(_)
+        HubError::Host(_)
+            | HubError::Lifecycle(LifecycleError::Host(_))
+            | HubError::Registry(_)
+            | HubError::StartNotInProgress { .. }
     )
 }
 
@@ -374,6 +435,17 @@ pub struct Hub {
     commands: Commands,
     authz: Authorizer,
     streams: HubStream,
+    /// L'elenco dei progetti consentiti (N3, AD-059), di proprietà
+    /// dell'hub: il solo posto dove un `projectId` diventa un `cwd`.
+    projects: Projects,
+    /// Avvii in corso, per identificativo di operazione (N3, AD-059):
+    /// un'operazione `sessionStart` accettata dall'adapter il cui esito non è
+    /// ancora arrivato. Vivi soltanto in questa istanza dell'hub: alla
+    /// riapertura li chiude la riconciliazione dei comandi.
+    starting: BTreeMap<OperationId, StartInProgress>,
+    /// Eventi del log (D16) prodotti dall'hub e non ancora scritti (N3): chi
+    /// lo supervisiona li ritira a giro concluso, mai mentre l'hub è impegnato.
+    log_events: Vec<Event>,
     /// Prossimo numero dell'identificativo di un evento pubblicato.
     next_event: u64,
     /// Prossimo nonce di un ping di barriera.
@@ -381,6 +453,23 @@ pub struct Hub {
     /// Prima scrittura fallita, finché l'hub non viene riaperto.
     fault: Option<String>,
     journal: Journal,
+}
+
+/// Un avvio in corso (N3, AD-059): l'operazione consegnata a un adapter, il
+/// comando che l'ha chiesta e ciò che serve a chiuderla e a verificarne il
+/// risultato — controller, agente, progetto, adapter e istanza. Il `cwd` e il
+/// prompt non vi entrano: hanno già raggiunto l'adapter e non si conservano.
+#[derive(Clone, Debug)]
+struct StartInProgress {
+    operation_id: OperationId,
+    command_id: CommandId,
+    controller_id: String,
+    product_id: ProductId,
+    project_id: ProjectId,
+    /// Nome dell'adapter configurato, come compare nel log.
+    adapter: String,
+    /// Identità dichiarata nell'hello, a cui appartiene la sessione nata.
+    instance: String,
 }
 
 /// Esito di una lettura degli adapter.
@@ -454,6 +543,9 @@ impl Hub {
             commands,
             authz: Authorizer::new(options.policy),
             streams: HubStream::new(),
+            projects: options.projects,
+            starting: BTreeMap::new(),
+            log_events: Vec::new(),
             next_event,
             next_ping: 0,
             fault: None,
@@ -788,6 +880,10 @@ impl Hub {
         for kind in grants.kinds {
             grant = grant.with_kind(kind);
         }
+        // N3 (AD-059): le azioni concesse entrano nel grant dell'hub.
+        for action in &grants.actions {
+            grant = grant.with_action(*action);
+        }
         self.streams
             .register(id, streaming::Grants::new(grants.destinations))?;
         self.grants.insert(id.to_owned(), grant);
@@ -820,6 +916,9 @@ impl Hub {
         }
         for kind in grants.kinds {
             grant = grant.with_kind(kind);
+        }
+        for action in &grants.actions {
+            grant = grant.with_action(*action);
         }
         self.grants.insert(id.to_owned(), grant);
         self.streams
@@ -1094,6 +1193,181 @@ impl Hub {
         Ok(receipt)
     }
 
+    /// Avvia una sessione per conto di un controller (N3, AD-059), in
+    /// quest'ordine:
+    ///
+    /// 1. controller sconosciuto: [`HubError::UnknownController`];
+    /// 2. grant — copertura del progetto, poi l'azione e la classe massima —:
+    ///    un rifiuto è [`HubError::Denied`] e non registra nulla;
+    /// 3. comando già registrato: la ricevuta corrente, senza una seconda
+    ///    operazione, oppure un conflitto di idempotenza;
+    /// 4. progetto nell'elenco e prodotto risolto a un solo adapter `ready`
+    ///    con `startTask` efficace e non sospeso: `invalidPayload`,
+    ///    `targetUnavailable` e `unsupportedCapability` sono ricevute non
+    ///    registrate, la sospensione è `Denied`;
+    /// 5. conferma esplicita: `Denied(ConfirmationRequired)`, non registrata;
+    /// 6. scaduto all'arrivo: `expired`, registrato; un altro avvio dello
+    ///    stesso controller ancora in corso: `rateLimited`, non registrato;
+    /// 7. `accepted` journalato, poi `sessionStart` all'adapter con il `cwd`
+    ///    dell'elenco: `dispatched` oppure `rejected`, journalati. L'esito
+    ///    non si attende: arriva con [`AdapterEvent::SessionStartResult`] e
+    ///    `pump` lo applica.
+    ///
+    /// Il `cwd` è il solo percorso che lascia l'hub e va soltanto
+    /// all'adapter: nel journal resta il digest del prompt, mai il testo.
+    pub fn start_session(
+        &mut self,
+        controller: &str,
+        start: StartSession,
+    ) -> Result<CommandReceipt, HubError> {
+        self.require_healthy()?;
+        let grant = self
+            .grants
+            .get(controller)
+            .ok_or(HubError::UnknownController)?;
+        // 2. Il grant precede ogni informazione sul progetto e sull'adapter:
+        // per chi non ha `hub`, un progetto sconosciuto e uno non concesso
+        // hanno lo stesso rifiuto.
+        if !grant.covers_project(&start.project_id) {
+            return Err(HubError::Denied(AuthzError::ProjectNotGranted));
+        }
+        if !grant.permits(ControllerAction::StartSession) {
+            return Err(HubError::Denied(AuthzError::ActionNotGranted));
+        }
+        if grant.max_class() < START_RISK {
+            return Err(HubError::Denied(AuthzError::ClassAboveGrant {
+                risk: START_RISK,
+                granted: grant.max_class(),
+            }));
+        }
+        // 3. Già registrato: ricevuta corrente oppure conflitto.
+        if let Some(receipt) = self.commands.registered_start(&start, controller)? {
+            return Ok(receipt);
+        }
+        let command_id = start.command_id.clone();
+        // 4. Progetto dell'elenco e prodotto: rifiuti non registrati.
+        let Some(project) = self.projects.get(start.project_id.as_str()) else {
+            return Ok(refused(
+                &command_id,
+                ErrorCode::InvalidPayload,
+                "projectNotListed",
+                false,
+            ));
+        };
+        let cwd = project.path.clone();
+        let (name, instance) = match self.adapters_for(&start.product_id).as_slice() {
+            [] => {
+                return Ok(if self.product_is_ready(&start.product_id) {
+                    refused(
+                        &command_id,
+                        ErrorCode::UnsupportedCapability,
+                        "startTaskUnavailable",
+                        true,
+                    )
+                } else {
+                    refused(
+                        &command_id,
+                        ErrorCode::TargetUnavailable,
+                        "productUnavailable",
+                        true,
+                    )
+                });
+            }
+            [only] => only.clone(),
+            _ => {
+                return Ok(refused(
+                    &command_id,
+                    ErrorCode::InvalidPayload,
+                    "productAmbiguous",
+                    false,
+                ));
+            }
+        };
+        if let Some(suspension) = self.authz.suspension(&instance) {
+            return Err(HubError::Denied(AuthzError::Suspended {
+                reason: suspension.reason(),
+            }));
+        }
+        // 5. La conferma esplicita: un avvio è sempre di classe `high`.
+        let draft = StartDraft {
+            command_id: command_id.clone(),
+            product_id: start.product_id.clone(),
+            project_id: start.project_id.clone(),
+            prompt_digest: command_dispatch::prompt_digest(&start.prompt),
+        };
+        let authorization = self
+            .authz
+            .authorize_start(&instance, grant, &draft, start.confirmed)
+            .map_err(HubError::Denied)?;
+        // 6. Scaduto all'arrivo: registrato come `expired`, senza operazione.
+        //    Poi il limite di un avvio in corso per controller.
+        let now = unix_millis();
+        let expired = start
+            .expires_at_unix_ms
+            .is_some_and(|expires| expires <= now);
+        if !expired && self.commands.start_in_course(controller) {
+            return Ok(refused(
+                &command_id,
+                ErrorCode::RateLimited,
+                "startInProgress",
+                true,
+            ));
+        }
+        // 7. `accepted`, poi il `sessionStart`.
+        self.deliver_start(&authorization, &name, &instance, start, &cwd, now)
+    }
+
+    /// Dove il controller può avviare una sessione (N3, AD-059): una voce per
+    /// progetto dell'elenco coperto dal grant — `hub` oppure `project:<id>` —
+    /// se il grant comprende l'azione e la classe `high`; altrimenti un
+    /// elenco vuoto. `agents` sono gli agenti che un adapter `ready` può
+    /// avviare, cioè quelli dei suoi runtime con `startTask` efficace, in
+    /// ordine, distinti e al più 16. Nessun percorso, e nulla si journala.
+    ///
+    /// Le voci sono in ordine di `projectId` e al più 64; un elenco che non
+    /// sta in un messaggio viene accorciato dal fondo — con un margine per
+    /// l'involucro — e lo dichiara con `truncated`, come `logRecords`.
+    pub fn list_projects(&self, controller: &str) -> Result<ProjectList, HubError> {
+        let grant = self
+            .grants
+            .get(controller)
+            .ok_or(HubError::UnknownController)?;
+        let mut list = ProjectList {
+            projects: Vec::new(),
+            truncated: false,
+        };
+        // Per chi non ha l'azione, o non raggiunge la classe di un avvio,
+        // l'authorizzatore non ammetterebbe nulla: l'elenco è vuoto.
+        if grant.permits(ControllerAction::StartSession) && grant.max_class() >= START_RISK {
+            let agents = self.startable_products()?;
+            for project in self.projects.entries() {
+                let project_id = ProjectId::new(project.project_id.as_str())
+                    .map_err(HubError::InvalidIdentifier)?;
+                if grant.covers_project(&project_id) {
+                    list.projects.push(ProjectView {
+                        project_id,
+                        label: Some(project.label().to_owned()),
+                        agents: agents.clone(),
+                    });
+                }
+            }
+            if list.projects.len() > MAX_LISTED_PROJECTS {
+                list.projects.truncate(MAX_LISTED_PROJECTS);
+                list.truncated = true;
+            }
+        }
+        Ok(fit_project_list(list))
+    }
+
+    /// Eventi del log (D16) prodotti dall'hub e non ancora scritti (N3):
+    /// l'esito degli avvii di sessione. Chi lo supervisiona li ritira a giro
+    /// concluso e li affida al log fuori da ogni percorso che può bloccare
+    /// l'hub. La chiamata li toglie: una seconda chiamata restituisce quelli
+    /// prodotti nel frattempo.
+    pub fn take_log_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.log_events)
+    }
+
     /// Rifiuta ogni mutazione dopo una scrittura fallita.
     fn require_healthy(&self) -> Result<(), HubError> {
         match &self.fault {
@@ -1254,6 +1528,9 @@ impl Hub {
         instance: &str,
         views: &mut BTreeSet<TotumSessionId>,
     ) -> Result<usize, HubError> {
+        // Un avvio in corso su quell'istanza non avrà mai un esito: si chiude
+        // subito come incerto, anche se nessuna sessione cambia (N3).
+        self.close_starts_of(instance)?;
         let before: BTreeMap<TotumSessionId, SessionRecord> =
             adapter_sessions(&self.registry, instance)
                 .map(|record| (record.id.clone(), record.clone()))
@@ -1407,6 +1684,13 @@ impl Hub {
             // viene confrontato con nulla.
             AdapterEvent::DiscoveryHint(_) => {
                 self.hinted.insert(name.to_owned());
+            }
+            // L'esito di un avvio (N3): si applica dopo la verifica di
+            // provenienza, e la sessione nuova è pubblicata a revisione zero.
+            AdapterEvent::SessionStartResult(result) => {
+                if let Some(view) = self.apply_start_result(name, instance, result)? {
+                    views.insert(view);
+                }
             }
         }
         Ok(())
@@ -1612,6 +1896,368 @@ impl Hub {
     fn expire_requests(&mut self) -> Result<(), HubError> {
         for event in self.requests.expire(unix_millis()) {
             self.commit_request(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Gli adapter pronti che possono avviare il prodotto — con almeno un
+    /// runtime che ha `startTask` efficace e lo serve —, con il nome
+    /// configurato e l'identità della loro istanza (N3, AD-059).
+    fn adapters_for(&self, product: &ProductId) -> Vec<(String, String)> {
+        self.adapters
+            .iter()
+            .filter(|(_, lifecycle)| lifecycle.state() == HostState::Ready)
+            .filter_map(|(name, lifecycle)| {
+                let instance = lifecycle.identity()?.adapter_instance_id.as_str();
+                self.serves(instance, product)
+                    .then(|| (name.clone(), instance.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Vero se un runtime dell'istanza serve il prodotto con `startTask`
+    /// efficace: è la regola con cui un adapter può avviare (N3).
+    fn serves(&self, instance: &str, product: &ProductId) -> bool {
+        self.registry.runtimes().any(|runtime| {
+            runtime.adapter_instance_id == instance
+                && runtime.product_id == product.as_str()
+                && has_start_task(runtime)
+        })
+    }
+
+    /// Vero se un adapter pronto ha un runtime che serve il prodotto, con o
+    /// senza `startTask`: distingue un agente che non c'è da uno che c'è ma
+    /// non può avviare.
+    fn product_is_ready(&self, product: &ProductId) -> bool {
+        self.adapters
+            .values()
+            .filter(|lifecycle| lifecycle.state() == HostState::Ready)
+            .filter_map(|lifecycle| lifecycle.identity())
+            .any(|identity| {
+                let instance = identity.adapter_instance_id.as_str();
+                self.registry.runtimes().any(|runtime| {
+                    runtime.adapter_instance_id == instance
+                        && runtime.product_id == product.as_str()
+                })
+            })
+    }
+
+    /// Gli agenti che un adapter `ready` può avviare (N3): i prodotti dei
+    /// suoi runtime con `startTask` efficace, in ordine, distinti e al più
+    /// 16.
+    fn startable_products(&self) -> Result<Vec<ProductId>, HubError> {
+        let mut products: BTreeSet<String> = BTreeSet::new();
+        for lifecycle in self
+            .adapters
+            .values()
+            .filter(|lifecycle| lifecycle.state() == HostState::Ready)
+        {
+            let Some(identity) = lifecycle.identity() else {
+                continue;
+            };
+            let instance = identity.adapter_instance_id.as_str();
+            for runtime in self
+                .registry
+                .runtimes()
+                .filter(|runtime| runtime.adapter_instance_id == instance)
+            {
+                if has_start_task(runtime) {
+                    products.insert(runtime.product_id.clone());
+                }
+            }
+        }
+        products
+            .into_iter()
+            .take(MAX_PROJECT_AGENTS)
+            .map(|product| ProductId::new(product).map_err(HubError::InvalidIdentifier))
+            .collect()
+    }
+
+    /// Consegna l'avvio all'adapter (N3): `accepted` — o `expired` — è
+    /// journalato, poi il `sessionStart`; `dispatched` e l'operazione in
+    /// corso restano in memoria fino all'esito. Come per le decisioni, una
+    /// consegna che lascia l'host non più pronto è una perdita, applicata
+    /// qui dove l'hub la vede.
+    fn deliver_start(
+        &mut self,
+        authorization: &StartAuthorization,
+        name: &str,
+        instance: &str,
+        start: StartSession,
+        cwd: &str,
+        now_unix_ms: u64,
+    ) -> Result<CommandReceipt, HubError> {
+        let command_id = start.command_id.clone();
+        let product_id = start.product_id.clone();
+        let project_id = start.project_id.clone();
+        let delivered = {
+            let Self {
+                journal,
+                commands,
+                adapters,
+                ..
+            } = self;
+            let lifecycle = adapters.get_mut(name).ok_or(HubError::UnknownAdapter)?;
+            command_dispatch::start(
+                commands,
+                journal,
+                lifecycle.host_mut(),
+                authorization,
+                start,
+                cwd,
+                now_unix_ms,
+            )
+        };
+        let receipt = match delivered {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let error = self.blocked(HubError::Dispatch(error));
+                if !involves_a_write(&error) && self.adapter_state(name) != Some(HostState::Ready) {
+                    self.mark_lost(name)?;
+                }
+                return Err(error);
+            }
+        };
+        let operation_id = self
+            .commands
+            .get(&command_id)
+            .filter(|_| receipt.state == CommandState::Dispatched)
+            .and_then(|record| record.operation_id().cloned());
+        if let Some(operation_id) = operation_id {
+            self.starting.insert(
+                operation_id.clone(),
+                StartInProgress {
+                    operation_id,
+                    command_id,
+                    controller_id: authorization.controller_id().to_owned(),
+                    product_id,
+                    project_id,
+                    adapter: name.to_owned(),
+                    instance: instance.to_owned(),
+                },
+            );
+        }
+        Ok(receipt)
+    }
+
+    /// Applica l'esito di un avvio letto da `pump` (N3, AD-059) e pubblica la
+    /// vista della sessione nuova, se ne è nata una.
+    ///
+    /// **Provenienza.** L'operazione deve essere in corso su quell'adapter;
+    /// con un descrittore, questo deve nominare il progetto dell'operazione,
+    /// un runtime di quell'adapter e una sessione che il catalogo non
+    /// conosce già con altri riferimenti — una discovery può averla
+    /// dichiarata identica, e allora non cambia nulla. Una violazione
+    /// sospende le decisioni remote dell'adapter e chiude il comando come
+    /// `outcomeUnknown` con `noAcknowledgement`, senza applicare il
+    /// descrittore; un risultato per un'operazione che non è in corso fa
+    /// perdere l'adapter.
+    fn apply_start_result(
+        &mut self,
+        name: &str,
+        instance: &str,
+        result: SessionStartResult,
+    ) -> Result<Option<TotumSessionId>, HubError> {
+        let SessionStartResult {
+            operation_id,
+            outcome,
+            session,
+        } = result;
+        let in_course =
+            self.starting
+                .remove(&operation_id)
+                .ok_or_else(|| HubError::StartNotInProgress {
+                    operation_id: operation_id.to_string(),
+                })?;
+        let command_id = in_course.command_id.clone();
+        let provider = session
+            .as_deref()
+            .map(|descriptor| descriptor.session_id.clone());
+        let mut declared: Option<(TotumSessionId, Option<RegistryEvent>)> = None;
+        if let Some(descriptor) = session.as_deref() {
+            let known_elsewhere = self
+                .registry
+                .session_for_provider(instance, descriptor.session_id.as_str())
+                .is_some_and(|record| {
+                    record.project_id != in_course.project_id.as_str()
+                        || record.runtime_id != descriptor.runtime_id.as_str()
+                        || record.execution_id != descriptor.execution.execution_id.as_str()
+                });
+            let runtime_foreign = self.registry.runtimes().any(|runtime| {
+                runtime.runtime_id == descriptor.runtime_id.as_str()
+                    && runtime.adapter_instance_id != instance
+            });
+            if descriptor.project_id != in_course.project_id || runtime_foreign || known_elsewhere {
+                self.authz.suspend_for_provenance(instance, Instant::now());
+                let uncertain = SessionStartOutcome::OutcomeUnknown {
+                    reason: UnknownOutcomeReason::NoAcknowledgement,
+                };
+                let event =
+                    self.commands
+                        .mark_start_resolved(&command_id, None, uncertain.clone())?;
+                self.commit_start(None, &event)?;
+                self.log_start(&in_course, None, &uncertain);
+                return Ok(None);
+            }
+            // L'host impara la sessione prima che entri nel catalogo, con la
+            // stessa verifica delle capability dichiarate di una discovery: un
+            // rifiuto perde l'adapter prima che qualcosa si journali.
+            let lifecycle = self.lifecycle_mut(name)?;
+            lifecycle
+                .host_mut()
+                .declare_session(&descriptor.session_id, &descriptor.declared_capabilities)
+                .map_err(|error| HubError::Lifecycle(LifecycleError::Host(error)))?;
+            let identity = lifecycle
+                .identity()
+                .cloned()
+                .ok_or(HubError::Lifecycle(LifecycleError::NotStarted))?;
+            let capabilities = lifecycle.capabilities().to_vec();
+            // Un runtime e un progetto che mancano nascono qui: il runtime
+            // senza capability proprie ha quelle dell'adapter, come uno che
+            // omette il campo nella discovery; il progetto nasce senza
+            // etichetta — quella del telefono viene dall'elenco locale, non
+            // dal catalogo — così la discovery che lo ridichiara non cambia
+            // nulla e non si journala.
+            let runtime = RuntimeSnapshot {
+                runtime_id: descriptor.runtime_id.to_string(),
+                product_id: in_course.product_id.to_string(),
+                technical_surface_id: identity.technical_surface_id.clone(),
+                runtime_version: identity.adapter_version.clone(),
+                state: RuntimeState::Available,
+                declared_capabilities: Vec::new(),
+            };
+            let project = ProjectSnapshot {
+                project_id: descriptor.project_id.to_string(),
+                label: None,
+            };
+            let snapshot = SessionSnapshot {
+                session_id: descriptor.session_id.to_string(),
+                project_id: descriptor.project_id.to_string(),
+                runtime_id: descriptor.runtime_id.to_string(),
+                mode: descriptor.mode,
+                state: descriptor.state,
+                conversation_id: descriptor.conversation.conversation_id.to_string(),
+                execution_id: descriptor.execution.execution_id.to_string(),
+                declared_capabilities: descriptor.declared_capabilities.clone(),
+                unavailable_capabilities: descriptor.unavailable_capabilities.clone(),
+            };
+            declared = Some(self.registry.declare_session(
+                identity,
+                capabilities,
+                runtime,
+                project,
+                snapshot,
+            ));
+        }
+        // La ricevuta nomina la sessione tutte le volte che l'adapter l'ha
+        // dichiarata, anche quando una discovery l'aveva già resa nota e
+        // nessun evento di catalogo si è scritto.
+        let born = declared.as_ref().map(|(id, _)| id.clone());
+        let session_id = born
+            .as_ref()
+            .map(|id| SessionId::new(id.as_str()))
+            .transpose()
+            .map_err(|error| self.unpublished_identifier(error))?;
+        // Catalogo e comando si chiudono in un solo `append`: o entrambi o
+        // nessuno.
+        let event =
+            self.commands
+                .mark_start_resolved(&command_id, session_id.clone(), outcome.clone())?;
+        self.commit_start(
+            declared.as_ref().and_then(|(_, event)| event.as_ref()),
+            &event,
+        )?;
+        self.log_start(&in_course, session_id.as_ref(), &outcome);
+        if let (Some(born), Some(provider)) = (born, provider) {
+            // Subito dopo, la sessione è collegata e vive come ogni altra.
+            self.lifecycle_mut(name)?
+                .attach(&provider)
+                .map_err(HubError::Lifecycle)?;
+            let Some(record) = self.registry.session(&born).cloned() else {
+                return Err(self.blocked(HubError::Inconsistent {
+                    detail: "la sessione dichiarata da un avvio non è nel catalogo",
+                }));
+            };
+            // La vista si pubblica soltanto per una sessione appena creata: una
+            // che una discovery ha già dichiarato l'ha già avuta, alla stessa
+            // revisione zero.
+            if declared.as_ref().is_some_and(|(_, event)| event.is_some()) {
+                self.publish_session_view(&record)?;
+                return Ok(Some(born));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Journala la chiusura di un avvio e, se c'è, la dichiarazione della
+    /// sessione nata, in un solo `append`: o entrambi o nessuno.
+    fn commit_start(
+        &mut self,
+        declared: Option<&RegistryEvent>,
+        resolved: &command_dispatch::CommandEvent,
+    ) -> Result<(), HubError> {
+        let registry_payload = match declared {
+            Some(event) => Some(
+                event_normalizer::encode(event)
+                    .map_err(|error| self.blocked(HubError::Normalizer(error)))?,
+            ),
+            None => None,
+        };
+        let command_payload = command_dispatch::encode(resolved)
+            .map_err(|error| self.blocked(HubError::Dispatch(error)))?;
+        let mut payloads: Vec<&[u8]> = Vec::with_capacity(2);
+        if let Some(payload) = registry_payload.as_deref() {
+            payloads.push(payload);
+        }
+        payloads.push(command_payload.as_slice());
+        let written = self.journal.append(&payloads);
+        self.committed(written.map(|_| ()))
+    }
+
+    /// Affida al log (D16) l'esito di un avvio, con controller, adapter,
+    /// progetto e sessione: mai il percorso né il prompt.
+    fn log_start(
+        &mut self,
+        start: &StartInProgress,
+        session: Option<&SessionId>,
+        outcome: &SessionStartOutcome,
+    ) {
+        let ids = SessionStartLog {
+            controller: start.controller_id.clone(),
+            adapter: start.adapter.clone(),
+            project: start.project_id.to_string(),
+            session: session.map(|session| session.to_string()),
+        };
+        let event = match outcome {
+            SessionStartOutcome::Started => Event::SessionStarted(ids),
+            SessionStartOutcome::Failed { .. } => Event::SessionStartFailed(ids),
+            SessionStartOutcome::OutcomeUnknown { .. } => Event::SessionStartUncertain(ids),
+        };
+        self.log_events.push(event);
+    }
+
+    /// Chiude come `outcomeUnknown` con `connectionLost` gli avvii in corso
+    /// su un'istanza il cui adapter è stato perso (N3): non avranno mai un
+    /// esito, e non se ne inventa uno.
+    fn close_starts_of(&mut self, instance: &str) -> Result<(), HubError> {
+        let pending: Vec<StartInProgress> = self
+            .starting
+            .values()
+            .filter(|start| start.instance == instance)
+            .cloned()
+            .collect();
+        for start in pending {
+            self.starting.remove(&start.operation_id);
+            let event = self
+                .commands
+                .mark_outcome_unknown(&start.command_id, UnknownOutcomeReason::ConnectionLost)
+                .map_err(HubError::Dispatch)?;
+            let written = command_dispatch::append(&mut self.journal, &event);
+            self.committed(written.map(|_| ()))?;
+            let uncertain = SessionStartOutcome::OutcomeUnknown {
+                reason: UnknownOutcomeReason::ConnectionLost,
+            };
+            self.log_start(&start, None, &uncertain);
         }
         Ok(())
     }
@@ -1842,6 +2488,44 @@ fn rejection(command_id: &CommandId, error: ProtocolError) -> CommandReceipt {
     }
 }
 
+/// Ricevuta di un rifiuto che l'hub decide prima di registrare un avvio (N3,
+/// AD-059): `invalidPayload`, `targetUnavailable`, `unsupportedCapability` o
+/// `rateLimited`, con il motivo redatto che distingue i casi.
+fn refused(
+    command_id: &CommandId,
+    code: ErrorCode,
+    detail: &'static str,
+    retryable: bool,
+) -> CommandReceipt {
+    rejection(
+        command_id,
+        ProtocolError::new(code, retryable).with_detail(detail),
+    )
+}
+
+/// Vero se il runtime del catalogo ha `startTask` efficace (N3, AD-059).
+fn has_start_task(runtime: &RuntimeRecord) -> bool {
+    runtime
+        .capabilities
+        .iter()
+        .any(|capability| capability.as_str() == START_TASK)
+}
+
+/// Accorcia un `projectList` finché sta in un messaggio, togliendo dal fondo
+/// e dichiarando `truncated` (N3, AD-059): con identificativi di 128 byte ed
+/// etichette di 256 caratteri, 64 voci possono superare i 64 KiB. Resta
+/// sempre almeno una voce, che da sola ci sta per i limiti del contratto.
+fn fit_project_list(mut list: ProjectList) -> ProjectList {
+    let budget = MAX_MESSAGE_BYTES - PROJECT_LIST_MARGIN;
+    while list.projects.len() > 1
+        && serde_json::to_vec(&list).is_ok_and(|bytes| bytes.len() > budget)
+    {
+        list.projects.pop();
+        list.truncated = true;
+    }
+    list
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1880,12 +2564,39 @@ mod tests {
         }
     }
 
-    /// Hub aperto su un journal reale, senza adapter.
-    fn hub_on_a_journal(root: &Path) -> Hub {
+    /// Journal aperto su una radice di prova.
+    fn journal_on(root: &Path) -> Journal {
         let verified = crate::platform::prepare_root(root).expect("radice verificata");
         let locked = crate::platform::lock(verified).expect("lock della radice");
-        let (journal, _) = Journal::open(locked.share()).expect("journal aperto");
-        Hub::open(journal, Vec::new(), HubOptions::default()).expect("hub aperto")
+        Journal::open(locked.share()).expect("journal aperto").0
+    }
+
+    /// Hub aperto su un journal reale, senza adapter.
+    fn hub_on_a_journal(root: &Path) -> Hub {
+        Hub::open(journal_on(root), Vec::new(), HubOptions::default()).expect("hub aperto")
+    }
+
+    /// Il `kind` di un evento del catalogo, come nel journal.
+    fn registry_kind(event: &crate::registry::RegistryEvent) -> String {
+        serde_json::to_value(event).expect("evento serializzabile")["kind"]
+            .as_str()
+            .expect("kind")
+            .to_owned()
+    }
+
+    /// Quante viste di una sessione compaiono nello snapshot del controller.
+    fn views_of(hub: &mut Hub, controller: &str, session: &str) -> usize {
+        hub.snapshot(controller)
+            .expect("snapshot")
+            .events
+            .iter()
+            .filter(|event| {
+                serde_json::from_str::<serde_json::Value>(&event.payload).is_ok_and(|document| {
+                    document["type"] == "sessionUpdate"
+                        && document["session"]["sessionId"] == session
+                })
+            })
+            .count()
     }
 
     #[test]
@@ -2038,6 +2749,157 @@ mod tests {
             body: Body::Controller(ControllerMessage::CommandReceipt(receipt)),
         };
         assert!(totum_contract::encode(&message).is_ok());
+    }
+
+    /// Una discovery dichiara la sessione nata prima che il risultato arrivi
+    /// (N3): il risultato chiude il comando con il `sessionId` di quella
+    /// sessione, non scrive alcun evento di catalogo, non ripubblica la vista e
+    /// non perde l'adapter.
+    #[test]
+    fn a_result_for_a_session_a_discovery_already_declared_closes_the_command_without_writing() {
+        use crate::adapter_host::{FakeDiscovery, HostState, fake_adapter_with};
+        use crate::administration::{Projects, resolve_directory};
+        use crate::controller_registry::ControllerGrants;
+        use crate::event_normalizer::{self, Decoded};
+        use crate::journal::Position;
+        use crate::lifecycle::AdapterLifecycle;
+        use totum_contract::surface_b::ControllerAction;
+        use totum_contract::surface_b::{CommandLookupOutcome, RiskClass, StartSession};
+        use totum_contract::surface_c::{
+            ProjectDescriptor, RuntimeInstance, RuntimeState, SessionMode,
+        };
+
+        // Il progetto dell'elenco è una cartella vera della piattaforma
+        // corrente, sorella della radice di stato.
+        let scratch = Scratch::new();
+        let folder = scratch.root().parent().expect("cartella").join("progetto");
+        std::fs::create_dir(&folder).expect("cartella di prova");
+        let project = resolve_directory(folder.to_str().expect("percorso UTF-8"), Some("Prova"))
+            .expect("progetto dell'elenco");
+        let mut projects = Projects::empty();
+        projects.add(project.clone()).expect("elenco");
+        let mut hub = Hub::open(
+            journal_on(&scratch.root()),
+            Vec::new(),
+            HubOptions {
+                projects,
+                ..HubOptions::default()
+            },
+        )
+        .expect("hub aperto");
+        let capabilities: Vec<totum_contract::ids::CapabilityId> = ["readStatus", "startTask"]
+            .iter()
+            .map(|name| name.parse().expect("capability"))
+            .collect();
+        let discovery = FakeDiscovery {
+            runtimes: vec![RuntimeInstance {
+                runtime_id: "rt.one".parse().expect("runtime"),
+                product_id: "reference".parse().expect("prodotto"),
+                technical_surface_id: "synthetic".parse().expect("superficie"),
+                runtime_version: "0.1.0".to_owned(),
+                state: RuntimeState::Available,
+                declared_capabilities: capabilities.clone(),
+            }],
+            projects: vec![ProjectDescriptor {
+                project_id: "proj.one".parse().expect("progetto"),
+                label: None,
+            }],
+            sessions: Vec::new(),
+        };
+        let (host, _peer) = fake_adapter_with("ref.start", capabilities, discovery);
+        let lifecycle = AdapterLifecycle::started(host).expect("adapter di prova avviato");
+        hub.add_started_adapter("ref".to_owned(), lifecycle)
+            .expect("adapter installato");
+        assert_eq!(hub.rediscover("ref").expect("discovery"), 0);
+        let mut grants = ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]);
+        grants.actions.insert(ControllerAction::StartSession);
+        hub.register_controller("controller-1", grants)
+            .expect("controller registrato");
+        assert_eq!(
+            hub.list_projects("controller-1")
+                .expect("elenco")
+                .projects
+                .len(),
+            1,
+            "l'adapter di prova può avviare `reference`"
+        );
+
+        // L'avvio è consegnato; l'esito resta nella coda dell'host, dove la
+        // lettura che segue la discovery lo trova e lo parcheggia.
+        let start = StartSession {
+            command_id: "cmd.start-1".parse().expect("comando"),
+            product_id: "reference".parse().expect("prodotto"),
+            project_id: project.project_id.parse().expect("progetto"),
+            prompt: "Spiega cosa cambia".to_owned(),
+            confirmed: true,
+            expires_at_unix_ms: None,
+        };
+        let receipt = hub.start_session("controller-1", start).expect("avvio");
+        assert_eq!(receipt.state, CommandState::Dispatched, "{receipt:?}");
+        assert_eq!(hub.rediscover("ref").expect("discovery"), 1);
+        // La discovery ha già creato la sessione: è la prima del catalogo,
+        // perché quello dell'adapter di prova non ne dichiarava alcuna.
+        let declared_id = hub
+            .session_for_provider("ref.start", "sess.started.1")
+            .expect("la discovery ha dichiarato la sessione nata")
+            .id
+            .as_str()
+            .to_owned();
+        assert_eq!(declared_id, "totum.session.1");
+        assert_eq!(
+            views_of(&mut hub, "controller-1", &declared_id),
+            1,
+            "la discovery ha pubblicato la vista"
+        );
+        // Il risultato parcheggiato è stato letto e applicato dalla lettura
+        // che chiude la discovery: nulla resta in coda.
+        assert_eq!(hub.pump(Duration::ZERO).expect("lettura"), 0);
+
+        // Il comando è concluso con l'identificatore della sessione che la
+        // discovery aveva già dichiarato; la vista non è ripubblicata.
+        let receipt = match hub.lookup(&"cmd.start-1".parse().expect("comando")).result {
+            CommandLookupOutcome::Found { receipt } => receipt,
+            CommandLookupOutcome::NotFound => panic!("comando registrato"),
+        };
+        assert_eq!(receipt.state, CommandState::Succeeded, "{receipt:?}");
+        assert_eq!(
+            receipt.session_id.as_ref().map(|id| id.as_str()),
+            Some(declared_id.as_str())
+        );
+        assert_eq!(views_of(&mut hub, "controller-1", &declared_id), 1);
+        let record = hub
+            .session_for_provider("ref.start", "sess.started.1")
+            .expect("sessione nel catalogo")
+            .clone();
+        assert_eq!(record.project_id, project.project_id);
+        assert_eq!(record.mode, SessionMode::Managed);
+        assert_eq!(hub.adapter_state("ref"), Some(HostState::Ready));
+        assert_eq!(hub.suspension("ref.start"), None);
+
+        // Nel catalogo soltanto discovery: la sessione l'ha creata la
+        // discovery e il risultato non ha scritto nulla.
+        let journal = hub.close().expect("hub chiuso");
+        let stats = journal.statistics().expect("statistiche");
+        let mut position = Position::new(stats.epoch, stats.floor);
+        let mut kinds = Vec::new();
+        while position.seq < stats.high_water {
+            let page = journal.read_from(position, 16).expect("pagina");
+            assert!(
+                !page.events.is_empty(),
+                "una pagina sotto l'high-water non è vuota"
+            );
+            for event in &page.events {
+                if let Ok(Decoded::Event(event)) = event_normalizer::decode(&event.payload) {
+                    kinds.push(registry_kind(&event));
+                }
+                position.seq = event.sequence;
+            }
+        }
+        assert_eq!(
+            kinds,
+            ["discovery", "discovery"],
+            "nessun evento `sessionDeclared`"
+        );
     }
 
     #[test]

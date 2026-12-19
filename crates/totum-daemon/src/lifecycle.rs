@@ -133,6 +133,14 @@ impl AdapterLifecycle {
         self.identity.as_ref()
     }
 
+    /// Capability dichiarate dall'adapter nell'hello della generazione
+    /// corrente: sono quelle che il catalogo usa come primo livello
+    /// dell'intersezione anche per una sessione appresa da un risultato di
+    /// avvio (N3, AD-059).
+    pub fn capabilities(&self) -> &[CapabilityId] {
+        &self.capabilities
+    }
+
     pub fn state(&self) -> HostState {
         self.host.state()
     }

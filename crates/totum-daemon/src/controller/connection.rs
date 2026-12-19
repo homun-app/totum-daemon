@@ -10,7 +10,8 @@
 //! La conversazione:
 //!
 //! - il primo messaggio deve essere `streamOpen`; poi `streamOpen`,
-//!   `commandSubmit` e `commandLookup`;
+//!   `commandSubmit`, `commandLookup` e, da N3 (AD-059), `startSession` e
+//!   `listProjects`;
 //! - un frame vuoto, oltre il limite, troncato, un documento che il contratto
 //!   rifiuta o un messaggio che la conversazione non ammette chiudono la
 //!   connessione senza risposta;
@@ -180,6 +181,13 @@ fn read_loop(
             (true, Body::Controller(ControllerMessage::CommandSubmit(submit))) => {
                 Request::Submit { conn, submit }
             }
+            (true, Body::Controller(ControllerMessage::StartSession(start))) => {
+                Request::Start { conn, start }
+            }
+            (true, Body::Controller(ControllerMessage::ListProjects(_))) => Request::Projects {
+                conn,
+                request: message.envelope.message_id,
+            },
             (true, Body::Controller(ControllerMessage::CommandLookup(lookup))) => {
                 Request::Lookup { conn, lookup }
             }
