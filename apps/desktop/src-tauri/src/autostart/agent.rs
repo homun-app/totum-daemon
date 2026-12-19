@@ -798,10 +798,10 @@ mod tests {
         assert_eq!(PLIST, format!("{LABEL}.plist"));
         assert_eq!(LEGACY_FILE, "app.homun.totum.daemon.plist");
         assert_ne!(PLIST, LEGACY_FILE);
-        assert_eq!(
-            PROGRAM,
-            format!("Contents/MacOS/{}", crate::daemon::DAEMON_FILE_NAME)
-        );
+        // Il binario è quello che DA2 cerca accanto all'applicazione. Su
+        // Windows il nome porta `.exe`, che nel pacchetto di macOS non c'è.
+        let daemon = crate::daemon::DAEMON_FILE_NAME.trim_end_matches(".exe");
+        assert_eq!(PROGRAM, format!("Contents/MacOS/{daemon}"));
         // Quel tanto di XML che si legge: la dichiarazione in testa, una
         // radice chiusa alla fine e nessuna riga vuota dopo.
         assert!(document.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));

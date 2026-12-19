@@ -5,9 +5,12 @@
 //! sue prove, l'applicazione in un file `totum.desktop` di prova — e su macOS
 //! `SMAppService` non viene mai chiamato. Lo stato combinato e le categorie
 //! degli errori sono puri e provati su ogni sistema; i flussi con i file veri
-//! girano sui sistemi Unix, dove sta il codice dei due meccanismi.
+//! girano sui sistemi Unix, dove sta il codice dei due meccanismi. Con loro
+//! gira la prova dell'interruttore sulle registrazioni finte: lo costruisce
+//! con `Autostart::new`, che nelle prove esiste soltanto lì.
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,9 +19,11 @@ use totum_daemon::autostart::AutostartError;
 use totum_daemon::platform::PlatformError;
 
 use super::{
-    AskedDaemon, Autostart, AutostartView, DaemonControl, Error, NoDaemon, Part, PartView,
-    Registration, Unavailable, combine,
+    AskedDaemon, AutostartView, DaemonControl, Error, NoDaemon, Part, PartView, Unavailable,
+    combine,
 };
+#[cfg(unix)]
+use super::{Autostart, Registration};
 use crate::daemon::{CommandError, DaemonError, ErrorKind};
 
 fn registered(program: &str) -> Result<Part, Error> {
@@ -359,6 +364,7 @@ fn every_error_takes_its_category_and_its_diagnosis() {
 
 /// Una registrazione che ricorda ciò che le si chiede: se il daemon le è
 /// stato passato, e che cosa le è stato fatto.
+#[cfg(unix)]
 struct Probe {
     shared: Arc<Log>,
     /// Il cambio della registrazione non riesce.
@@ -367,12 +373,14 @@ struct Probe {
     stops: bool,
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Log {
     changes: Mutex<Vec<(bool, bool)>>,
     calls: Mutex<Vec<&'static str>>,
 }
 
+#[cfg(unix)]
 impl Probe {
     fn new(shared: Arc<Log>, refuse: bool) -> Self {
         Self {
@@ -395,6 +403,7 @@ impl Probe {
     }
 }
 
+#[cfg(unix)]
 impl Registration for Probe {
     fn status(&self) -> Result<Part, Error> {
         Ok(Part::Absent)
@@ -431,6 +440,10 @@ impl Registration for Probe {
     }
 }
 
+/// Sui sistemi Unix, come i flussi: l'interruttore nasce da `Autostart::new`,
+/// che nelle prove esiste soltanto lì. Su Windows, senza la prova, non restano
+/// né `Probe` e `Log` né i loro import.
+#[cfg(unix)]
 #[test]
 fn the_switch_hands_the_daemon_to_the_daemon_registration_when_it_changes() {
     let daemon_log = Arc::new(Log::default());
