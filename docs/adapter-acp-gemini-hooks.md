@@ -48,7 +48,7 @@ Regole (sul modello di `totum-adapter-claude-code/src/hook.rs`):
    scrittura con 200 ms ciascuna, termine complessivo entro 1 s. Nessuna
    attesa di risposta.
 3. **Minimizzazione**: inoltra soltanto `event`, `sessionId` (`session_id`),
-   `cwd`, `pid` del processo padre (il processo `gemini`), e per
+   `cwd`, `pid` del processo `gemini` della sessione e, per
    `Notification` il solo `notification_type`, per `SessionStart` il solo
    `source`, per `SessionEnd` il solo `reason`. Non copia mai `prompt`,
    `prompt_response`, `tool_input`, `tool_response`, `message`, `details`,
@@ -139,11 +139,17 @@ più dichiarata.
   già autorizzato riporta `working` mentre un altro aspetta ancora la conferma
   dell'utente nel terminale; se quell'ultimo è rifiutato, lo stato resta
   `approval` fino all'evento che segue.
-- Il `pid` è il padre dell'hook perché Gemini CLI esegue il comando con
-  `/bin/sh -c` e la `sh` di macOS e di Linux sostituisce se stessa con un
-  comando semplice. Se una versione futura di Gemini CLI passasse da una shell
-  che resta viva, il controllo sulla vita del `pid` vedrebbe un processo già
-  terminato: la prova dal vivo è il controllo da ripetere a ogni versione.
+- Il `pid` è il processo `gemini` della sessione. Gemini CLI esegue il
+  comando con `/bin/sh -c`: la `sh` di macOS sostituisce se stessa con un
+  comando semplice e il padre dell'hook è quel processo; su Linux non è detto
+  — Debian e Ubuntu applicano a `dash` una correzione che disattiva quella
+  sostituzione —, quindi l'hook risale da `/proc` la catena delle shell a cui
+  è stato affidato un comando (`<shell> -c …`, che terminano insieme a lui) e
+  nomina il primo antenato che non lo è. Sugli altri sistemi vale il padre: se
+  una versione futura di Gemini CLI — o un comando dell'estensione scritto a
+  mano con più di un comando — mettesse una shell fra l'hook e `gemini`, il
+  controllo sulla vita vedrebbe un processo già terminato; la prova dal vivo
+  è il controllo da ripetere a ogni versione.
 - Un processo che resta uno zombie perché il padre non lo raccoglie risulta
   vivo; un PID riutilizzato da un altro processo entro l'intervallo di controllo
   anche.
@@ -198,8 +204,10 @@ Tre cose lette nel codice di Gemini CLI e valevoli per chi installa:
   cornici non valide che l'adapter scarta; tabella degli stati.
 - `hook_socket.rs`, `frames.rs`, `native.rs` (unitarie): apertura protetta,
   sostituzione del solo socket, rimozione con la guardia, cornici servite in
-  ordine e scarti, scadenza e limiti di lettura, UID del peer locale, vita di
-  un processo.
+  ordine e scarti, scadenza e limiti di lettura, UID del peer locale, vita
+  di un processo, riconoscimento in `/proc` di una shell a cui è stato
+  affidato un comando e risalita degli antenati fino al processo che tiene
+  viva la sessione.
 - `extension.rs` (unitarie): JSON valido, sette gruppi con un hook ciascuno,
   percorsi con spazi, `$` e apici quotati per la shell — verificati con
   `/bin/sh` —, modi di file e cartelle, riscrittura identica a sé stessa,
@@ -215,27 +223,31 @@ Tre cose lette nel codice di Gemini CLI e valevoli per chi installa:
 - `ids.rs` (unitarie): un testo lungo tiene l'inizio, `…` e la coda — 190 e
   65 caratteri su 256, come l'adapter di Claude Code — e si taglia fra un
   carattere e l'altro.
-- Integrazione `tests/gemini_hooks.rs` (solo Unix), undici prove: adapter reale
-  con `--hook-socket` in una directory temporanea ed eseguibile
-  `totum-gemini-hook` reale; l'estensione composta, eseguita da `/bin/sh -c`
-  come fa Gemini CLI con un eseguibile e un socket che hanno spazi e `$` nel
-  percorso, guida la sequenza `SessionStart` → `BeforeAgent` → `Notification`
-  → `AfterTool` → `AfterAgent` → `SessionEnd` con gli stati attesi sulla
-  superficie C; segnali fuori dalla radice ignorati; segnali con il `pid` del
-  figlio ACP ignorati; una sessione elencata dall'agente e vista dal terminale
-  è un solo descrittore, non si collega all'agente e rifiuta le operazioni; un
-  processo terminato senza `SessionEnd` esce dalla discovery; cornici non
-  valide e una connessione muta non fermano l'adapter; l'eseguibile dell'hook
-  esce sempre con 0 e `{}` entro 1 s; socket protetto, rimosso all'uscita e
-  rifiutato con uscita 2 quando non si apre; la perdita dell'agente lascia
-  intatte le sessioni osservate, con il runtime `degraded` e le sessioni ACP
-  non più dichiarate né disponibili; un agente che non parte e uno che
-  termina prima di completare l'handshake non fermano l'adapter — salute
-  `degraded` col motivo, nessuna sessione ACP, socket al servizio e segnali
-  degli hook che arrivano comunque —; con un agente senza `session/list` —
-  Gemini CLI oggi — la discovery dichiara le sole sessioni osservate e la
-  salute del runtime lo dice. Il peer di un altro account non è provabile in
-  CI e resta alle prove TB-08.
+- Integrazione `tests/gemini_hooks.rs` (solo Unix), tredici prove — una
+  soltanto su Linux —: adapter reale con `--hook-socket` in una directory
+  temporanea ed eseguibile `totum-gemini-hook` reale; l'estensione composta,
+  eseguita da `/bin/sh -c` come fa Gemini CLI con un eseguibile e un socket
+  che hanno spazi e `$` nel percorso, guida la sequenza `SessionStart` →
+  `BeforeAgent` → `Notification` → `AfterTool` → `AfterAgent` → `SessionEnd`
+  con gli stati attesi sulla superficie C; segnali fuori dalla radice
+  ignorati; segnali con il `pid` del figlio ACP ignorati; una sessione
+  elencata dall'agente e vista dal terminale è un solo descrittore, non si
+  collega all'agente e rifiuta le operazioni; un processo terminato senza
+  `SessionEnd` esce dalla discovery; cornici non valide e una connessione
+  muta non fermano l'adapter; l'eseguibile dell'hook esce sempre con 0 e `{}`
+  entro 1 s; socket protetto, rimosso all'uscita e rifiutato con uscita 2
+  quando non si apre; la perdita dell'agente lascia intatte le sessioni
+  osservate, con il runtime `degraded` e le sessioni ACP non più dichiarate
+  né disponibili; un agente che non parte e uno che termina prima di
+  completare l'handshake non fermano l'adapter — salute `degraded` col
+  motivo, nessuna sessione ACP, socket al servizio e segnali degli hook che
+  arrivano comunque —; con un agente senza `session/list` — Gemini CLI oggi —
+  la discovery dichiara le sole sessioni osservate e la salute del runtime lo
+  dice; una sessione osservata dalla shell resta dichiarata oltre il
+  controllo periodico sulla vita del suo processo, che è ciò che ha eseguito
+  la shell e non la shell stessa, e su Linux una shell che attende la fine
+  dell'hook non diventa il processo della sessione. Il peer di un altro
+  account non è provabile in CI e resta alle prove TB-08.
 - Prova dal vivo `#[ignore]` in `tests/gemini_hooks.rs`: Gemini CLI reale con
   l'estensione collegata in un `HOME` temporaneo, con
   `TOTUM_GEMINI_HOOKS_LIVE=1` e `TOTUM_GEMINI_CLI`; usa il modello e la rete,
@@ -318,3 +330,21 @@ aggiungono o cambiano qualcosa, con il perché.
     annuncia `session/list` e `--hook-socket` è presente, l'adapter dice che
     la discovery contiene le sole sessioni osservate dal terminale. Senza
     `--hook-socket` il testo non cambia.
+12. **Il `pid` è il processo `gemini`, non il padre dell'hook.** La regola 3
+    diceva «`pid` del processo padre», dando per scontato che `sh -c`
+    sostituisca se stessa col comando: è così su macOS e nella `dash` a
+    monte, ma Debian e Ubuntu applicano a `dash` una correzione del 2011 che
+    disattiva quella sostituzione, quindi il padre dell'hook è una shell che
+    esce appena l'hook è finito. Con quel `pid` il controllo sulla vita
+    toglieva ogni sessione osservata entro due secondi dall'ultimo segnale —
+    su Ubuntu in CI le prove che dichiarano una seconda sessione subito dopo
+    la fine della prima fallivano quando il controllo periodico cadeva fra
+    l'avviso e la discovery —, e gli hook del figlio `gemini --acp` non
+    sarebbero stati riconosciuti dal PID. Su Linux l'hook risale quindi da
+    `/proc` la catena degli antenati — `cmdline` per riconoscere
+    `<shell> -c …`, `status` per il padre — e nomina il primo che non sia una
+    shell a cui è stato affidato un comando; la lettura avviene mentre l'hook
+    è in esecuzione e quella shell lo attende. Nessun codice `unsafe` nuovo e
+    nessun contenuto che attraversi il socket: di `/proc` si legge il solo
+    nome della shell e il `PPid`. Sugli altri sistemi resta il padre
+    dell'hook: è il limite dichiarato sopra.

@@ -74,7 +74,10 @@ servono; l'hook è il binario `totum-gemini-hook`, che inoltra all'adapter sul
 socket dato con `--hook-socket` un segnale minimo — evento, `sessionId`,
 `cwd`, PID del processo `gemini` — e risponde sempre `{}` con uscita 0, entro
 1 s: un guasto di Totum non può bloccare Gemini né decidere per lui. Nessun
-contenuto attraversa il socket.
+contenuto attraversa il socket. Su Linux il PID è il primo antenato dell'hook
+che non sia la shell `sh -c` che lo ha eseguito, letto da `/proc`: su Debian e
+su Ubuntu `/bin/sh` esegue il comando in un figlio e termina insieme
+all'hook.
 
 | Evento | Stato della sessione |
 |---|---|

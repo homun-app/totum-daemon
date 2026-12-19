@@ -16,11 +16,14 @@
 //!    proseguire, quindi l'hook non può mai attendere una risposta: consegna
 //!    il segnale ed esce;
 //! 3. **minimizzazione.** Inoltra soltanto `event`, `sessionId`, `cwd`, il
-//!    `pid` del processo padre — il processo `gemini` della sessione — e, per
-//!    il solo evento che lo porta, `notification_type` di `Notification`,
-//!    `source` di `SessionStart` o `reason` di `SessionEnd`. Non copia mai
-//!    `prompt`, `prompt_response`, `tool_input`, `tool_response`, `message`,
-//!    `details`, `transcript_path`, `mcp_context` né `tool_name`;
+//!    `pid` del processo `gemini` della sessione — il padre dell'hook, oppure
+//!    su Linux il primo dei suoi antenati che non sia la shell `sh -c` che ha
+//!    eseguito l'hook, perché termina insieme a lui
+//!    ([`crate::native::session_pid`]) — e, per il solo evento che lo porta,
+//!    `notification_type` di `Notification`, `source` di `SessionStart` o
+//!    `reason` di `SessionEnd`. Non copia mai `prompt`, `prompt_response`,
+//!    `tool_input`, `tool_response`, `message`, `details`, `transcript_path`,
+//!    `mcp_context` né `tool_name`;
 //! 4. un payload senza `hook_event_name`, `session_id` o `cwd` di tipo stringa
 //!    non produce alcuna cornice;
 //! 5. **cornice.** Quattro byte big-endian di lunghezza e un oggetto JSON con
@@ -107,7 +110,9 @@ where
     let Some(payload) = read_stdin(payload, deadline.clamp(STDIN_BUDGET)) else {
         return;
     };
-    let Some(frame) = build(&payload, native::parent_pid()) else {
+    // La shell che ha eseguito l'hook è viva e lo attende: è il momento per
+    // risalire fino al processo della sessione.
+    let Some(frame) = build(&payload, native::session_pid()) else {
         return;
     };
     let Some(body) = frame.encode() else {
@@ -744,7 +749,8 @@ mod tests {
     fn execute_delivers_a_frame_that_the_adapter_reader_decodes() {
         let (dir, listener) = temp_listener("deliver");
         let socket = dir.join("h.sock");
-        // Il pid della cornice è quello del padre di questo processo.
+        // Il pid della cornice è quello del processo che tiene viva la
+        // sessione: qui il padre di questo processo.
         execute(args(&socket), from(payload(NOTIFICATION).to_string()));
         let (mut stream, _) = listener.accept().expect("connessione");
         assert_eq!(
@@ -753,7 +759,7 @@ mod tests {
                 SignalFrame::new(
                     NOTIFICATION,
                     S1,
-                    native::parent_pid(),
+                    native::session_pid(),
                     "/t/root",
                     Some(TOOL_PERMISSION)
                 )

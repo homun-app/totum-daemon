@@ -540,7 +540,55 @@ fn document_error(error: serde_json::Error) -> AdminError {
 mod tests {
     use super::*;
 
-    const CANONICAL: &str = "/Users/x/totum-daemon";
+    /// Un percorso di prova della piattaforma: su Unix sotto la radice, su
+    /// Windows sotto l'unità `C:`. La forma canonica si valuta con `Path`,
+    /// che riconosce come assoluto soltanto ciò che lo è per il file system
+    /// corrente — un percorso Unix non passa su Windows e uno di Windows non
+    /// passa su Unix —, come i percorsi che `resolve_directory` registra.
+    fn sample(parts: &[&str]) -> String {
+        let joined = parts.join(std::path::MAIN_SEPARATOR_STR);
+        #[cfg(not(windows))]
+        {
+            format!("/{joined}")
+        }
+        #[cfg(windows)]
+        {
+            format!("C:\\{joined}")
+        }
+    }
+
+    /// La cartella di prova: `totum-daemon` sotto `Users/x`.
+    fn canonical() -> String {
+        sample(&["Users", "x", "totum-daemon"])
+    }
+
+    fn other() -> String {
+        sample(&["Users", "x", "altro"])
+    }
+
+    /// Il percorso come lo scrive il documento JSON: su Windows ogni
+    /// separatore diventa `\\`.
+    fn quoted(path: &str) -> String {
+        serde_json::Value::String(path.to_owned()).to_string()
+    }
+
+    /// Come `sample`, con due separatori fra la prima e la seconda
+    /// componente: `Path` li considera uno solo, ma l'identificativo nasce
+    /// dal testo.
+    fn with_double_separator(parts: &[&str]) -> String {
+        let (first, rest) = parts.split_first().expect("una componente");
+        let head = sample(std::slice::from_ref(first));
+        format!(
+            "{head}{sep}{sep}{}",
+            rest.join(std::path::MAIN_SEPARATOR_STR),
+            sep = std::path::MAIN_SEPARATOR
+        )
+    }
+
+    /// Come `sample`, con un separatore finale.
+    fn with_trailing_separator(parts: &[&str]) -> String {
+        format!("{}{}", sample(parts), std::path::MAIN_SEPARATOR)
+    }
 
     fn entry(project_id: &str, path: &str, label: Option<&str>) -> Project {
         Project {
@@ -552,38 +600,47 @@ mod tests {
 
     #[test]
     fn the_identifier_is_the_first_eight_digest_bytes_of_the_path() {
-        let digest = Sha256::digest(CANONICAL.as_bytes());
+        let canonical = canonical();
+        let digest = Sha256::digest(canonical.as_bytes());
         let mut expected = String::from("prj.");
         for byte in &digest[..8] {
             expected.push_str(&format!("{byte:02x}"));
         }
-        assert_eq!(project_id_for(CANONICAL), expected);
+        assert_eq!(project_id_for(&canonical), expected);
         assert!(is_project_id(&expected));
         assert!(!is_project_id("prj.0123456789ABCDEF"), "maiuscole");
         assert!(!is_project_id("prj.0123456789abcde"), "cifra in meno");
         assert!(!is_project_id("prj.0123456789abcdef0"), "cifra in più");
         assert!(!is_project_id("proj.0123456789abcdef"), "prefisso");
         assert!(!is_project_id(""));
-        assert_ne!(project_id_for("/Users/x/altro"), expected);
+        assert_ne!(project_id_for(&other()), expected);
     }
 
     #[test]
     fn a_project_is_coherent_and_its_label_defaults_to_the_folder_name() {
-        let id = project_id_for(CANONICAL);
-        let project = Project::new(id.clone(), CANONICAL.to_owned(), None).expect("voce");
+        let canonical = canonical();
+        let other = other();
+        let id = project_id_for(&canonical);
+        let project = Project::new(id.clone(), canonical.clone(), None).expect("voce");
         assert_eq!(project.label(), "totum-daemon");
         let labelled =
-            Project::new(id.clone(), CANONICAL.to_owned(), Some("Totum".to_owned())).expect("voce");
+            Project::new(id.clone(), canonical.clone(), Some("Totum".to_owned())).expect("voce");
         assert_eq!(labelled.label(), "Totum");
 
+        let parts = ["Users", "x", "totum-daemon"];
+        let with_parent = sample(&["Users", "x", "..", "x", "totum-daemon"]);
+        let doubled = with_double_separator(&parts);
+        let trailing = with_trailing_separator(&parts);
+        let unpresentable = sample(&["Users", "x", "a\nb"]);
+        let root_path = sample(&[]);
         for (what, refused) in [
             (
                 "identificativo di un altro percorso",
-                entry(&project_id_for("/Users/x/altro"), CANONICAL, None),
+                entry(&project_id_for(&other), &canonical, None),
             ),
             (
                 "identificativo fuori formato",
-                entry("prj.X", CANONICAL, None),
+                entry("prj.X", &canonical, None),
             ),
             (
                 "percorso relativo",
@@ -591,41 +648,29 @@ mod tests {
             ),
             (
                 "percorso con `..`",
-                entry(
-                    &project_id_for("/Users/x/../x/totum-daemon"),
-                    "/Users/x/../x/totum-daemon",
-                    None,
-                ),
+                entry(&project_id_for(&with_parent), &with_parent, None),
             ),
             (
                 "separatore doppio",
-                entry(
-                    &project_id_for("/Users//x/totum-daemon"),
-                    "/Users//x/totum-daemon",
-                    None,
-                ),
+                entry(&project_id_for(&doubled), &doubled, None),
             ),
             (
                 "separatore finale",
-                entry(
-                    &project_id_for("/Users/x/totum-daemon/"),
-                    "/Users/x/totum-daemon/",
-                    None,
-                ),
+                entry(&project_id_for(&trailing), &trailing, None),
             ),
             ("percorso vuoto", entry(&project_id_for(""), "", None)),
-            ("etichetta vuota", entry(&id, CANONICAL, Some(""))),
+            ("etichetta vuota", entry(&id, &canonical, Some(""))),
             (
                 "etichetta oltre il limite",
-                entry(&id, CANONICAL, Some(&"a".repeat(257))),
+                entry(&id, &canonical, Some(&"a".repeat(257))),
             ),
             (
                 "etichetta con controlli",
-                entry(&id, CANONICAL, Some("Totum\n")),
+                entry(&id, &canonical, Some("Totum\n")),
             ),
             (
                 "cartella il cui nome non è un'etichetta",
-                entry(&project_id_for("/Users/x/a\nb"), "/Users/x/a\nb", None),
+                entry(&project_id_for(&unpresentable), &unpresentable, None),
             ),
         ] {
             assert!(
@@ -638,21 +683,24 @@ mod tests {
         }
         // Una cartella dal nome impossibile si registra soltanto con un'etichetta.
         Project::new(
-            project_id_for("/Users/x/a\nb"),
-            "/Users/x/a\nb".to_owned(),
+            project_id_for(&unpresentable),
+            unpresentable,
             Some("Leggibile".to_owned()),
         )
         .expect("etichetta esplicita");
         // Una radice non ha nome di cartella: l'etichetta è il percorso.
-        let root = Project::new(project_id_for("/"), "/".to_owned(), None).expect("radice");
-        assert_eq!(root.label(), "/");
+        let root =
+            Project::new(project_id_for(&root_path), root_path.clone(), None).expect("radice");
+        assert_eq!(root.label(), root_path);
     }
 
     #[test]
     fn the_same_folder_twice_changes_nothing_and_a_taken_identifier_is_refused() {
-        let id = project_id_for(CANONICAL);
+        let canonical = canonical();
+        let other = other();
+        let id = project_id_for(&canonical);
         let project =
-            Project::new(id.clone(), CANONICAL.to_owned(), Some("Totum".to_owned())).expect("voce");
+            Project::new(id.clone(), canonical.clone(), Some("Totum".to_owned())).expect("voce");
         let mut projects = Projects::empty();
         assert_eq!(projects.revision(), 0);
 
@@ -666,7 +714,7 @@ mod tests {
 
         // La stessa cartella, anche con un'altra etichetta, non cambia nulla.
         let relabelled =
-            Project::new(id.clone(), CANONICAL.to_owned(), Some("Altro".to_owned())).expect("voce");
+            Project::new(id.clone(), canonical.clone(), Some("Altro".to_owned())).expect("voce");
         let again = projects.add(relabelled).expect("identica");
         assert!(!again.changed);
         assert_eq!(again.revision, 1);
@@ -675,8 +723,7 @@ mod tests {
         // Una voce con l'identificativo di un'altra cartella — per esempio
         // dopo una collisione dell'impronta — è rifiutata e l'elenco resta
         // com'era.
-        let other = "/Users/x/altro";
-        projects.entries[0].path = other.to_owned();
+        projects.entries[0].path = other.clone();
         let before = projects.clone();
         let taken = projects
             .add(project.clone())
@@ -686,7 +733,7 @@ mod tests {
             "{taken}"
         );
         assert_eq!(projects, before);
-        projects.entries[0].path = CANONICAL.to_owned();
+        projects.entries[0].path = canonical.clone();
 
         // Togliere avanza la revisione; togliere ciò che non c'è non cambia
         // nulla; un identificativo fuori formato è rifiutato.
@@ -714,7 +761,7 @@ mod tests {
     fn the_list_is_sorted_by_identifier_and_holds_at_most_the_limit() {
         let mut projects = Projects::empty();
         for index in 0..MAX_PROJECTS {
-            let path = format!("/Users/x/p{index:03}");
+            let path = sample(&["Users", "x", &format!("p{index:03}")]);
             let project = Project::new(project_id_for(&path), path, None).expect("voce");
             projects.add(project).expect("aggiunta");
         }
@@ -728,9 +775,9 @@ mod tests {
         assert_eq!(ids, sorted);
         assert_eq!(projects.revision(), MAX_PROJECTS as u64);
 
-        let overflow = "/Users/x/overflow";
+        let overflow = sample(&["Users", "x", "overflow"]);
         let refused = projects
-            .add(Project::new(project_id_for(overflow), overflow.to_owned(), None).expect("voce"))
+            .add(Project::new(project_id_for(&overflow), overflow.clone(), None).expect("voce"))
             .expect_err("oltre il limite");
         assert!(
             matches!(&refused, AdminError::Projects { detail } if detail.contains("64")),
@@ -739,23 +786,25 @@ mod tests {
         assert_eq!(projects.entries().len(), MAX_PROJECTS);
         projects.remove(&ids[0]).expect("rimozione");
         projects
-            .add(Project::new(project_id_for(overflow), overflow.to_owned(), None).expect("voce"))
+            .add(Project::new(project_id_for(&overflow), overflow, None).expect("voce"))
             .expect("c'è di nuovo posto");
         assert_eq!(projects.entries().len(), MAX_PROJECTS);
     }
 
     #[test]
     fn the_document_round_trips_omits_an_absent_label_and_is_strict() {
-        let id = project_id_for(CANONICAL);
+        let canonical = canonical();
+        let other = other();
+        let id = project_id_for(&canonical);
         let mut projects = Projects::empty();
         projects
-            .add(Project::new(id.clone(), CANONICAL.to_owned(), None).expect("voce"))
+            .add(Project::new(id.clone(), canonical.clone(), None).expect("voce"))
             .expect("aggiunta");
         projects
             .add(
                 Project::new(
-                    project_id_for("/Users/x/altro"),
-                    "/Users/x/altro".to_owned(),
+                    project_id_for(&other),
+                    other.clone(),
                     Some("Altro cartella".to_owned()),
                 )
                 .expect("voce"),
@@ -765,13 +814,18 @@ mod tests {
         let document = String::from_utf8(bytes.clone()).expect("UTF-8");
         // Le voci sono in ordine di identificativo, l'etichetta assente non si
         // scrive e c'è un solo a capo finale.
-        let plain = format!(
-            "{{\"projectId\":\"{}\",\"path\":\"{CANONICAL}\"}}",
-            project_id_for(CANONICAL)
-        );
+        let document_entry = |project: &str| {
+            format!(
+                "{{\"projectId\":\"{}\",\"path\":{}}}",
+                project_id_for(project),
+                quoted(project)
+            )
+        };
+        let plain = document_entry(&canonical);
         let labelled = format!(
-            "{{\"projectId\":\"{}\",\"path\":\"/Users/x/altro\",\"label\":\"Altro cartella\"}}",
-            project_id_for("/Users/x/altro")
+            "{{\"projectId\":\"{}\",\"path\":{},\"label\":\"Altro cartella\"}}",
+            project_id_for(&other),
+            quoted(&other)
         );
         let (first, second) = if plain < labelled {
             (plain.as_str(), labelled.as_str())
@@ -784,12 +838,10 @@ mod tests {
         );
         assert_eq!(parse(&bytes).expect("rilettura"), projects);
 
-        let entry = |project: &str| {
-            format!(
-                "{{\"projectId\":\"{}\",\"path\":\"{project}\"}}",
-                project_id_for(project)
-            )
-        };
+        let listed = (0..=MAX_PROJECTS)
+            .map(|index| document_entry(&sample(&["Users", "x", &format!("p{index:03}")])))
+            .collect::<Vec<_>>()
+            .join(",");
         for (what, document) in [
             (
                 "schema futuro",
@@ -807,8 +859,10 @@ mod tests {
             (
                 "campo sconosciuto in una voce",
                 format!(
-                    r#"{{"schemaVersion":1,"revision":1,"projects":[{{"projectId":"{}","path":"{CANONICAL}","cwd":"/Users/x"}}]}}"#,
-                    project_id_for(CANONICAL)
+                    r#"{{"schemaVersion":1,"revision":1,"projects":[{{"projectId":"{}","path":{},"cwd":{}}}]}}"#,
+                    project_id_for(&canonical),
+                    quoted(&canonical),
+                    quoted(&sample(&["Users", "x"]))
                 ),
             ),
             (
@@ -817,19 +871,7 @@ mod tests {
             ),
             (
                 "oltre il limite",
-                format!(
-                    r#"{{"schemaVersion":1,"revision":1,"projects":[{}]}}"#,
-                    (0..=MAX_PROJECTS)
-                        .map(|index| {
-                            let path = format!("/Users/x/p{index:03}");
-                            format!(
-                                r#"{{"projectId":"{}","path":"{path}"}}"#,
-                                project_id_for(&path)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
+                format!(r#"{{"schemaVersion":1,"revision":1,"projects":[{listed}]}}"#),
             ),
         ] {
             let refused = parse(document.as_bytes()).expect_err(what);
@@ -849,16 +891,18 @@ mod tests {
             (
                 "identificativo ripetuto per due percorsi",
                 format!(
-                    r#"{{"schemaVersion":1,"revision":3,"projects":[{},{{"projectId":"{}","path":"/Users/x/altro"}}]}}"#,
-                    entry(CANONICAL),
-                    project_id_for(CANONICAL)
+                    r#"{{"schemaVersion":1,"revision":3,"projects":[{},{{"projectId":"{}","path":{}}}]}}"#,
+                    document_entry(&canonical),
+                    project_id_for(&canonical),
+                    quoted(&other)
                 ),
             ),
             (
                 "identificativo non corrispondente",
                 format!(
-                    r#"{{"schemaVersion":1,"revision":3,"projects":[{{"projectId":"{}","path":"{CANONICAL}"}}]}}"#,
-                    project_id_for("/Users/x/altro")
+                    r#"{{"schemaVersion":1,"revision":3,"projects":[{{"projectId":"{}","path":{}}}]}}"#,
+                    project_id_for(&other),
+                    quoted(&canonical)
                 ),
             ),
         ] {
@@ -879,5 +923,35 @@ mod tests {
         assert_eq!(simplify_verbatim(r"C:\Users\x"), None);
         assert_eq!(simplify_verbatim("/Users/x"), None);
         assert_eq!(simplify_verbatim(r"\\.\C:\Users\x"), None);
+    }
+
+    /// Le forme che il file system di Windows restituisce, portate via dal
+    /// prefisso verbatim, sono canoniche; quelle che solo `Path` considera
+    /// equivalenti, o che non hanno radice, no.
+    #[cfg(windows)]
+    #[test]
+    fn the_forms_returned_by_the_file_system_of_windows_are_canonical() {
+        for path in [
+            r"C:\",
+            r"C:\Users\x\totum-daemon",
+            r"\\server\share\totum-daemon",
+        ] {
+            assert!(is_canonical_form(path), "{path}");
+            let project = Project::new(project_id_for(path), path.to_owned(), None)
+                .expect("percorso canonico");
+            assert_eq!(project.path, path);
+        }
+        for path in [
+            r"C:\Users\x\..\x\totum-daemon",
+            r"C:\Users\\x\totum-daemon",
+            r"C:\Users\x\totum-daemon\",
+            // Il separatore di Unix vale per `Path`, ma non è la forma restituita.
+            "C:/Users/x/totum-daemon",
+            // Senza disco, o relativi al disco corrente.
+            r"\Users\x",
+            r"C:Users",
+        ] {
+            assert!(!is_canonical_form(path), "{path}");
+        }
     }
 }
