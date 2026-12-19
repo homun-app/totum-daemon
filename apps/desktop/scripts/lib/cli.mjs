@@ -14,11 +14,13 @@ export class Failure extends Error {
 // Legge `--nome`, `--nome valore` e `--nome=valore`. `spec` è la mappa dal
 // nome dell'opzione a `{ name, value, many }`: `value` dice che l'opzione
 // prende un valore, `many` che si ripete e raccoglie un elenco. Tutto ciò che
-// segue `--` va in `rest`, per esempio gli argomenti da dare a `tauri build`.
+// segue `--` va in `rest`, per esempio gli argomenti da dare a `tauri build`;
+// con `bare`, anche gli argomenti che non sono opzioni vanno in `rest` — gli
+// script che li prendono li leggono lì.
 // pnpm anteponde un `--` agli argomenti dello script (`pnpm package --
 // --target <triple>`): quando subito dopo c'è un'opzione dello script, `--`
 // oppure `--help`, quel `--` è di pnpm e non separa gli argomenti di `rest`.
-export function parseArguments(argv, spec) {
+export function parseArguments(argv, spec, { bare = false } = {}) {
   const options = { help: false, rest: [] };
   for (const option of Object.values(spec)) {
     options[option.name] = option.many ? [] : undefined;
@@ -41,7 +43,13 @@ export function parseArguments(argv, spec) {
     const equal = argument.startsWith("--") ? argument.indexOf("=") : -1;
     const flag = equal === -1 ? argument : argument.slice(0, equal);
     const option = spec[flag];
-    if (!option) throw new Failure(`argomento non compreso: ${argument}`, 2);
+    if (!option) {
+      if (bare && !argument.startsWith("--")) {
+        options.rest.push(argument);
+        continue;
+      }
+      throw new Failure(`argomento non compreso: ${argument}`, 2);
+    }
     let value = true;
     if (option.value) {
       value = equal === -1 ? argv[(index += 1)] : argument.slice(equal + 1);

@@ -593,7 +593,11 @@ test("l'overlay elenca i cinque sidecar e i pacchetti dei tre sistemi", () => {
   );
   assert.deepEqual(overlay.bundle.targets, ["app", "dmg", "deb", "appimage", "nsis"]);
   assert.deepEqual(Object.keys(overlay), ["bundle"]);
-  assert.deepEqual(Object.keys(overlay.bundle), ["targets", "externalBin"]);
+  assert.deepEqual(Object.keys(overlay.bundle), ["targets", "externalBin", "macOS"]);
+  // DA7b: la firma ad hoc di macOS, che non ha bisogno di segreti e vale anche
+  // per `pnpm package`; l'identità del certificato la porta il workflow del
+  // rilascio con `APPLE_SIGNING_IDENTITY`, che prevale. Gli artefatti
+  // dell'updater stanno nell'overlay del rilascio (`release-artifacts.test.mjs`).
 });
 
 test("la configurazione di base non vede i sidecar: cargo test e clippy non li cercano", () => {

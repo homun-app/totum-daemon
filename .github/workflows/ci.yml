@@ -476,10 +476,9 @@ jobs:
       - name: Install the frontend
         run: pnpm install --frozen-lockfile
       - name: Build the universal disk image
-        # Senza un'identità di firma il bundler non firma e `codesign --verify`
-        # non ha nulla da verificare; la firma ad hoc non ha bisogno di segreti.
-        env:
-          APPLE_SIGNING_IDENTITY: "-"
+        # La firma ad hoc la chiede l'overlay (`macOS.signingIdentity` `-`, DA7b),
+        # così come il pacchetto locale di `pnpm package`: senza un'identità il
+        # bundler non firma e `codesign --verify` non ha nulla da verificare.
         run: pnpm package -- --target universal-apple-darwin
       - name: Mount the disk image
         id: dmg

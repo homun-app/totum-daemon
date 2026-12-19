@@ -7,6 +7,9 @@
       "binaries/totum-adapter-claude-code",
       "binaries/totum-claude-hook",
       "binaries/totum-adapter-zcode"
-    ]
+    ],
+    "macOS": {
+      "signingIdentity": "-"
+    }
   }
 }

@@ -46,7 +46,7 @@ import {
   plistVersion,
 } from "./lib/package-check.mjs";
 import { SIDECAR_NAMES } from "./lib/sidecars.mjs";
-import { appDir, packageConfig, tauriDir } from "./lib/workspace.mjs";
+import { appDir, packageConfig, releaseConfig, tauriDir } from "./lib/workspace.mjs";
 
 const VERSION = "0.1.0";
 
@@ -985,7 +985,10 @@ test("la configurazione di Tauri è quella da cui nascono le regole", () => {
   });
   // L'overlay non la copre: nel pacchetto valgono le risorse della base.
   assert.equal(overlay.bundle.resources, undefined);
-  for (const { bundle } of [base, overlay]) {
+  // L'overlay del rilascio (DA7b) accende soltanto gli artefatti dell'updater.
+  const release = read(join(appDir, releaseConfig));
+  assert.deepEqual(release, { bundle: { createUpdaterArtifacts: true } });
+  for (const { bundle } of [base, overlay, release]) {
     assert.equal(bundle.resourcesMap, undefined);
     assert.equal(bundle.linux?.deb?.files, undefined);
     assert.equal(bundle.linux?.deb?.changelog, undefined);
