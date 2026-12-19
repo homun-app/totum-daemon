@@ -34,6 +34,11 @@ l'account soltanto se non esiste già, lo rimuove soltanto se lo ha creato e
 pulisce albero e profilo anche in caso di errore. Il runner effimero resta il
 limite di sicurezza: un timeout del job interrompe anche la pulizia.
 
+Con -Credential Start-Process passa da CreateProcessWithLogonW, la cui riga
+di comando si ferma a 1024 caratteri: i comandi PowerShell dell'account di
+prova stanno in file dell'albero di lavoro, mai codificati sulla riga di
+comando.
+
 Con -SelfTest valuta verdetti e controlli d'ambiente su dati simulati, senza
 privilegi e senza modifiche.
 
@@ -69,6 +74,11 @@ $script:runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 # Le eccezioni d'ambiente portano questo prefisso: l'uscita e' 2, non 1.
 $script:envMarker = 'AMBIENTE INADEGUATO: '
+
+# Il limite documentato della riga di comando di CreateProcessWithLogonW,
+# l'API a cui ricorre Start-Process con -Credential: oltre, in caratteri
+# UTF-16, l'API fallisce con «The parameter is incorrect» e nulla parte.
+$script:maxCommandLine = 1024
 
 function Write-Phase {
     param([Parameter(Mandatory = $true)][string] $Text)
@@ -112,6 +122,30 @@ function ConvertTo-DaemonRunValue {
 function ConvertTo-AppRunValue {
     param([Parameter(Mandatory = $true)][string] $Executable)
     return '"' + $Executable + '"'
+}
+
+# La riga di comando che CreateProcessWithLogonW riceve da Start-Process con
+# -Credential: il percorso dell'eseguibile fra virgolette e, dietro, gli
+# argomenti separati da uno spazio e senza virgolette aggiunte.
+function Get-UserCommandLine {
+    param(
+        [Parameter(Mandatory = $true)][string] $FilePath,
+        [string[]] $Arguments = @()
+    )
+    $line = '"' + $FilePath.Trim() + '"'
+    $joined = $Arguments -join ' '
+    if ($joined) { $line += ' ' + $joined }
+    return $line
+}
+
+# Il motivo per cui la riga di comando non puo' essere avviata con le
+# credenziali dell'account di prova, o $null.
+function Get-CommandLineRefusal {
+    param([Parameter(Mandatory = $true)][string] $CommandLine)
+    if ($CommandLine.Length -gt $script:maxCommandLine) {
+        return "la riga di comando ha $($CommandLine.Length) caratteri e CreateProcessWithLogonW ne ammette ${script:maxCommandLine}: il testo di un comando va in un file, non sulla riga di comando"
+    }
+    return $null
 }
 
 # Ciò che resta dopo la disinstallazione, o $null se non resta nulla.
@@ -215,6 +249,9 @@ function Set-ProcessEnvironment {
 # Esegue un programma come l'account di prova e ne attende l'uscita. Le
 # variabili in `Environment` valgono per quel processo: l'ambiente che un
 # lancio con credenziali eredita e' quello del chiamante, non dell'account.
+# La riga di comando e' controllata prima: oltre il limite di
+# CreateProcessWithLogonW l'errore di Win32 non dice quale limite sia stato
+# superato.
 function Invoke-AsUser {
     param(
         [Parameter(Mandatory = $true)][string] $Label,
@@ -223,6 +260,8 @@ function Invoke-AsUser {
         [hashtable] $Environment = @{},
         [int] $TimeoutSeconds = 600
     )
+    $refusal = Get-CommandLineRefusal -CommandLine (Get-UserCommandLine -FilePath $FilePath -Arguments $Arguments)
+    if ($null -ne $refusal) { throw $refusal }
     $stdout = Join-Path $script:logDir "$Label.out"
     $stderr = Join-Path $script:logDir "$Label.err"
     Set-ProcessEnvironment -Environment $Environment
@@ -235,8 +274,12 @@ function Invoke-AsUser {
     }
 }
 
-# Esegue un comando PowerShell come l'account di prova; `$Script` e' il
-# testo, codificato per non passare dalla riga di comando.
+# Esegue un comando PowerShell come l'account di prova. Il testo va in un
+# file dell'albero di lavoro, che l'account riceve ereditando l'accesso
+# concesso alla radice, e non sulla riga di comando, nemmeno codificato con
+# `-EncodedCommand`: in UTF-16 e in base 64 il testo diventa piu' del
+# doppio, e il comando che prepara l'account era a quasi tre volte il limite
+# di CreateProcessWithLogonW.
 function Invoke-AsUserScript {
     param(
         [Parameter(Mandatory = $true)][string] $Label,
@@ -244,9 +287,10 @@ function Invoke-AsUserScript {
         [hashtable] $Environment = @{},
         [int] $TimeoutSeconds = 120
     )
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Script))
+    $file = Join-Path $script:workRoot "$Label.ps1"
+    Set-Content -LiteralPath $file -Value $Script -Encoding utf8BOM
     $result = Invoke-AsUser -Label $Label -FilePath $script:powerShell -Arguments @(
-        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
+        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $file
     ) -Environment $Environment -TimeoutSeconds $TimeoutSeconds
     Show-Output -Result $result
     return $result
@@ -338,6 +382,24 @@ function Invoke-SelfTest {
     if ((ConvertTo-DaemonRunValue -Executable 'C:\Program Files\Totum\totum-daemon.exe') -ne '"C:\Program Files\Totum\totum-daemon.exe"') { throw 'self-test: valore Run del daemon con spazi' }
     if ((ConvertTo-AppRunValue -Executable 'C:\Users\u\Totum\totum-desktop.exe') -ne '"C:\Users\u\Totum\totum-desktop.exe"') { throw 'self-test: valore Run dell''applicazione' }
     Write-Host 'PASS: valori della chiave Run'
+
+    $shell = 'C:\Program Files\PowerShell\7\pwsh.exe'
+    $common = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass')
+    $line = Get-UserCommandLine -FilePath $shell -Arguments ($common + @('-File', 'C:\totum-uninstall-1\prepare.ps1'))
+    $expected = '"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File C:\totum-uninstall-1\prepare.ps1'
+    if ($line -ne $expected) { throw "self-test: riga di comando con credenziali ($line)" }
+    if ((Get-UserCommandLine -FilePath ' C:\Totum\uninstall.exe ') -ne '"C:\Totum\uninstall.exe"') { throw 'self-test: riga di comando senza argomenti' }
+    # Fino all'ultimo carattere ammesso la riga passa, un carattere oltre no.
+    foreach ($accepted in @(('x' * $script:maxCommandLine), ('x' * ($script:maxCommandLine - 1)), $line)) {
+        if ($null -ne (Get-CommandLineRefusal -CommandLine $accepted)) { throw 'self-test: riga di comando entro il limite rifiutata' }
+    }
+    # Il primo run ha messo sulla riga di comando il comando codificato:
+    # settecento caratteri di testo bastano a superare il limite.
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes("`$x = 1`n" + ('#' * 700)))
+    $refused = Get-UserCommandLine -FilePath $shell -Arguments ($common + @('-EncodedCommand', $encoded))
+    if ($null -eq (Get-CommandLineRefusal -CommandLine $refused)) { throw 'self-test: comando codificato oltre il limite accettato' }
+    if ($null -eq (Get-CommandLineRefusal -CommandLine ('x' * ($script:maxCommandLine + 1)))) { throw 'self-test: riga di comando oltre il limite accettata' }
+    Write-Host 'PASS: riga di comando con le credenziali'
 }
 
 # ---------------------------------------------------------------------------
@@ -475,7 +537,8 @@ try {
     Write-Phase 'Ciò che un uso vero lascia nell''account'
     # I valori dell'avvio al login di DA5 nella chiave Run dell'account, nella
     # forma esatta in cui li scrive Totum, e le cartelle che la disinstallazione
-    # toglie: le preferenze e il marketplace locale di Claude Code.
+    # toglie: le preferenze e il marketplace locale di Claude Code. La chiave
+    # nasce qui se il profilo non l'ha: in un uso vero la crea Totum.
     $appExe = Join-Path $installDir 'totum-desktop.exe'
     $daemonExe = Join-Path $installDir 'totum-daemon.exe'
     $roaming = $environment.APPDATA
@@ -484,6 +547,7 @@ try {
     $prepare = @"
 `$ErrorActionPreference = 'Stop'
 `$key = '$($script:runKey)'
+if (-not (Test-Path -Path `$key)) { New-Item -Path `$key -Force | Out-Null }
 New-ItemProperty -Path `$key -Name 'app.homun.totum.daemon' -PropertyType String -Value '$daemonValue' -Force | Out-Null
 New-ItemProperty -Path `$key -Name 'Totum' -PropertyType String -Value '$appValue' -Force | Out-Null
 `$data = '$roaming\com.homun.totum'
