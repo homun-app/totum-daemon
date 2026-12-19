@@ -1,11 +1,17 @@
-// Il popover (360×560): intestazione con nome, stato e l'ingranaggio che
-// apre le impostazioni (DA4), ciò che aspetta l'utente, i conteggi delle
-// sessioni, i telefoni associati, gli agenti, il banner «Update ready» quando
-// c'è un pacchetto pronto (DA7d) e, in fondo, «Pair a phone», «Connections…»
-// e «Quit Totum». Con il daemon fermo mostra lo stato vuoto con «Start
-// daemon». Non mostra ciò che il daemon non espone.
+// Il popover, largo 380 e alto quanto il suo contenuto: intestazione con
+// nome, stato e l'ingranaggio che apre le impostazioni (DA4), ciò che aspetta
+// l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti, il
+// banner «Update ready» quando c'è un pacchetto pronto (DA7d) e, in fondo,
+// «Pair a phone», «Connections…» e «Quit Totum». Con il daemon fermo mostra lo
+// stato vuoto della bozza: il solo «Start daemon», senza titolo né elenchi
+// vuoti. Non mostra ciò che il daemon non espone.
+//
+// La finestra è trasparente (AD-069) e questo elemento è la scheda: il raggio
+// di 14 e il filetto sono i suoi, e fuori si vede il desktop. L'altezza è
+// quella del contenuto: la misura `usePopoverFit`, dal contenitore.
 
 import type { TFunction } from "i18next";
+import type { Ref } from "react";
 import { useTranslation } from "react-i18next";
 import type { AdapterView, CommandError, ControllerEntry, DaemonView } from "../daemon/types";
 import {
@@ -34,6 +40,9 @@ import { agentName, agentStatus, shortPermissions } from "./summaries";
 import { canStart, statusLabel, toneOf } from "./status";
 
 export type PopoverProps = {
+  /** La scheda: il contenitore la misura per dire al processo l'altezza della
+   * finestra (AD-069). */
+  ref?: Ref<HTMLElement>;
   view: DaemonView | null;
   /** I controller, soltanto con il daemon in esecuzione. */
   controllers: ControllerEntry[] | null;
@@ -68,6 +77,7 @@ export function waitingDetail(
 }
 
 export function Popover({
+  ref,
   view,
   controllers,
   busy,
@@ -92,6 +102,10 @@ export function Popover({
   // Durante un avvio o un arresto il corpo aspetta l'esito; senza un dato dal
   // processo non si mostra né lo stato vuoto né i dati.
   const empty = view !== null && running === null && view.state !== "starting" && view.state !== "stopping";
+  // Lo stato vuoto è quello del daemon fermo: mostra il solo pulsante. Un
+  // errore, invece, dice quale è — e offre l'avvio solo se lo risolve.
+  const stopped = empty && view.state === "stopped";
+  const failed = empty && view.state === "error" ? view : null;
   const startable = canStart(view);
   const tone = toneOf(view);
   // Fermo, o senza uno stato da mostrare: la mascotte è grigia e non c'è un
@@ -99,7 +113,7 @@ export function Popover({
   const off = tone === "stopped" || tone === "off";
 
   return (
-    <main className="popover">
+    <main className="popover" ref={ref}>
       <header className="popover__header">
         <Mascot className={`popover__mascot${off ? " popover__mascot--off" : ""}`} mood={off ? "off" : "neutral"} />
         <div className="popover__heading">
@@ -121,92 +135,92 @@ export function Popover({
       </header>
 
       <div className="popover__body">
-        {running !== null && hub !== null && waiting > 0 && (
-          <section className="waiting" aria-live="polite">
-            <WarningIcon />
-            <div>
-              <div className="waiting__title">{t("sessions.waiting", { count: waiting })}</div>
-              <div className="waiting__detail">
-                {detail}. {t("sessions.waitingHint")}
+        <div className="popover__content">
+          {running !== null && hub !== null && waiting > 0 && (
+            <section className="waiting" aria-live="polite">
+              <WarningIcon />
+              <div>
+                <div className="waiting__title">{t("sessions.waiting", { count: waiting })}</div>
+                <div className="waiting__detail">
+                  {detail}. {t("sessions.waitingHint")}
+                </div>
               </div>
-            </div>
-          </section>
-        )}
+            </section>
+          )}
 
-        {running !== null && hub !== null && (
-          <section className="pills" aria-label={t("sessions.label")}>
-            {PILL_STATES.map((state) => (
-              <span key={state} className={`pill pill--${PILL_KEYS[state]}`}>
-                <PillIcon state={state} />
-                {t(`sessions.pill.${PILL_KEYS[state]}`, { count: countByState(hub.sessions, state) })}
-              </span>
-            ))}
-          </section>
-        )}
+          {running !== null && hub !== null && (
+            <section className="pills" aria-label={t("sessions.label")}>
+              {PILL_STATES.map((state) => (
+                <span key={state} className={`pill pill--${PILL_KEYS[state]}`}>
+                  <PillIcon state={state} />
+                  {t(`sessions.pill.${PILL_KEYS[state]}`, { count: countByState(hub.sessions, state) })}
+                </span>
+              ))}
+            </section>
+          )}
 
-        {running !== null && phones.length > 0 && (
-          <section className="section">
-            <h2 className="section__title">{t("popover.phones")}</h2>
-            <ul className="list">
-              {phones.map((phone) => (
-                <li key={phone.controllerId} className="list__row">
-                  <PhoneIcon />
-                  <div className="list__text">
-                    <div className="list__name">{phone.name}</div>
-                    <div className="list__note">
-                      {phone.localTest ? t("phones.localTest") : shortPermissions(phone, t)}
+          {running !== null && phones.length > 0 && (
+            <section className="section">
+              <h2 className="section__title">{t("popover.phones")}</h2>
+              <ul className="list">
+                {phones.map((phone) => (
+                  <li key={phone.controllerId} className="list__row">
+                    <PhoneIcon />
+                    <div className="list__text">
+                      <div className="list__name">{phone.name}</div>
+                      <div className="list__note">
+                        {phone.localTest ? t("phones.localTest") : shortPermissions(phone, t)}
+                      </div>
                     </div>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
-        {running !== null && hub !== null && hub.adapters.length > 0 && (
-          <section className="section">
-            <h2 className="section__title">{t("agents.label")}</h2>
-            <ul className="list list--agents">
-              {hub.adapters.map((adapter) => (
-                <AgentRow key={adapter.name} adapter={adapter} />
-              ))}
-            </ul>
-          </section>
-        )}
+          {running !== null && hub !== null && hub.adapters.length > 0 && (
+            <section className="section">
+              <h2 className="section__title">{t("agents.label")}</h2>
+              <ul className="list list--agents">
+                {hub.adapters.map((adapter) => (
+                  <AgentRow key={adapter.name} adapter={adapter} />
+                ))}
+              </ul>
+            </section>
+          )}
 
-        {empty && (
-          <section className="empty">
-            <p className="empty__title">
-              {view.state === "stopped" ? t("popover.empty.stopped") : statusLabel(view, t)}
-            </p>
-            {view.state === "error" && <p className="empty__detail">{view.message}</p>}
-            {startable && <p className="empty__hint">{t("popover.empty.hint")}</p>}
-            {startable && (
-              <button type="button" className="button button--primary" disabled={busy} onClick={onStart}>
-                {t("daemon.start")}
+          {empty && (
+            <section className={`empty${stopped ? " empty--start" : ""}`}>
+              {!stopped && <p className="empty__title">{statusLabel(view, t)}</p>}
+              {failed !== null && <p className="empty__detail">{failed.message}</p>}
+              {startable && !stopped && <p className="empty__hint">{t("popover.empty.hint")}</p>}
+              {startable && (
+                <button type="button" className="button button--primary" disabled={busy} onClick={onStart}>
+                  {t("daemon.start")}
+                </button>
+              )}
+            </section>
+          )}
+
+          {update?.state === "ready" && (
+            <section className="updateBanner" aria-label={t("popover.updateReady", { version: update.update.version })}>
+              <DownloadIcon />
+              <button type="button" className="updateBanner__text" onClick={onSettings}>
+                {t("popover.updateReady", { version: update.update.version })}
               </button>
-            )}
-          </section>
-        )}
+              <button
+                type="button"
+                className="updateBanner__action"
+                disabled={busy}
+                onClick={onInstallUpdate}
+              >
+                {t("popover.restartToUpdate")}
+              </button>
+            </section>
+          )}
 
-        {update?.state === "ready" && (
-          <section className="updateBanner" aria-label={t("popover.updateReady", { version: update.update.version })}>
-            <DownloadIcon />
-            <button type="button" className="updateBanner__text" onClick={onSettings}>
-              {t("popover.updateReady", { version: update.update.version })}
-            </button>
-            <button
-              type="button"
-              className="updateBanner__action"
-              disabled={busy}
-              onClick={onInstallUpdate}
-            >
-              {t("popover.restartToUpdate")}
-            </button>
-          </section>
-        )}
-
-        {error !== null && <ErrorNotice error={error} onDismiss={onDismissError} />}
+          {error !== null && <ErrorNotice error={error} onDismiss={onDismissError} />}
+        </div>
       </div>
 
       <footer className="popover__footer">

@@ -1,4 +1,4 @@
-// La finestra di benvenuto (420×600, DA5) nei suoi tre passi: il benvenuto con
+// La finestra di benvenuto (466×558, DA5) nei suoi tre passi: il benvenuto con
 // la lingua, la preparazione del computer — notifiche, avvio al login, daemon
 // e agenti — e il telefono, col pairing di DA3 dentro la finestra. Mostra
 // soltanto ciò che dicono il processo e i comandi: la riga del daemon segue la

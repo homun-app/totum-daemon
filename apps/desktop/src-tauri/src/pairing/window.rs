@@ -1,7 +1,9 @@
-//! La finestra `pairing` dell'applicazione (DA3): 420×560, con decorazioni,
-//! non ridimensionabile, centrata e nascosta all'avvio; è dichiarata in
-//! `tauri.conf.json` con l'etichetta [`LABEL`] e aperta da «Pair a phone», nel
-//! popover e nell'intestazione di Connections. Una sola alla volta.
+//! La finestra `pairing` dell'applicazione (DA3): 466×598 — la larghezza della
+//! bozza e l'altezza del suo contenuto, a cui si somma la barra del titolo del
+//! sistema (AD-069) —, con decorazioni, non ridimensionabile, centrata e
+//! nascosta all'avvio; è dichiarata in `tauri.conf.json` con l'etichetta
+//! [`LABEL`] e aperta da «Pair a phone», nel popover e nell'intestazione di
+//! Connections. Una sola alla volta.
 //!
 //! Chiuderla non distrugge nulla: la finestra si nasconde e resta pronta per la
 //! volta successiva. Ciò che dipende dalla finestra sul daemon è deciso da

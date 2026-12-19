@@ -1,7 +1,9 @@
-//! La finestra `welcome` dell'applicazione (DA5): 420×600, con decorazioni,
-//! non ridimensionabile, centrata e nascosta all'avvio; è dichiarata in
-//! `tauri.conf.json` con l'etichetta [`LABEL`] e aperta all'avvio finché il
-//! primo avvio è in attesa, e da «Show the welcome again» nelle impostazioni.
+//! La finestra `welcome` dell'applicazione (DA5): 466×558 — la larghezza della
+//! bozza e l'altezza del suo contenuto, a cui si somma la barra del titolo del
+//! sistema (AD-069) —, con decorazioni, non ridimensionabile, centrata e
+//! nascosta all'avvio; è dichiarata in `tauri.conf.json` con l'etichetta
+//! [`LABEL`] e aperta all'avvio finché il primo avvio è in attesa, e da «Show
+//! the welcome again» nelle impostazioni.
 //!
 //! Chiuderla non distrugge nulla e non conclude il primo avvio: la finestra si
 //! nasconde e `onboarding` resta in attesa, così riappare al prossimo avvio.

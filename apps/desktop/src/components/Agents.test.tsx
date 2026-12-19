@@ -15,7 +15,7 @@ import {
 import type { AgentRow } from "../agents/types";
 import i18n from "../i18n";
 import { plain } from "../testutils";
-import { AgentDialog, ExactChanges } from "./AgentDialog";
+import { AgentDialog, AgentPanel, ExactChanges } from "./AgentDialog";
 import { Agents, type AgentsProps } from "./Agents";
 
 const noop = () => {};
@@ -48,6 +48,15 @@ function sheet(row: AgentRow, action: "connect" | "disconnect", running = true, 
   return plain(
     renderToString(
       <AgentDialog row={row} action={action} running={running} busy={busy} onConfirm={noop} onCancel={noop} />,
+    ),
+  );
+}
+
+/** Il pannello di conferma, accanto all'elenco (revisione grafica). */
+function panel(row: AgentRow, action: "connect" | "disconnect", running = true, busy = false) {
+  return plain(
+    renderToString(
+      <AgentPanel row={row} action={action} running={running} busy={busy} onConfirm={noop} onCancel={noop} />,
     ),
   );
 }
@@ -330,6 +339,12 @@ describe("foglio di conferma", () => {
     expect(off).toContain('class="button button--danger-fill" disabled="">Disconnecting…</button>');
   });
 
+  it("un'azione in corso tiene spenti anche i pulsanti del pannello", () => {
+    expect(panel(zcode, "connect", true, true)).toContain(
+      'class="button button--primary" disabled="">Connecting…</button>',
+    );
+  });
+
   it("le modifiche esatte sono i comandi, i file e la voce, sotto la loro etichetta", () => {
     const html = plain(renderToString(<ExactChanges changes={claudeCode.connect} />));
     expect(html).toContain("Commands run");
@@ -413,6 +428,38 @@ describe("pagina Agents in italiano", () => {
     ]) {
       expect(dialog, text).toContain(text);
     }
+  });
+});
+
+describe("pannello di conferma accanto all'elenco", () => {
+  it("non è un dialogo — niente velo né modalità — e dice ciò che dice il foglio", () => {
+    const html = panel(zcode, "connect");
+    expect(html).toContain('class="sheetPanel" role="region"');
+    expect(html).not.toContain('role="dialog"');
+    expect(html).not.toContain("aria-modal");
+    expect(html).not.toContain("overlay");
+    // Il titolo nomina la pagina, come un dialogo modale il suo.
+    expect(html).toMatch(/aria-labelledby="[^"]+"/);
+    expect(html).toContain("Connect ZCode");
+    expect(html).toContain(
+      "Totum enables the ZCode adapter, so your phone sees ZCode sessions and can answer its requests.",
+    );
+    expect(html).toContain("What changes");
+    expect(html).toContain("The ZCode adapter, enabled in Totum");
+    expect(html).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
+    expect(html).toContain("Show the exact changes");
+    expect(html).toContain("Sessions already open show up after they restart.");
+    expect(html).toContain(">Connect</button>");
+    expect(html).toContain(">Cancel</button>");
+  });
+
+  it("scollegare, anche dal pannello, ha l'azione distruttiva piena", () => {
+    const html = panel(connectedClaudeCode, "disconnect");
+    expect(html).toContain("Disconnect Claude Code");
+    expect(html).toContain("The Claude Code adapter, removed from Totum");
+    // La nota sulle sessioni è del collegamento.
+    expect(html).not.toContain("Sessions already open");
+    expect(html).toContain('class="button button--danger-fill">Disconnect</button>');
   });
 });
 

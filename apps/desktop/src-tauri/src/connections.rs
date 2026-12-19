@@ -1,8 +1,8 @@
 //! La finestra Connections (DA2) e quella di pairing (DA3) con decorazioni:
 //! nascoste all'avvio, dichiarate in `tauri.conf.json` e aperte dal popover e
-//! dal menu. Connections è 980×680 e ridimensionabile, con l'etichetta
-//! [`LABEL`]; il pairing è in [`crate::pairing::window`] e, da DA5, il
-//! benvenuto in [`crate::welcome`].
+//! dal menu. Connections è 1220×840, ridimensionabile fino a 980×680, con
+//! l'etichetta [`LABEL`]; il pairing è in [`crate::pairing::window`] e, da DA5,
+//! il benvenuto in [`crate::welcome`].
 //!
 //! Da DA4 la finestra Connections ha pagine, con la navigazione nella barra
 //! laterale: Connections e le impostazioni, da DA4b anche Agents, da DA6 la
@@ -16,9 +16,22 @@
 //! volta successiva. Su macOS l'applicazione vive senza icona nel Dock
 //! (`Accessory`): finché una di esse è visibile la politica passa a `Regular`
 //! e torna com'era quando sono tutte nascoste.
+//!
+//! La barra del titolo di Connections è sovrapposta al contenuto su macOS
+//! (AD-069): `titleBarStyle: "Overlay"` e `hiddenTitle` in `tauri.conf.json`,
+//! dove i pulsanti di sistema restano nella barra laterale come nella bozza e
+//! la finestra si trascina da lì. Tauri applica quelle scelte soltanto su
+//! macOS; su Windows e su Linux resta la barra del titolo del sistema. La
+//! webview non legge la configurazione: al caricamento finito della pagina il
+//! processo scrive `data-title-bar="overlay"` sulla radice del documento, e da
+//! lì la barra laterale tiene il posto dei pulsanti e diventa la zona di
+//! trascinamento ([`declare_title_bar`]).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tauri::utils::TitleBarStyle;
+use tauri::utils::config::WindowConfig;
+use tauri::webview::{PageLoadEvent, Webview};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::daemon::Monitor;
@@ -131,6 +144,46 @@ pub fn find<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<tauri::WebviewWindo
         .ok_or(tauri::Error::WindowNotFound)
 }
 
+/// Vero se, nella configurazione data, la finestra d'etichetta `label` ha la
+/// barra del titolo sovrapposta al contenuto.
+pub fn title_bar_overlay(windows: &[WindowConfig], label: &str) -> bool {
+    windows
+        .iter()
+        .any(|window| window.label == label && window.title_bar_style == TitleBarStyle::Overlay)
+}
+
+/// Lo script che dichiara alla webview la barra del titolo sovrapposta: lo
+/// legge la barra laterale, che da lì tiene il posto dei pulsanti di sistema.
+const TITLE_BAR_OVERLAY: &str = "document.documentElement.dataset.titleBar = 'overlay';";
+
+/// Decide se la pagina che ha finito di caricarsi è quella di Connections su un
+/// sistema che sovrappone la barra del titolo, e se la configurazione lo dice.
+pub fn declares_title_bar(
+    overlays: bool,
+    finished: bool,
+    label: &str,
+    windows: &[WindowConfig],
+) -> bool {
+    overlays && finished && label == LABEL && title_bar_overlay(windows, LABEL)
+}
+
+/// Al caricamento finito di una pagina dice alla webview — soltanto a quella di
+/// Connections, e soltanto su macOS — che la barra del titolo è sovrapposta al
+/// contenuto. Un'istanza che non riesce a dirlo lascia la barra laterale senza
+/// il posto dei pulsanti: lo dice sullo standard error e non ferma nulla.
+pub fn declare_title_bar<R: Runtime>(webview: &Webview<R>, event: PageLoadEvent) {
+    let config = webview.app_handle().config();
+    if declares_title_bar(
+        cfg!(target_os = "macos"),
+        matches!(event, PageLoadEvent::Finished),
+        webview.label(),
+        &config.app.windows,
+    ) && let Err(error) = webview.eval(TITLE_BAR_OVERLAY)
+    {
+        eprintln!("totum-desktop: barra del titolo non dichiarata alla webview: {error}");
+    }
+}
+
 /// Con `regular` l'applicazione ha l'icona nel Dock, altrimenti vive soltanto
 /// nella barra dei menu. Sugli altri sistemi non c'è nulla da cambiare.
 pub(crate) fn activate<R: Runtime>(app: &AppHandle<R>, regular: bool) -> tauri::Result<()> {
@@ -170,7 +223,23 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{LABEL, Page, TITLE_BAR_OVERLAY, declares_title_bar, title_bar_overlay};
+    use tauri::utils::TitleBarStyle;
+    use tauri::utils::config::{Config, WindowConfig};
+
+    /// La configurazione dell'applicazione, com'è nel repository.
+    fn config() -> Config {
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json")
+    }
+
+    fn window(label: &str) -> WindowConfig {
+        config()
+            .app
+            .windows
+            .into_iter()
+            .find(|window| window.label == label)
+            .unwrap_or_else(|| panic!("finestra {label:?}"))
+    }
 
     #[test]
     fn a_page_is_named_as_the_webview_and_the_menu_name_it() {
@@ -201,5 +270,78 @@ mod tests {
         ] {
             assert_eq!(Page::parse(unknown), None, "{unknown:?}");
         }
+    }
+
+    #[test]
+    fn the_windows_have_the_sizes_of_the_mockup() {
+        // AD-069: le finestre come le disegna la bozza. Il popover è una
+        // finestra trasparente grande quanto la sua scheda — senza ombra in
+        // configurazione, perché l'ombra di macOS la mette il processo
+        // (`popover::shadow`) —; Connections è 1220×840 e non scende sotto
+        // 980×680, e nasce entro l'area di lavoro; pairing e benvenuto sono
+        // larghe 466, con l'altezza del contenuto della bozza. L'altezza del
+        // popover poi segue il contenuto (`popover::fit`).
+        let popover = window("popover");
+        // Larghezza quella della scheda; l'altezza dichiarata è quella della
+        // tavola piena, e vale finché la webview non misura il contenuto.
+        assert_eq!(popover.width, crate::popover::WIDTH);
+        assert_eq!((popover.width, popover.height), (380.0, 616.0));
+        assert!(popover.transparent);
+        assert!(popover.always_on_top && popover.skip_taskbar);
+        assert!(!(popover.decorations || popover.shadow || popover.resizable || popover.visible));
+
+        let connections = window(LABEL);
+        assert_eq!((connections.width, connections.height), (1220.0, 840.0));
+        assert_eq!(
+            (connections.min_width, connections.min_height),
+            (Some(980.0), Some(680.0))
+        );
+        assert!(connections.resizable && connections.prevent_overflow.is_some());
+
+        let pairing = window(crate::pairing::LABEL);
+        assert_eq!((pairing.width, pairing.height), (466.0, 598.0));
+        let welcome = window(crate::welcome::LABEL);
+        assert_eq!((welcome.width, welcome.height), (466.0, 558.0));
+        for small in [pairing, welcome] {
+            assert!(small.decorations);
+            assert!(!(small.transparent || small.resizable || small.visible));
+        }
+    }
+
+    #[test]
+    fn connections_is_the_only_window_with_the_overlay_title_bar() {
+        let windows = &config().app.windows;
+        assert!(title_bar_overlay(windows, LABEL));
+        for other in ["popover", crate::pairing::LABEL, crate::welcome::LABEL] {
+            assert!(!title_bar_overlay(windows, other), "{other}");
+        }
+        // Il titolo nativo resta alla finestra — lo legge Mission Control —,
+        // ma la barra non lo mostra.
+        assert!(window(LABEL).hidden_title);
+        // Una finestra che la configurazione non dichiara non lo è.
+        assert!(!title_bar_overlay(windows, "main"));
+        let mut visible = window(LABEL);
+        visible.title_bar_style = TitleBarStyle::Visible;
+        assert!(!title_bar_overlay(&[visible], LABEL));
+    }
+
+    #[test]
+    fn the_overlay_is_declared_only_to_connections_at_the_end_of_a_page_load() {
+        let windows = &config().app.windows;
+        assert!(declares_title_bar(true, true, LABEL, windows));
+        // Non su Windows e su Linux, dove la barra del titolo è quella del
+        // sistema; non all'inizio del caricamento, quando il documento non c'è;
+        // non alle altre finestre.
+        for (overlays, finished, label) in [
+            (false, true, LABEL),
+            (true, false, LABEL),
+            (true, true, "popover"),
+            (true, true, crate::pairing::LABEL),
+            (true, true, crate::welcome::LABEL),
+        ] {
+            assert!(!declares_title_bar(overlays, finished, label, windows));
+        }
+        // Lo script scrive l'attributo che la barra laterale legge.
+        assert!(TITLE_BAR_OVERLAY.contains("dataset.titleBar = 'overlay'"));
     }
 }

@@ -370,24 +370,67 @@ fn toggle<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
 }
 
-/// Mostra il popover sotto l'icona e gli dà il focus.
+/// Chiede di mostrare il popover sotto l'icona (AD-069).
+///
+/// La finestra è alta quanto il suo contenuto, e il contenuto può essere
+/// cambiato mentre era nascosta: la webview, nascosta, riceve la vista nuova ma
+/// non rifà il layout finché la finestra non è visibile. L'apertura le chiede
+/// dunque di misurare la scheda adesso — e la mostra quando arriva la misura
+/// ([`popover::measured`], [`present`]) — così non si vede mai com'era l'ultima
+/// volta. Se la misura non arriva entro [`popover::MEASURE_GRACE`] — la pagina
+/// non è ancora caricata, per esempio — il popover si mostra com'è
+/// ([`popover::given_up`]).
 fn reveal<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let reported = report_position(app);
     let popover = popover::find(app)?;
-    // Se la barra non ha ancora una posizione da dare al plugin, il popover
-    // resta dove si trova.
-    let placed = popover.move_window_constrained(Position::TrayCenter);
-    if let (Ok(()), Some((_, rect))) = (placed, reported) {
-        let _ = clear_of_icon(&popover, rect);
-    }
     // Un popover che si apre mostra dati freschi: il daemon è osservato
     // subito e la webview, appena mostrata, ricarica i telefoni.
     if let Some(monitor) = app.try_state::<Arc<Monitor>>() {
         monitor.wake();
     }
+    // Un clic sull'icona mentre un'apertura aspetta la misura non apre una
+    // seconda attesa: la finestra si mostra una volta sola.
+    if popover::begin_opening(app) {
+        if popover.eval(popover::MEASURE).is_err() {
+            return popover::given_up(app);
+        }
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(popover::MEASURE_GRACE);
+            // Le finestre si toccano dal thread dell'interfaccia.
+            let opener = handle.clone();
+            let shown = handle.run_on_main_thread(move || report(popover::given_up(&opener)));
+            if let Err(error) = shown {
+                eprintln!("totum-desktop: {error}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Mostra il popover sotto l'icona e gli dà il focus, con l'altezza che ha:
+/// è ciò che fa un'apertura quando la misura è arrivata o non arriva più.
+pub(crate) fn present<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let popover = popover::find(app)?;
+    place(app, &popover)?;
     popover.show()?;
     popover.set_focus()?;
     popover.emit(super::WINDOW_SHOWN_EVENT, ())
+}
+
+/// Tiene il popover sotto l'icona, con la misura che ha adesso: si chiama
+/// all'apertura e quando la finestra cambia altezza mentre è visibile.
+pub(crate) fn place<R: Runtime>(
+    app: &AppHandle<R>,
+    popover: &WebviewWindow<R>,
+) -> tauri::Result<()> {
+    let reported = report_position(app);
+    // Se la barra non ha ancora una posizione da dare al plugin, il popover
+    // resta dove si trova.
+    let placed = popover.move_window_constrained(Position::TrayCenter);
+    if let (Ok(()), Some((_, rect))) = (placed, reported) {
+        let _ = clear_of_icon(popover, rect);
+    }
+    Ok(())
 }
 
 /// Tiene il popover sotto l'icona. Quando sopra l'icona non c'è spazio, il

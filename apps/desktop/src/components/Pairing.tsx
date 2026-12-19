@@ -1,4 +1,4 @@
-// La finestra di pairing (420×560), nei suoi stati: l'attesa che il daemon
+// La finestra di pairing (466×598), nei suoi stati: l'attesa che il daemon
 // sia pronto — fermo, o col canale del telefono spento —, il codice da
 // scansionare, la conferma locale e l'esito. Mostra soltanto ciò che il
 // processo Rust le dà: il QR è un disegno, mai l'URI.

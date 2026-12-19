@@ -340,10 +340,10 @@ const projects: ProjectsView = { projects: [inside, outside], limit: 64 };
 const bundledMac: AutostartView = bundled;
 
 const sizes = {
-  popover: { width: 380, height: "auto" } as Size,
+  popover: { width: 380, height: 616 } as Size,
   connections: { width: 1220, height: 840 } as Size,
-  pairing: { width: 466, height: 599 } as Size,
-  welcome: { width: 466, height: 559 } as Size,
+  pairing: { width: 466, height: 598 } as Size,
+  welcome: { width: 466, height: 558 } as Size,
 };
 
 const emptySessions = noSessions;
@@ -979,8 +979,8 @@ export const SCENARIOS: Scenario[] = [
 ];
 
 export const REAL_SIZES: Record<WindowName, { width: number; height: number }> = {
-  popover: { width: 360, height: 560 },
-  connections: { width: 980, height: 680 },
-  pairing: { width: 420, height: 560 },
-  welcome: { width: 420, height: 600 },
+  popover: { width: 380, height: 616 },
+  connections: { width: 1220, height: 840 },
+  pairing: { width: 466, height: 598 },
+  welcome: { width: 466, height: 558 },
 };

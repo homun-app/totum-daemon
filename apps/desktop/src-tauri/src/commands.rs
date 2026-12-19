@@ -54,6 +54,11 @@
 //! «Connect…» riusa `agents_connect` e il suo foglio: la pagina non ha altri
 //! permessi.
 //!
+//! Il popover (AD-069) ha `popover_fit`: la webview misura la sua scheda — è
+//! alta quanto il contenuto — e il processo porta la finestra a quell'altezza,
+//! entro lo schermo. L'altezza non è un dato dell'utente: fuori misura non
+//! cambia nulla.
+
 //! Gli aggiornamenti (DA7d) hanno quattro comandi: `update_status`, che dà
 //! l'ultima vista; `update_check`, `update_download` e `update_install`, che
 //! parlano col plugin di Tauri su un thread di lavoro e restituiscono la vista
@@ -79,6 +84,7 @@ use crate::daemon::{
 use crate::diagnostics::{self, DiagnosticsView, LogFilter, LogView};
 use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
+use crate::popover;
 use crate::projects::{self, PickedView, ProjectsView};
 use crate::release_notes::{self, ReleaseNotes, WhatsNewView};
 use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
@@ -396,6 +402,14 @@ fn change_onboarding(
         .map_err(|error| CommandError::internal(error.to_string()))?;
     crate::settings_changed(app, &view);
     Ok(view)
+}
+
+/// La webview del popover ha misurato la sua scheda (AD-069): la finestra
+/// prende l'altezza del contenuto, entro lo schermo, e un'apertura che aspettava
+/// la misura si conclude mostrando il popover.
+#[tauri::command]
+pub fn popover_fit(app: AppHandle, height: f64) -> Result<(), CommandError> {
+    popover::measured(&app, height).map_err(|error| CommandError::internal(error.to_string()))
 }
 
 /// «Quit Totum», dal popover come dal menu dell'icona: chiude soltanto

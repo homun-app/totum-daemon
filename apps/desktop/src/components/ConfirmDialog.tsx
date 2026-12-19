@@ -37,6 +37,9 @@ export type ConfirmDialogProps = {
   /** Mostra anche l'azione sicura, «Cancel»: il posto dove il focus entra per
    * primo. Un dialogo che non chiede una scelta lo omette. */
   cancel?: boolean;
+  /** Una classe in più per il foglio, quando una tavola della bozza ne fissa
+   * la larghezza. */
+  className?: string;
   onConfirm: () => void;
   onCancel: () => void;
   children?: ReactNode;
@@ -55,6 +58,7 @@ export function ConfirmDialog({
   disabled = false,
   initialFocus = "cancel",
   cancel = true,
+  className,
   onConfirm,
   onCancel,
   children,
@@ -73,7 +77,7 @@ export function ConfirmDialog({
   return (
     <div className="overlay">
       <div
-        className={`dialog${wide ? " dialog--wide" : ""}${sheet ? " dialog--sheet" : ""}`}
+        className={`dialog${wide ? " dialog--wide" : ""}${sheet ? " dialog--sheet" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}

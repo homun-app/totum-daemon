@@ -25,7 +25,7 @@ afterEach(async () => {
 });
 
 describe("Popover", () => {
-  it("con il daemon fermo mostra lo stato vuoto con «Start daemon»", () => {
+  it("con il daemon fermo mostra lo stato vuoto: il solo «Start daemon», come nella bozza", () => {
     const html = plain(renderToString(<Popover view={stopped} controllers={null} {...handlers} />));
 
     // Il nome viene dal file di lingua; il minuscolo è dello stile.
@@ -36,9 +36,12 @@ describe("Popover", () => {
     expect(html).toContain('class="popover__status popover__status--stopped"');
     expect(html).toContain('class="popover__mascot popover__mascot--off"');
     expect(html).not.toContain('class="dot');
-    expect(html).toContain("The daemon is not running.");
-    expect(html).toContain("Start the daemon to see your sessions, phones and agents.");
-    expect(html).toContain(">Start daemon</button>");
+    // Lo stato vuoto è il solo pulsante, sotto l'intestazione: niente titolo,
+    // niente suggerimento, niente elenchi vuoti (revisione grafica).
+    expect(html).toContain('class="empty empty--start"');
+    expect(html).not.toContain("The daemon is not running.");
+    expect(html).not.toContain("Start the daemon to see your sessions, phones and agents.");
+    expect(html.match(/>Start daemon<\/button>/g)).toHaveLength(1);
     expect(html).toContain(">Connections…</button>");
     // Le impostazioni si aprono dall'ingranaggio dell'intestazione (DA4).
     expect(html).toContain('class="popover__settings" aria-label="Settings"');

@@ -14,6 +14,14 @@
 // la lingua e l'aspetto di qualunque scenario; a montaggio finito
 // `window.__PREVIEW_READY__` è vero. I dati sono inventati, come nelle fixture
 // delle prove: nessun valore vero di un account.
+//
+// Connections si mostra come su macOS, con la barra del titolo sovrapposta al
+// contenuto e i pulsanti di sistema nella barra laterale (AD-069) — è la forma
+// della bozza —; `titlebar=native` mostra quella di Windows e di Linux, senza
+// il posto dei pulsanti. I pulsanti di sistema, l'ombra del popover e la barra
+// del titolo vera sono del sistema e qui non ci sono. Manca anche l'altezza
+// del popover: nella finestra vera segue il contenuto (`usePopoverFit` e
+// `popover_fit`), qui è quella della finestra del browser.
 
 import type { ReactElement } from "react";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
@@ -64,6 +72,13 @@ if (params.has("list")) {
     theme: params.get("theme") === "light" ? "light" : params.get("theme") === "dark" ? "dark" : base.theme,
   };
   document.documentElement.lang = scenario.lang;
+  // Il corpo dice quale finestra è — quella del popover non ha fondo, perché
+  // è trasparente — e la radice, per Connections, se la barra del titolo è
+  // sovrapposta al contenuto: lo scrive qui come lo scrive il processo su macOS.
+  document.body.dataset.window = scenario.window;
+  if (scenario.window === "connections" && params.get("titlebar") !== "native") {
+    document.documentElement.dataset.titleBar = "overlay";
+  }
   mockWindows(scenario.window);
   const backend = backendOf(scenario);
   mockIPC((command, payload) => backend(command, payload as Record<string, unknown> | undefined), {

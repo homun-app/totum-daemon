@@ -86,6 +86,8 @@ describe("foglio della disinstallazione: le scelte", () => {
     const html = sheet();
     expect(html).toContain('role="dialog"');
     expect(html).toContain('aria-modal="true"');
+    // Largo come il foglio della tavola «Disinstalla» (AD-069).
+    expect(html).toContain('class="dialog dialog--uninstallSheet"');
     expect(html).toContain("Uninstall Totum?");
     expect(html).toContain("Choose what to remove. Nothing outside this list is touched.");
     expect(html).toContain("Stop Totum and remove it from login");
@@ -202,6 +204,9 @@ describe("foglio della disinstallazione: i passi", () => {
 
   it("a disinstallazione conclusa: l'elenco, l'ultimo passo e l'uscita", () => {
     const html = status("done", completed);
+    // Il foglio concluso è quello della tavola «Disinstalla»: mascotte, passi,
+    // ultimo passo e azioni in fondo (AD-069).
+    expect(html).toContain('class="dialog dialog--uninstall dialog--uninstallDone"');
     expect(html).toContain("Totum is removed");
     for (const text of [
       "2 phones unpaired",

@@ -69,7 +69,11 @@
   --color-divider: rgba(0, 0, 0, 0.06);
 
   --font-family: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  /* Il monospazio della bozza (AD-068): impronte, codici, ora e percorsi, nei
+     soli pesi 400 e 600. */
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  /* Il marchio: «totum» e la frase del benvenuto, in Nunito 900. */
+  --font-brand: "Nunito", "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-size-body: 13px;
 }
 
@@ -429,13 +433,30 @@ body {
   height: 14px;
 }
 
-/* --- popover (360×560) --------------------------------------------------- */
+/* --- popover (380×616) --------------------------------------------------- */
 
-/* Il popover è la superficie rialzata: sta sopra ogni altra finestra. */
+/* La finestra del popover è trasparente (AD-069): fuori dalla scheda si vede
+   il desktop. La scheda disegna da sé il raggio di 14 e il suo filetto, come
+   nella bozza; l'ombra non è del foglio di stile — fuori dalla finestra non
+   c'è tela su cui dipingerla — ma del sistema, su macOS, che la calcola da
+   questa forma. Il corpo del documento della finestra si riconosce da
+   `data-window` e non ha fondo; le altre finestre lo hanno come sempre. */
+body[data-window="popover"] {
+  background: transparent;
+}
+
+/* Il popover è la superficie rialzata: sta sopra ogni altra finestra. È alto
+   quanto il suo contenuto — lo misura la webview e il processo porta la
+   finestre a quella misura (AD-069) —, mai meno della finestra e mai di più:
+   oltre, il corpo scorre e l'intestazione e le azioni di fondo restano ferme. */
 .popover {
   display: flex;
   flex-direction: column;
-  height: 100%;
+  min-height: 100%;
+  max-height: 100%;
+  border: 1px solid var(--color-raised-border);
+  border-radius: 14px;
+  overflow: hidden;
   background: var(--color-raised);
   user-select: none;
 }
@@ -496,8 +517,9 @@ body {
 }
 
 .popover__wordmark {
+  font-family: var(--font-brand);
   font-size: 19px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: -0.03em;
   line-height: 1;
   text-transform: lowercase;
@@ -536,6 +558,21 @@ body {
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
+}
+
+/* Con la classe della misura la scheda è alta quanto il contenuto, quale che
+   sia la finestra: la webview la legge così. */
+.popover--natural {
+  min-height: 0;
+  max-height: none;
+}
+
+/* Ciò che il corpo mostra: è la parte che cambia con lo stato del daemon, e
+   quella di cui si dichiara l'altezza. */
+.popover__content {
+  display: flex;
+  flex: none;
+  flex-direction: column;
 }
 
 .popover__footer {
@@ -733,6 +770,14 @@ body {
   border-radius: 10px;
 }
 
+/* Lo stato vuoto del daemon fermo è il solo «Start daemon», sotto l'intestazione
+   come nella bozza — senza titolo, suggerimento né elenchi vuoti. Un errore,
+   invece, dice quale è e resta al centro. */
+.empty--start {
+  justify-content: flex-start;
+  padding: 22px 16px;
+}
+
 /* --- finestra Connections ------------------------------------------------ */
 
 .window {
@@ -746,11 +791,32 @@ body {
   flex: none;
   flex-direction: column;
   gap: 4px;
-  width: 220px;
+  width: 241px;
   padding: 14px 10px;
   background: var(--color-sidebar);
   border-right: 1px solid var(--color-border);
   user-select: none;
+}
+
+/* In alto nella barra laterale: il posto dei pulsanti di sistema e il marchio.
+   Con la barra del titolo sovrapposta (AD-069: macOS) i tre pulsanti stanno nel
+   posto — dodici punti e il respiro della bozza — e tutta la zona trascina la
+   finestra (`data-tauri-drag-region`). Dove la barra del titolo è quella del
+   sistema il posto non c'è e il marchio sale in cima. */
+.sidebar__head {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar__lights {
+  display: none;
+  height: 30px;
+}
+
+:root[data-title-bar="overlay"] .sidebar__lights {
+  display: block;
 }
 
 .sidebar__brand {
@@ -768,13 +834,21 @@ body {
 }
 
 .sidebar__wordmark {
+  font-family: var(--font-brand);
   font-size: 20px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: -0.03em;
   text-transform: lowercase;
 }
 
-/* Le voci della barra laterale: pulsanti che cambiano pagina (DA4). */
+/* Le voci della barra laterale, una sotto l'altra come nella bozza: quattro
+   punti l'una dall'altra. */
+.sidebar__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .nav {
   display: flex;
   align-items: center;
@@ -844,6 +918,12 @@ body {
 /* L'azione accanto al titolo è più bassa del pulsante primario di sempre. */
 .content__head .button--primary {
   height: 36px;
+}
+
+/* Una piccola accanto al titolo resta piccola anche quando è primaria, come
+   «Export report…» nella tavola «Diagnostica». */
+.content__head .button--small.button--primary {
+  height: 30px;
 }
 
 .cards {
@@ -1112,9 +1192,11 @@ body {
   width: min(440px, 100%);
 }
 
-/* Il foglio di collegamento di un agente, largo come nella bozza. */
+/* Il foglio di collegamento di un agente — nella pagina «What's new», dove
+   resta un dialogo —: largo 426 come il pannello della bozza, i 380 del
+   contenuto e l'aria attorno. */
 .dialog--sheet {
-  width: min(380px, 100%);
+  width: min(426px, 100%);
 }
 
 .dialog__title {
@@ -1154,11 +1236,13 @@ body {
 /* --- la conferma della revoca --------------------------------------------- */
 
 /* Il foglio sopra Connections: la piastrella del telefono che si perde, il
-   nome, ciò che si perde e i dettagli, come nella bozza. */
+   nome, ciò che si perde e i dettagli, come nella bozza — e largo come lì,
+   387. */
 .dialog--revoke {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  width: min(387px, 100%);
 }
 
 .dialog--revoke .dialog__body {
@@ -1432,7 +1516,6 @@ body {
 .agents__intro {
   margin: 0;
   color: var(--color-text-secondary);
-  line-height: 1.5;
 }
 
 /* Con il daemon fermo lo si avvia da qui: la voce si scrive soltanto con uno
@@ -1625,6 +1708,79 @@ body {
   color: #fff;
 }
 
+/* L'elenco degli agenti e, accanto, il pannello di conferma di uno di loro:
+   come nella tavola «Agenti» della bozza — l'elenco prende il resto, il
+   pannello sta larghezza fissa in alto quanto l'elenco. Sotto i 1200 pixel
+   della finestra — fino al minimo di 980 — non c'è posto accanto: il pannello
+   va sotto l'elenco, per tutta la larghezza. */
+.agents__layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.agents__layout > .agents {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Il pannello di conferma: la superficie rialzata col raggio di 14, i 380 del
+   contenuto e l'aria attorno — 426 in tutto —; le sue parti stanno in colonna,
+   alla stessa distanza. Non è un dialogo: niente velo, la pagina resta attiva. */
+.sheetPanel {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 14px;
+  width: 426px;
+  padding: 22px;
+  border: 1px solid var(--color-raised-border);
+  border-radius: 14px;
+  background: var(--color-raised);
+  box-shadow: 0 24px 60px var(--color-raised-shadow);
+  user-select: none;
+}
+
+.sheetPanel__body {
+  margin-top: 0;
+}
+
+/* Le due azioni del pannello, eguali e in fondo: qui hanno il raggio di 8 dei
+   pulsanti della tavola, non quello di 10 dei fogli modali. */
+.sheetPanel__actions {
+  display: flex;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.sheetPanel__actions .button {
+  flex: 1;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.sheetPanel__actions .button--primary {
+  padding: 0 14px;
+}
+
+/* La didascalia del pannello ha un respiro in più, come nella bozza. */
+.sheetPanel .sheet__caption {
+  margin-top: 4px;
+}
+
+@media (max-width: 1199px) {
+  .agents__layout {
+    flex-direction: column;
+  }
+
+  .sheetPanel {
+    width: 100%;
+  }
+}
+
 /* Il foglio di conferma, dentro il dialogo: cosa cambia, le modifiche
    esatte e la nota sulle sessioni. */
 .sheet__title {
@@ -1688,8 +1844,8 @@ body {
   color: var(--color-text-muted);
 }
 
-.sheet__toggle {
-  align-self: flex-start;
+.sheet__toggle.linkbutton {
+  font-size: 12px;
 }
 
 .sheet__toggle:focus-visible {
@@ -1775,7 +1931,7 @@ body {
   color: var(--color-attention-text);
 }
 
-/* --- finestra di pairing (420×560) ---------------------------------------- */
+/* --- finestra di pairing (466×598) ---------------------------------------- */
 
 /* Le finestre piccole — pairing e benvenuto — hanno il fondo delle schede,
    come nella bozza; i riquadri dentro tornano al fondo di sempre. */
@@ -2110,7 +2266,7 @@ body {
   text-underline-offset: 2px;
 }
 
-/* --- finestra di benvenuto (420×600, DA5) ---------------------------------- */
+/* --- finestra di benvenuto (466×558, DA5) ---------------------------------- */
 
 .welcome {
   display: flex;
@@ -2142,8 +2298,9 @@ body {
 .welcome__tagline {
   max-width: 300px;
   margin: 16px 0 0;
+  font-family: var(--font-brand);
   font-size: 34px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: -0.03em;
   line-height: 1.05;
   text-wrap: balance;
@@ -2385,7 +2542,6 @@ body {
   color: var(--color-text);
   font-family: var(--font-mono);
   font-size: 14px;
-  font-weight: 500;
   letter-spacing: 0.08em;
 }
 
@@ -2693,14 +2849,27 @@ body {
 
 /* --- foglio della disinstallazione (DA6) --------------------------------- */
 
+/* I due fogli della disinstallazione — le scelte e l'avanzamento — sono larghi
+   come quelli della tavola «Disinstalla». */
+.dialog--uninstallSheet,
 .dialog--uninstall {
-  width: min(420px, 100%);
+  width: min(387px, 100%);
+}
+
+.dialog--uninstall {
   margin-top: 8px;
+}
+
+/* Le azioni delle scelte stanno sedici punti sotto l'ultima, come nella
+ * tavola: dieci di margine e i sei della colonna. */
+.dialog--uninstallSheet .dialog__actions {
+  margin-top: 16px;
 }
 
 .uninstall {
   display: flex;
   flex-direction: column;
+  gap: 6px;
   margin-top: 14px;
 }
 
@@ -2757,11 +2926,13 @@ body {
   color: var(--color-text-muted);
 }
 
+/* Una riga per passo, com'è l'elenco della tavola «Disinstalla»: quattro
+   punti l'una dall'altra, la spunta a dieci dal testo. */
 .uninstall__steps {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin: 14px 0 0;
+  margin: 12px 0 0;
   padding: 0;
   list-style: none;
 }
@@ -2769,8 +2940,8 @@ body {
 .uninstall__step {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 6px 0;
+  gap: 10px;
+  padding: 8px 0;
 }
 
 .uninstall__mark {
@@ -2802,6 +2973,8 @@ body {
   min-width: 0;
 }
 
+/* Il riquadro dell'ultimo passo, quattordici punti sotto l'elenco: sul fondo
+   di sempre, nel colore delle note. */
 .uninstall__note {
   margin-top: 14px;
   padding: 12px;
@@ -2809,6 +2982,18 @@ body {
   background: var(--color-background);
   color: var(--color-text-secondary);
   line-height: 1.5;
+}
+
+/* A disinstallazione conclusa le azioni stanno quattordici punti sotto il
+   riquadro — dieci di margine e i quattro della colonna della tavola —, alte 38
+   e col raggio di 8, come «Show in Finder». */
+.dialog--uninstallDone .dialog__actions {
+  margin-top: 14px;
+}
+
+.dialog--uninstallDone .dialog__actions .button {
+  height: 38px;
+  border-radius: 8px;
 }
 
 /* Il comando dell'ultimo passo, col pacchetto Debian: si copia. */
@@ -2835,7 +3020,6 @@ body {
 .whatsnew__lead {
   margin: 0;
   color: var(--color-text-secondary);
-  line-height: 1.5;
 }
 
 .whatsnew__waiting,

@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "connections",
+  "description": "La zona di trascinamento della barra laterale di Connections (AD-069): su macOS la barra del titolo è sovrapposta al contenuto e la finestra si muove da lì. La webview può soltanto iniziare il trascinamento della propria finestra quando l'utente trascina quella zona; tutto il resto — il posizionamento, l'apertura e la chiusura, ogni chiamata al daemon — resta nel processo Rust, e le altre finestre restano con la capability `default`.",
+  "windows": [
+    "connections"
+  ],
+  "platforms": [
+    "macOS"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging"
+  ]
+}
