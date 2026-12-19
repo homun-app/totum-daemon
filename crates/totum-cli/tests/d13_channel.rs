@@ -7,6 +7,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -14,21 +17,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
 
-use totum_daemon::identity;
 use totum_daemon::platform;
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-// Un figlio forchettato da un'altra prova eredita il descrittore di
-// `state.lock` prima di `exec`: senza la serializzazione la prova del lock
-// residente può vederlo ancora trattenuto.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 struct Scratch {
     path: PathBuf,
@@ -70,11 +62,7 @@ impl Scratch {
     }
 
     fn initialize(&self) -> PathBuf {
-        let state = self.create_state();
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
-        state
+        harness::initialize(&self.state())
     }
 
     fn write_channel(&self, state: &Path, document: &str) {
@@ -98,7 +86,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.totum().args(args).output().expect("totum eseguito")
+        harness::output(self.totum().args(args)).expect("totum eseguito")
     }
 }
 
@@ -137,7 +125,6 @@ fn entries(root: &Path) -> Vec<String> {
 
 #[test]
 fn channel_status_on_an_absent_root_is_read_only() {
-    let _serial = serial();
     let scratch = Scratch::new("absent");
     let output = scratch.run(&["channel"]);
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
@@ -153,7 +140,6 @@ fn channel_status_on_an_absent_root_is_read_only() {
 
 #[test]
 fn channel_enable_requires_confirmation_and_writes_schema_1() {
-    let _serial = serial();
     let scratch = Scratch::new("enable");
     let state = scratch.initialize();
 
@@ -208,7 +194,6 @@ fn channel_enable_requires_confirmation_and_writes_schema_1() {
 
 #[test]
 fn channel_rejects_ports_outside_the_range_and_unknown_options() {
-    let _serial = serial();
     let scratch = Scratch::new("refusals");
     let state = scratch.initialize();
 
@@ -234,10 +219,12 @@ fn channel_rejects_ports_outside_the_range_and_unknown_options() {
 
 #[test]
 fn channel_change_is_refused_while_the_root_lock_is_held() {
-    let _serial = serial();
     let scratch = Scratch::new("locked");
     let state = scratch.initialize();
 
+    // La guardia è dichiarata per prima e resta fino in fondo, così nessun
+    // figlio avviato da un'altra prova eredita il descrittore del lock.
+    let _forks = harness::fork_window();
     let verified = platform::prepare_root(&state).expect("radice verificata");
     let _locked = platform::lock(verified).expect("lock della radice");
 
@@ -255,7 +242,6 @@ fn channel_change_is_refused_while_the_root_lock_is_held() {
 
 #[test]
 fn channel_refuses_a_future_or_invalid_document_without_overwriting_it() {
-    let _serial = serial();
     let scratch = Scratch::new("future");
     let state = scratch.initialize();
 
@@ -292,7 +278,6 @@ fn channel_refuses_a_future_or_invalid_document_without_overwriting_it() {
 
 #[test]
 fn channel_changes_require_an_initialized_state() {
-    let _serial = serial();
     let scratch = Scratch::new("uninitialized");
     let state = scratch.create_state();
 

@@ -8,6 +8,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -15,9 +18,6 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use totum_daemon::identity;
-use totum_daemon::journal::Journal;
-use totum_daemon::platform;
 use totum_daemon::streaming::{self, Decoded};
 
 const LOCAL_TEST_LINE: &str = "local-test \"Prova locale\" active";
@@ -59,14 +59,7 @@ impl Scratch {
 
     /// Radice inizializzata come dopo il primo avvio del daemon.
     fn initialize(&self) -> PathBuf {
-        let state = self.state();
-        fs::create_dir_all(&state).expect("radice di prova creabile");
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
-            .expect("permessi della radice di prova");
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
-        state
+        harness::initialize(&self.state())
     }
 
     fn environment(&self, command: &mut Command) {
@@ -80,7 +73,7 @@ impl Scratch {
     fn run(&self, args: &[&str]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_totum"));
         self.environment(&mut command);
-        command.args(args).output().expect("totum eseguito")
+        harness::output(command.args(args)).expect("totum eseguito")
     }
 
     fn listing(&self) -> String {
@@ -127,26 +120,24 @@ fn revision(line: &str) -> u64 {
 
 /// Payload degli eventi del flusso presenti nel journal della radice.
 fn journal_events(state: &Path) -> Vec<String> {
-    let verified = platform::prepare_root(state).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    let (journal, _) = Journal::open(locked.share()).expect("journal");
-    // Il journal restituisce pagine da 1 a 16 record: si scorre fino in fondo.
-    let mut payloads = Vec::new();
-    let mut after = 0;
-    loop {
-        let page = journal.read_after(after, 16).expect("lettura del journal");
-        let Some(last) = page.last() else { break };
-        after = last.sequence;
-        payloads.extend(
-            page.iter()
-                .filter_map(|event| match streaming::decode(&event.payload) {
+    harness::read_journal(state, |journal| {
+        // Il journal restituisce pagine da 1 a 16 record: si scorre fino in fondo.
+        let mut payloads = Vec::new();
+        let mut after = 0;
+        loop {
+            let page = journal.read_after(after, 16).expect("lettura del journal");
+            let Some(last) = page.last() else { break };
+            after = last.sequence;
+            payloads.extend(page.iter().filter_map(|event| {
+                match streaming::decode(&event.payload) {
                     Ok(Decoded::Event(event)) => Some(event.payload),
                     Ok(Decoded::Foreign) => None,
                     Err(error) => panic!("evento del flusso non valido: {error}"),
-                }),
-        );
-    }
-    payloads
+                }
+            }));
+        }
+        payloads
+    })
 }
 
 fn controller_changes(state: &Path, change: &str) -> usize {
@@ -285,12 +276,13 @@ fn m3_1_l04_changes_are_refused_while_the_daemon_runs() {
     let log = scratch.path.join("daemon.err");
     let mut command = Command::new(&daemon);
     scratch.environment(&mut command);
-    let mut child: Child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(File::create(&log).expect("log")))
-        .spawn()
-        .expect("daemon avviato");
+    let mut child: Child = harness::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(File::create(&log).expect("log"))),
+    )
+    .expect("daemon avviato");
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
         let text = fs::read_to_string(&log).unwrap_or_default();

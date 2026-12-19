@@ -9,6 +9,9 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -26,7 +29,6 @@ use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, CorrelationId, Envelope, Message,
     decode, encode,
 };
-use totum_daemon::{identity, platform};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(10);
@@ -65,14 +67,7 @@ impl Scratch {
     }
 
     fn initialize(&self) -> PathBuf {
-        let state = self.state();
-        fs::create_dir_all(&state).expect("radice di prova creabile");
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))
-            .expect("permessi della radice di prova");
-        let verified = platform::prepare_root(&state).expect("radice verificata");
-        let mut locked = platform::lock(verified).expect("lock della radice");
-        identity::initialize(&mut locked).expect("identità inizializzata");
-        state
+        harness::initialize(&self.state())
     }
 
     fn environment(&self, command: &mut Command) {
@@ -275,13 +270,14 @@ fn run_console(opened: PairingOpened) -> String {
     let pairing_id = opened.pairing_id.clone();
     let server = thread::spawn(move || serve(listener, opened, pairing_id));
 
-    let mut child = scratch
-        .console()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("console avviata");
+    let mut child = harness::spawn(
+        scratch
+            .console()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .expect("console avviata");
     // La risposta resta nel buffer canonico del terminale finché la console
     // non la chiede; il descrittore resta aperto per tutta la cerimonia.
     let mut stdin: ChildStdin = child.stdin.take().expect("stdin della console");
@@ -339,14 +335,15 @@ fn p6_09_without_a_resident_the_stdio_ceremony_is_unchanged() {
     let scratch = Scratch::new("stdio");
     scratch.initialize();
 
-    let mut child = scratch
-        .totum()
-        .arg("pair")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("cerimonia a stdio avviata");
+    let mut child = harness::spawn(
+        scratch
+            .totum()
+            .arg("pair")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .expect("cerimonia a stdio avviata");
     let stdout = child.stdout.take().expect("stdout della cerimonia");
     let mut reader = BufReader::new(stdout);
     let mut window = String::new();
