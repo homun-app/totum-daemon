@@ -17,6 +17,7 @@ export const INITIAL_SETTINGS: SettingsView = {
   language: "en",
   appearance: "system",
   notifications: { agentWontStart: true, daemonStopped: true },
+  updates: { channel: "stable", autoDownload: true },
   effectiveLanguage: "en",
   systemLanguages: [],
   onboarding: "pending",
@@ -98,6 +99,7 @@ export async function updateSettings(patch: Partial<SettingsPatch>): Promise<Set
     language: current.language,
     appearance: current.appearance,
     notifications: current.notifications,
+    updates: current.updates,
     ...patch,
   });
   accept(view);

@@ -17,6 +17,15 @@
 //! riesce lascia gli altri come sono: l'errore dice quale ([`Step`]), perché i
 //! passi riusciti si ripetono senza effetto e «Try again» riparte da lì.
 //!
+//! Da DA7d la riga di Claude Code dice anche di che versione è la copia
+//! dell'hook nel marketplace ([`Hook`]): dopo un aggiornamento dell'applicazione
+//! [`refresh_hook`] la ricompone dal pacchetto nuovo, e se non ci riesce la
+//! riga invita a ricollegare. Claude Code 2.1.332 legge il plugin sul posto
+//! dalla cartella del marketplace — verificato dal vivo con una
+//! `CLAUDE_CONFIG_DIR` temporanea: `claude plugin install` non aggiorna un
+//! plugin già installato alla stessa versione, e un hook `SessionStart` gira
+//! con `CLAUDE_PLUGIN_ROOT` uguale a quella cartella —, quindi ricomporre basta.
+//!
 //! Le funzioni sono bloccanti — i comandi di `claude`, l'arresto e la
 //! prontezza del daemon — e girano fuori dal thread dell'interfaccia.
 
@@ -228,6 +237,25 @@ pub struct AgentView {
     pub connect: Vec<ChangeView>,
     /// Che cosa cambia scollegandolo; vuoto se non è collegato.
     pub disconnect: Vec<ChangeView>,
+    /// La copia dell'hook di Claude Code (DA7d): `None` per chi non ha hook e
+    /// per Claude Code non collegato.
+    pub hook: Option<Hook>,
+}
+
+/// La copia dell'hook di Claude Code nel marketplace locale, per chi lo ha
+/// collegato (DA7d).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Hook {
+    /// Composta da questa versione dell'applicazione.
+    Current,
+    /// Da un'altra versione: quella che l'ha composta, se il documento la
+    /// ricorda. Ricollegare la ricompone.
+    Stale { version: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -237,18 +265,24 @@ pub struct AgentsView {
 }
 
 /// Le righe degli agenti con le voci che sono davvero in `adapters.json`,
-/// letto senza lock e senza creare nulla.
-pub fn scan(places: &Places) -> Result<AgentsView, DaemonError> {
-    Ok(survey(places, &daemon::offline::adapters_config()?))
+/// letto senza lock e senza creare nulla. `hook_version` è la versione
+/// dell'applicazione che `settings.json` ricorda aver composto la copia
+/// dell'hook di Claude Code.
+pub fn scan(places: &Places, hook_version: Option<&str>) -> Result<AgentsView, DaemonError> {
+    Ok(survey(
+        places,
+        &daemon::offline::adapters_config()?,
+        hook_version,
+    ))
 }
 
 /// Le righe degli agenti per le voci date: guarda soltanto il file system.
-pub fn survey(places: &Places, adapters: &Adapters) -> AgentsView {
+pub fn survey(places: &Places, adapters: &Adapters, hook_version: Option<&str>) -> AgentsView {
     let binaries = Binaries::resolve(places).ok();
     AgentsView {
         agents: Agent::ALL
             .iter()
-            .map(|agent| describe(*agent, places, binaries.as_ref(), adapters))
+            .map(|agent| describe(*agent, places, binaries.as_ref(), adapters, hook_version))
             .collect(),
     }
 }
@@ -258,6 +292,7 @@ fn describe(
     places: &Places,
     binaries: Option<&Binaries>,
     adapters: &Adapters,
+    hook_version: Option<&str>,
 ) -> AgentView {
     let support = agent.support();
     let available = support == Support::Supported
@@ -286,7 +321,62 @@ fn describe(
         configured: current.is_some(),
         connect,
         disconnect: disconnect_changes(agent, tool.as_deref(), current),
+        hook: match (agent, current.is_some()) {
+            (Agent::ClaudeCode, true) => Some(hook_state(places, binaries, hook_version)),
+            _ => None,
+        },
     }
+}
+
+/// Com'è la copia dell'hook di Claude Code nel marketplace locale: di questa
+/// versione se il documento ricorda che l'ha composta questa e, quando i due
+/// binari si leggono, se la copia è quella del pacchetto.
+fn hook_state(places: &Places, binaries: Option<&Binaries>, composed_by: Option<&str>) -> Hook {
+    let composed_here = composed_by == Some(crate::VERSION);
+    let same_bytes = match (&places.data, binaries) {
+        (Some(data), Some(binaries)) => {
+            let copy = marketplace::directory(Some(data));
+            match (
+                std::fs::read(marketplace::hook_binary(&copy)).ok(),
+                binaries
+                    .file(marketplace::HOOK_BINARY)
+                    .ok()
+                    .and_then(|path| std::fs::read(path).ok()),
+            ) {
+                (Some(copy), Some(packaged)) => copy == packaged,
+                // Senza copia non c'è hook da far girare: è vecchia.
+                (None, _) => false,
+                // Il pacchetto non si legge: resta la memoria del documento.
+                _ => true,
+            }
+        }
+        _ => true,
+    };
+    if composed_here && same_bytes {
+        Hook::Current
+    } else {
+        Hook::Stale {
+            version: composed_by.map(str::to_owned),
+        }
+    }
+}
+
+/// Rinfresca la copia dell'hook dopo un aggiornamento dell'applicazione
+/// (DA7d): se `claude-code` è abilitato in `adapters.json`, ricompone il
+/// marketplace dal pacchetto nuovo — l'hook, il plugin e il file del socket —
+/// senza toccare la voce né il daemon. `Ok(false)`: Claude Code non è
+/// collegato e non c'è nulla da fare.
+pub fn refresh_hook(places: &Places) -> Result<bool, DaemonError> {
+    let adapters = daemon::offline::adapters_config()?;
+    if adapters.get(Agent::ClaudeCode.adapter_name()).is_none() {
+        return Ok(false);
+    }
+    let binaries = Binaries::resolve(places)?;
+    let hook_binary = binaries.file(marketplace::HOOK_BINARY)?;
+    let directory = marketplace::directory(places.data.as_deref());
+    marketplace::compose(&directory, &hook_socket(&places.state_root), &hook_binary)
+        .map_err(DaemonError::Marketplace)?;
+    Ok(true)
 }
 
 /// Dove è lo strumento dell'agente, su questo sistema.
@@ -940,7 +1030,7 @@ mod tests {
             Err(DaemonError::Internal(_))
         ));
         assert!(
-            survey(&nowhere, &administration::Adapters::empty())
+            survey(&nowhere, &administration::Adapters::empty(), None)
                 .agents
                 .iter()
                 .all(|agent| !agent.available && agent.connect.is_empty())
@@ -956,7 +1046,7 @@ mod tests {
         let claude_path = fakes.claude.display().to_string();
         let app_path = fakes.app.display().to_string();
 
-        let view = survey(&places, &empty);
+        let view = survey(&places, &empty, None);
         let [claude, zcode] = [&view.agents[0], &view.agents[1]];
         // Dove l'agente non ha l'adapter la riga lo dice e non offre nulla.
         for agent in [claude, zcode] {
@@ -1079,7 +1169,7 @@ mod tests {
                 &["--node".to_owned(), "/vecchio/node".to_owned()],
             )
             .expect("abilitazione");
-        let view = survey(&places, &adapters);
+        let view = survey(&places, &adapters, None);
         let zcode = &view.agents[1];
         assert!(zcode.configured);
         assert_eq!(
@@ -1099,6 +1189,9 @@ mod tests {
         assert_eq!(json["agents"][1]["id"], "zcode");
         assert_eq!(json["agents"][1]["configured"], true);
         assert_eq!(json["agents"][1]["disconnect"][0]["kind"], "removal");
+        // Chi non ha hook, o non è collegato, non ne dice nulla.
+        assert_eq!(json["agents"][0]["hook"], serde_json::Value::Null);
+        assert_eq!(json["agents"][1]["hook"], serde_json::Value::Null);
 
         std::fs::remove_dir_all(&fakes.scratch).ok();
     }
@@ -1168,6 +1261,102 @@ mod tests {
             fakes.claude
         );
         std::fs::remove_dir_all(&fakes.scratch).ok();
+    }
+
+    #[test]
+    fn the_hook_copy_is_of_the_version_that_composed_it_and_of_the_package() {
+        let fakes = fakes("hook");
+        let places = fakes.places();
+        let empty = administration::Adapters::empty();
+        let mut adapters = empty.clone();
+        adapters
+            .enable(
+                Agent::ClaudeCode.adapter_name(),
+                "/p/totum-adapter-claude-code",
+                &[],
+            )
+            .expect("abilitazione");
+
+        // Non collegato, ZCode sempre: niente da dire.
+        assert_eq!(
+            survey(&places, &empty, Some(crate::VERSION)).agents[0].hook,
+            None
+        );
+        assert_eq!(
+            survey(&places, &adapters, Some(crate::VERSION)).agents[1].hook,
+            None
+        );
+        // Collegato ma senza copia: è vecchia, e la versione è quella che il
+        // documento ricorda — niente, o un'altra.
+        assert_eq!(
+            survey(&places, &adapters, None).agents[0].hook,
+            Some(Hook::Stale { version: None })
+        );
+        assert_eq!(
+            survey(&places, &adapters, Some("0.0.1")).agents[0].hook,
+            Some(Hook::Stale {
+                version: Some("0.0.1".to_owned())
+            })
+        );
+        // Ricordare questa versione non basta, se la copia manca.
+        assert_eq!(
+            survey(&places, &adapters, Some(crate::VERSION)).agents[0].hook,
+            Some(Hook::Stale {
+                version: Some(crate::VERSION.to_owned())
+            })
+        );
+
+        // Composta dal pacchetto da questa versione: è attuale.
+        let directory = marketplace::directory(places.data.as_deref());
+        compose_for_test(
+            &directory,
+            &hook_socket(&places.state_root),
+            &fakes.adapters.join(marketplace::HOOK_BINARY),
+        );
+        assert_eq!(
+            survey(&places, &adapters, Some(crate::VERSION)).agents[0].hook,
+            Some(Hook::Current)
+        );
+        // Di un'altra versione, con la copia uguale: è vecchia lo stesso.
+        assert_eq!(
+            survey(&places, &adapters, Some("0.0.1")).agents[0].hook,
+            Some(Hook::Stale {
+                version: Some("0.0.1".to_owned())
+            })
+        );
+        // Di questa versione, con una copia cambiata: è vecchia.
+        std::fs::write(marketplace::hook_binary(&directory), b"cambiata").expect("copia");
+        assert_eq!(
+            survey(&places, &adapters, Some(crate::VERSION)).agents[0].hook,
+            Some(Hook::Stale {
+                version: Some(crate::VERSION.to_owned())
+            })
+        );
+
+        // Sul filo.
+        assert_eq!(
+            serde_json::to_value(Hook::Current).expect("serializzabile"),
+            serde_json::json!({ "state": "current" })
+        );
+        assert_eq!(
+            serde_json::to_value(Hook::Stale {
+                version: Some("0.0.1".to_owned())
+            })
+            .expect("serializzabile"),
+            serde_json::json!({ "state": "stale", "version": "0.0.1" })
+        );
+        assert_eq!(
+            serde_json::to_value(Hook::Stale { version: None }).expect("serializzabile"),
+            serde_json::json!({ "state": "stale", "version": null })
+        );
+
+        std::fs::remove_dir_all(&fakes.scratch).ok();
+    }
+
+    /// Compone il marketplace come fa il collegamento, per la prova dello
+    /// stato della copia.
+    fn compose_for_test(directory: &Path, socket: &Path, source: &Path) {
+        marketplace::compose(directory, socket, source).expect("composizione");
     }
 
     #[test]

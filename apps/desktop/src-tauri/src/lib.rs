@@ -59,6 +59,14 @@
 //!   il puntino ambra sulla voce della barra laterale, finché la pagina non si
 //!   apre, e una notifica «Totum <v> is installed», una volta per versione, il
 //!   cui clic apre la pagina (`announce_whats_new` e `tray::FollowUp`).
+//! - Gli aggiornamenti (DA7d) sono [`updater`]: il processo cerca sul canale
+//!   scelto in Settings → Updates trenta secondi dopo l'avvio — se l'ultimo
+//!   controllo è più vecchio di un giorno — e poi ogni giorno, scarica e
+//!   verifica con il plugin di Tauri, e installa fermando il daemon e
+//!   riavviando. Il segnaposto `update-pending.json` fa trovare al riavvio il
+//!   daemon acceso e la pagina «What's new» aperta. Fuori dall'applicazione
+//!   installata, o senza la chiave pubblica nel pacchetto, non controlla e lo
+//!   dice.
 //! - Un secondo avvio mostra il popover della prima istanza ed esce
 //!   (`tauri-plugin-single-instance`).
 //! - Ogni testo visibile viene dai file di lingua in `src/i18n/locales`: sono
@@ -82,6 +90,7 @@ mod connections;
 pub mod daemon;
 pub mod diagnostics;
 mod i18n;
+mod location;
 mod notifications;
 pub mod pairing;
 mod popover;
@@ -89,6 +98,7 @@ pub mod release_notes;
 mod settings;
 mod tray;
 pub mod uninstall;
+mod updater;
 mod welcome;
 
 use std::sync::Arc;
@@ -109,7 +119,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WINDOW_SHOWN_EVENT: &str = "window-shown";
 
 /// L'istante dell'orologio, in millisecondi dall'epoca.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |passed| {
@@ -145,6 +155,11 @@ pub fn run() {
         // del riassunto, dal processo Rust; la webview non ne ha il permesso.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // DA7d (AD-064): il plugin degli aggiornamenti, usato dal processo Rust
+        // dai comandi `update_check`, `update_download` e `update_install`: la
+        // webview non ha il permesso dei suoi comandi. La chiave pubblica e i
+        // ripieghi stanno in `plugins.updater` di `tauri.conf.json`.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::daemon_status,
             commands::daemon_start,
@@ -185,6 +200,10 @@ pub fn run() {
             commands::reveal_in_finder,
             commands::whats_new_view,
             commands::whats_new_seen,
+            commands::update_status,
+            commands::update_check,
+            commands::update_download,
+            commands::update_install,
             commands::quit_app,
         ])
         .setup(|app| {
@@ -201,13 +220,37 @@ pub fn run() {
             // La prima osservazione non è un cambiamento: la si scrive, così
             // il registro dice da dove si parte.
             eprintln!("totum-desktop: daemon {}", describe(&monitor.current()));
-            app.manage(monitor);
+            app.manage(Arc::clone(&monitor));
 
             // Le preferenze prima del menu e dei titoli: i testi nativi
             // nascono già nella lingua in uso. Il documento è quello
             // dell'applicazione, non del daemon: valori iniziali se manca.
             let directory = app.path().app_config_dir()?;
             let store = Arc::new(Store::load(directory.join(settings::FILE)));
+            // DA7d: il segnaposto di un aggiornamento installato si consuma
+            // ora, prima che compaia qualcosa — finestre, icona, pagina —, così
+            // un avvio che non va avanti non lo trova due volte. Dice se il
+            // daemon va riportato acceso e se questa è la prima esecuzione
+            // della versione nuova.
+            let taken = updater::pending::take(&directory);
+            let consumed = updater::pending::consume(&taken, VERSION);
+            if let updater::pending::Taken::Invalid(detail) = &taken {
+                eprintln!("totum-desktop: updates: segnaposto non compreso: {detail}");
+            }
+            eprintln!("totum-desktop: updates: {consumed:?}");
+            if consumed.restart_daemon() {
+                // Il daemon era acceso prima dell'aggiornamento: torna acceso
+                // con l'avvio di DA2, su un thread di lavoro — l'avvio attende
+                // la prontezza.
+                let monitor = Arc::clone(&monitor);
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = daemon::start_with(&monitor, &daemon::daemon_binary) {
+                        eprintln!(
+                            "totum-desktop: updates: il daemon non è ripartito dopo l'aggiornamento: {error}"
+                        );
+                    }
+                });
+            }
             // DA7c: a ogni avvio la versione in esecuzione è confrontata con
             // quella nota. La prima esecuzione in assoluto la scrive soltanto;
             // la prima di una versione nuova ha da annunciarla, in fondo.
@@ -219,7 +262,7 @@ pub fn run() {
                 );
             }
             eprintln!("totum-desktop: what's new: {observed:?}");
-            app.manage(store);
+            app.manage(Arc::clone(&store));
             app.manage(connections::Navigation::default());
 
             tray::create(app, i18n::labels(app.handle())?)?;
@@ -237,18 +280,32 @@ pub fn run() {
             app.manage(Arc::new(Watcher::new(app.handle().clone())));
             tray::refresh(app.handle());
 
+            // DA7d: gli aggiornamenti. Il controller è creato dopo l'icona,
+            // così la notifica di un pacchetto pronto trova tutto al suo posto;
+            // il thread dei controlli automatici parte con l'istante di ora.
+            let controller = updater::controller(app, Arc::clone(&store));
+            app.manage(Arc::clone(&controller));
+            controller.spawn_scheduler(now_ms());
+
             // Il primo avvio (DA5): finché il benvenuto è in attesa, ogni
             // avvio lo mostra — anche se la volta prima è stato chiuso a
             // metà. Un benvenuto che non si mostra non ferma l'applicazione:
             // l'icona e il popover funzionano sempre.
-            if app
+            let pending_onboarding = app
                 .try_state::<Arc<Store>>()
-                .is_some_and(|store| store.current().onboarding == Onboarding::Pending)
-                && let Err(error) = welcome::show(app.handle())
-            {
+                .is_some_and(|store| store.current().onboarding == Onboarding::Pending);
+            if pending_onboarding && let Err(error) = welcome::show(app.handle()) {
                 eprintln!("totum-desktop: benvenuto non mostrato: {error}");
             }
-            if observed.announce() {
+            // Dopo un aggiornamento installato dall'applicazione la pagina
+            // «What's new» si apre da sola — a meno che il benvenuto non abbia
+            // la precedenza — e la copia dell'hook di Claude Code si rinfresca.
+            // La notifica della versione installata non serve: la pagina è già
+            // davanti agli occhi.
+            if consumed.updated() {
+                after_update(app.handle(), pending_onboarding);
+            }
+            if observed.announce() && !consumed.updated() {
                 announce_whats_new(app.handle());
             }
             Ok(())
@@ -298,6 +355,9 @@ pub fn run() {
             }
             if let Some(watcher) = app.try_state::<Arc<Watcher>>() {
                 watcher.halt();
+            }
+            if let Some(controller) = app.try_state::<Arc<updater::Live>>() {
+                controller.halt();
             }
         }
         // Clic sull'icona nel Dock, o su una notifica: se un telefono aspetta
@@ -358,6 +418,39 @@ fn announce_whats_new(app: &AppHandle) {
         ),
         None => {}
     }
+}
+
+/// Il primo avvio dopo un aggiornamento installato dall'applicazione (DA7d):
+/// la pagina «What's new» si apre da sola — è quella che DA7c annuncia con la
+/// notifica, che qui non serve — e la copia dell'hook di Claude Code nel
+/// marketplace locale si ricompone dal pacchetto nuovo, se Claude Code è
+/// collegato. Con il benvenuto in attesa è quello ad avere la precedenza: la
+/// pagina resta segnalata dal puntino.
+fn after_update(app: &AppHandle, welcome_pending: bool) {
+    if !welcome_pending && let Err(error) = connections::show_page(app, connections::Page::WhatsNew)
+    {
+        eprintln!("totum-desktop: what's new dopo l'aggiornamento non mostrato: {error}");
+    }
+    let places = match commands::places(app) {
+        Ok(places) => places,
+        Err(error) => return eprintln!("totum-desktop: updates: {error:?}"),
+    };
+    let store = app.state::<Arc<Store>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match agents::refresh_hook(&places) {
+        Ok(true) => {
+            eprintln!("totum-desktop: updates: la copia dell'hook di Claude Code è rinfrescata");
+            if let Err(error) = store.set_hook_version(VERSION) {
+                eprintln!(
+                    "totum-desktop: updates: la versione della copia dell'hook non è scritta: {}",
+                    io_detail(&error)
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "totum-desktop: updates: la copia dell'hook di Claude Code non è rinfrescata: {error}"
+        ),
+    });
 }
 
 /// Una vista nuova: il passaggio da una fase all'altra è scritto sullo

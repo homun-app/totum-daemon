@@ -11,7 +11,10 @@
 //! radice del plugin.
 //!
 //! Comporre è idempotente: i file sono riscritti, così un hook o un socket
-//! nuovi valgono dal collegamento che li trova.
+//! nuovi valgono dal collegamento che li trova. Lo rifà anche l'avvio dopo un
+//! aggiornamento dell'applicazione (DA7d), perché Claude Code 2.1.332 legge il
+//! plugin di un marketplace a cartella *sul posto*, da qui: una copia nuova
+//! dell'hook basta, e i comandi di «Connect» non servono.
 //!
 //! Il manifest è quello che Claude Code 2.1.332 accetta, verificato dal vivo
 //! con una `CLAUDE_CONFIG_DIR` temporanea: `owner` è obbligatorio.
@@ -84,7 +87,9 @@ pub fn files(directory: &Path) -> [PathBuf; 5] {
     ]
 }
 
-fn hook_binary(directory: &Path) -> PathBuf {
+/// L'eseguibile dell'hook nella copia composta: è quello che un aggiornamento
+/// rinfresca e che lo stato della copia confronta con quello del pacchetto.
+pub(super) fn hook_binary(directory: &Path) -> PathBuf {
     directory.join(PLUGIN_NAME).join("bin").join(HOOK_BINARY)
 }
 

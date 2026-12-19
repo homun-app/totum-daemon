@@ -15,7 +15,10 @@
 // menu dell'icona — segue i passi che il processo annuncia. Da DA7c la pagina
 // «What's new» si rilegga all'apertura e al cambio di lingua — le note stanno
 // nel pacchetto, un file per lingua — e aprirla segna la versione in esecuzione
-// come vista: il puntino della barra laterale sparisce.
+// come vista: il puntino della barra laterale sparisce. Da DA7d Settings ha la
+// sezione Updates, collegata alla vista che il processo degli aggiornamenti
+// emette: controllo, download e installazione, che è un'azione lunga della
+// pagina come quelle che fermano il daemon.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -40,6 +43,8 @@ import { fetchWhatsNew, markWhatsNewSeen } from "./whatsnew/api";
 import type { WhatsNewView } from "./whatsnew/types";
 import { WhatsNew } from "./components/WhatsNew";
 import { showPairingWindow } from "./pairing/api";
+import type { Channel } from "./updates/types";
+import { useUpdate } from "./updates/useUpdate";
 import {
   fetchChannelConfig,
   resetIdentity,
@@ -90,6 +95,7 @@ export function ConnectionsWindow() {
   const { t, i18n } = useTranslation();
   const daemon = useDaemon();
   const settings = useSettings();
+  const update = useUpdate();
   const [page, setPage] = useState<Page>("connections");
   const [channel, setChannel] = useState<ChannelConfig | null>(null);
   const [autostart, setAutostart] = useState<AutostartView | null>(null);
@@ -500,6 +506,7 @@ export function ConnectionsWindow() {
   const dismiss = () => {
     setPageError(null);
     setAgentsError(null);
+    update.dismissError();
     daemon.dismissError();
   };
 
@@ -584,9 +591,9 @@ export function ConnectionsWindow() {
         view={daemon.view}
         settings={settings}
         channel={channel}
-        busy={busy}
+        busy={update.view?.state === "installing" ? "update" : busy}
         daemonBusy={daemon.busy !== null}
-        error={pageError ?? daemon.error}
+        error={pageError ?? daemon.error ?? update.error}
         outcome={outcome}
         onNavigate={navigate}
         onLanguage={(language: Language) => void change({ language })}
@@ -601,6 +608,16 @@ export function ConnectionsWindow() {
         onRestart={() => void daemon.restart()}
         onReset={() => void reset()}
         onUninstall={() => void openUninstall()}
+        update={update.view}
+        onUpdateChannel={(channel: Channel) =>
+          void change({ updates: { ...settings.updates, channel } })
+        }
+        onAutoDownload={(autoDownload) =>
+          void change({ updates: { ...settings.updates, autoDownload } })
+        }
+        onCheckUpdates={() => void update.check()}
+        onDownloadUpdate={() => void update.download()}
+        onInstallUpdate={() => void update.install()}
         uninstall={
           uninstall === null ? null : (
             <UninstallDialog

@@ -226,6 +226,25 @@ export function PulseIcon() {
   );
 }
 
+/** Il glifo dell'aggiornamento pronto: una freccia che scende su una riga. */
+export function DownloadIcon() {
+  return (
+    <svg
+      className="icon icon--small"
+      viewBox="0 0 14 14"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M7 1.5v7.5M3.5 6l3.5 3.5L10.5 6M2 12.5h10" />
+    </svg>
+  );
+}
+
 /** Il glifo delle novità: uno scintillio a otto raggi. */
 export function SparkleIcon() {
   return (

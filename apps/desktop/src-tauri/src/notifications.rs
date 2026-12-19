@@ -2,7 +2,7 @@
 //! richieste degli agenti restano sul telefono — decise nel processo Rust a
 //! partire dai cambi di stato che già osserva.
 //!
-//! Tre notifiche, ognuna una funzione pura del cambiamento:
+//! Le notifiche del daemon sono funzioni pure del cambiamento:
 //!
 //! - **un telefono aspetta la conferma** del pairing, se la finestra `pairing`
 //!   non ha il focus ([`on_pairing_change`]): sempre accesa, perché il pairing
@@ -15,10 +15,10 @@
 //!
 //! Da DA4 le ultime due seguono le preferenze dell'applicazione: le funzioni
 //! pure ricevono [`NotificationPreferences`] e non producono le notifiche
-//! spente. Nessuna notifica per «sessions waiting» né per gli aggiornamenti. I
-//! testi vengono dai file di lingua, nella lingua in uso, come ogni testo
-//! visibile, e il permesso si chiede la prima volta che serve una notifica:
-//! su macOS è il sistema a mostrarlo alla prima consegna.
+//! spente. Nessuna notifica per «sessions waiting». I testi vengono dai file
+//! di lingua, nella lingua in uso, come ogni testo visibile, e il permesso si
+//! chiede la prima volta che serve una notifica: su macOS è il sistema a
+//! mostrarlo alla prima consegna.
 //!
 //! Da DA5 il primo avvio ha una riga per il permesso, con «Allow…» che lo
 //! chiede al plugin ([`permission`], [`request_permission`]): il plugin lo
@@ -30,6 +30,11 @@
 //! Da DA7c c'è anche «Totum <v> is installed»: la prima esecuzione di una
 //! versione nuova, una volta per versione, la annuncia — soltanto se la
 //! versione ha le note da mostrare — e un clic apre la pagina «What's new».
+//!
+//! Da DA7d c'è «Update ready»: un pacchetto scaricato e verificato si installa
+//! al riavvio, e la notifica lo dice una volta per versione, finché resta da
+//! installare; un clic apre le impostazioni sugli aggiornamenti. DA3 non la
+//! prevedeva perché i dati non c'erano.
 
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
@@ -97,6 +102,10 @@ pub enum Notice {
     /// Una versione nuova è stata installata (DA7c): la pagina «What's new»
     /// ha qualcosa da mostrarle.
     Installed { version: String },
+    /// Un aggiornamento è scaricato e verificato (DA7d): si installa al
+    /// riavvio dell'applicazione. La decide il processo degli aggiornamenti,
+    /// non un cambiamento del daemon.
+    UpdateReady { version: String },
 }
 
 /// Le notifiche che nascono da un cambiamento della vista del daemon, meno
@@ -198,6 +207,10 @@ fn texts(labels: &Labels, notice: &Notice) -> (String, String) {
             i18n::interpolate(&texts.installed.title, &[("version", version)]),
             texts.installed.body.clone(),
         ),
+        Notice::UpdateReady { version } => (
+            i18n::interpolate(&texts.update_ready.title, &[("version", version)]),
+            i18n::interpolate(&texts.update_ready.body, &[("version", version)]),
+        ),
     }
 }
 
@@ -275,9 +288,10 @@ mod tests {
             .into_iter()
             .filter_map(|notice| match notice {
                 Notice::AgentWontStart { adapter, failures } => Some((adapter, failures)),
-                Notice::DaemonStopped | Notice::PhoneWaiting { .. } | Notice::Installed { .. } => {
-                    None
-                }
+                Notice::DaemonStopped
+                | Notice::PhoneWaiting { .. }
+                | Notice::Installed { .. }
+                | Notice::UpdateReady { .. } => None,
             })
             .collect()
     }
@@ -625,6 +639,36 @@ mod tests {
                 "Totum 1.2.0 è installato".to_owned(),
                 "Guarda le novità".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn an_update_that_is_ready_is_announced_with_its_version_and_what_happens_next() {
+        let labels = Labels::for_language("en").expect("en.json ha i testi delle notifiche");
+        assert_eq!(
+            texts(
+                &labels,
+                &Notice::UpdateReady {
+                    version: "1.2.0".to_owned()
+                }
+            ),
+            (
+                "Update ready".to_owned(),
+                "Totum 1.2.0 installs when you restart. No session is lost.".to_owned()
+            )
+        );
+        let italian = Labels::for_language("it").expect("it.json ha i testi delle notifiche");
+        let (title, body) = texts(
+            &italian,
+            &Notice::UpdateReady {
+                version: "1.2.0".to_owned(),
+            },
+        );
+        assert_eq!(title, "Aggiornamento pronto");
+        assert!(body.contains("1.2.0"), "{body}");
+        assert_ne!(
+            body,
+            "Totum 1.2.0 installs when you restart. No session is lost."
         );
     }
 }

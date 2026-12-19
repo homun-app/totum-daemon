@@ -8,7 +8,9 @@
 // riesce lascia gli altri come sono: la riga lo dice, con «Try again».
 //
 // `unseen` dice se la pagina «What's new» aspetta di essere vista (DA7c): lo
-// mostra il puntino sulla sua voce della barra laterale.
+// mostra il puntino sulla sua voce della barra laterale. Da DA7d la riga di
+// Claude Code dice se la copia dell'hook è di una versione precedente — dopo
+// un aggiornamento che non l'ha rinfrescata — e invita a ricollegare.
 
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -258,6 +260,16 @@ function AgentRowView({
           )}
         </div>
         {state === "installed" && row.found !== null && <div className="agentRow__path">{row.found}</div>}
+        {row.hook?.state === "stale" && (
+          <div className="agentRow__hook">
+            {row.hook.version !== null
+              ? t("agentsPage.hookStale", { version: row.hook.version })
+              : t("agentsPage.hookStaleUnknown")}{" "}
+            <button type="button" className="linkbutton" disabled={busy} onClick={onDisconnect}>
+              {t("agentsPage.hookReconnect")}
+            </button>
+          </div>
+        )}
         {failure !== null && failure.error.step !== null && (
           <AgentFailure
             failure={failure}

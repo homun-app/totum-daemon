@@ -5,6 +5,7 @@ import { activePhone, revokedPhone, running, stopped, waitingSessions } from "./
 import type { ControllerEntry } from "./daemon/types";
 import i18n from "./i18n";
 import { plain } from "./testutils";
+import { available, downloading, ready } from "./updates/fixtures";
 
 const noop = () => {};
 
@@ -184,9 +185,51 @@ describe("Popover", () => {
   it("non mostra ciò che il daemon non espone", () => {
     const html = plain(renderToString(<Popover view={running(waitingSessions)} controllers={[activePhone]} {...handlers} />));
 
-    // Né indirizzi di rete, né tempi di attività, né aggiornamenti.
+    // Né indirizzi di rete, né tempi di attività; senza la vista degli
+    // aggiornamenti nemmeno il banner.
     for (const absent of ["192.168", "Connected now", "Seen", "Update", "Restart to update"]) {
       expect(html).not.toContain(absent);
     }
+  });
+});
+
+describe("banner «Update ready» del popover (DA7d)", () => {
+  it("con un pacchetto pronto: la versione e «Restart to update», dopo gli agenti e prima delle azioni di fondo", () => {
+    const html = plain(
+      renderToString(<Popover view={running()} controllers={null} {...handlers} update={ready()} />),
+    );
+
+    expect(html).toContain("Update ready · 1.2.0");
+    expect(html).toContain(">Restart to update</button>");
+    // Il testo del banner apre le impostazioni sugli aggiornamenti: è un
+    // pulsante, come l'azione.
+    expect(html).toContain('class="updateBanner__text"');
+    expect(html.indexOf("Update ready · 1.2.0")).toBeGreaterThan(html.indexOf("Agents"));
+    expect(html.indexOf("Update ready · 1.2.0")).toBeLessThan(html.indexOf(">Pair a phone</button>"));
+    // La data del manifest non c'è.
+    expect(html).not.toContain("2026-12-19");
+  });
+
+  it("soltanto con un pacchetto pronto, e spento mentre altro ha il comando", () => {
+    for (const view of [null, available, downloading]) {
+      const html = plain(
+        renderToString(<Popover view={running()} controllers={null} {...handlers} update={view} />),
+      );
+      expect(html, JSON.stringify(view)).not.toContain("Update ready");
+      expect(html, JSON.stringify(view)).not.toContain("Restart to update");
+    }
+    const busy = plain(
+      renderToString(<Popover view={running()} controllers={null} {...handlers} update={ready()} busy />),
+    );
+    expect(busy).toContain('class="updateBanner__action" disabled="">Restart to update</button>');
+  });
+
+  it("renderizza i testi dell'altra lingua inclusa nel pacchetto", async () => {
+    await i18n.changeLanguage("it");
+    const html = plain(
+      renderToString(<Popover view={running()} controllers={null} {...handlers} update={ready()} />),
+    );
+    expect(html).toContain("Aggiornamento pronto · 1.2.0");
+    expect(html).toContain(">Riavvia per aggiornare</button>");
   });
 });

@@ -48,6 +48,15 @@
 //! `whats_new_seen`, che segna la versione in esecuzione come vista. Per
 //! «Connect…» riusa `agents_connect` e il suo foglio: la pagina non ha altri
 //! permessi.
+//!
+//! Gli aggiornamenti (DA7d) hanno quattro comandi: `update_status`, che dà
+//! l'ultima vista; `update_check`, `update_download` e `update_install`, che
+//! parlano col plugin di Tauri su un thread di lavoro e restituiscono la vista
+//! che ne segue. Un fallimento è già nella vista — la categoria e la frase —,
+//! quindi i comandi la restituiscono anziché rifiutare: rifiutano soltanto se
+//! il lavoro non è potuto partire. `update_install` ferma il daemon con il
+//! percorso di «Stop daemon» e lo riporta acceso se l'installazione fallisce;
+//! se riesce, l'applicazione riavvia.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -68,6 +77,7 @@ use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, 
 use crate::release_notes::{self, ReleaseNotes, WhatsNewView};
 use crate::settings::{Onboarding, SettingsPatch, SettingsView, Store};
 use crate::uninstall::{self, Choices, Plan, Progress, UninstallStep};
+use crate::updater::{self, Live, Origin, UpdateView};
 use crate::welcome;
 
 /// Evento con la vista nuova, emesso soltanto quando la vista cambia.
@@ -174,15 +184,52 @@ pub async fn settings_set(
     on_worker(move || {
         // Il primo avvio e ciò che «What's new» ricorda non sono delle
         // preferenze che la webview cambia: restano quelli che sono.
-        let settings = patch.into_settings(&store.current());
+        let before = store.current();
+        let settings = patch.into_settings(&before);
         settings
             .save(store.path())
             .map_err(|error| CommandError::internal(error.to_string()))?;
         let view = store.replace(settings);
         crate::settings_changed(&app, &view);
+        // DA7d: il canale nuovo si controlla subito, e accendere il download
+        // automatico scarica ciò che era già stato trovato.
+        follow_update_preferences(&app, &before, &view);
         Ok(view)
     })
     .await
+}
+
+/// DA7d: le preferenze sugli aggiornamenti cambiate fanno seguire un
+/// controllo — il canale è un altro — o un download — quello automatico acceso
+/// mentre un aggiornamento aspettava. Il lavoro va a un thread suo: il
+/// cambiamento della preferenza non aspetta la rete.
+fn follow_update_preferences(
+    app: &AppHandle,
+    before: &crate::settings::Settings,
+    after: &SettingsView,
+) {
+    let Some(controller) = app.try_state::<Arc<Live>>() else {
+        return;
+    };
+    let controller = Arc::clone(controller.inner());
+    if after.updates.channel != before.updates.channel {
+        tauri::async_runtime::spawn_blocking(move || {
+            settled(controller.check(Origin::Manual, crate::now_ms()));
+        });
+    } else if after.updates.auto_download
+        && !before.updates.auto_download
+        && matches!(controller.current(), UpdateView::Available { .. })
+    {
+        tauri::async_runtime::spawn_blocking(move || settled(controller.download()));
+    }
+}
+
+/// Un fallimento degli aggiornamenti è già nella vista, con la sua categoria:
+/// qui resta lo standard error.
+fn settled(result: Result<UpdateView, updater::Error>) {
+    if let Err(error) = result {
+        eprintln!("totum-desktop: updates: {error}");
+    }
 }
 
 /// La configurazione dell'ascolto del canale, in sola lettura e senza lock:
@@ -322,7 +369,7 @@ pub fn quit_app(app: AppHandle) {
 /// Le cartelle e l'ambiente con cui l'applicazione cerca gli strumenti degli
 /// agenti (DA4b): quelli del processo, letti sul thread dell'interfaccia
 /// prima di passare al lavoro.
-fn places(app: &AppHandle) -> Result<Places, CommandError> {
+pub(crate) fn places(app: &AppHandle) -> Result<Places, CommandError> {
     Ok(Places {
         home: app
             .path()
@@ -347,9 +394,15 @@ fn places(app: &AppHandle) -> Result<Places, CommandError> {
 /// se questa build può collegarli e che cosa cambierebbe, per collegarli e
 /// per scollegarli.
 #[tauri::command]
-pub async fn agents_scan(app: AppHandle) -> Result<AgentsView, CommandError> {
+pub async fn agents_scan(
+    app: AppHandle,
+    store: State<'_, Arc<Store>>,
+) -> Result<AgentsView, CommandError> {
     let places = places(&app)?;
-    on_worker(move || agents::scan(&places).map_err(CommandError::from)).await
+    // DA7d: la riga di Claude Code dice di che versione è la copia dell'hook.
+    let hook_version = store.current().hook_version;
+    on_worker(move || agents::scan(&places, hook_version.as_deref()).map_err(CommandError::from))
+        .await
 }
 
 /// Collega un agente (DA4b): per Claude Code installa il plugin con i comandi
@@ -361,12 +414,25 @@ pub async fn agents_scan(app: AppHandle) -> Result<AgentsView, CommandError> {
 pub async fn agents_connect(
     app: AppHandle,
     monitor: State<'_, Arc<Monitor>>,
+    store: State<'_, Arc<Store>>,
     agent: Agent,
 ) -> Result<DaemonView, CommandError> {
     let monitor = monitor.inner().clone();
     let places = places(&app)?;
+    let store = store.inner().clone();
     on_worker(move || {
-        agents::connect(&monitor, &places, agent, daemon::daemon_binary).map_err(CommandError::from)
+        let view = agents::connect(&monitor, &places, agent, daemon::daemon_binary)
+            .map_err(CommandError::from)?;
+        // DA7d: la copia dell'hook è di questa versione, da ora.
+        if agent == Agent::ClaudeCode
+            && let Err(error) = store.set_hook_version(crate::VERSION)
+        {
+            eprintln!(
+                "totum-desktop: la versione della copia dell'hook non è scritta: {}",
+                crate::io_detail(&error)
+            );
+        }
+        Ok(view)
     })
     .await
 }
@@ -599,6 +665,84 @@ pub async fn whats_new_seen(
         Ok(())
     })
     .await
+}
+
+/// Lo stato degli aggiornamenti (DA7d): l'ultima vista, senza parlare con la
+/// rete.
+#[tauri::command]
+pub fn update_status(controller: State<'_, Arc<Live>>) -> UpdateView {
+    controller.current()
+}
+
+/// «Check now» (DA7d): cerca sul canale scelto e, col download automatico,
+/// scarica. Un fallimento è nella vista che restituisce.
+#[tauri::command]
+pub async fn update_check(controller: State<'_, Arc<Live>>) -> Result<UpdateView, CommandError> {
+    let controller = controller.inner().clone();
+    on_worker(move || {
+        settled(controller.check(Origin::Manual, crate::now_ms()));
+        Ok(controller.current())
+    })
+    .await
+}
+
+/// «Download» (DA7d): scarica e verifica l'aggiornamento trovato.
+#[tauri::command]
+pub async fn update_download(controller: State<'_, Arc<Live>>) -> Result<UpdateView, CommandError> {
+    let controller = controller.inner().clone();
+    on_worker(move || {
+        settled(controller.download());
+        Ok(controller.current())
+    })
+    .await
+}
+
+/// «Restart to update» (DA7d): ferma il daemon, scrive il segnaposto, installa
+/// e riavvia. Un fallimento è nella vista che restituisce, col daemon acceso
+/// di nuovo se lo era.
+#[tauri::command]
+pub async fn update_install(
+    app: AppHandle,
+    monitor: State<'_, Arc<Monitor>>,
+    controller: State<'_, Arc<Live>>,
+) -> Result<UpdateView, CommandError> {
+    let monitor = monitor.inner().clone();
+    let controller = controller.inner().clone();
+    let config = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| CommandError::internal(error.to_string()))?;
+    on_worker(move || {
+        let binary = daemon::daemon_binary;
+        let mut daemon = DaemonGuard {
+            monitor: &monitor,
+            binary: &binary,
+        };
+        settled(controller.install(&mut daemon, &config));
+        Ok(controller.current())
+    })
+    .await
+}
+
+/// Il daemon vero per l'installazione di un aggiornamento: i percorsi di DA2
+/// e D15, gli stessi di «Stop daemon» e di «Start daemon».
+struct DaemonGuard<'a> {
+    monitor: &'a Monitor,
+    binary: &'a daemon::Binary,
+}
+
+impl updater::DaemonControl for DaemonGuard<'_> {
+    fn occupied(&self) -> bool {
+        !matches!(daemon::presence(), daemon::Presence::Absent)
+    }
+
+    fn stop(&mut self) -> Result<(), DaemonError> {
+        daemon::stop(self.monitor).map(|_| ())
+    }
+
+    fn start(&mut self) -> Result<(), DaemonError> {
+        daemon::start_with(self.monitor, self.binary).map(|_| ())
+    }
 }
 
 /// Le note di rilascio del pacchetto, nella lingua data: dalla cartella delle

@@ -16,6 +16,7 @@ export const claudeCode: AgentRow = {
   available: true,
   found: CLAUDE,
   configured: false,
+  hook: null,
   connect: [
     { kind: "command", text: `${CLAUDE} plugin marketplace add "${DATA}" --json` },
     { kind: "command", text: `${CLAUDE} plugin install totum@totum-local --scope user --json` },
@@ -39,6 +40,7 @@ export const zcode: AgentRow = {
   available: true,
   found: "/Applications/ZCode.app",
   configured: false,
+  hook: null,
   connect: [
     {
       kind: "adapter",
@@ -69,6 +71,19 @@ export const connectedZCode: AgentRow = {
   disconnect: [{ kind: "removal", text: zcode.connect[0]?.text ?? "" }],
 };
 
+/** Claude Code collegato con una copia dell'hook di una versione precedente
+ * (DA7d): l'aggiornamento non l'ha rinfrescata. */
+export const staleHook: AgentRow = {
+  ...connectedClaudeCode,
+  hook: { state: "stale", version: "0.1.0" },
+};
+
+/** Claude Code collegato con la copia dell'hook di questa versione. */
+export const currentHook: AgentRow = {
+  ...connectedClaudeCode,
+  hook: { state: "current" },
+};
+
 /** Claude Code non installato su questo computer. */
 export const missingClaudeCode: AgentRow = {
   ...claudeCode,
@@ -88,7 +103,16 @@ export const unavailable: AgentRow = {
 export const unavailableRows: AgentRow[] = [{ ...missingClaudeCode, available: false }, unavailable];
 
 export function unsupported(id: AgentId, support: "notOnWindows" | "notOnSystem"): AgentRow {
-  return { id, support, available: false, found: null, configured: false, connect: [], disconnect: [] };
+  return {
+    id,
+    support,
+    available: false,
+    found: null,
+    configured: false,
+    connect: [],
+    disconnect: [],
+    hook: null,
+  };
 }
 
 /** Il daemon in esecuzione con i due adapter, ciascuno nello stato dato. */

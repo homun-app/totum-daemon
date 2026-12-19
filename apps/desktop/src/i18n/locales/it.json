@@ -28,7 +28,9 @@
     "empty": {
       "stopped": "Il daemon non è in esecuzione.",
       "hint": "Avvia il daemon per vedere sessioni, telefoni e agenti."
-    }
+    },
+    "updateReady": "Aggiornamento pronto · {{version}}",
+    "restartToUpdate": "Riavvia per aggiornare"
   },
   "daemon": {
     "label": "Daemon",
@@ -206,6 +208,9 @@
     "lookingFor": "Cerchi un altro strumento? Le nuove integrazioni compaiono in Novità.",
     "rescan": "Cerca di nuovo",
     "openDiagnostics": "Diagnostica",
+    "hookStale": "Hook della versione {{version}}.",
+    "hookStaleUnknown": "Hook di una versione precedente.",
+    "hookReconnect": "Ricollega per aggiornarlo.",
     "scanning": "Cerco gli agenti su questo computer…",
     "unavailableNow": "Gli agenti su questo computer non sono disponibili adesso.",
     "sheet": {
@@ -275,6 +280,60 @@
       "connected": "Collegato",
       "supported": "Supportato",
       "notInstalled": "Non è installato su questo computer."
+    }
+  },
+  "updates": {
+    "title": "Aggiornamenti",
+    "ready": {
+      "title": "La versione {{version}} è pronta",
+      "body": "Scaricata e verificata. Si riavvia anche il daemon; i telefoni si ricollegano da soli.",
+      "action": "Riavvia per aggiornare"
+    },
+    "available": {
+      "title": "La versione {{version}} è disponibile",
+      "action": "Scarica"
+    },
+    "autoDownload": "Scarica gli aggiornamenti automaticamente",
+    "channel": {
+      "label": "Canale",
+      "stable": "Stable",
+      "beta": "Beta",
+      "onBeta": "Sei su una Beta. Passerai a Stable con la prossima release Stable."
+    },
+    "installed": "Installata {{version}}",
+    "checkedNever": "mai controllato",
+    "checkedNow": "controllato adesso",
+    "checked": {
+      "minutes_one": "controllato {{count}} minuto fa",
+      "minutes_other": "controllato {{count}} minuti fa",
+      "hours_one": "controllato {{count}} ora fa",
+      "hours_other": "controllato {{count}} ore fa",
+      "days_one": "controllato {{count}} giorno fa",
+      "days_other": "controllato {{count}} giorni fa"
+    },
+    "checking": "Controllo…",
+    "checkNow": "Controlla ora",
+    "downloading": {
+      "percent": "Scarico la versione {{version}}… {{percent}}%",
+      "size": "Scarico la versione {{version}}… {{received}}"
+    },
+    "installing": "Installo l'aggiornamento… Totum si riavvia da solo.",
+    "daemonMismatch": "La versione del daemon è {{version}} e non coincide. Riavvia Totum per aggiornarlo.",
+    "unavailable": {
+      "notInstalled": "Gli aggiornamenti sono nell'app installata.",
+      "diskImage": "Sposta Totum nella cartella Applicazioni per abilitare gli aggiornamenti.",
+      "translocated": "Sposta Totum nella cartella Applicazioni per abilitare gli aggiornamenti.",
+      "notApplications": "Sposta Totum nella cartella Applicazioni per abilitare gli aggiornamenti.",
+      "noKey": "In questa build i controlli degli aggiornamenti sono disattivati."
+    },
+    "errors": {
+      "network": "Impossibile raggiungere il server degli aggiornamenti. Controlla la connessione e riprova.",
+      "unverified": "L'aggiornamento non si è potuto verificare: non è stato installato nulla.",
+      "daemonNotStopped": "Il daemon non si è fermato. Non è stato installato nulla.",
+      "installFailed": "L'aggiornamento non si è potuto installare. Totum continua con questa versione.",
+      "authentication": "L'aggiornamento richiede la tua password per installarsi.",
+      "unsupported": "Gli aggiornamenti non sono disponibili per questo sistema.",
+      "internal": "L'aggiornamento non si è concluso. Riprova."
     }
   },
   "diagnosticsPage": {
@@ -497,6 +556,10 @@
     "installed": {
       "title": "Totum {{version}} è installato",
       "body": "Guarda le novità"
+    },
+    "updateReady": {
+      "title": "Aggiornamento pronto",
+      "body": "Totum {{version}} si installa al riavvio. Nessuna sessione si perde."
     }
   },
   "settings": {

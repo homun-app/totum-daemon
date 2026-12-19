@@ -2,13 +2,17 @@
 // e `daemon::offline`): la stessa forma in camelCase, tenuta a mano allineata.
 // Il primo avvio (`onboarding`, DA5) e ciò che la pagina «What's new» ricorda
 // (DA7c) si leggono nella vista ma non si mandano con `SettingsPatch`:
-// cambiano soltanto dai comandi loro.
+// cambiano soltanto dai comandi loro. Le preferenze sugli aggiornamenti
+// (DA7d) — il canale e il download automatico — le cambia la webview.
 
 /** La lingua dell'interfaccia: una di quelle incluse, oppure quella di sistema
  * quando è inclusa. */
 export type Language = "system" | "en" | "it";
 
 export type Appearance = "system" | "light" | "dark";
+
+/** Il canale degli aggiornamenti (DA7d). */
+export type Channel = "stable" | "beta";
 
 /** Le notifiche che si possono spegnere. Quella del telefono che aspetta la
  * conferma non c'è: resta sempre accesa. */
@@ -23,6 +27,8 @@ export type SettingsPatch = {
   language: Language;
   appearance: Appearance;
   notifications: NotificationPreferences;
+  /** DA7d: il canale e il download automatico. */
+  updates: { channel: Channel; autoDownload: boolean };
 };
 
 /** Il primo avvio (DA5): il benvenuto è in attesa finché non è completato o

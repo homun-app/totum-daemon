@@ -2614,3 +2614,138 @@ body {
   border-radius: 50%;
   background: var(--color-attention);
 }
+
+/* --- aggiornamenti (DA7d) ----------------------------------------------- */
+
+/* Il riquadro di un aggiornamento nella scheda Updates: quello pronto —
+   scaricato e verificato — ha il fondo di ciò che aspetta l'utente; quello da
+   scaricare è quieto. */
+.updateBox {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 12px 4px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--color-attention-soft);
+}
+
+.updateBox--quiet {
+  background: var(--color-background);
+}
+
+.updateBox__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.updateBox__title {
+  font-weight: 600;
+}
+
+.updateBox__body {
+  margin-top: 2px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.updateBox .button {
+  flex: none;
+}
+
+/* L'errore di un controllo, di un download o dell'installazione: una frase
+   nella scheda, nel rosso dei guasti. */
+.updates__error {
+  margin: 8px 12px 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--color-error-soft);
+  color: var(--color-error);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Una riga che soltanto dice qualcosa: nel colore delle note. */
+.setting-row__label--muted {
+  color: var(--color-text-secondary);
+}
+
+/* L'avanzamento del download, a destra della riga che lo nomina. */
+.updates__bar {
+  width: 120px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--color-active);
+  overflow: hidden;
+}
+
+.updates__barFill {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--color-accent);
+}
+
+/* Il banner «Update ready» del popover: dopo gli agenti, prima delle azioni
+   di fondo; il testo apre le impostazioni sugli aggiornamenti. */
+.updateBanner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 12px 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--color-attention-soft);
+  color: var(--color-attention-text);
+  font-size: 12px;
+}
+
+.updateBanner .icon {
+  color: var(--color-attention);
+}
+
+.updateBanner__text {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.updateBanner__action {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.updateBanner__action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.updateBanner__text:focus-visible,
+.updateBanner__action:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
+/* La riga dell'hook di una versione precedente, sotto lo stato dell'agente. */
+.agentRow__hook {
+  color: var(--color-attention-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.agentRow__hook .linkbutton {
+  font-size: 12px;
+}
