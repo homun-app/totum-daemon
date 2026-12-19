@@ -403,7 +403,7 @@ try {
     }
     $password = [Guid]::NewGuid().ToString('N') + '!Aa1'
     $secure = ConvertTo-SecureString -String $password -AsPlainText -Force
-    $account = New-LocalUser -Name $name -Password $secure -PasswordNeverExpires -AccountNeverExpires -Description 'Totum CI ephemeral standard user for the uninstaller'
+    $account = New-LocalUser -Name $name -Password $secure -PasswordNeverExpires -AccountNeverExpires -Description 'Totum CI ephemeral uninstaller user'
     $script:userName = $name
     $script:userSid = $account.SID.Value
     $users = Get-LocalGroup -SID 'S-1-5-32-545'
