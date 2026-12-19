@@ -10,6 +10,9 @@
 //! La radice di stato è una sottochiave che la piattaforma crea con 0700, così
 //! la prova non dipende dall'umask del processo.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -86,11 +89,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(root: &Path) -> Journal {
-    let verified = platform::prepare_root(root).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(root)
 }
 
 fn config(mode: &str) -> HostConfig {
@@ -112,7 +111,9 @@ fn session(value: &str) -> SessionId {
 
 fn started_host(mode: &str) -> AdapterHost {
     let mut host = AdapterHost::new(config(mode));
-    host.start().expect("avvio dell'adapter di riferimento");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    harness::spawning(|| host.start()).expect("avvio dell'adapter di riferimento");
     host.discover("disc.one".parse().expect("discovery"))
         .expect("discovery");
     host
@@ -133,7 +134,10 @@ fn started_hub(root: &Path, mode: &str) -> Hub {
         HubOptions::default(),
     )
     .expect("hub aperto");
-    assert_eq!(hub.start_adapter(ADAPTER).expect("adapter avviato"), 3);
+    assert_eq!(
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato"),
+        3
+    );
     hub
 }
 
@@ -666,7 +670,7 @@ fn an_hub_without_adapters_is_idle_and_duplicate_names_are_refused() {
     assert!(hub.requests().next().is_none());
     assert_eq!(hub.adapter_state(ADAPTER), None);
     assert!(matches!(
-        hub.start_adapter(ADAPTER),
+        harness::spawning(|| hub.start_adapter(ADAPTER)),
         Err(HubError::UnknownAdapter)
     ));
     let journal = hub.close().expect("hub chiuso");
@@ -688,7 +692,7 @@ fn starting_a_running_adapter_is_refused_without_a_second_process() {
     let scratch = Scratch::new();
     let mut hub = started_hub(&scratch.state(), "normal");
     assert!(matches!(
-        hub.start_adapter(ADAPTER),
+        harness::spawning(|| hub.start_adapter(ADAPTER)),
         Err(HubError::Lifecycle(
             totum_daemon::lifecycle::LifecycleError::Host(HostError::AlreadyRunning)
         ))

@@ -1,6 +1,9 @@
 //! Collegamento D7 fra host D6, catalogo e journal, con il riferimento
 //! sintetico: discovery, eventi, riavvio e replay.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -10,7 +13,6 @@ use totum_contract::surface_c::SessionState;
 use totum_daemon::adapter_host::{AdapterHost, HostConfig};
 use totum_daemon::journal::Journal;
 use totum_daemon::lifecycle::AdapterLifecycle;
-use totum_daemon::platform;
 use totum_daemon::registry::Registry;
 
 struct Scratch(PathBuf);
@@ -56,11 +58,7 @@ fn host() -> AdapterHost {
 }
 
 fn open_journal(root: &Path) -> Journal {
-    let verified = platform::prepare_root(root).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(root)
 }
 
 fn session_id(value: &str) -> SessionId {
@@ -79,7 +77,9 @@ fn d7_lifecycle_keeps_totum_identifiers_and_replays_the_same_catalog() {
     let mut journal = open_journal(&root);
     let mut lifecycle = AdapterLifecycle::new(host());
 
-    lifecycle.start().expect("avvio dell'adapter");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    harness::spawning(|| lifecycle.start()).expect("avvio dell'adapter");
     let identity = lifecycle.identity().expect("identità fissata").clone();
     assert_eq!(identity.adapter_instance_id, "ref.adapter");
     assert_eq!(identity.product_id, "reference");
@@ -125,7 +125,7 @@ fn d7_lifecycle_keeps_totum_identifiers_and_replays_the_same_catalog() {
     );
     assert!(lifecycle.check_health(17).expect("ping riuscito").is_none());
 
-    lifecycle.restart().expect("riavvio dell'adapter");
+    harness::spawning(|| lifecycle.restart()).expect("riavvio dell'adapter");
     let second = lifecycle
         .discover(&mut registry, &mut journal)
         .expect("discovery dopo il riavvio");

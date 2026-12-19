@@ -7,6 +7,9 @@
 //! e `sess.three` a `proj.two`. L'implementatore non modifica questo file; una
 //! prova che sembra sbagliata si segnala nella PR.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -71,11 +74,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(scratch: &Path) -> Journal {
-    let verified = platform::prepare_root(&scratch.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.join("state"))
 }
 
 fn open_hub(journal: Journal, mode: &str) -> Hub {
@@ -96,7 +95,9 @@ fn open_hub(journal: Journal, mode: &str) -> Hub {
 }
 
 fn start(hub: &mut Hub) {
-    let attached = hub.start_adapter(ADAPTER).expect("adapter avviato");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     assert_eq!(attached, 3, "the three discovered sessions are attached");
 }
 

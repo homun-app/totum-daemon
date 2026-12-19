@@ -6,6 +6,9 @@
 //! stream come documenti JSON della superficie B. L'implementatore non modifica
 //! questo file; una prova che sembra sbagliata si segnala nella PR.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -70,11 +73,7 @@ fn skip_if_elevated() -> bool {
 }
 
 fn open_journal(scratch: &Path) -> Journal {
-    let verified = platform::prepare_root(&scratch.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.join("state"))
 }
 
 fn hub_with(root: &Path, arguments: &[&str]) -> Hub {
@@ -99,7 +98,9 @@ fn hub_with(root: &Path, arguments: &[&str]) -> Hub {
 
 fn started_hub(root: &Path, arguments: &[&str]) -> Hub {
     let mut hub = hub_with(root, arguments);
-    let attached = hub.start_adapter(ADAPTER).expect("adapter avviato");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     assert_eq!(attached, 3, "the three discovered sessions are attached");
     hub
 }

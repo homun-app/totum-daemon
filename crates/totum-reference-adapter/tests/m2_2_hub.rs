@@ -5,6 +5,9 @@
 //! stream come documenti JSON della superficie B. L'implementatore non
 //! modifica questo file; una prova che sembra sbagliata si segnala nella PR.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -71,11 +74,7 @@ fn skip_if_elevated() -> bool {
 /// La radice di stato è una sottocartella che la piattaforma crea con i
 /// permessi che esige, indipendentemente dall'umask del processo di prova.
 fn open_journal(scratch: &Path) -> Journal {
-    let verified = platform::prepare_root(&scratch.join("state")).expect("radice verificata");
-    let locked = platform::lock(verified).expect("lock della radice");
-    Journal::open(locked.share())
-        .expect("apertura del journal")
-        .0
+    harness::open_journal(&scratch.join("state"))
 }
 
 fn adapter(mode: &str) -> HubAdapter {
@@ -101,7 +100,9 @@ fn open_hub(journal: Journal, mode: &str) -> Hub {
 /// Hub con l'adapter avviato e le tre sessioni collegate.
 fn started_hub(root: &Path, mode: &str) -> Hub {
     let mut hub = open_hub(open_journal(root), mode);
-    let attached = hub.start_adapter(ADAPTER).expect("adapter avviato");
+    // Il processo dell'adapter nasce qui, dentro la libreria: come ogni
+    // avvio di un figlio, la chiamata passa dalla guardia dell'harness.
+    let attached = harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter avviato");
     assert_eq!(attached, 3, "the three discovered sessions are attached");
     hub
 }
@@ -684,7 +685,10 @@ fn m2_2_h11_after_reopen_a_pending_request_waits_for_the_adapter() {
         Some(RequestState::Pending)
     );
 
-    assert_eq!(hub.start_adapter(ADAPTER).expect("adapter riavviato"), 3);
+    assert_eq!(
+        harness::spawning(|| hub.start_adapter(ADAPTER)).expect("adapter riavviato"),
+        3
+    );
     assert_eq!(
         totum(&hub, "sess.two"),
         two,
@@ -719,7 +723,7 @@ fn m2_2_h12_an_unknown_controller_or_adapter_is_an_error() {
         "an empty journal has no sessions"
     );
     assert!(matches!(
-        hub.start_adapter("missing"),
+        harness::spawning(|| hub.start_adapter("missing")),
         Err(HubError::UnknownAdapter)
     ));
     assert!(matches!(
@@ -747,7 +751,7 @@ fn m2_2_h13_the_host_waits_for_the_whole_timeout() {
     // interna di lettura deve essere atteso per intero, sia dalla lettura di
     // D6 sia da quella che consegna anche le richieste del runtime.
     let mut host = AdapterHost::new(adapter("normal").host);
-    host.start().expect("adapter avviato");
+    harness::spawning(|| host.start()).expect("adapter avviato");
     let wait = Duration::from_millis(400);
 
     let started = Instant::now();

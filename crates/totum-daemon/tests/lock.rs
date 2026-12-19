@@ -7,13 +7,15 @@
 //! file di segnalazione e termini massimi; la pulizia resta al processo padre.
 //! Le prove specifiche di tipo POSIX sono marcate `cfg(unix)`.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -132,24 +134,6 @@ fn a_second_store_on_the_same_shared_root_is_refused() {
     assert_eq!(read(&directory, CONFIG_FILE), before);
 }
 
-/// Coordinazione dell'harness fra avvio dei processi figli e transizioni del
-/// lock.
-///
-/// Un figlio forchettato eredita i descrittori aperti del padre finché non
-/// esegue. `flock` è legato alla open file description: un riferimento
-/// ereditato tiene il lock anche dopo che il padre ha chiuso il proprio
-/// descrittore, finché il figlio non lo chiude a `exec`. Il prodotto non crea
-/// processi; questa finestra esiste soltanto nelle prove, dove più test dello
-/// stesso binario forkano processi figli. Chi rilascia e riacquisisce un lock
-/// prende questo mutex, che [`spawn_child`] tiene per l'intera `spawn` (che
-/// attende `exec`): nessun avvio di figlio può cadere fra il rilascio e la
-/// riacquisizione. Non è un'attesa e non disattiva il parallelismo delle prove.
-static FORKS: Mutex<()> = Mutex::new(());
-
-fn fork_window() -> MutexGuard<'static, ()> {
-    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn is_already_running(error: PlatformError, expected: &Path) {
     match error {
         PlatformError::AlreadyRunning { path } => {
@@ -181,7 +165,7 @@ fn first_acquisition_creates_the_lock_and_release_keeps_it() {
     let before = inode(&path);
 
     let second = {
-        let _forks = fork_window();
+        let _forks = harness::fork_window();
         drop(first);
         assert!(path.exists(), "il rilascio non cancella state.lock");
         #[cfg(unix)]
@@ -206,7 +190,7 @@ fn a_second_acquisition_in_the_same_process_is_refused() {
         Ok(_) => panic!("la seconda acquisizione non deve riuscire"),
     }
 
-    let _forks = fork_window();
+    let _forks = harness::fork_window();
     drop(held);
     let acquired = platform::lock(scratch.root()).expect("acquisizione dopo il rilascio");
     drop(acquired);
@@ -249,7 +233,7 @@ fn a_second_store_is_refused_before_the_configuration_is_read() {
         "la configurazione non viene toccata prima del lock"
     );
 
-    let _forks = fork_window();
+    let _forks = harness::fork_window();
     drop(held);
     let locked = platform::lock(scratch.root()).expect("acquisizione dopo il rilascio");
     match Store::open(locked, COHERENT) {
@@ -347,7 +331,7 @@ fn the_lock_follows_the_anchored_directory_not_the_nominal_path() {
         drop(held);
         fs::rename(&directory, &moved).expect("rinomina riuscita dopo il rilascio");
         let moved_root = platform::prepare_root(&moved).expect("radice spostata valida");
-        let acquired = platform::lock(moved_root).expect("lock riacquisibile dopo il rilascio");
+        let acquired = harness::lock(moved_root).expect("lock riacquisibile dopo il rilascio");
         assert_eq!(acquired.lock_path(), moved.join(LOCK_FILE));
         eprintln!("Windows: rinomina rifiutata con lock vivo, riuscita dopo il rilascio");
         return;
@@ -407,7 +391,7 @@ fn a_lock_with_weakened_permissions_is_refused_without_repair() {
     let scratch = Scratch::new("wrong-mode");
     let path = scratch.path.join("totum").join(LOCK_FILE);
 
-    let _forks = fork_window();
+    let _forks = harness::fork_window();
     drop(platform::lock(scratch.root()).expect("prima acquisizione"));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("modalità impostata");
 
@@ -430,7 +414,7 @@ fn a_lock_owned_by_another_user_is_refused() {
     let scratch = Scratch::new("wrong-owner");
     let path = scratch.path.join("totum").join(LOCK_FILE);
 
-    let _forks = fork_window();
+    let _forks = harness::fork_window();
     drop(platform::lock(scratch.root()).expect("prima acquisizione"));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("modalità impostata");
     if std::os::unix::fs::chown(&path, Some(NOBODY), Some(NOBODY)).is_err() {
@@ -549,18 +533,19 @@ fn lock_child() {
 fn spawn_child(scenario: &str, base: &Path) -> Child {
     let executable = std::env::current_exe().expect("binario di prova");
     // `spawn` attende l'esito di `exec`: quando ritorna, il figlio ha chiuso i
-    // descrittori marcati `CLOEXEC`, compreso ogni lock ereditato. Il mutex
-    // impedisce che l'avvio cada fra un rilascio e la riacquisizione.
-    let _forks = fork_window();
-    Command::new(executable)
-        .args(["--ignored", "--exact", CHILD_TEST])
-        .env(CHILD_ENV, scenario)
-        .env(CHILD_DIR_ENV, base)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("processo figlio avviato")
+    // descrittori marcati `CLOEXEC`, compreso ogni lock ereditato. La guardia
+    // dell'harness impedisce che l'avvio cada fra un rilascio e la
+    // riacquisizione di un altro test.
+    harness::spawn(
+        Command::new(executable)
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env(CHILD_ENV, scenario)
+            .env(CHILD_DIR_ENV, base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .expect("processo figlio avviato")
 }
 
 fn wait_ready(child: &mut Child, base: &Path) {
