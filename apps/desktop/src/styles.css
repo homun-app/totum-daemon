@@ -48,8 +48,32 @@
 
   --tile-1: #e4e4e4;
 
+  /* I testi dell'accento — i collegamenti, le didascalie in rilievo — e le
+     tinte appena accennate (dalla bozza). */
+  --color-accent-text: #b4532f;
+  --color-accent-soft: rgba(217, 119, 87, 0.1);
+  /* Il rosso pieno della revoca e della disinstallazione, e il bordo dell'avviso. */
+  --color-danger-fill: #c8362b;
+  --color-danger-soft: rgba(181, 69, 58, 0.16);
+  --color-error-border: rgba(200, 54, 43, 0.35);
+  --color-attention-border: rgba(217, 119, 87, 0.35);
+  /* La superficie rialzata: popover, fogli e dialoghi, un gradino sopra le
+     schede, col suo filetto. */
+  --color-raised: #ffffff;
+  --color-raised-border: rgba(0, 0, 0, 0.1);
+  --color-raised-shadow: rgba(0, 0, 0, 0.28);
+  /* Il testo fra il primario e il secondario: le voci della barra laterale, le
+     impronte, i corpi dei dialoghi. */
+  --color-text-high: #404040;
+  /* Il filetto interno: fra le righe di una tabella e di una scheda. */
+  --color-divider: rgba(0, 0, 0, 0.06);
+
   --font-family: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  /* Il monospazio della bozza (AD-068): impronte, codici, ora e percorsi, nei
+     soli pesi 400 e 600. */
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  /* Il marchio: «totum» e la frase del benvenuto, in Nunito 900. */
+  --font-brand: "Nunito", "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-size-body: 13px;
 }
 
@@ -81,17 +105,29 @@
   --color-running: #4fce74;
   --color-question: #4dacf6;
   --color-error: #fc5855;
-  --color-idle: #8d8c87;
+  --color-idle: #72726e;
   --color-danger: #ff847d;
   --color-danger-border: rgba(255, 132, 125, 0.4);
   --color-error-soft: rgba(252, 88, 85, 0.12);
   --color-running-soft: rgba(79, 206, 116, 0.12);
   --color-backdrop: rgba(0, 0, 0, 0.55);
 
-  --color-switch-track: #3d3d3b;
+  --color-switch-track: #333331;
   --color-switch-knob: #f2f2ef;
 
   --tile-1: #f2f2f2;
+
+  --color-accent-text: #e5f630;
+  --color-accent-soft: rgba(229, 246, 48, 0.1);
+  --color-danger-fill: #da3732;
+  --color-danger-soft: rgba(255, 132, 125, 0.16);
+  --color-error-border: rgba(252, 88, 85, 0.35);
+  --color-attention-border: rgba(255, 192, 57, 0.35);
+  --color-raised: #191816;
+  --color-raised-border: rgba(255, 255, 255, 0.1);
+  --color-raised-shadow: rgba(0, 0, 0, 0.5);
+  --color-text-high: #cececb;
+  --color-divider: rgba(255, 255, 255, 0.06);
 }
 
 *,
@@ -110,7 +146,9 @@ body,
 body {
   font-family: var(--font-family);
   font-size: var(--font-size-body);
-  line-height: 1.45;
+  /* L'interfaccia sta al ritmo del carattere, come nella bozza: i testi da
+     leggere — le frasi dei dialoghi, i dettagli — portano il loro interlinea. */
+  line-height: normal;
   color: var(--color-text);
   background: var(--color-background);
   -webkit-font-smoothing: antialiased;
@@ -175,8 +213,25 @@ body {
   height: 9px;
 }
 
+.icon--check {
+  width: 12px;
+  height: 12px;
+}
+
+.icon--badge {
+  width: 14px;
+  height: 14px;
+}
+
 .mascot__eye {
   fill: var(--color-on-accent);
+}
+
+.mascot__smile {
+  fill: none;
+  stroke: var(--color-on-accent);
+  stroke-width: 3.6;
+  stroke-linecap: round;
 }
 
 .button {
@@ -203,7 +258,7 @@ body {
 /* Un'azione primaria in una riga resta piccola come le altre. */
 .button--small.button--primary {
   height: 30px;
-  padding: 0 12px;
+  padding: 0 14px;
 }
 
 .button--primary {
@@ -220,6 +275,15 @@ body {
   border-color: var(--color-danger-border);
 }
 
+/* L'azione distruttiva che si conferma — revocare, disinstallare — è piena,
+   come nella bozza: il rosso si stacca dall'azione sicura accanto. */
+.button--danger-fill {
+  border: 0;
+  background: var(--color-danger-fill);
+  color: #ffffff;
+  font-weight: 600;
+}
+
 .button:disabled {
   opacity: 0.55;
   cursor: default;
@@ -229,9 +293,17 @@ body {
   background: var(--color-surface-hover);
 }
 
+.button--primary:not(:disabled):hover,
+.button--danger-fill:not(:disabled):hover {
+  opacity: 0.9;
+}
+
 .button--primary:not(:disabled):hover {
   background: var(--color-accent);
-  opacity: 0.9;
+}
+
+.button--danger-fill:not(:disabled):hover {
+  background: var(--color-danger-fill);
 }
 
 .button:focus-visible {
@@ -275,8 +347,21 @@ body {
   color: #1a1a1a;
 }
 
+/* Un agente che Totum sa collegare ha il suo colore fisso, lo stesso della
+   pagina Agents, anche dove le piastrelle seguono il nome dell'adapter. */
+.tile[data-agent="claude-code"] {
+  background: #d97757;
+  color: #1a1a1a;
+}
+
+.tile[data-agent="zcode"] {
+  background: #494842;
+  color: #fff;
+}
+
 .table__mono {
   font-family: var(--font-mono);
+  color: var(--color-text-high);
 }
 
 .table__note {
@@ -348,13 +433,31 @@ body {
   height: 14px;
 }
 
-/* --- popover (360×560) --------------------------------------------------- */
+/* --- popover (380×616) --------------------------------------------------- */
 
+/* La finestra del popover è trasparente (AD-069): fuori dalla scheda si vede
+   il desktop. La scheda disegna da sé il raggio di 14 e il suo filetto, come
+   nella bozza; l'ombra non è del foglio di stile — fuori dalla finestra non
+   c'è tela su cui dipingerla — ma del sistema, su macOS, che la calcola da
+   questa forma. Il corpo del documento della finestra si riconosce da
+   `data-window` e non ha fondo; le altre finestre lo hanno come sempre. */
+body[data-window="popover"] {
+  background: transparent;
+}
+
+/* Il popover è la superficie rialzata: sta sopra ogni altra finestra. È alto
+   quanto il suo contenuto — lo misura la webview e il processo porta la
+   finestre a quella misura (AD-069) —, mai meno della finestra e mai di più:
+   oltre, il corpo scorre e l'intestazione e le azioni di fondo restano ferme. */
 .popover {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  background: var(--color-background);
+  min-height: 100%;
+  max-height: 100%;
+  border: 1px solid var(--color-raised-border);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--color-raised);
   user-select: none;
 }
 
@@ -373,14 +476,50 @@ body {
   color: var(--color-accent);
 }
 
+/* Il daemon è fermo: la mascotte è grigia, come nella bozza. */
+.popover__mascot--off {
+  color: var(--color-text-muted);
+}
+
+/* L'ingranaggio che apre le impostazioni: un pulsante di sola icona. */
+.popover__settings {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.popover__settings .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.popover__settings:hover {
+  background: var(--color-active);
+  color: var(--color-text);
+}
+
+.popover__settings:focus-visible {
+  outline: 2px solid var(--color-text-muted);
+  outline-offset: 2px;
+}
+
 .popover__heading {
   flex: 1;
   min-width: 0;
 }
 
 .popover__wordmark {
+  font-family: var(--font-brand);
   font-size: 19px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: -0.03em;
   line-height: 1;
   text-transform: lowercase;
@@ -396,6 +535,23 @@ body {
   font-size: 12px;
 }
 
+/* La riga di stato prende il colore dello stato, come nella bozza. */
+.popover__status--running {
+  color: var(--color-running);
+}
+
+.popover__status--pending {
+  color: var(--color-attention-text);
+}
+
+.popover__status--error {
+  color: var(--color-error);
+}
+
+.popover__status--stopped {
+  color: var(--color-text-muted);
+}
+
 .popover__body {
   display: flex;
   flex: 1;
@@ -404,16 +560,32 @@ body {
   overflow-y: auto;
 }
 
+/* Con la classe della misura la scheda è alta quanto il contenuto, quale che
+   sia la finestra: la webview la legge così. */
+.popover--natural {
+  min-height: 0;
+  max-height: none;
+}
+
+/* Ciò che il corpo mostra: è la parte che cambia con lo stato del daemon, e
+   quella di cui si dichiara l'altezza. */
+.popover__content {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+}
+
 .popover__footer {
   display: flex;
   flex: none;
   flex-direction: column;
   gap: 6px;
+  margin-top: 12px;
   padding: 14px 12px 12px;
   border-top: 1px solid var(--color-border);
 }
 
-/* Sotto «Pair a phone», le tre azioni di sempre, affiancate. */
+/* Sotto «Pair a phone», le azioni di sempre, affiancate. */
 .popover__footerRow {
   display: flex;
   gap: 6px;
@@ -422,7 +594,7 @@ body {
 .popover__footerRow .button {
   flex: 1;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .waiting {
@@ -465,15 +637,16 @@ body {
   gap: 5px;
 }
 
-.pill--approval {
-  color: var(--color-attention-text);
+/* Di una pillola è colorato il segno, non il testo. */
+.pill--approval .icon--warning {
+  color: var(--color-attention);
 }
 
-.pill--question {
+.pill--question .icon--small {
   color: var(--color-question);
 }
 
-.pill--error {
+.pill--error .icon--small {
   color: var(--color-error);
 }
 
@@ -507,7 +680,7 @@ body {
 }
 
 .list__row > .icon {
-  color: var(--color-text-secondary);
+  color: var(--color-text-high);
 }
 
 .list__text {
@@ -590,6 +763,21 @@ body {
   line-height: 1.45;
 }
 
+/* L'unico pulsante dello stato vuoto: a tutta larghezza, come nella bozza. */
+.empty .button--primary {
+  width: 100%;
+  height: 40px;
+  border-radius: 10px;
+}
+
+/* Lo stato vuoto del daemon fermo è il solo «Start daemon», sotto l'intestazione
+   come nella bozza — senza titolo, suggerimento né elenchi vuoti. Un errore,
+   invece, dice quale è e resta al centro. */
+.empty--start {
+  justify-content: flex-start;
+  padding: 22px 16px;
+}
+
 /* --- finestra Connections ------------------------------------------------ */
 
 .window {
@@ -603,11 +791,32 @@ body {
   flex: none;
   flex-direction: column;
   gap: 4px;
-  width: 220px;
+  width: 241px;
   padding: 14px 10px;
   background: var(--color-sidebar);
   border-right: 1px solid var(--color-border);
   user-select: none;
+}
+
+/* In alto nella barra laterale: il posto dei pulsanti di sistema e il marchio.
+   Con la barra del titolo sovrapposta (AD-069: macOS) i tre pulsanti stanno nel
+   posto — dodici punti e il respiro della bozza — e tutta la zona trascina la
+   finestra (`data-tauri-drag-region`). Dove la barra del titolo è quella del
+   sistema il posto non c'è e il marchio sale in cima. */
+.sidebar__head {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar__lights {
+  display: none;
+  height: 30px;
+}
+
+:root[data-title-bar="overlay"] .sidebar__lights {
+  display: block;
 }
 
 .sidebar__brand {
@@ -625,13 +834,21 @@ body {
 }
 
 .sidebar__wordmark {
+  font-family: var(--font-brand);
   font-size: 20px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: -0.03em;
   text-transform: lowercase;
 }
 
-/* Le voci della barra laterale: pulsanti che cambiano pagina (DA4). */
+/* Le voci della barra laterale, una sotto l'altra come nella bozza: quattro
+   punti l'una dall'altra. */
+.sidebar__nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .nav {
   display: flex;
   align-items: center;
@@ -642,7 +859,7 @@ body {
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--color-text-secondary);
+  color: var(--color-text-high);
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -696,6 +913,17 @@ body {
   margin: 0;
   font-size: 22px;
   font-weight: 600;
+}
+
+/* L'azione accanto al titolo è più bassa del pulsante primario di sempre. */
+.content__head .button--primary {
+  height: 36px;
+}
+
+/* Una piccola accanto al titolo resta piccola anche quando è primaria, come
+   «Export report…» nella tavola «Diagnostica». */
+.content__head .button--small.button--primary {
+  height: 30px;
 }
 
 .cards {
@@ -814,13 +1042,13 @@ body {
 
 .table td {
   padding: 12px 14px;
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-divider);
   vertical-align: middle;
 }
 
 .table tbody th[scope="row"] {
   padding: 12px 14px;
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-divider);
   font-weight: 500;
   text-align: left;
 }
@@ -832,6 +1060,50 @@ body {
 
 .table__row--muted {
   color: var(--color-text-muted);
+}
+
+.table__row--muted .table__mono {
+  color: inherit;
+}
+
+/* Le colonne della bozza: i telefoni e gli agenti di Connections. */
+.table--phones th:nth-child(1) {
+  width: 24%;
+}
+
+.table--phones th:nth-child(2) {
+  width: 14%;
+}
+
+.table--phones th:nth-child(3) {
+  width: 20%;
+}
+
+.table--phones th:nth-child(4) {
+  width: 22%;
+}
+
+.table--phones th:nth-child(5) {
+  width: 12%;
+}
+
+.table--agents th:nth-child(1) {
+  width: 28%;
+}
+
+.table--agents th:nth-child(2) {
+  width: 22%;
+}
+
+.table--agents th:nth-child(3) {
+  width: 16%;
+}
+
+/* I pulsanti dentro una tabella sono più piccoli, come nella bozza. */
+.table .button--small {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
 }
 
 .table__actions {
@@ -860,6 +1132,11 @@ body {
 
 /* Uno stato che soltanto dice qualcosa: nel colore delle note. */
 .state--muted {
+  color: var(--color-text-secondary);
+}
+
+/* «Starting», nella tabella: nel colore delle note. */
+.state--starting {
   color: var(--color-text-secondary);
 }
 
@@ -899,14 +1176,15 @@ body {
   background: var(--color-backdrop);
 }
 
+/* Il foglio: la superficie rialzata, con l'ombra larga della bozza. */
 .dialog {
   width: min(360px, 100%);
   margin: auto;
-  padding: 18px;
-  border: 1px solid var(--color-border);
-  border-radius: 12px;
-  background: var(--color-surface);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  padding: 22px;
+  border: 1px solid var(--color-raised-border);
+  border-radius: 14px;
+  background: var(--color-raised);
+  box-shadow: 0 24px 60px var(--color-raised-shadow);
 }
 
 /* Un dialogo con comandi e percorsi da leggere. */
@@ -914,15 +1192,22 @@ body {
   width: min(440px, 100%);
 }
 
+/* Il foglio di collegamento di un agente — nella pagina «What's new», dove
+   resta un dialogo —: largo 426 come il pannello della bozza, i 380 del
+   contenuto e l'aria attorno. */
+.dialog--sheet {
+  width: min(426px, 100%);
+}
+
 .dialog__title {
   margin: 0;
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 600;
 }
 
 .dialog__body {
   margin: 8px 0 0;
-  color: var(--color-text-secondary);
+  color: var(--color-text-high);
   line-height: 1.5;
 }
 
@@ -931,6 +1216,69 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 18px;
+}
+
+/* Le due azioni di una conferma, uguali e a tutta larghezza: l'azione sicura
+   e quella confermata, come nel foglio della bozza. */
+.dialog__actions--split {
+  gap: 10px;
+}
+
+.dialog__actions--split .button {
+  flex: 1;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* --- la conferma della revoca --------------------------------------------- */
+
+/* Il foglio sopra Connections: la piastrella del telefono che si perde, il
+   nome, ciò che si perde e i dettagli, come nella bozza — e largo come lì,
+   387. */
+.dialog--revoke {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(387px, 100%);
+}
+
+.dialog--revoke .dialog__body {
+  margin-top: 0;
+}
+
+.dialog--revoke .dialog__actions {
+  margin-top: 4px;
+}
+
+.revoke__tile {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.revoke__tile .icon {
+  width: 22px;
+  height: 22px;
+}
+
+.revoke__detail {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.revoke__detail .pairing__mono {
+  color: var(--color-text-high);
 }
 
 /* --- pagina delle impostazioni (DA4) -------------------------------------- */
@@ -959,13 +1307,13 @@ body {
 /* La scheda delle impostazioni: un titolo e righe separate da un filetto. */
 .card--settings {
   gap: 0;
-  padding: 0;
+  padding: 4px 0 6px;
   overflow: hidden;
 }
 
 .card__heading {
   margin: 0;
-  padding: 12px 16px 4px;
+  padding: 14px 16px 4px;
   font-size: 14px;
   font-weight: 600;
 }
@@ -985,12 +1333,9 @@ body {
   padding: 10px 16px;
 }
 
-.setting-row:last-child {
-  padding-bottom: 14px;
-}
-
-.setting-row + .setting-row {
-  border-top: 1px solid var(--color-border);
+/* Solo nella scheda del reset le righe sono separate da un filetto. */
+.card--danger .setting-row + .setting-row {
+  border-top: 1px solid var(--color-divider);
 }
 
 .setting-row__text {
@@ -1074,7 +1419,7 @@ body {
   padding: 0 10px;
   border: 1px solid var(--color-border-strong);
   border-radius: 8px;
-  background: var(--color-surface);
+  background: var(--color-background);
   color: var(--color-text);
   font: 500 13px var(--font-family);
 }
@@ -1171,7 +1516,6 @@ body {
 .agents__intro {
   margin: 0;
   color: var(--color-text-secondary);
-  line-height: 1.5;
 }
 
 /* Con il daemon fermo lo si avvia da qui: la voce si scrive soltanto con uno
@@ -1218,7 +1562,7 @@ body {
    può collegare ha il bordo dell'accento, come nella bozza. */
 .agentRow {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 14px;
   padding: 14px 16px;
   border: 1px solid var(--color-border);
@@ -1273,7 +1617,6 @@ body {
 .agentRow__detail {
   color: var(--color-text-muted);
   font-size: 12px;
-  line-height: 1.45;
 }
 
 .agentRow__path {
@@ -1329,8 +1672,8 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-top: 6px;
-  padding: 12px 16px;
+  margin-top: 10px;
+  padding: 14px 16px;
   border: 1px dashed var(--color-border-strong);
   border-radius: 12px;
   color: var(--color-text-secondary);
@@ -1359,6 +1702,85 @@ body {
   background: #d97757;
 }
 
+/* ZCode: il grigio scuro della bozza, con l'iniziale bianca. */
+.agentTile[data-agent="zcode"] {
+  background: #494842;
+  color: #fff;
+}
+
+/* L'elenco degli agenti e, accanto, il pannello di conferma di uno di loro:
+   come nella tavola «Agenti» della bozza — l'elenco prende il resto, il
+   pannello sta larghezza fissa in alto quanto l'elenco. Sotto i 1200 pixel
+   della finestra — fino al minimo di 980 — non c'è posto accanto: il pannello
+   va sotto l'elenco, per tutta la larghezza. */
+.agents__layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+}
+
+.agents__layout > .agents {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Il pannello di conferma: la superficie rialzata col raggio di 14, i 380 del
+   contenuto e l'aria attorno — 426 in tutto —; le sue parti stanno in colonna,
+   alla stessa distanza. Non è un dialogo: niente velo, la pagina resta attiva. */
+.sheetPanel {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 14px;
+  width: 426px;
+  padding: 22px;
+  border: 1px solid var(--color-raised-border);
+  border-radius: 14px;
+  background: var(--color-raised);
+  box-shadow: 0 24px 60px var(--color-raised-shadow);
+  user-select: none;
+}
+
+.sheetPanel__body {
+  margin-top: 0;
+}
+
+/* Le due azioni del pannello, eguali e in fondo: qui hanno il raggio di 8 dei
+   pulsanti della tavola, non quello di 10 dei fogli modali. */
+.sheetPanel__actions {
+  display: flex;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.sheetPanel__actions .button {
+  flex: 1;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.sheetPanel__actions .button--primary {
+  padding: 0 14px;
+}
+
+/* La didascalia del pannello ha un respiro in più, come nella bozza. */
+.sheetPanel .sheet__caption {
+  margin-top: 4px;
+}
+
+@media (max-width: 1199px) {
+  .agents__layout {
+    flex-direction: column;
+  }
+
+  .sheetPanel {
+    width: 100%;
+  }
+}
+
 /* Il foglio di conferma, dentro il dialogo: cosa cambia, le modifiche
    esatte e la nota sulle sessioni. */
 .sheet__title {
@@ -1370,14 +1792,14 @@ body {
 .sheet__title .agentTile {
   width: 36px;
   height: 36px;
-  border-radius: 9px;
+  border-radius: 7px;
   font-size: 18px;
 }
 
 .sheet {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
   margin-top: 14px;
 }
 
@@ -1422,16 +1844,8 @@ body {
   color: var(--color-text-muted);
 }
 
-.sheet__toggle {
-  align-self: flex-start;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-text);
-  font: 500 12px var(--font-family);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
+.sheet__toggle.linkbutton {
+  font-size: 12px;
 }
 
 .sheet__toggle:focus-visible {
@@ -1517,22 +1931,35 @@ body {
   color: var(--color-attention-text);
 }
 
-/* --- finestra di pairing (420×560) ---------------------------------------- */
+/* --- finestra di pairing (466×598) ---------------------------------------- */
 
+/* Le finestre piccole — pairing e benvenuto — hanno il fondo delle schede,
+   come nella bozza; i riquadri dentro tornano al fondo di sempre. */
 .pairing {
   display: flex;
   flex-direction: column;
   min-height: 100%;
   overflow-y: auto;
-  background: var(--color-background);
+  background: var(--color-surface);
 }
 
 .pairing__stack {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 14px;
-  padding: 22px 30px;
+  gap: 18px;
+  padding: 26px 30px;
+}
+
+/* La conferma locale: più aria attorno, come nella bozza, e le due decisioni
+   in fondo alla finestra. */
+.pairing__stack--confirm {
+  gap: 22px;
+  padding: 30px;
+}
+
+.pairing__stack--confirm .pairing__actions {
+  margin-top: auto;
 }
 
 .pairing__stack--center {
@@ -1577,24 +2004,26 @@ body {
 }
 
 .pairing__mono {
-  color: var(--color-text);
+  color: var(--color-text-high);
   font-family: var(--font-mono);
 }
 
-/* Il QR porta la sua quiete bianca nel disegno: il riquadro è il suo fondo. */
+/* Il QR porta la sua quiete bianca nel disegno: il riquadro è il suo fondo,
+   largo quanto il codice. */
 .pairing__qr {
   display: grid;
   flex: none;
   place-items: center;
-  padding: 12px;
+  align-self: center;
+  padding: 14px;
   border-radius: 14px;
   background: #fff;
 }
 
 .pairing__qr img {
   display: block;
-  width: 204px;
-  height: 204px;
+  width: 232px;
+  height: 232px;
 }
 
 .pairing__expires {
@@ -1663,7 +2092,7 @@ body {
   padding: 22px;
   border: 1px solid var(--color-border);
   border-radius: 12px;
-  background: var(--color-surface);
+  background: var(--color-background);
   text-align: center;
 }
 
@@ -1679,6 +2108,11 @@ body {
 
 .pairing__boxTitle .icon--warning {
   color: var(--color-text-muted);
+}
+
+/* Il riquadro del canale spento sta da solo nella finestra: lo centra. */
+.pairing > .pairing__box {
+  margin-block: auto;
 }
 
 .pairing__verify {
@@ -1706,10 +2140,37 @@ body {
   gap: 10px;
 }
 
+/* Le due decisioni — «Decline», «Codes match, connect» — eguali e a tutta
+   larghezza; poco fiato ai lati, così il testo sta in un rigo anche nella
+   finestra più stretta. */
 .pairing__actions .button,
 .pairing__actions .button--primary {
   flex: 1;
   height: 44px;
+  padding: 0 6px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+
+/* L'esito: le azioni stanno larghe quanto il loro testo. */
+.pairing__actions--compact .button,
+.pairing__actions--compact .button--primary {
+  flex: none;
+  height: 40px;
+  padding: 0 18px;
+}
+
+.pairing__actions--compact .button--primary {
+  padding: 0 22px;
+}
+
+/* Una finestra conclusa senza associazione: «New code» e «Close». */
+.pairing__actions--ended .button,
+.pairing__actions--ended .button--primary {
+  flex: none;
+  height: 38px;
+  padding: 0 16px;
+  font-size: 13px;
 }
 
 .pairing__mascot {
@@ -1785,13 +2246,33 @@ body {
   outline-offset: 2px;
 }
 
-/* --- finestra di benvenuto (420×600, DA5) ---------------------------------- */
+/* Un collegamento della bozza — «Check now», «Run again», «Details» —: il
+   colore dell'accento, senza sottolineato; il contorno del focus lo ritrova. */
+.linkbutton--accent {
+  color: var(--color-accent-text);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.linkbutton--accent:not(:disabled):hover {
+  text-decoration: underline;
+}
+
+/* Lo stesso collegamento in mezzo a un testo — «… · Run again», «… · View
+   diagnostics», «… . Details» — resta anche sottolineato: lì il colore da
+   solo non lo stacca dalle parole accanto. */
+.linkbutton--inline {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* --- finestra di benvenuto (466×558, DA5) ---------------------------------- */
 
 .welcome {
   display: flex;
   flex-direction: column;
   min-height: 100%;
-  background: var(--color-background);
+  background: var(--color-surface);
 }
 
 .welcome__body {
@@ -1810,17 +2291,18 @@ body {
   flex: none;
   width: 96px;
   height: 96px;
-  margin-top: 26px;
+  margin-top: 30px;
   color: var(--color-accent);
 }
 
 .welcome__tagline {
   max-width: 300px;
   margin: 16px 0 0;
-  font-size: 32px;
-  font-weight: 800;
+  font-family: var(--font-brand);
+  font-size: 34px;
+  font-weight: 900;
   letter-spacing: -0.03em;
-  line-height: 1.08;
+  line-height: 1.05;
   text-wrap: balance;
 }
 
@@ -1862,6 +2344,7 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 14px;
+  width: 100%;
   margin-top: auto;
   padding-top: 16px;
 }
@@ -1886,8 +2369,9 @@ body {
 }
 
 .welcome__language .select {
-  height: 28px;
+  height: 26px;
   min-width: 0;
+  border-radius: 6px;
   font-size: 12px;
 }
 
@@ -1914,9 +2398,12 @@ body {
   background: transparent;
   color: var(--color-text-secondary);
   font: 500 13px var(--font-family);
+  cursor: pointer;
+}
+
+.welcome__skip:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
-  cursor: pointer;
 }
 
 .welcome__skip:focus-visible {
@@ -1936,7 +2423,7 @@ body {
   align-items: center;
   gap: 14px;
   padding: 14px 0;
-  border-top: 1px solid var(--color-border);
+  border-top: 1px solid var(--color-divider);
 }
 
 .setup__tile {
@@ -2019,15 +2506,43 @@ body {
 }
 
 /* Il pairing dentro il terzo passo è più stretto: la finestra ha anche il
-   titolo e «Skip for now». */
+   titolo e «Skip for now» — e il codice è più piccolo, come nella bozza. */
 .welcome > .pairing {
   flex: 1;
   min-height: 0;
 }
 
 .welcome > .pairing .pairing__stack {
-  gap: 10px;
-  padding: 12px 30px 8px;
+  gap: 14px;
+  padding: 20px 30px 8px;
+}
+
+.welcome > .pairing .pairing__qr {
+  padding: 12px;
+}
+
+.welcome > .pairing .pairing__qr img {
+  width: 200px;
+  height: 200px;
+}
+
+/* Il terzo passo mostra il codice e una riga sola: niente anello, niente
+   riquadro del codice manuale. */
+.pairing__typeOr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pairing__typeOr code {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  letter-spacing: 0.08em;
 }
 
 /* Lo stato con la sua diagnosi: l'etichetta e, sotto, il dettaglio tecnico. */
@@ -2051,20 +2566,26 @@ body {
   align-items: flex-start;
   gap: 14px;
   padding: 16px;
-  border: 1px solid var(--color-attention);
+  border: 1px solid var(--color-attention-border);
   border-radius: 12px;
   background: var(--color-attention-soft);
 }
 
 .alert--error {
-  border-color: var(--color-error);
+  border-color: var(--color-error-border);
   background: var(--color-error-soft);
 }
 
+/* Il segno del problema: grande quanto nella bozza. */
 .alert__icon {
   flex: none;
-  margin-top: 3px;
+  margin-top: 1px;
   color: var(--color-attention);
+}
+
+.alert__icon .icon {
+  width: 18px;
+  height: 18px;
 }
 
 .alert__icon--error {
@@ -2120,9 +2641,18 @@ body {
   overflow: hidden;
 }
 
+/* Il titolo dei controlli sta da solo: le righe cominciano sotto di lui. */
+.card--checks .card__heading {
+  padding-bottom: 14px;
+}
+
 .card--report {
-  gap: 8px;
+  gap: 10px;
   padding: 14px 16px 16px;
+}
+
+.card--report .card__heading {
+  padding: 0;
 }
 
 /* Un controllo: il segno, il nome e ciò che significa. */
@@ -2135,7 +2665,7 @@ body {
 
 .check + .check,
 .check__foot {
-  border-top: 1px solid var(--color-border);
+  border-top: 1px solid var(--color-divider);
 }
 
 .check__mark {
@@ -2144,6 +2674,19 @@ body {
   place-items: center;
   width: 16px;
   height: 16px;
+}
+
+/* Il segno di un controllo: il segno di «fatto» a tutta larghezza, il
+   triangolo e il quadrato con la croce un po' più piccoli, come nella bozza. */
+.check__mark .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.check__mark .icon--warning,
+.check__mark .icon--badge {
+  width: 14px;
+  height: 14px;
 }
 
 .check__mark--ok {
@@ -2230,6 +2773,11 @@ body {
   font-size: 12px;
 }
 
+/* «<quando> · <perché>. Details»: il collegamento in coda alla frase. */
+.report__stop .linkbutton {
+  font-size: inherit;
+}
+
 /* La tabella del log: dal più recente, con i filtri accanto al titolo. */
 .log {
   display: flex;
@@ -2248,6 +2796,13 @@ body {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
+}
+
+/* Il filtro del log è più piccolo degli altri segmenti. */
+.segment--compact .segment__label {
+  height: 24px;
+  padding: 0 10px;
+  line-height: 24px;
 }
 
 .table--log th:nth-child(1) {
@@ -2287,16 +2842,34 @@ body {
   color: var(--color-text-muted);
 }
 
+/* Gli identificativi di un record, nel colore delle note e nel carattere di sempre. */
+.log__detail {
+  color: var(--color-text-secondary);
+}
+
 /* --- foglio della disinstallazione (DA6) --------------------------------- */
 
+/* I due fogli della disinstallazione — le scelte e l'avanzamento — sono larghi
+   come quelli della tavola «Disinstalla». */
+.dialog--uninstallSheet,
 .dialog--uninstall {
-  width: min(420px, 100%);
+  width: min(387px, 100%);
+}
+
+.dialog--uninstall {
   margin-top: 8px;
+}
+
+/* Le azioni delle scelte stanno sedici punti sotto l'ultima, come nella
+ * tavola: dieci di margine e i sei della colonna. */
+.dialog--uninstallSheet .dialog__actions {
+  margin-top: 16px;
 }
 
 .uninstall {
   display: flex;
   flex-direction: column;
+  gap: 6px;
   margin-top: 14px;
 }
 
@@ -2306,7 +2879,7 @@ body {
   align-items: flex-start;
   gap: 12px;
   padding: 10px 0;
-  border-top: 1px solid var(--color-border);
+  border-top: 1px solid var(--color-divider);
 }
 
 .choice__input {
@@ -2346,10 +2919,6 @@ body {
   gap: 12px;
 }
 
-.uninstall__head .dialog__title {
-  font-size: 18px;
-}
-
 .uninstall__mascot {
   flex: none;
   width: 40px;
@@ -2357,11 +2926,13 @@ body {
   color: var(--color-text-muted);
 }
 
+/* Una riga per passo, com'è l'elenco della tavola «Disinstalla»: quattro
+   punti l'una dall'altra, la spunta a dieci dal testo. */
 .uninstall__steps {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin: 14px 0 0;
+  margin: 12px 0 0;
   padding: 0;
   list-style: none;
 }
@@ -2369,8 +2940,8 @@ body {
 .uninstall__step {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 6px 0;
+  gap: 10px;
+  padding: 8px 0;
 }
 
 .uninstall__mark {
@@ -2402,6 +2973,8 @@ body {
   min-width: 0;
 }
 
+/* Il riquadro dell'ultimo passo, quattordici punti sotto l'elenco: sul fondo
+   di sempre, nel colore delle note. */
 .uninstall__note {
   margin-top: 14px;
   padding: 12px;
@@ -2409,6 +2982,18 @@ body {
   background: var(--color-background);
   color: var(--color-text-secondary);
   line-height: 1.5;
+}
+
+/* A disinstallazione conclusa le azioni stanno quattordici punti sotto il
+   riquadro — dieci di margine e i quattro della colonna della tavola —, alte 38
+   e col raggio di 8, come «Show in Finder». */
+.dialog--uninstallDone .dialog__actions {
+  margin-top: 14px;
+}
+
+.dialog--uninstallDone .dialog__actions .button {
+  height: 38px;
+  border-radius: 8px;
 }
 
 /* Il comando dell'ultimo passo, col pacchetto Debian: si copia. */
@@ -2435,7 +3020,6 @@ body {
 .whatsnew__lead {
   margin: 0;
   color: var(--color-text-secondary);
-  line-height: 1.5;
 }
 
 .whatsnew__waiting,
@@ -2467,7 +3051,7 @@ body {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
   min-width: 0;
 }
 
@@ -2565,15 +3149,15 @@ body {
   height: 16px;
 }
 
-/* La pillola dello stato di un'integrazione: ambra per ciò che attende
-   l'utente — lo strumento è qui —, verde quando è collegato. */
+/* La pillola dello stato di un'integrazione: nell'accento, appena accennato,
+   per ciò che attende l'utente — lo strumento è qui —, verde quando è collegato. */
 .tag {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  background: var(--color-attention-soft);
-  color: var(--color-attention-text);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
   font-size: 11px;
   font-weight: 600;
 }
@@ -2584,8 +3168,8 @@ body {
 }
 
 /* La scheda delle note di una versione: il numero, quando, e una riga per
-   voce col punto ambra. Le precedenti, scoperte da «All release notes», stanno
-   in un riquadro più quieto. */
+   voce col punto dell'accento. Le precedenti, scoperte da «All release notes»,
+   stanno in un riquadro più quieto. */
 .notes {
   display: flex;
   flex-direction: column;
@@ -2635,7 +3219,7 @@ body {
 
 .notes__mark {
   flex: none;
-  color: var(--color-attention);
+  color: var(--color-accent);
 }
 
 /* La nota dal bordo tratteggiato: niente si accende da solo. */
@@ -2662,16 +3246,16 @@ body {
 /* --- aggiornamenti (DA7d) ----------------------------------------------- */
 
 /* Il riquadro di un aggiornamento nella scheda Updates: quello pronto —
-   scaricato e verificato — ha il fondo di ciò che aspetta l'utente; quello da
-   scaricare è quieto. */
+   scaricato e verificato — ha la tinta dell'accento, come nella bozza; quello
+   da scaricare è quieto. */
 .updateBox {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin: 8px 12px 4px;
+  margin: 8px 12px;
   padding: 12px;
   border-radius: 10px;
-  background: var(--color-attention-soft);
+  background: var(--color-accent-soft);
 }
 
 .updateBox--quiet {
@@ -2696,6 +3280,8 @@ body {
 
 .updateBox .button {
   flex: none;
+  height: 32px;
+  padding: 0 14px;
 }
 
 /* L'errore di un controllo, di un download o dell'installazione: una frase
@@ -2710,9 +3296,10 @@ body {
   line-height: 1.45;
 }
 
-/* Una riga che soltanto dice qualcosa: nel colore delle note. */
+/* Una riga che soltanto dice qualcosa: nel colore e nel corpo delle note. */
 .setting-row__label--muted {
-  color: var(--color-text-secondary);
+  color: var(--color-text-muted);
+  font-size: 12px;
 }
 
 /* L'avanzamento del download, a destra della riga che lo nomina. */
@@ -2732,21 +3319,24 @@ body {
 }
 
 /* Il banner «Update ready» del popover: dopo gli agenti, prima delle azioni
-   di fondo; il testo apre le impostazioni sugli aggiornamenti. */
+   di fondo; la tinta è quella dell'accento, e i due testi sono i collegamenti
+   della bozza — il primo apre le impostazioni sugli aggiornamenti. */
 .updateBanner {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   margin: 12px 12px 0;
   padding: 8px 10px;
   border-radius: 9px;
-  background: var(--color-attention-soft);
-  color: var(--color-attention-text);
+  background: var(--color-accent-soft);
+  color: var(--color-text);
   font-size: 12px;
 }
 
 .updateBanner .icon {
-  color: var(--color-attention);
+  width: 14px;
+  height: 14px;
+  color: var(--color-accent);
 }
 
 .updateBanner__text {
@@ -2755,8 +3345,9 @@ body {
   padding: 0;
   border: 0;
   background: transparent;
-  color: inherit;
+  color: var(--color-accent-text);
   font: inherit;
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
 }
@@ -2766,9 +3357,9 @@ body {
   padding: 0;
   border: 0;
   background: transparent;
-  color: inherit;
+  color: var(--color-accent-text);
   font: inherit;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
 }
 

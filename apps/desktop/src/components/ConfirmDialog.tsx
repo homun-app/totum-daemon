@@ -17,8 +17,15 @@ export type ConfirmDialogProps = {
   confirmLabel: string;
   /** L'azione è distruttiva: la colora di rosso e la stacca dall'azione sicura. */
   danger?: boolean;
+  /** L'azione distruttiva è piena, nel rosso della bozza: revocare,
+   * disinstallare. Vale soltanto con `danger`. */
+  dangerFill?: boolean;
   /** Il dialogo ha contenuto da leggere — comandi e percorsi: è più largo. */
   wide?: boolean;
+  /** Il foglio di collegamento di un agente: largo come nella bozza. */
+  sheet?: boolean;
+  /** Le due azioni, eguali e a tutta larghezza, come nei fogli della bozza. */
+  split?: boolean;
   /** Un'azione è in corso: i pulsanti attendono il suo esito. */
   busy?: boolean;
   /** L'azione confermata resta spenta finché chi mostra il dialogo non lo
@@ -30,6 +37,9 @@ export type ConfirmDialogProps = {
   /** Mostra anche l'azione sicura, «Cancel»: il posto dove il focus entra per
    * primo. Un dialogo che non chiede una scelta lo omette. */
   cancel?: boolean;
+  /** Una classe in più per il foglio, quando una tavola della bozza ne fissa
+   * la larghezza. */
+  className?: string;
   onConfirm: () => void;
   onCancel: () => void;
   children?: ReactNode;
@@ -40,11 +50,15 @@ export function ConfirmDialog({
   body,
   confirmLabel,
   danger = false,
+  dangerFill = false,
   wide = false,
+  sheet = false,
+  split = false,
   busy = false,
   disabled = false,
   initialFocus = "cancel",
   cancel = true,
+  className,
   onConfirm,
   onCancel,
   children,
@@ -63,7 +77,7 @@ export function ConfirmDialog({
   return (
     <div className="overlay">
       <div
-        className={`dialog${wide ? " dialog--wide" : ""}`}
+        className={`dialog${wide ? " dialog--wide" : ""}${sheet ? " dialog--sheet" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}
@@ -82,7 +96,7 @@ export function ConfirmDialog({
           <p className="dialog__body">{body}</p>
           {children}
         </div>
-        <div className="dialog__actions">
+        <div className={`dialog__actions${split ? " dialog__actions--split" : ""}`}>
           {cancel && (
             <button type="button" className="button" ref={safe} disabled={busy} onClick={onCancel}>
               {t("common.cancel")}
@@ -91,7 +105,9 @@ export function ConfirmDialog({
           <button
             type="button"
             ref={other}
-            className={`button${danger ? " button--danger" : " button--primary"}`}
+            className={`button${
+              danger ? (dangerFill ? " button--danger-fill" : " button--danger") : " button--primary"
+            }`}
             disabled={busy || disabled}
             onClick={onConfirm}
           >

@@ -6,7 +6,8 @@
 // lo espone sulla rete, l'azzeramento scollega ogni telefono e non si annulla.
 //
 // Da DA5, in Generali, l'avvio al login — un interruttore sullo stato letto
-// dal sistema, con le righe che lo spiegano — e «Show the welcome again».
+// dal sistema, con le righe che lo spiegano — e «Show the welcome again». Da
+// DA6, accanto al riavvio del daemon, la riga che apre la diagnostica.
 // Da DA6, accanto al reset, «Uninstall Totum»: apre il foglio della
 // disinstallazione, che la finestra mostra sopra la pagina. Da DA7d la sezione
 // Updates, con la vista del processo degli aggiornamenti. Da DA7e, su macOS in
@@ -265,24 +266,6 @@ export function Settings({
             </Section>
 
             <Section id="settings-general" title={t("settings.general.label")}>
-              <Row label={t("settings.general.appearance")}>
-                <div className="segment" role="radiogroup" aria-label={t("settings.general.appearance")}>
-                  {THEMES.map((option) => (
-                    <label key={option} className="segment__option">
-                      <input
-                        type="radio"
-                        className="segment__input"
-                        name="appearance"
-                        value={option}
-                        checked={settings.appearance === option}
-                        disabled={preferencesLocked}
-                        onChange={() => onAppearance(option)}
-                      />
-                      <span className="segment__label">{t(`settings.general.theme.${option}`)}</span>
-                    </label>
-                  ))}
-                </div>
-              </Row>
               <Row
                 label={t("autostart.label")}
                 htmlFor="autostart-login"
@@ -309,6 +292,24 @@ export function Settings({
                   disabled={autostartBusy || autostart === null}
                   onChange={onAutostart}
                 />
+              </Row>
+              <Row label={t("settings.general.appearance")}>
+                <div className="segment" role="radiogroup" aria-label={t("settings.general.appearance")}>
+                  {THEMES.map((option) => (
+                    <label key={option} className="segment__option">
+                      <input
+                        type="radio"
+                        className="segment__input"
+                        name="appearance"
+                        value={option}
+                        checked={settings.appearance === option}
+                        disabled={preferencesLocked}
+                        onChange={() => onAppearance(option)}
+                      />
+                      <span className="segment__label">{t(`settings.general.theme.${option}`)}</span>
+                    </label>
+                  ))}
+                </div>
               </Row>
               <Row label={t("settings.welcome.label")}>
                 <button type="button" className="button button--small" onClick={onShowWelcome}>
@@ -403,6 +404,14 @@ export function Settings({
                   disabled={daemonLocked || channel === null || unset}
                   onChange={setConfirming}
                 />
+              </Row>
+              <Row
+                label={t("settings.diagnostics.label")}
+                note={t("settings.diagnostics.note")}
+              >
+                <button type="button" className="button button--small" onClick={() => onNavigate("diagnostics")}>
+                  {t("settings.diagnostics.open")}
+                </button>
               </Row>
               <Row label={t("settings.channel.restart")}>
                 <button

@@ -8,6 +8,10 @@
 // `inert`: nelle scelte il focus entra su «Cancel», dopo un fallimento su
 // «Close»; mentre i passi girano, e a disinstallazione conclusa, `Escape` non
 // chiude nulla.
+//
+// A disinstallazione conclusa il foglio è quello della tavola «Disinstalla»
+// della bozza: la mascotte spenta col titolo, una riga per passo con la spunta,
+// il riquadro dell'ultimo passo e le azioni in fondo.
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -137,10 +141,13 @@ export function UninstallSheet({
   const phones = phonesText(plan.phones, t);
   return (
     <ConfirmDialog
+      className="dialog--uninstallSheet"
       title={t("uninstall.sheet.title")}
       body={t("uninstall.sheet.intro")}
       confirmLabel={t("uninstall.sheet.confirm")}
       danger
+      dangerFill
+      split
       onConfirm={onConfirm}
       onCancel={onCancel}
     >
@@ -248,7 +255,7 @@ export function UninstallStatus({
   return (
     <div className="overlay">
       <div
-        className="dialog dialog--uninstall"
+        className={`dialog dialog--uninstall${phase === "done" ? " dialog--uninstallDone" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${id}-title`}
@@ -279,7 +286,7 @@ export function UninstallStatus({
           </ul>
         )}
         {phase === "done" && <LastStep removal={plan.programRemoval} />}
-        <div className="dialog__actions">
+        <div className="dialog__actions dialog__actions--split">
           {phase === "stopped" && (
             <>
               <button type="button" className="button" ref={close} onClick={onClose}>
@@ -314,9 +321,10 @@ function errorOf(step: StepProgress): CommandError {
   return step.error ?? { kind: "internal", message: "" };
 }
 
-/** L'ultimo passo, quello dei file del programma (DA7f): dipende da come si
- * tolgono su questo sistema — il Cestino, il disinstallatore, il pacchetto,
- * il file dell'AppImage —; col pacchetto Debian il comando si copia. */
+/** L'ultimo passo, quello dei file del programma (DA7f), nel riquadro della
+ * bozza: dipende da come si tolgono su questo sistema — il Cestino, il
+ * disinstallatore, il pacchetto, il file dell'AppImage —; col pacchetto Debian
+ * il comando si copia. */
 export function LastStep({ removal }: { removal: UninstallPlan["programRemoval"] }) {
   const { t } = useTranslation();
   if (removal !== "package") {

@@ -8,11 +8,17 @@
 //!   aspetti — normale, attesa con un puntino ambra quando qualcosa aspetta
 //!   l'utente, fermo — scelti dalla vista del daemon e dalla finestra di
 //!   pairing.
-//! - Il popover è 360×560, senza decorazioni, sempre in primo piano, nascosto
-//!   all'avvio e quando perde il focus, e si apre sotto l'icona: mostra lo
-//!   stato del daemon, ciò che aspetta l'utente, i telefoni e gli agenti.
-//! - La finestra Connections, con decorazioni e nascosta all'avvio, si apre
-//!   dal popover e da «Open Totum» e si nasconde alla chiusura; da DA4 ha due
+//! - Il popover è 380×616, una finestra trasparente e senza decorazioni — la
+//!   scheda disegna da sé i suoi angoli e su macOS l'ombra la mette il sistema
+//!   su richiesta del processo ([`popover::shadow`], AD-069) —, sempre in
+//!   primo piano, nascosto all'avvio e quando perde il focus, e si apre sotto
+//!   l'icona: mostra lo stato del daemon, ciò che aspetta l'utente, i telefoni
+//!   e gli agenti.
+//! - La finestra Connections, 1220×840 e nascosta all'avvio, si apre dal
+//!   popover e da «Open Totum» e si nasconde alla chiusura: su macOS la barra
+//!   del titolo è sovrapposta al contenuto e i pulsanti di sistema restano
+//!   nella barra laterale ([`connections::declare_title_bar`]), su Windows e su
+//!   Linux è quella del sistema; da DA4 ha due
 //!   pagine, Connections e le impostazioni, con la navigazione nella barra
 //!   laterale, da DA4b una terza, Agents, che collega Claude Code e ZCode, e
 //!   da DA6 una quarta, Diagnostics, con i controlli, il log del daemon e il
@@ -234,13 +240,33 @@ pub fn run() {
             commands::update_check,
             commands::update_download,
             commands::update_install,
+            commands::popover_fit,
             commands::quit_app,
         ])
+        // A ogni pagina che ha finito di caricarsi: alla webview di
+        // Connections, su macOS, che la barra del titolo è sovrapposta al
+        // contenuto (AD-069). Le altre finestre e gli altri sistemi non
+        // ricevono nulla.
+        .on_page_load(|webview, payload| {
+            connections::declare_title_bar(webview, payload.event());
+        })
         .setup(|app| {
             // L'applicazione vive nella barra dei menu: nessuna icona nel Dock
             // finché le finestre con decorazioni sono nascoste.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            // Il popover è trasparente (AD-069): su macOS l'ombra attorno alla
+            // scheda la mette il sistema, se il processo gliela chiede. Una
+            // finestra che non la riceve resta senza ombra, non senza popover.
+            if let Some(window) = app.get_webview_window(popover::LABEL)
+                && let Err(error) = popover::shadow(&window)
+            {
+                eprintln!("totum-desktop: ombra del popover: {error}");
+            }
+            // L'apertura del popover aspetta la misura della sua scheda, che
+            // fa la webview: una sola alla volta.
+            app.manage(popover::Opening::default());
 
             let handle = app.handle().clone();
             let monitor = Arc::new(Monitor::new(Box::new(move |previous, next| {

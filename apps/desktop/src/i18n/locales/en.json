@@ -31,7 +31,8 @@
       "hint": "Start the daemon to see your sessions, phones and agents."
     },
     "updateReady": "Update ready · {{version}}",
-    "restartToUpdate": "Restart to update"
+    "restartToUpdate": "Restart to update",
+    "settingsLabel": "Settings"
   },
   "daemon": {
     "label": "Daemon",
@@ -48,7 +49,8 @@
       "starting": "Starting…",
       "stopping": "Stopping…",
       "running": "Running",
-      "runningWithChannel": "Running · channel listening on port {{port}}"
+      "runningWithChannel": "Running · channel listening on port {{port}}",
+      "stoppedWithPhones": "Stopped · phones can't see this computer"
     },
     "version": "Version {{version}}",
     "identity": {
@@ -65,7 +67,8 @@
     "off": "Off",
     "listening": "Listening",
     "unknown": "Not reported",
-    "tls": "TLS on port"
+    "tls": "TLS on port",
+    "note": "When it's off, pairing offers to turn it on."
   },
   "sessions": {
     "label": "Sessions",
@@ -112,12 +115,15 @@
       "status": "Status",
       "fingerprint": "Fingerprint",
       "permissions": "Permissions",
-      "firstContact": "First connection"
+      "firstContact": "Paired"
     },
     "revoke": "Revoke",
-    "confirm": "Revoke this phone?",
-    "confirmYes": "Revoke",
-    "confirmNo": "Cancel",
+    "revokeDialog": {
+      "title": "Revoke “{{name}}”?",
+      "body": "It loses access to this computer right away. To use it again you'll need to pair it from scratch.",
+      "paired": "Paired {{date}} · {{permissions}}",
+      "neverPaired": "Never connected · {{permissions}}"
+    },
     "truncated": "Some phones are not shown.",
     "never": "Never",
     "startSessions": {
@@ -180,8 +186,9 @@
       "failures_one": "{{count}} failure in a row",
       "failures_other": "{{count}} failures in a row",
       "notStarted": "Not started yet",
-      "firstStart": "First start"
-    }
+      "firstStart": "First start after enabling"
+    },
+    "viewDiagnostics": "View diagnostics"
   },
   "agentsPage": {
     "title": "Agents",
@@ -513,7 +520,8 @@
       "qrAlt": "Pairing QR code",
       "expiresIn": "Expires in {{time}}",
       "manual": "Can't scan? Type this code instead",
-      "tlsChannel": "TLS channel {{port}}"
+      "tlsChannel": "TLS channel {{port}}",
+      "orType": "Or type"
     },
     "confirm": {
       "title": "“{{name}}” wants to connect",
@@ -671,6 +679,11 @@
         "title": "Identity reset",
         "body": "Every phone is unpaired. New identity: {{fingerprint}}."
       }
+    },
+    "diagnostics": {
+      "label": "Diagnostics",
+      "note": "Checks, log and report export",
+      "open": "Open"
     }
   },
   "errors": {

@@ -31,7 +31,8 @@
       "hint": "Avvia il daemon per vedere sessioni, telefoni e agenti."
     },
     "updateReady": "Aggiornamento pronto · {{version}}",
-    "restartToUpdate": "Riavvia per aggiornare"
+    "restartToUpdate": "Riavvia per aggiornare",
+    "settingsLabel": "Impostazioni"
   },
   "daemon": {
     "label": "Daemon",
@@ -48,7 +49,8 @@
       "starting": "Avvio in corso…",
       "stopping": "Arresto in corso…",
       "running": "In esecuzione",
-      "runningWithChannel": "In esecuzione · canale in ascolto sulla porta {{port}}"
+      "runningWithChannel": "In esecuzione · canale in ascolto sulla porta {{port}}",
+      "stoppedWithPhones": "Fermo · i telefoni non vedono questo computer"
     },
     "version": "Versione {{version}}",
     "identity": {
@@ -65,7 +67,8 @@
     "off": "Spento",
     "listening": "In ascolto",
     "unknown": "Non dichiarato",
-    "tls": "TLS sulla porta"
+    "tls": "TLS sulla porta",
+    "note": "Da spento, l'associazione propone di accenderlo."
   },
   "sessions": {
     "label": "Sessioni",
@@ -112,12 +115,15 @@
       "status": "Stato",
       "fingerprint": "Impronta",
       "permissions": "Permessi",
-      "firstContact": "Prima connessione"
+      "firstContact": "Associato"
     },
     "revoke": "Revoca",
-    "confirm": "Revocare questo telefono?",
-    "confirmYes": "Revoca",
-    "confirmNo": "Annulla",
+    "revokeDialog": {
+      "title": "Revocare «{{name}}»?",
+      "body": "Perde subito l'accesso a questo computer. Per usarlo di nuovo dovrai associarlo da capo.",
+      "paired": "Associato il {{date}} · {{permissions}}",
+      "neverPaired": "Mai collegato · {{permissions}}"
+    },
     "truncated": "Alcuni telefoni non sono mostrati.",
     "never": "Mai",
     "startSessions": {
@@ -180,8 +186,9 @@
       "failures_one": "{{count}} fallimento di fila",
       "failures_other": "{{count}} fallimenti di fila",
       "notStarted": "Mai avviato",
-      "firstStart": "Primo avvio"
-    }
+      "firstStart": "Primo avvio dopo l'attivazione"
+    },
+    "viewDiagnostics": "Vedi diagnostica"
   },
   "agentsPage": {
     "title": "Agenti",
@@ -513,7 +520,8 @@
       "qrAlt": "Codice QR di associazione",
       "expiresIn": "Scade fra {{time}}",
       "manual": "Non riesci a scansionare? Digita questo codice",
-      "tlsChannel": "Canale TLS {{port}}"
+      "tlsChannel": "Canale TLS {{port}}",
+      "orType": "Oppure digita"
     },
     "confirm": {
       "title": "“{{name}}” vuole collegarsi",
@@ -671,6 +679,11 @@
         "title": "Identità azzerata",
         "body": "Ogni telefono è scollegato. Nuova identità: {{fingerprint}}."
       }
+    },
+    "diagnostics": {
+      "label": "Diagnostica",
+      "note": "Controlli, log ed esportazione del report",
+      "open": "Apri"
     }
   },
   "errors": {

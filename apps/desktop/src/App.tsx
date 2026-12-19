@@ -1,12 +1,14 @@
 // La finestra popover: il contenitore che collega il componente
 // presentazionale allo stato del daemon, alle preferenze dell'applicazione,
-// agli aggiornamenti (DA7d) e ai comandi del processo Rust.
+// agli aggiornamenti (DA7d) e ai comandi del processo Rust. La finestra è
+// trasparente e alta quanto la scheda (AD-069): la misura è di `usePopoverFit`.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Popover } from "./components/Popover";
 import { openConnections, quitApp, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
+import { usePopoverFit } from "./popover/fit";
 import { showPairingWindow } from "./pairing/api";
 import { showPage } from "./navigation";
 import { useSettings } from "./settings/useSettings";
@@ -23,9 +25,14 @@ export default function App() {
   // Connections, aprire le impostazioni, uscire e — da DA7d — installare un
   // aggiornamento, che passa dal `useUpdate`.
   const [commandError, setCommandError] = useState<CommandError | null>(null);
+  // La scheda del popover: se ne dichiara l'altezza al processo, che porta
+  // la finestra a quella misura.
+  const sheet = useRef<HTMLElement>(null);
+  usePopoverFit(sheet);
 
   return (
     <Popover
+      ref={sheet}
       view={daemon.view}
       controllers={daemon.controllers?.controllers ?? null}
       busy={daemon.busy !== null || update.view?.state === "installing"}

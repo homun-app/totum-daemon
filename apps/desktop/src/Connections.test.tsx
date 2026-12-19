@@ -2,6 +2,7 @@ import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { Connections } from "./components/Connections";
 import { PhoneRow } from "./components/PhoneRow";
+import { RevokeDialog } from "./components/RevokeDialog";
 import { StopDaemonDialog } from "./components/StopDaemonDialog";
 import { activePhone, localTest, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
 import i18n from "./i18n";
@@ -63,6 +64,35 @@ describe("Connections", () => {
     expect(html.match(/>Revoke<\/button>/g)).toHaveLength(1);
   });
 
+  it("un agente che Totum sa collegare porta il suo nome e il suo colore; gli altri restano come la voce", () => {
+    const base = running();
+    if (base.state !== "running" || base.hub === null) {
+      throw new Error("la fixture è una vista in esecuzione");
+    }
+    const html = plain(
+      renderToString(
+        <Connections
+          view={{
+            ...base,
+            hub: {
+              ...base.hub,
+              adapters: [
+                { name: "claude-code", state: "ready", generation: 2, consecutiveFailures: 0 },
+                { name: "codex", state: "ready", generation: 2, consecutiveFailures: 0 },
+              ],
+            },
+          }}
+          controllers={null}
+          {...handlers}
+        />,
+      ),
+    );
+
+    expect(html).toContain('data-agent="claude-code" aria-hidden="true">C</span>Claude Code');
+    expect(html).toContain('data-agent="codex" aria-hidden="true">C</span>codex');
+    expect(html).not.toContain(">claude-code<");
+  });
+
   it("il controller di prova locale non è un telefono e non ha la revoca", () => {
     const html = plain(
       renderToString(
@@ -80,43 +110,55 @@ describe("Connections", () => {
     expect(html).not.toContain(">Revoke</button>");
   });
 
-  it("la conferma della revoca è inline, sulla riga del telefono", () => {
+  it("la revoca chiede conferma in un foglio sopra la finestra, col telefono, l'impronta e il giorno", () => {
     const asked = plain(
+      renderToString(<RevokeDialog phone={activePhone} busy={false} onConfirm={noop} onCancel={noop} />),
+    );
+
+    expect(asked).toContain('role="dialog"');
+    expect(asked).toContain('aria-modal="true"');
+    expect(asked).toContain("Revoke “Fabio's iPhone”?");
+    expect(asked).toContain(
+      "It loses access to this computer right away. To use it again you'll need to pair it from scratch.",
+    );
+    // L'impronta a gruppi di 4, e sul rigo dopo il giorno e i permessi.
+    expect(asked).toContain("Fingerprint");
+    expect(asked).toContain("a41c 9e07 33d2 f810");
+    expect(asked).toContain(`Paired ${dayOf(activePhone.firstContactMs ?? 0)} · Approves up to medium risk`);
+    // Le due azioni: l'azione distruttiva è piena, e viene dopo «Cancel».
+    expect(asked).toContain(">Cancel</button>");
+    expect(asked).toContain('class="button button--danger-fill">Revoke</button>');
+    expect(asked.indexOf(">Cancel</button>")).toBeLessThan(asked.indexOf(">Revoke</button>"));
+
+    // Chi non si è mai collegato lo dice al posto del giorno.
+    const never = plain(
       renderToString(
-        <PhoneRow
-          phone={activePhone}
-          confirming
-          busy={false}
-          onRevoke={noop}
+        <RevokeDialog
+          phone={{ ...activePhone, firstContactMs: null, kinds: [] }}
+          busy={true}
           onConfirm={noop}
           onCancel={noop}
-          onAllowStart={noop}
-          onWithholdStart={noop}
-          locale="en"
         />,
       ),
     );
+    expect(never).toContain("Never connected · View only");
+    expect(never).toContain('class="button button--danger-fill" disabled="">Revoke</button>');
+
+    // La riga, da sola, ha soltanto «Revoke»: la domanda sta nel foglio.
     const idle = plain(
       renderToString(
         <PhoneRow
           phone={activePhone}
-          confirming={false}
           busy={false}
           onRevoke={noop}
-          onConfirm={noop}
-          onCancel={noop}
           onAllowStart={noop}
           onWithholdStart={noop}
           locale="en"
         />,
       ),
     );
-
-    expect(asked).toContain("Revoke this phone?");
-    expect(asked).toContain(">Revoke</button>");
-    expect(asked).toContain(">Cancel</button>");
-    expect(idle).not.toContain("Revoke this phone?");
-    expect(idle).toContain(">Revoke</button>");
+    expect(idle.match(/>Revoke<\/button>/g)).toHaveLength(1);
+    expect(idle).not.toContain("It loses access");
     expect(idle).not.toContain(">Cancel</button>");
   });
 
@@ -130,6 +172,7 @@ describe("Connections", () => {
     expect(html).toContain(">Listening<");
     expect(html).toContain("TLS on port");
     expect(html).toContain(">7777<");
+    expect(html).toContain("When it's off, pairing offers to turn it on.");
     expect(html).toContain("5 open · 1 ended");
     expect(html).toContain("1 approval");
     expect(html).toContain("1 question");
@@ -144,8 +187,24 @@ describe("Connections", () => {
     // Gli agenti: avvii e note.
     expect(html).toContain("No recent failures");
     expect(html).toContain("3 failures in a row");
-    expect(html).toContain("First start");
+    // Chi aspetta di riprovare ha il collegamento alla diagnostica; gli altri no.
+    expect(html.match(/>View diagnostics<\/button>/g)).toHaveLength(1);
+    expect(html).toContain("First start after enabling");
     expect(html).toContain("Adapters enabled on this computer");
+    // La colonna del giorno è quella dell'associazione.
+    expect(html).toContain(">Paired</th>");
+  });
+
+  it("lo stato di un agente è testo colorato dentro la cella, come nella bozza, mai la cella stessa", () => {
+    const html = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
+
+    // Come «Active» nella tabella «Phones»: la cella resta una cella e lo stato
+    // è uno <span> dentro. `.state` è `inline-flex`, e su una <td> la toglie
+    // dalla riga — filetto sotto il solo testo, testo fuori asse —.
+    expect(html).toContain('<td><span class="state state--ready">Ready</span></td>');
+    expect(html).toContain('<td><span class="state state--backoff">Retrying · 3 failures</span></td>');
+    expect(html).toContain('<td><span class="state state--starting">Starting…</span></td>');
+    expect(html).not.toMatch(/<t[dh][^>]*class="[^"]*\bstate\b/);
   });
 
   it("ferma il daemon soltanto dopo la conferma", () => {

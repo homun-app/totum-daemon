@@ -70,6 +70,13 @@ export function shortPermissions(controller: ControllerEntry, t: TFunction): str
   return `${parts.headline} · ${place.charAt(0).toLocaleLowerCase()}${place.slice(1)}`;
 }
 
+/** Il nome di un adapter come lo mostra l'interfaccia: quello dell'agente che
+ * Totum sa collegare, com'è nella pagina Agents; un adapter abilitato in
+ * `adapters.json` in altro modo resta col nome della voce. */
+export function agentName(name: string, t: TFunction): string {
+  return name === "claude-code" || name === "zcode" ? t(`agentsPage.names.${name}`) : name;
+}
+
 export function agentStatus(adapter: AdapterView, t: TFunction): string {
   if (adapter.state === "ready") {
     return t("agents.state.ready");

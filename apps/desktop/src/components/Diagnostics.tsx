@@ -36,7 +36,7 @@ import type {
 } from "../diagnostics/types";
 import type { Page } from "../navigation";
 import { canStart } from "./status";
-import { CheckIcon, CloseIcon, ErrorIcon, StatusDot, WarningIcon } from "./Icons";
+import { CheckIcon, CloseIcon, ErrorBadgeIcon, StatusDot, WarningIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
 import { Shell } from "./Shell";
 
@@ -96,10 +96,14 @@ export function Diagnostics({
       <main className="content">
         <div className="content__head">
           <h1 className="content__title">{t("diagnosticsPage.title")}</h1>
-          <button type="button" className="button" disabled={waiting} onClick={onCopy}>
+          <button type="button" className="button button--small" disabled={waiting} onClick={onCopy}>
             {t("diagnosticsPage.copySummary")}
           </button>
-          <button type="button" className="button button--primary" onClick={onExport}>
+          <button
+            type="button"
+            className="button button--small button--primary"
+            onClick={onExport}
+          >
             {t("diagnosticsPage.export")}
           </button>
         </div>
@@ -160,13 +164,13 @@ export function Diagnostics({
 /** Il segno davanti a un controllo. */
 function Mark({ status }: { status: DiagnosticsStatus }) {
   if (status === "ok") {
-    return <CheckIcon />;
+    return <CheckIcon weight={1.6} />;
   }
   if (status === "warning") {
     return <WarningIcon />;
   }
   if (status === "failure") {
-    return <ErrorIcon />;
+    return <ErrorBadgeIcon />;
   }
   return <StatusDot tone="off" />;
 }
@@ -198,7 +202,7 @@ export function HeadlineBox({
   return (
     <div className={`alert alert--${tone}`} role={tone === "error" ? "alert" : "status"}>
       <span className={`alert__icon${tone === "error" ? " alert__icon--error" : ""}`}>
-        {tone === "error" ? <ErrorIcon /> : <WarningIcon />}
+        {tone === "error" ? <ErrorBadgeIcon /> : <WarningIcon />}
       </span>
       <div className="alert__text">
         <div className="alert__title">{text.title}</div>
@@ -270,7 +274,12 @@ export function HealthChecks({
           time: formatClock(checkedAtMs, locale ?? i18n.language),
         })}
         {" · "}
-        <button type="button" className="linkbutton" disabled={checking} onClick={onRunAgain}>
+        <button
+          type="button"
+          className="linkbutton linkbutton--accent linkbutton--inline"
+          disabled={checking}
+          onClick={onRunAgain}
+        >
           {t("diagnosticsPage.checks.runAgain")}
         </button>
       </div>
@@ -311,12 +320,23 @@ export function ReportCard({
         </li>
       </ul>
       <div className="report__caption">{t("diagnosticsPage.report.lastStop")}</div>
-      <p className="report__stop">{stopText(stop, t, locale ?? i18n.language)}</p>
-      {stop !== null && (
-        <button type="button" className="linkbutton" onClick={onDetails}>
-          {t("diagnosticsPage.report.details")}
-        </button>
-      )}
+      <p className="report__stop">
+        {stopText(stop, t, locale ?? i18n.language)}
+        {/* «Details» porta alla tabella col filtro Warnings: in coda alla frase,
+            come il collegamento della bozza. */}
+        {stop !== null && (
+          <>
+            {" "}
+            <button
+              type="button"
+              className="linkbutton linkbutton--accent linkbutton--inline"
+              onClick={onDetails}
+            >
+              {t("diagnosticsPage.report.details")}
+            </button>
+          </>
+        )}
+      </p>
     </section>
   );
 }
@@ -368,7 +388,7 @@ export function LogTable({
           <td className="table__mono table__note">{formatTime(record.timestampMs, language)}</td>
           <td className={`log__level log__level--${logTone(record.level)}`}>{record.level}</td>
           <td className="table__mono">{record.code}</td>
-          <td className="table__mono table__note">{detail === "" ? t("common.empty") : detail}</td>
+          <td className="log__detail">{detail === "" ? t("common.empty") : detail}</td>
         </tr>
       );
     });
@@ -379,7 +399,11 @@ export function LogTable({
         <h2 className="log__title" id="diagnostics-log">
           {t("diagnosticsPage.log.title")}
         </h2>
-        <div className="segment" role="radiogroup" aria-label={t("diagnosticsPage.log.level")}>
+        <div
+          className="segment segment--compact"
+          role="radiogroup"
+          aria-label={t("diagnosticsPage.log.level")}
+        >
           {LOG_FILTERS.map((option) => (
             <label key={option} className="segment__option">
               <input

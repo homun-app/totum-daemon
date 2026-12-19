@@ -25,17 +25,27 @@ afterEach(async () => {
 });
 
 describe("Popover", () => {
-  it("con il daemon fermo mostra lo stato vuoto con «Start daemon»", () => {
+  it("con il daemon fermo mostra lo stato vuoto: il solo «Start daemon», come nella bozza", () => {
     const html = plain(renderToString(<Popover view={stopped} controllers={null} {...handlers} />));
 
     // Il nome viene dal file di lingua; il minuscolo è dello stile.
     expect(html).toContain('<div class="popover__wordmark">Totum</div>');
-    expect(html).toContain("Stopped");
-    expect(html).toContain("The daemon is not running.");
-    expect(html).toContain("Start the daemon to see your sessions, phones and agents.");
-    expect(html).toContain(">Start daemon</button>");
+    // Da fermo la riga di stato dice ciò che ne segue per i telefoni, la
+    // mascotte è grigia e non c'è un punto colorato.
+    expect(html).toContain("Stopped · phones can't see this computer");
+    expect(html).toContain('class="popover__status popover__status--stopped"');
+    expect(html).toContain('class="popover__mascot popover__mascot--off"');
+    expect(html).not.toContain('class="dot');
+    // Lo stato vuoto è il solo pulsante, sotto l'intestazione: niente titolo,
+    // niente suggerimento, niente elenchi vuoti (revisione grafica).
+    expect(html).toContain('class="empty empty--start"');
+    expect(html).not.toContain("The daemon is not running.");
+    expect(html).not.toContain("Start the daemon to see your sessions, phones and agents.");
+    expect(html.match(/>Start daemon<\/button>/g)).toHaveLength(1);
     expect(html).toContain(">Connections…</button>");
-    expect(html).toContain(">Settings…</button>");
+    // Le impostazioni si aprono dall'ingranaggio dell'intestazione (DA4).
+    expect(html).toContain('class="popover__settings" aria-label="Settings"');
+    expect(html).not.toContain(">Settings…</button>");
     expect(html).toContain(">Quit Totum</button>");
     expect(html).not.toContain("waiting for you");
     expect(html).not.toContain("Paired phones");
@@ -166,20 +176,25 @@ describe("Popover", () => {
     expect(html).toContain("1 approvazione, 1 domanda. Rispondi dal telefono.");
     expect(html).toContain(">Associa un telefono</button>");
     expect(html).toContain(">Connessioni…</button>");
-    expect(html).toContain(">Impostazioni…</button>");
+    expect(html).toContain('aria-label="Impostazioni"');
     expect(html).toContain(">Esci da Totum</button>");
     expect(html).not.toContain("waiting for you");
   });
 
-  it("in esecuzione offre «Pair a phone» sopra le tre azioni di fondo", () => {
+  it("in esecuzione offre «Pair a phone» sopra le due azioni di fondo", () => {
     const html = plain(renderToString(<Popover view={running()} controllers={null} {...handlers} />));
 
+    // La riga di stato prende il colore dell'esecuzione.
+    expect(html).toContain('class="popover__status popover__status--running"');
+    expect(html).toContain("Running");
+    expect(html).not.toContain("popover__mascot--off");
     expect(html.match(/>Pair a phone<\/button>/g)).toHaveLength(1);
     // Viene prima di «Connections…» e «Quit Totum», in fondo al popover.
     expect(html.indexOf(">Pair a phone</button>")).toBeGreaterThan(html.indexOf("Agents"));
     expect(html.indexOf(">Pair a phone</button>")).toBeLessThan(html.indexOf(">Connections…</button>"));
-    expect(html.indexOf(">Connections…</button>")).toBeLessThan(html.indexOf(">Settings…</button>"));
-    expect(html.indexOf(">Settings…</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
+    expect(html.indexOf(">Connections…</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
+    // L'ingranaggio delle impostazioni sta nell'intestazione, non in fondo.
+    expect(html.indexOf('class="popover__settings"')).toBeLessThan(html.indexOf(">Pair a phone</button>"));
   });
 
   it("non mostra ciò che il daemon non espone", () => {

@@ -15,7 +15,7 @@ import {
 import type { AgentRow } from "../agents/types";
 import i18n from "../i18n";
 import { plain } from "../testutils";
-import { AgentDialog, ExactChanges } from "./AgentDialog";
+import { AgentDialog, AgentPanel, ExactChanges } from "./AgentDialog";
 import { Agents, type AgentsProps } from "./Agents";
 
 const noop = () => {};
@@ -48,6 +48,15 @@ function sheet(row: AgentRow, action: "connect" | "disconnect", running = true, 
   return plain(
     renderToString(
       <AgentDialog row={row} action={action} running={running} busy={busy} onConfirm={noop} onCancel={noop} />,
+    ),
+  );
+}
+
+/** Il pannello di conferma, accanto all'elenco (revisione grafica). */
+function panel(row: AgentRow, action: "connect" | "disconnect", running = true, busy = false) {
+  return plain(
+    renderToString(
+      <AgentPanel row={row} action={action} running={running} busy={busy} onConfirm={noop} onCancel={noop} />,
     ),
   );
 }
@@ -176,10 +185,12 @@ describe("pagina Agents", () => {
     const waiting = page([connectedClaudeCode, connectedZCode], {
       view: runningWith({ claudeCode: "ready", zcode: ["backoff", 3] }),
     });
-    expect(waiting).toContain("3 failures in a row · ");
-    // Due: la voce della barra laterale e il collegamento della riga.
+    // Il dettaglio resta da solo: il rimando è un pulsante accanto alle azioni.
+    expect(waiting).not.toContain("3 failures in a row · ");
+    // Due: la voce della barra laterale e il pulsante della riga.
     expect(waiting.match(/>Diagnostics<\/button>/g)).toHaveLength(2);
     expect(waiting.indexOf("Waiting to retry")).toBeLessThan(waiting.lastIndexOf(">Diagnostics</button>"));
+    expect(waiting).toContain('class="agentRow__actions"><button type="button" class="button button--small">Diagnostics</button>');
     // La riga collegata non ha il collegamento, e «Try again» è un'altra cosa.
     expect(waiting.match(/>Try again<\/button>/g)).toBeNull();
     const ready = page([connectedClaudeCode, connectedZCode], {
@@ -191,7 +202,7 @@ describe("pagina Agents", () => {
       view: runningWith({ zcode: ["backoff", 0] }),
       busy: { agent: "zcode", action: "disconnect" },
     });
-    expect(busy).toContain('class="linkbutton" disabled="">Diagnostics</button>');
+    expect(busy).toContain('class="button button--small" disabled="">Diagnostics</button>');
   });
 
   it("un passo che non è riuscito sta sulla riga dell'agente, con «Try again»", () => {
@@ -310,8 +321,9 @@ describe("foglio di conferma", () => {
     expect(html).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
     // La nota sulle sessioni è del collegamento.
     expect(html).not.toContain("Sessions already open");
-    // L'azione è distruttiva.
-    expect(html).toContain('class="button button--danger">Disconnect</button>');
+    // L'azione è distruttiva, e piena come nel foglio della bozza.
+    expect(html).toContain('class="button button--danger-fill">Disconnect</button>');
+    expect(html).toContain('class="dialog__actions dialog__actions--split"');
     const other = sheet(connectedZCode, "disconnect");
     expect(other).toContain("Disconnect ZCode");
     expect(other).toContain("Totum disables the ZCode adapter.");
@@ -324,7 +336,13 @@ describe("foglio di conferma", () => {
     expect(html).toContain('class="button button--primary" disabled="">Connecting…</button>');
     expect(html).toContain('class="button" disabled="">Cancel</button>');
     const off = sheet(connectedZCode, "disconnect", true, true);
-    expect(off).toContain('class="button button--danger" disabled="">Disconnecting…</button>');
+    expect(off).toContain('class="button button--danger-fill" disabled="">Disconnecting…</button>');
+  });
+
+  it("un'azione in corso tiene spenti anche i pulsanti del pannello", () => {
+    expect(panel(zcode, "connect", true, true)).toContain(
+      'class="button button--primary" disabled="">Connecting…</button>',
+    );
   });
 
   it("le modifiche esatte sono i comandi, i file e la voce, sotto la loro etichetta", () => {
@@ -410,6 +428,38 @@ describe("pagina Agents in italiano", () => {
     ]) {
       expect(dialog, text).toContain(text);
     }
+  });
+});
+
+describe("pannello di conferma accanto all'elenco", () => {
+  it("non è un dialogo — niente velo né modalità — e dice ciò che dice il foglio", () => {
+    const html = panel(zcode, "connect");
+    expect(html).toContain('class="sheetPanel" role="region"');
+    expect(html).not.toContain('role="dialog"');
+    expect(html).not.toContain("aria-modal");
+    expect(html).not.toContain("overlay");
+    // Il titolo nomina la pagina, come un dialogo modale il suo.
+    expect(html).toMatch(/aria-labelledby="[^"]+"/);
+    expect(html).toContain("Connect ZCode");
+    expect(html).toContain(
+      "Totum enables the ZCode adapter, so your phone sees ZCode sessions and can answer its requests.",
+    );
+    expect(html).toContain("What changes");
+    expect(html).toContain("The ZCode adapter, enabled in Totum");
+    expect(html).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
+    expect(html).toContain("Show the exact changes");
+    expect(html).toContain("Sessions already open show up after they restart.");
+    expect(html).toContain(">Connect</button>");
+    expect(html).toContain(">Cancel</button>");
+  });
+
+  it("scollegare, anche dal pannello, ha l'azione distruttiva piena", () => {
+    const html = panel(connectedClaudeCode, "disconnect");
+    expect(html).toContain("Disconnect Claude Code");
+    expect(html).toContain("The Claude Code adapter, removed from Totum");
+    // La nota sulle sessioni è del collegamento.
+    expect(html).not.toContain("Sessions already open");
+    expect(html).toContain('class="button button--danger-fill">Disconnect</button>');
   });
 });
 

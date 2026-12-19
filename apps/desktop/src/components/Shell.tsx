@@ -7,11 +7,17 @@
 // agenti.
 // I dialoghi modali passano da `dialog` e stanno fuori dalla cornice, che
 // diventa `inert` finché sono aperti: il focus resta nel dialogo.
+//
+// In alto nella barra laterale c'è il posto dei pulsanti di sistema (AD-069):
+// su macOS la barra del titolo è sovrapposta al contenuto, i tre pulsanti restano
+// lì come nella bozza e la finestra si trascina da quella zona; dove la barra
+// del titolo è quella del sistema il posto non c'è e il marchio sale in cima.
 
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
+import { useTitleBarOverlay } from "../titleBar";
 import {
   AgentsIcon,
   ConnectionsIcon,
@@ -49,14 +55,21 @@ export function Shell({
   const { t } = useTranslation();
   const running = view?.state === "running" ? view : null;
   const hub = running?.hub ?? null;
+  const overlay = useTitleBarOverlay();
 
   return (
     <>
       <div className="window" inert={modal}>
         <aside className="sidebar">
-          <div className="sidebar__brand">
-            <Mascot className="sidebar__mascot" />
-            <span className="sidebar__wordmark">{t("popover.title")}</span>
+          <div
+            className="sidebar__head"
+            data-tauri-drag-region={overlay ? "deep" : undefined}
+          >
+            <div className="sidebar__lights" aria-hidden="true" />
+            <div className="sidebar__brand">
+              <Mascot className="sidebar__mascot" />
+              <span className="sidebar__wordmark">{t("popover.title")}</span>
+            </div>
           </div>
           <nav className="sidebar__nav" aria-label={t("common.pages")}>
             <button

@@ -82,6 +82,7 @@ function pairingContent(
       onOpenConnections={noop}
       onEnableChannel={noop}
       closable={false}
+      compact
     />
   );
 }
@@ -354,12 +355,15 @@ describe("terzo passo: il telefono", () => {
       "Open Totum on your phone and scan this code.",
       ">Skip for now</button>",
       'aria-label="Step 3 of 3"',
-      "Scan this code with Totum",
+      // Il titolo l'ha la finestra: del codice restano il QR e una riga sola.
+      ">Or type</span>",
       ">482 913<",
       "Expires in 1:27",
     ]) {
       expect(html, text).toContain(text);
     }
+    expect(html).not.toContain("Scan this code with Totum");
+    expect(html).not.toContain("Can't scan?");
     expect(html).toContain('src="data:image/svg+xml;utf8,');
     // I collegamenti agli store non ci sono: le app non sono pubblicate.
     for (const absent of ["iPhone", "Android", "No app yet", "href=", "totum://"]) {

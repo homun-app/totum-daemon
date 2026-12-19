@@ -4,15 +4,19 @@
 // dalla vista del daemon, aggiornata dall'evento; il resto dalle righe che il
 // processo legge sul computer.
 //
-// Collegare e scollegare passano dal foglio di conferma. Un passo che non
-// riesce lascia gli altri come sono: la riga lo dice, con «Try again».
+// Collegare e scollegare passano dal foglio di conferma, che in questa pagina
+// è un pannello accanto all'elenco come nella bozza (`AgentPanel`): non copre
+// la pagina, che resta attiva, e si chiude con «Cancel» o con `Escape`. Un
+// passo che non riesce lascia gli altri come sono: la riga lo dice, con «Try
+// again». Chi aspetta di riprovare offre «Diagnostics» accanto alle altre
+// azioni.
 //
 // `unseen` dice se la pagina «What's new» aspetta di essere vista (DA7c): lo
 // mostra il puntino sulla sua voce della barra laterale. Da DA7d la riga di
 // Claude Code dice se la copia dell'hook è di una versione precedente — dopo
 // un aggiornamento che non l'ha rinfrescata — e invita a ricollegare.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AgentId, AgentRow } from "../agents/types";
 import {
@@ -25,7 +29,7 @@ import {
 } from "../agents/format";
 import type { CommandError, DaemonView } from "../daemon/types";
 import type { Page } from "../navigation";
-import { AgentDialog } from "./AgentDialog";
+import { AgentPanel } from "./AgentDialog";
 import { AgentFailure } from "./AgentFailure";
 import { AgentTile } from "./AgentTile";
 import { StatusDot } from "./Icons";
@@ -89,49 +93,55 @@ export function Agents({
   unseen = false,
 }: AgentsProps) {
   const { t } = useTranslation();
-  // Il foglio aperto: quale agente e quale azione attendono la conferma.
-  const [sheet, setSheet] = useState<{ agent: AgentId; action: AgentAction } | null>(null);
+  // Il pannello aperto: quale agente e quale azione attendono la conferma, e
+  // da quale pulsante è stato aperto.
+  const [panel, setPanel] = useState<{ agent: AgentId; action: AgentAction } | null>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
   const startable = canStart(view);
   // Senza radice di stato non c'è dove scrivere la voce: il daemon va avviato
   // una volta, e niente si installa prima.
   const unset = view?.state === "error" && view.kind === "stateAbsent";
 
-  let dialog = null;
-  if (sheet !== null && rows !== null) {
-    const row = rows.find((candidate) => candidate.id === sheet.agent);
+  // Il pannello si chiude e il focus torna al pulsante che lo ha aperto: non è
+  // modale, ma chi lo ha aperto da tastiera non deve ritrovarsi in cima alla
+  // pagina.
+  const close = () => {
+    setPanel(null);
+    opener.current?.focus();
+  };
+
+  let sheet = null;
+  if (panel !== null && rows !== null) {
+    const row = rows.find((candidate) => candidate.id === panel.agent);
     if (row !== undefined) {
-      dialog = (
-        <AgentDialog
+      sheet = (
+        <AgentPanel
           row={row}
-          action={sheet.action}
+          action={panel.action}
           running={view?.state === "running"}
-          busy={busy !== null && busy.agent === sheet.agent}
+          busy={busy !== null && busy.agent === panel.agent}
           onConfirm={() => {
-            const confirmed = sheet;
-            setSheet(null);
+            const confirmed = panel;
+            setPanel(null);
             if (confirmed.action === "connect") {
               onConnect(confirmed.agent);
             } else {
               onDisconnect(confirmed.agent);
             }
           }}
-          onCancel={() => setSheet(null)}
+          onCancel={close}
         />
       );
     }
   }
 
-  const ask = (agent: AgentId, action: AgentAction) => setSheet({ agent, action });
+  const ask = (agent: AgentId, action: AgentAction, trigger: HTMLButtonElement) => {
+    opener.current = trigger;
+    setPanel({ agent, action });
+  };
 
   return (
-    <Shell
-      page="agents"
-      view={view}
-      unseen={unseen}
-      modal={dialog !== null}
-      dialog={dialog}
-      onNavigate={onNavigate}
-    >
+    <Shell page="agents" view={view} unseen={unseen} onNavigate={onNavigate}>
       <main className="content">
         <header className="agents__header">
           <h1 className="content__title">{t("agentsPage.title")}</h1>
@@ -150,44 +160,49 @@ export function Agents({
           </div>
         )}
 
-        <section className="agents" aria-labelledby="agents-on-this-computer">
-          <h2 className="agents__caption" id="agents-on-this-computer">
-            {t("agentsPage.onThisComputer")}
-          </h2>
-          {rows === null ? (
-            <div className="agents__waiting">
-              {error === null ? t("agentsPage.scanning") : t("agentsPage.unavailableNow")}
+        {/* L'elenco e, quando un agente aspetta la conferma, il pannello
+            accanto: come nella tavola «Agenti» della bozza. */}
+        <div className="agents__layout">
+          <section className="agents" aria-labelledby="agents-on-this-computer">
+            <h2 className="agents__caption" id="agents-on-this-computer">
+              {t("agentsPage.onThisComputer")}
+            </h2>
+            {rows === null ? (
+              <div className="agents__waiting">
+                {error === null ? t("agentsPage.scanning") : t("agentsPage.unavailableNow")}
+              </div>
+            ) : (
+              rows.map((row) => (
+                <AgentRowView
+                  key={row.id}
+                  row={row}
+                  view={view}
+                  failure={failure !== null && failure.agent === row.id ? failure : null}
+                  pending={busy !== null && busy.agent === row.id ? busy.action : null}
+                  busy={busy !== null}
+                  unset={unset}
+                  onConnect={(trigger) => ask(row.id, "connect", trigger)}
+                  onDisconnect={(trigger) => ask(row.id, "disconnect", trigger)}
+                  onRetry={onRetry}
+                  onDiagnostics={onDiagnostics}
+                  onDismissFailure={onDismissFailure}
+                />
+              ))
+            )}
+            <div className="agents__more">
+              <span>{t("agentsPage.lookingFor")}</span>
+              <button
+                type="button"
+                className="button button--small"
+                disabled={scanning || busy !== null}
+                onClick={onRescan}
+              >
+                {t("agentsPage.rescan")}
+              </button>
             </div>
-          ) : (
-            rows.map((row) => (
-              <AgentRowView
-                key={row.id}
-                row={row}
-                view={view}
-                failure={failure !== null && failure.agent === row.id ? failure : null}
-                pending={busy !== null && busy.agent === row.id ? busy.action : null}
-                busy={busy !== null}
-                unset={unset}
-                onConnect={() => ask(row.id, "connect")}
-                onDisconnect={() => ask(row.id, "disconnect")}
-                onRetry={onRetry}
-                onDiagnostics={onDiagnostics}
-                onDismissFailure={onDismissFailure}
-              />
-            ))
-          )}
-          <div className="agents__more">
-            <span>{t("agentsPage.lookingFor")}</span>
-            <button
-              type="button"
-              className="button button--small"
-              disabled={scanning || busy !== null}
-              onClick={onRescan}
-            >
-              {t("agentsPage.rescan")}
-            </button>
-          </div>
-        </section>
+          </section>
+          {sheet}
+        </div>
       </main>
     </Shell>
   );
@@ -202,8 +217,10 @@ type AgentRowViewProps = {
   pending: AgentAction | null;
   busy: boolean;
   unset: boolean;
-  onConnect: () => void;
-  onDisconnect: () => void;
+  /** Aprono il pannello di conferma; il pulsante che lo apre è quello su cui
+   * il focus torna quando il pannello si chiude. */
+  onConnect: (trigger: HTMLButtonElement) => void;
+  onDisconnect: (trigger: HTMLButtonElement) => void;
   onRetry: () => void;
   onDiagnostics: () => void;
   onDismissFailure: () => void;
@@ -248,24 +265,19 @@ function AgentRowView({
             {working ?? t(`agentsPage.state.${key}`)}
           </span>
         </div>
-        <div className="agentRow__detail">
-          {agentDetailText(detail, t)}
-          {state === "waiting" && (
-            <>
-              {" · "}
-              <button type="button" className="linkbutton" disabled={busy} onClick={onDiagnostics}>
-                {t("agentsPage.openDiagnostics")}
-              </button>
-            </>
-          )}
-        </div>
+        <div className="agentRow__detail">{agentDetailText(detail, t)}</div>
         {state === "installed" && row.found !== null && <div className="agentRow__path">{row.found}</div>}
         {row.hook?.state === "stale" && (
           <div className="agentRow__hook">
             {row.hook.version !== null
               ? t("agentsPage.hookStale", { version: row.hook.version })
               : t("agentsPage.hookStaleUnknown")}{" "}
-            <button type="button" className="linkbutton" disabled={busy} onClick={onDisconnect}>
+            <button
+              type="button"
+              className="linkbutton"
+              disabled={busy}
+              onClick={(event) => onDisconnect(event.currentTarget)}
+            >
               {t("agentsPage.hookReconnect")}
             </button>
           </div>
@@ -280,18 +292,30 @@ function AgentRowView({
         )}
       </div>
       <div className="agentRow__actions">
+        {/* La riga di un agente in attesa di un nuovo tentativo rimanda alla
+            diagnostica (DA6). */}
+        {state === "waiting" && (
+          <button type="button" className="button button--small" disabled={busy} onClick={onDiagnostics}>
+            {t("agentsPage.openDiagnostics")}
+          </button>
+        )}
         {action === "connect" && (
           <button
             type="button"
             className="button button--small button--primary"
             disabled={busy || unset}
-            onClick={onConnect}
+            onClick={(event) => onConnect(event.currentTarget)}
           >
             {t("agentsPage.connect")}
           </button>
         )}
         {connected && (
-          <button type="button" className="button button--small" disabled={busy} onClick={onDisconnect}>
+          <button
+            type="button"
+            className="button button--small"
+            disabled={busy}
+            onClick={(event) => onDisconnect(event.currentTarget)}
+          >
             {t("agentsPage.disconnect")}
           </button>
         )}
