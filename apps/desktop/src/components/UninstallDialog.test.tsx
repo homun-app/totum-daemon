@@ -108,8 +108,9 @@ describe("foglio della disinstallazione: le scelte", () => {
       "on",
       "off",
     ]);
-    // L'azione è distruttiva e il focus entra su «Cancel».
-    expect(html).toContain('class="button button--danger">Uninstall</button>');
+    // L'azione è distruttiva — piena, come nella bozza — e il focus entra su «Cancel».
+    expect(html).toContain('class="button button--danger-fill">Uninstall</button>');
+    expect(html).toContain('class="dialog__actions dialog__actions--split"');
     expect(html).toContain(">Cancel</button>");
     expect(html).not.toContain(">Uninstall Totum?</button>");
   });

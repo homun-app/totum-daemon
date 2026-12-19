@@ -4,7 +4,9 @@
 //
 // È l'unico posto dell'applicazione che ferma il daemon: «Stop daemon» chiede
 // prima una conferma, in un dialogo sopra la finestra. «Quit Totum» — menu e
-// popover — chiude soltanto l'applicazione.
+// popover — chiude soltanto l'applicazione. Anche «Revoke» chiede conferma in
+// un foglio sopra la finestra, e non dice «fatto» finché il daemon non ha
+// applicato la revoca.
 //
 // Da N6 (AD-059) la tabella dei telefoni offre a un telefono attivo l'azione
 // `startSession`, che gli permette di avviare sessioni negli agenti: anche
@@ -13,15 +15,16 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { CommandError, ControllerList, DaemonView } from "../daemon/types";
-import { PILL_KEYS, tileInitial, tileTone } from "../daemon/format";
+import { agentNote, PILL_KEYS, tileInitial, tileTone } from "../daemon/format";
 import type { Page } from "../navigation";
 import { ErrorNotice } from "./ErrorNotice";
 import { PhoneRow } from "./PhoneRow";
+import { RevokeDialog } from "./RevokeDialog";
 import { Shell } from "./Shell";
 import { StatusDot } from "./Icons";
 import { StartSessionsDialog } from "./StartSessionsDialog";
 import { StopDaemonDialog } from "./StopDaemonDialog";
-import { agentNoteText, agentStatus } from "./summaries";
+import { agentName, agentNoteText, agentStatus } from "./summaries";
 import { canStart, stateLabel, toneOf } from "./status";
 
 export type ConnectionsProps = {
@@ -65,10 +68,10 @@ export function Connections({
   unseen = false,
 }: ConnectionsProps) {
   const { t } = useTranslation();
-  // La revoca attende la conferma inline, una riga alla volta.
-  const [confirming, setConfirming] = useState<string | null>(null);
-  // L'arresto del daemon attende la conferma in un dialogo sopra la finestra;
-  // l'avvio delle sessioni di un telefono, concesso o tolto, in un dialogo suo.
+  // La revoca di un telefono, l'arresto del daemon e l'avvio delle sessioni di
+  // un telefono — concesso o tolto — attendono ciascuno la conferma in un
+  // dialogo sopra la finestra.
+  const [askingRevoke, setAskingRevoke] = useState<string | null>(null);
   const [askingStop, setAskingStop] = useState(false);
   const [askingStart, setAskingStart] = useState<string | null>(null);
   const stopTrigger = useRef<HTMLButtonElement>(null);
@@ -81,14 +84,17 @@ export function Connections({
   // domanda non ha più senso, e l'elenco dei telefoni se n'è andato con lui.
   useEffect(() => {
     if (view?.state !== "running") {
+      setAskingRevoke(null);
       setAskingStop(false);
       setAskingStart(null);
     }
   }, [view]);
 
+  // La conferma è stata data: il foglio resta finché il daemon non ha
+  // applicato la revoca, così non dice «fatto» prima di saperlo.
   const revoke = async (controllerId: string) => {
     if (await onRevoke(controllerId)) {
-      setConfirming(null);
+      setAskingRevoke(null);
     }
   };
 
@@ -105,12 +111,24 @@ export function Connections({
   };
 
   // Il telefono di cui si chiede l'avvio delle sessioni, con l'azione che ha
-  // ora: il foglio concede oppure toglie.
+  // ora: il foglio concede oppure toglie; e quello di cui si chiede la revoca.
   const starting = controllers?.controllers.find((phone) => phone.controllerId === askingStart) ?? null;
+  const revoking = controllers?.controllers.find((phone) => phone.controllerId === askingRevoke) ?? null;
 
   let dialog = null;
   if (askingStop) {
     dialog = <StopDaemonDialog busy={busy} onCancel={closeStop} onConfirm={confirmStop} />;
+  } else if (revoking !== null) {
+    dialog = (
+      <RevokeDialog
+        phone={revoking}
+        busy={busy}
+        onConfirm={() => {
+          void revoke(revoking.controllerId);
+        }}
+        onCancel={() => setAskingRevoke(null)}
+      />
+    );
   } else if (starting !== null) {
     const allowed = starting.actions.includes("startSession");
     dialog = (
@@ -236,6 +254,7 @@ export function Connections({
                       {t("channel.tls")} <span className="table__mono">{channel.port}</span>
                     </div>
                   )}
+                  <div className="card__note">{t("channel.note")}</div>
                 </>
               ) : (
                 <div className="card__state">
@@ -278,7 +297,7 @@ export function Connections({
               </h2>
               {summary !== "" && <span className="block__note">{summary}</span>}
             </div>
-            <table className="table">
+            <table className="table table--phones">
               <thead>
                 <tr>
                   <th scope="col">{t("phones.column.name")}</th>
@@ -313,13 +332,8 @@ export function Connections({
                     <PhoneRow
                       key={phone.controllerId}
                       phone={phone}
-                      confirming={confirming === phone.controllerId}
                       busy={busy}
-                      onRevoke={() => setConfirming(phone.controllerId)}
-                      onConfirm={() => {
-                        void revoke(phone.controllerId);
-                      }}
-                      onCancel={() => setConfirming(null)}
+                      onRevoke={() => setAskingRevoke(phone.controllerId)}
                       onAllowStart={() => setAskingStart(phone.controllerId)}
                       onWithholdStart={() => setAskingStart(phone.controllerId)}
                     />
@@ -338,7 +352,7 @@ export function Connections({
               </h2>
               <span className="block__note">{t("agents.subtitle")}</span>
             </div>
-            <table className="table">
+            <table className="table table--agents">
               <thead>
                 <tr>
                   <th scope="col">{t("agents.column.agent")}</th>
@@ -359,21 +373,44 @@ export function Connections({
                     </td>
                   </tr>
                 ) : (
-                  hub.adapters.map((adapter) => (
-                    <tr key={adapter.name} className="table__row">
-                      <th scope="row">
-                        <span className="agent">
-                          <span className={`tile tile--${tileTone(adapter.name)}`} aria-hidden="true">
-                            {tileInitial(adapter.name)}
+                  hub.adapters.map((adapter) => {
+                    const note = agentNote(adapter);
+                    return (
+                      <tr key={adapter.name} className="table__row">
+                        <th scope="row">
+                          <span className="agent">
+                            <span
+                              className={`tile tile--${tileTone(adapter.name)}`}
+                              data-agent={adapter.name}
+                              aria-hidden="true"
+                            >
+                              {tileInitial(adapter.name)}
+                            </span>
+                            {agentName(adapter.name, t)}
                           </span>
-                          {adapter.name}
-                        </span>
-                      </th>
-                      <td className={`state state--${adapter.state}`}>{agentStatus(adapter, t)}</td>
-                      <td className="table__muted table__number">{adapter.generation}</td>
-                      <td className="table__muted">{agentNoteText(adapter, t)}</td>
-                    </tr>
-                  ))
+                        </th>
+                        <td className={`state state--${adapter.state}`}>{agentStatus(adapter, t)}</td>
+                        <td className="table__muted table__number">{adapter.generation}</td>
+                        <td className="table__muted">
+                          {agentNoteText(adapter, t)}
+                          {/* Chi aspetta di riprovare rimanda alla diagnostica (DA6). */}
+                          {note.key === "failures" && (
+                            <>
+                              {" · "}
+                              <button
+                                type="button"
+                                className="linkbutton linkbutton--accent linkbutton--inline"
+                                disabled={busy}
+                                onClick={() => onNavigate("diagnostics")}
+                              >
+                                {t("agents.viewDiagnostics")}
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

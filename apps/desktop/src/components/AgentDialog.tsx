@@ -1,8 +1,8 @@
 // Il foglio di conferma di un agente (DA4b): cosa cambia, «Show the exact
 // changes» con i comandi e i percorsi, e la nota sulle sessioni già aperte.
 // Scollegare chiede conferma con le righe inverse. È un dialogo come quelli
-// delle impostazioni: la finestra sotto è `inert` e il focus entra su
-// «Cancel».
+// delle impostazioni — la finestra sotto è `inert` e il focus entra su
+// «Cancel» —, largo e con le due azioni eguali come il foglio della bozza.
 
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -60,8 +60,10 @@ export function AgentDialog({ row, action, running, busy, onConfirm, onCancel }:
 
   return (
     <ConfirmDialog
-      wide
+      sheet
+      split
       danger={!connecting}
+      dangerFill={!connecting}
       busy={busy}
       confirmLabel={confirm}
       title={
@@ -95,7 +97,7 @@ export function AgentDialog({ row, action, running, busy, onConfirm, onCancel }:
         {changes.length > 0 && (
           <button
             type="button"
-            className="sheet__toggle"
+            className="sheet__toggle linkbutton linkbutton--accent"
             aria-expanded={exact}
             onClick={() => setExact((shown) => !shown)}
           >

@@ -40,10 +40,14 @@ export function stateLabel(view: DaemonView | null, t: TFunction): string {
   }
 }
 
-/** La riga di stato del popover: con la porta quando il canale è in ascolto. */
+/** La riga di stato del popover: con la porta quando il canale è in ascolto,
+ * e da fermo con ciò che ne segue per i telefoni. */
 export function statusLabel(view: DaemonView | null, t: TFunction): string {
   if (view?.state === "running" && view.channel?.state === "listening") {
     return t("daemon.status.runningWithChannel", { port: view.channel.port });
+  }
+  if (view?.state === "stopped") {
+    return t("daemon.status.stoppedWithPhones");
   }
   return stateLabel(view, t);
 }

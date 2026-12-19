@@ -141,6 +141,8 @@ export function UninstallSheet({
       body={t("uninstall.sheet.intro")}
       confirmLabel={t("uninstall.sheet.confirm")}
       danger
+      dangerFill
+      split
       onConfirm={onConfirm}
       onCancel={onCancel}
     >
@@ -279,7 +281,7 @@ export function UninstallStatus({
           </ul>
         )}
         {phase === "done" && <LastStep removal={plan.programRemoval} />}
-        <div className="dialog__actions">
+        <div className="dialog__actions dialog__actions--split">
           {phase === "stopped" && (
             <>
               <button type="button" className="button" ref={close} onClick={onClose}>

@@ -176,10 +176,12 @@ describe("pagina Agents", () => {
     const waiting = page([connectedClaudeCode, connectedZCode], {
       view: runningWith({ claudeCode: "ready", zcode: ["backoff", 3] }),
     });
-    expect(waiting).toContain("3 failures in a row · ");
-    // Due: la voce della barra laterale e il collegamento della riga.
+    // Il dettaglio resta da solo: il rimando è un pulsante accanto alle azioni.
+    expect(waiting).not.toContain("3 failures in a row · ");
+    // Due: la voce della barra laterale e il pulsante della riga.
     expect(waiting.match(/>Diagnostics<\/button>/g)).toHaveLength(2);
     expect(waiting.indexOf("Waiting to retry")).toBeLessThan(waiting.lastIndexOf(">Diagnostics</button>"));
+    expect(waiting).toContain('class="agentRow__actions"><button type="button" class="button button--small">Diagnostics</button>');
     // La riga collegata non ha il collegamento, e «Try again» è un'altra cosa.
     expect(waiting.match(/>Try again<\/button>/g)).toBeNull();
     const ready = page([connectedClaudeCode, connectedZCode], {
@@ -191,7 +193,7 @@ describe("pagina Agents", () => {
       view: runningWith({ zcode: ["backoff", 0] }),
       busy: { agent: "zcode", action: "disconnect" },
     });
-    expect(busy).toContain('class="linkbutton" disabled="">Diagnostics</button>');
+    expect(busy).toContain('class="button button--small" disabled="">Diagnostics</button>');
   });
 
   it("un passo che non è riuscito sta sulla riga dell'agente, con «Try again»", () => {
@@ -310,8 +312,9 @@ describe("foglio di conferma", () => {
     expect(html).toContain("The daemon restarts to apply this. Phones reconnect on their own.");
     // La nota sulle sessioni è del collegamento.
     expect(html).not.toContain("Sessions already open");
-    // L'azione è distruttiva.
-    expect(html).toContain('class="button button--danger">Disconnect</button>');
+    // L'azione è distruttiva, e piena come nel foglio della bozza.
+    expect(html).toContain('class="button button--danger-fill">Disconnect</button>');
+    expect(html).toContain('class="dialog__actions dialog__actions--split"');
     const other = sheet(connectedZCode, "disconnect");
     expect(other).toContain("Disconnect ZCode");
     expect(other).toContain("Totum disables the ZCode adapter.");
@@ -324,7 +327,7 @@ describe("foglio di conferma", () => {
     expect(html).toContain('class="button button--primary" disabled="">Connecting…</button>');
     expect(html).toContain('class="button" disabled="">Cancel</button>');
     const off = sheet(connectedZCode, "disconnect", true, true);
-    expect(off).toContain('class="button button--danger" disabled="">Disconnecting…</button>');
+    expect(off).toContain('class="button button--danger-fill" disabled="">Disconnecting…</button>');
   });
 
   it("le modifiche esatte sono i comandi, i file e la voce, sotto la loro etichetta", () => {

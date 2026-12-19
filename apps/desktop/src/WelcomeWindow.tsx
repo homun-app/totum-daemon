@@ -376,6 +376,7 @@ function PairingStep({
       onEnableChannel={onEnableChannel}
       channelBusy={channelBusy}
       closable={false}
+      compact
     />
   );
 }

@@ -11,6 +11,10 @@
 // In conferma il focus va al titolo, non al pulsante: «Codes match, connect»
 // non si preme per sbaglio con Invio, e «Decline» viene prima nell'ordine di
 // tabulazione.
+//
+// `compact` è il terzo passo del benvenuto, dove la finestra ha già il titolo:
+// del codice da scansionare mostra soltanto il QR e la riga con il codice
+// breve e il tempo che resta, come nella bozza.
 
 import { useEffect, useRef, type ReactNode } from "react";
 import type { TFunction } from "i18next";
@@ -52,6 +56,8 @@ export type PairingProps = {
   /** Mostra «Close» dove l'esito non ha un'associazione: la finestra che ha
    * già un altro modo di uscire lo omette. */
   closable?: boolean;
+  /** Il pairing dentro il benvenuto: soltanto il QR e la riga del codice. */
+  compact?: boolean;
 };
 
 /** Porta il focus al titolo quando la conferma si presenta: l'utente deve
@@ -82,6 +88,7 @@ export function Pairing({
   onEnableChannel = null,
   channelBusy = false,
   closable = true,
+  compact = false,
 }: PairingProps) {
   const { t } = useTranslation();
   const title = useConfirmationTitle(status?.state);
@@ -93,7 +100,7 @@ export function Pairing({
     body =
       error !== null ? (
         <Centered>
-          <Actions>
+          <Actions ended>
             <button type="button" className="button button--primary" onClick={onNewCode}>
               {t("pairing.outcome.newCode")}
             </button>
@@ -122,7 +129,7 @@ export function Pairing({
         // In scrittura la decisione è già presa: i pulsanti restano spenti.
         const locked = busy || status.state === "committing";
         body = (
-          <Stack>
+          <Stack confirm>
             <header className="pairing__phone">
               <span className="pairing__tile">
                 <PhoneIcon />
@@ -182,13 +189,13 @@ export function Pairing({
         body = (
           <Centered>
             {connected ? (
-              <Mascot className="pairing__mascot" />
+              <Mascot className="pairing__mascot" mood="happy" />
             ) : (
               <DashedCircleIcon className="pairing__dashed" />
             )}
             <h1 className="pairing__title pairing__title--center">{outcomeTitle(t, outcome)}</h1>
             <p className="pairing__detail pairing__detail--center">{outcomeText(t, outcome)}</p>
-            <Actions>
+            <Actions compact={connected} ended={!connected}>
               {connected ? (
                 <>
                   <button type="button" className="button" onClick={onOpenConnections}>
@@ -221,24 +228,44 @@ export function Pairing({
         const left = remainingMs(expiresAtMs, now);
         body = (
           <Stack>
-            <header className="pairing__head">
-              <h1 className="pairing__title">{t("pairing.scan.title")}</h1>
-              <p className="pairing__detail pairing__detail--center">{t("pairing.scan.hint")}</p>
-            </header>
+            {/* Nel benvenuto il titolo l'ha già la finestra. */}
+            {!compact && (
+              <header className="pairing__head">
+                <h1 className="pairing__title">{t("pairing.scan.title")}</h1>
+                <p className="pairing__detail pairing__detail--center">{t("pairing.scan.hint")}</p>
+              </header>
+            )}
             <div className="pairing__qr">
-              <img src={qrSource(opened.qrSvg)} alt={t("pairing.scan.qrAlt")} width={204} height={204} />
+              <img
+                src={qrSource(opened.qrSvg)}
+                alt={t("pairing.scan.qrAlt")}
+                width={compact ? 200 : 232}
+                height={compact ? 200 : 232}
+              />
             </div>
-            <div className="pairing__expires" role="status">
-              <Ring fraction={fraction(left, totalMs)} />
-              <span>{t("pairing.scan.expiresIn", { time: countdown(expiresAtMs, now) })}</span>
-            </div>
-            <div className="pairing__manual">
-              <div className="pairing__detail">{t("pairing.scan.manual")}</div>
-              <div className="pairing__code">{groupShortCode(opened.shortCode)}</div>
-              {opened.channelPort !== null && (
-                <div className="pairing__note">{t("pairing.scan.tlsChannel", { port: opened.channelPort })}</div>
-              )}
-            </div>
+            {compact ? (
+              // Il benvenuto ha già il titolo: una riga sola, col codice e il
+              // tempo che resta.
+              <div className="pairing__typeOr" role="status">
+                <span>{t("pairing.scan.orType")}</span>
+                <code>{groupShortCode(opened.shortCode)}</code>
+                <span>· {t("pairing.scan.expiresIn", { time: countdown(expiresAtMs, now) })}</span>
+              </div>
+            ) : (
+              <>
+                <div className="pairing__expires" role="status">
+                  <Ring fraction={fraction(left, totalMs)} />
+                  <span>{t("pairing.scan.expiresIn", { time: countdown(expiresAtMs, now) })}</span>
+                </div>
+                <div className="pairing__manual">
+                  <div className="pairing__detail">{t("pairing.scan.manual")}</div>
+                  <div className="pairing__code">{groupShortCode(opened.shortCode)}</div>
+                  {opened.channelPort !== null && (
+                    <div className="pairing__note">{t("pairing.scan.tlsChannel", { port: opened.channelPort })}</div>
+                  )}
+                </div>
+              </>
+            )}
           </Stack>
         );
       }
@@ -400,14 +427,34 @@ function Gate({
   );
 }
 
-function Stack({ children }: { children: ReactNode }) {
-  return <div className="pairing__stack">{children}</div>;
+function Stack({
+  children,
+  confirm = false,
+}: {
+  children: ReactNode;
+  /** La conferma locale: più aria attorno. */
+  confirm?: boolean;
+}) {
+  return (
+    <div className={`pairing__stack${confirm ? " pairing__stack--confirm" : ""}`}>{children}</div>
+  );
 }
 
 function Centered({ children }: { children: ReactNode }) {
   return <div className="pairing__stack pairing__stack--center">{children}</div>;
 }
 
-function Actions({ children }: { children: ReactNode }) {
-  return <div className="pairing__actions">{children}</div>;
+function Actions({
+  children,
+  compact = false,
+  ended = false,
+}: {
+  children: ReactNode;
+  /** L'esito con un'associazione: le azioni larghe quanto il loro testo. */
+  compact?: boolean;
+  /** Un'esito senza associazione: «New code» e «Close», più piccole. */
+  ended?: boolean;
+}) {
+  const variant = compact ? " pairing__actions--compact" : ended ? " pairing__actions--ended" : "";
+  return <div className={`pairing__actions${variant}`}>{children}</div>;
 }

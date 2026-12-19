@@ -1,6 +1,6 @@
 // Una riga della tabella «Phones»: nome, stato, impronta a gruppi di 4,
-// permessi, prima connessione e la revoca con la sua conferma. La conferma è
-// inline: un clic su «Revoke» chiede, il secondo conferma.
+// permessi, quando è stato associato e «Revoke», che apre il foglio di
+// conferma sopra la finestra (`RevokeDialog`).
 //
 // Da N6 (AD-059) fra i permessi c'è anche l'azione `startSession`, e un
 // telefono attivo che non è il controller di prova può riceverla o perderla: la
@@ -14,12 +14,9 @@ import { tablePermissions } from "./summaries";
 
 export type PhoneRowProps = {
   phone: ControllerEntry;
-  /** La revoca di questo telefono attende la conferma. */
-  confirming: boolean;
   busy: boolean;
+  /** «Revoke»: apre il foglio di conferma. */
   onRevoke: () => void;
-  onConfirm: () => void;
-  onCancel: () => void;
   /** Apre il foglio che concede al telefono l'avvio delle sessioni. */
   onAllowStart: () => void;
   /** Apre il foglio che glielo toglie. */
@@ -30,11 +27,8 @@ export type PhoneRowProps = {
 
 export function PhoneRow({
   phone,
-  confirming,
   busy,
   onRevoke,
-  onConfirm,
-  onCancel,
   onAllowStart,
   onWithholdStart,
   locale,
@@ -77,7 +71,7 @@ export function PhoneRow({
               <div className="table__note">
                 <button
                   type="button"
-                  className="linkbutton"
+                  className="linkbutton linkbutton--accent"
                   disabled={busy}
                   onClick={starting ? onWithholdStart : onAllowStart}
                 >
@@ -94,32 +88,16 @@ export function PhoneRow({
           : formatFirstContact(phone.firstContactMs, locale ?? i18n.language)}
       </td>
       <td className="table__actions">
-        {revocable &&
-          (confirming ? (
-            <span className="confirm">
-              <span className="confirm__text">{t("phones.confirm")}</span>
-              <button
-                type="button"
-                className="button button--small button--danger"
-                disabled={busy}
-                onClick={onConfirm}
-              >
-                {t("phones.confirmYes")}
-              </button>
-              <button type="button" className="button button--small" disabled={busy} onClick={onCancel}>
-                {t("phones.confirmNo")}
-              </button>
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="button button--small button--danger"
-              disabled={busy}
-              onClick={onRevoke}
-            >
-              {t("phones.revoke")}
-            </button>
-          ))}
+        {revocable && (
+          <button
+            type="button"
+            className="button button--small button--danger"
+            disabled={busy}
+            onClick={onRevoke}
+          >
+            {t("phones.revoke")}
+          </button>
+        )}
       </td>
     </tr>
   );

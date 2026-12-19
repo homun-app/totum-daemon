@@ -16,7 +16,7 @@ describe("finestra popover", () => {
     const html = plain(renderToString(<App />));
 
     expect(html).toContain("Connections…");
-    expect(html).toContain("Settings…");
+    expect(html).toContain('aria-label="Settings"');
     expect(html).toContain("Quit Totum");
     expect(html).not.toContain(">Start daemon</button>");
     expect(html).not.toContain("Stopped");

@@ -292,7 +292,7 @@ export function NotesPanel({
       {notes.earlier.length > 0 && (
         <button
           type="button"
-          className="linkbutton whatsnew__toggle"
+          className="linkbutton linkbutton--accent whatsnew__toggle"
           aria-expanded={expanded}
           onClick={onToggle}
         >
@@ -329,7 +329,7 @@ function NotesCard({
       <ul className="notes__list">
         {release.items.map((item) => (
           <li className="notes__item" key={item.title}>
-            {/* Il punto ambra delle note: una forma, non un testo. */}
+            {/* Il punto dell'accento nelle note: una forma, non un testo. */}
             <span className="notes__mark" aria-hidden="true">
               •
             </span>

@@ -130,7 +130,7 @@ describe("pagina Diagnostics", () => {
     expect(html.indexOf(">Start at login</span>")).toBeGreaterThan(html.indexOf(">Agents</span>"));
     // L'ora locale, che nella suite è UTC (`scripts/vitest-global-setup.mjs`).
     expect(html).toContain("Checked 16:21 · ");
-    expect(html).toContain('class="linkbutton" disabled="">Run again</button>');
+    expect(html).toContain('class="linkbutton linkbutton--accent linkbutton--inline" disabled="">Run again</button>');
     // Il percorso della cartella di stato non si mostra.
     expect(html).not.toContain("/Users/");
     expect(html).not.toContain("Library/Application Support");
@@ -161,7 +161,9 @@ describe("pagina Diagnostics", () => {
     expect(html).toContain("Never included: prompts, transcripts, file paths, keys");
     expect(html.indexOf("Included:")).toBeLessThan(html.indexOf("Never included:"));
     expect(html).toContain(">Last unexpected stop</div>");
+    // «Details» è in coda alla frase, nello stesso paragrafo.
     expect(html).toContain(">Details</button>");
+    expect(html).toMatch(/safely\. <button type="button" class="linkbutton linkbutton--accent linkbutton--inline">Details<\/button><\/p>/);
     // La data dell'arresto, nell'ora locale della suite (UTC), con la frase
     // della causa.
     expect(html).toContain(
@@ -301,7 +303,8 @@ describe("tabella del log", () => {
     expect(html).toContain(">controller=0123…cdef</td>");
     expect(html).toContain(">controller=1f2e…7988</td>");
     expect(html).toContain(">adapter=zcode</td>");
-    expect(html).toContain(`<td class="table__mono table__note">${logDetail(records[0]!)}</td>`);
+    // Gli identificativi stanno nel carattere di sempre, nel colore delle note.
+    expect(html).toContain(`<td class="log__detail">${logDetail(records[0]!)}</td>`);
     expect(html).toContain("log__level--error");
     expect(html).toContain("log__level--warn");
     expect(html).toContain("log__level--info");
@@ -372,7 +375,7 @@ describe("esiti e errori", () => {
     const view = diagnostics(healthyChecks);
     const html = plain(renderToString(<HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} locale="en-GB" />));
     expect(html).toContain("Checked 16:21");
-    expect(html).toContain('class="linkbutton">Run again</button>');
+    expect(html).toContain('class="linkbutton linkbutton--accent linkbutton--inline">Run again</button>');
   });
 });
 

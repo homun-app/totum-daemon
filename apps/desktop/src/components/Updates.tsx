@@ -188,7 +188,12 @@ export function Updates({
         <Row label={t("updates.daemonMismatch", { version: mismatch })} muted />
       )}
       <Row label={`${installed} · ${status}`}>
-        <button type="button" className="linkbutton" disabled={inProgress || locked} onClick={onCheck}>
+        <button
+          type="button"
+          className="linkbutton linkbutton--accent"
+          disabled={inProgress || locked}
+          onClick={onCheck}
+        >
           {t("updates.checkNow")}
         </button>
       </Row>

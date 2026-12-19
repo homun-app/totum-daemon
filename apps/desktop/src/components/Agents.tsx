@@ -5,7 +5,8 @@
 // processo legge sul computer.
 //
 // Collegare e scollegare passano dal foglio di conferma. Un passo che non
-// riesce lascia gli altri come sono: la riga lo dice, con «Try again».
+// riesce lascia gli altri come sono: la riga lo dice, con «Try again». Chi
+// aspetta di riprovare offre «Diagnostics» accanto alle altre azioni.
 //
 // `unseen` dice se la pagina «What's new» aspetta di essere vista (DA7c): lo
 // mostra il puntino sulla sua voce della barra laterale. Da DA7d la riga di
@@ -248,17 +249,7 @@ function AgentRowView({
             {working ?? t(`agentsPage.state.${key}`)}
           </span>
         </div>
-        <div className="agentRow__detail">
-          {agentDetailText(detail, t)}
-          {state === "waiting" && (
-            <>
-              {" · "}
-              <button type="button" className="linkbutton" disabled={busy} onClick={onDiagnostics}>
-                {t("agentsPage.openDiagnostics")}
-              </button>
-            </>
-          )}
-        </div>
+        <div className="agentRow__detail">{agentDetailText(detail, t)}</div>
         {state === "installed" && row.found !== null && <div className="agentRow__path">{row.found}</div>}
         {row.hook?.state === "stale" && (
           <div className="agentRow__hook">
@@ -280,6 +271,13 @@ function AgentRowView({
         )}
       </div>
       <div className="agentRow__actions">
+        {/* La riga di un agente in attesa di un nuovo tentativo rimanda alla
+            diagnostica (DA6). */}
+        {state === "waiting" && (
+          <button type="button" className="button button--small" disabled={busy} onClick={onDiagnostics}>
+            {t("agentsPage.openDiagnostics")}
+          </button>
+        )}
         {action === "connect" && (
           <button
             type="button"

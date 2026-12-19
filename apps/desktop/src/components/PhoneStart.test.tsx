@@ -38,11 +38,8 @@ function row(phone: ControllerEntry) {
     renderToString(
       <PhoneRow
         phone={phone}
-        confirming={false}
         busy={false}
         onRevoke={noop}
-        onConfirm={noop}
-        onCancel={noop}
         onAllowStart={noop}
         onWithholdStart={noop}
       />,
@@ -158,7 +155,7 @@ describe("avvio delle sessioni dal telefono", () => {
         />,
       ),
     );
-    expect(busy).toContain('class="linkbutton" disabled="">Allow starting sessions…</button>');
+    expect(busy).toContain('class="linkbutton linkbutton--accent" disabled="">Allow starting sessions…</button>');
   });
 });
 

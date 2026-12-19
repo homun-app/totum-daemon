@@ -1,9 +1,9 @@
-// Il popover (360×560): intestazione con nome e stato, ciò che aspetta
-// l'utente, i conteggi delle sessioni, i telefoni associati, gli agenti, il
-// banner «Update ready» quando c'è un pacchetto pronto (DA7d) e, in fondo,
-// «Pair a phone», «Connections…», «Settings…» e «Quit Totum». Con il daemon
-// fermo mostra lo stato vuoto con «Start daemon». Non mostra ciò che il daemon
-// non espone.
+// Il popover (360×560): intestazione con nome, stato e l'ingranaggio che
+// apre le impostazioni (DA4), ciò che aspetta l'utente, i conteggi delle
+// sessioni, i telefoni associati, gli agenti, il banner «Update ready» quando
+// c'è un pacchetto pronto (DA7d) e, in fondo, «Pair a phone», «Connections…»
+// e «Quit Totum». Con il daemon fermo mostra lo stato vuoto con «Start
+// daemon». Non mostra ciò che il daemon non espone.
 
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -26,10 +26,11 @@ import {
   PhoneIcon,
   QrIcon,
   QuestionIcon,
+  SettingsIcon,
   StatusDot,
   WarningIcon,
 } from "./Icons";
-import { agentStatus, shortPermissions } from "./summaries";
+import { agentName, agentStatus, shortPermissions } from "./summaries";
 import { canStart, statusLabel, toneOf } from "./status";
 
 export type PopoverProps = {
@@ -92,18 +93,31 @@ export function Popover({
   // processo non si mostra né lo stato vuoto né i dati.
   const empty = view !== null && running === null && view.state !== "starting" && view.state !== "stopping";
   const startable = canStart(view);
+  const tone = toneOf(view);
+  // Fermo, o senza uno stato da mostrare: la mascotte è grigia e non c'è un
+  // punto colorato accanto alle parole.
+  const off = tone === "stopped" || tone === "off";
 
   return (
     <main className="popover">
       <header className="popover__header">
-        <Mascot className="popover__mascot" />
+        <Mascot className={`popover__mascot${off ? " popover__mascot--off" : ""}`} mood={off ? "off" : "neutral"} />
         <div className="popover__heading">
           <div className="popover__wordmark">{t("popover.title")}</div>
-          <div className="popover__status">
-            <StatusDot tone={toneOf(view)} />
+          <div className={`popover__status popover__status--${tone}`}>
+            {!off && <StatusDot tone={tone} />}
             {statusLabel(view, t)}
           </div>
         </div>
+        <button
+          type="button"
+          className="popover__settings"
+          aria-label={t("popover.settingsLabel")}
+          title={t("popover.settings")}
+          onClick={onSettings}
+        >
+          <SettingsIcon />
+        </button>
       </header>
 
       <div className="popover__body">
@@ -207,9 +221,6 @@ export function Popover({
           <button type="button" className="button button--secondary" onClick={onConnections}>
             {t("popover.connections")}
           </button>
-          <button type="button" className="button button--secondary" onClick={onSettings}>
-            {t("popover.settings")}
-          </button>
           <button type="button" className="button button--secondary" onClick={onQuit}>
             {t("popover.quit")}
           </button>
@@ -236,10 +247,14 @@ function AgentRow({ adapter }: { adapter: AdapterView }) {
   const { t } = useTranslation();
   return (
     <li className="list__row">
-      <span className={`tile tile--${tileTone(adapter.name)}`} aria-hidden="true">
+      <span
+        className={`tile tile--${tileTone(adapter.name)}`}
+        data-agent={adapter.name}
+        aria-hidden="true"
+      >
         {tileInitial(adapter.name)}
       </span>
-      <span className="list__name">{adapter.name}</span>
+      <span className="list__name">{agentName(adapter.name, t)}</span>
       <span className={`list__state list__state--${adapter.state}`}>{agentStatus(adapter, t)}</span>
     </li>
   );
