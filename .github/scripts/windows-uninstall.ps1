@@ -736,8 +736,8 @@ Write-Output ('Run: Totum=' + `$item.'Totum' + ' daemon=' + `$item.'app.homun.to
     # Il controllo positivo di ciò che la verifica finale leggerà: il daemon
     # in esecuzione è osservabile dalla sua immagine.
     $deadline = (Get-Date).AddSeconds(30)
-    while (((Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    if ((Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) {
+    while ((@(Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (@(Get-DaemonProcesses -Executable $daemonExe).Count -lt 1) {
         Stop-ProcessTree -ProcessId $started.Process.Id
         throw 'il daemon in esecuzione non e'' stato osservato dalla sua immagine'
     }
@@ -763,7 +763,7 @@ Write-Output ('Run: Totum=' + `$item.'Totum' + ' daemon=' + `$item.'app.homun.to
     # dopo l'uscita del processo avviato: si aspetta che la cartella sparisca e
     # che il daemon, fermato dalla disinstallazione dell'account, termini.
     $deadline = (Get-Date).AddSeconds(180)
-    while (((Test-Path -LiteralPath $installDir) -or ((Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (((Test-Path -LiteralPath $installDir) -or (@(Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 
     Write-Phase 'Verifiche'
     $verify = @"
@@ -781,7 +781,7 @@ Write-Output ('Run values left: ' + (`$present -join ', '))
     $left = @(Get-Content -LiteralPath $result.StdOut | Where-Object { $_ -like 'Run values left: *' } | ForEach-Object { $_.Substring('Run values left: '.Length) -split ', ' } | Where-Object { $_ })
     $observation = @{
         InstallDirectory = (Test-Path -LiteralPath $installDir)
-        DaemonRunning = ((Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)
+        DaemonRunning = (@(Get-DaemonProcesses -Executable $daemonExe).Count -gt 0)
         Settings = (Test-Path -LiteralPath $settings)
         Marketplace = (Test-Path -LiteralPath $marketplace)
         RunValues = $left
