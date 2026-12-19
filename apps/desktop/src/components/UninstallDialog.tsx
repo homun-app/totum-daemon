@@ -13,7 +13,7 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { AgentId } from "../agents/types";
 import type { CommandError } from "../daemon/types";
-import { doneText, failedStep, hooksText, phonesText } from "../uninstall/format";
+import { doneText, failedStep, hooksText, packageCommandText, phonesText } from "../uninstall/format";
 import type {
   StepProgress,
   UninstallChoices,
@@ -278,11 +278,7 @@ export function UninstallStatus({
             ))}
           </ul>
         )}
-        {phase === "done" && (
-          <div className="uninstall__note">
-            {t(`uninstall.sheet.done.${plan.programRemoval}`)}
-          </div>
-        )}
+        {phase === "done" && <LastStep removal={plan.programRemoval} />}
         <div className="dialog__actions">
           {phase === "stopped" && (
             <>
@@ -316,6 +312,24 @@ export function UninstallStatus({
  * dato uno, è quello interno dell'applicazione. */
 function errorOf(step: StepProgress): CommandError {
   return step.error ?? { kind: "internal", message: "" };
+}
+
+/** L'ultimo passo, quello dei file del programma (DA7f): dipende da come si
+ * tolgono su questo sistema — il Cestino, il disinstallatore, il pacchetto,
+ * il file dell'AppImage —; col pacchetto Debian il comando si copia. */
+export function LastStep({ removal }: { removal: UninstallPlan["programRemoval"] }) {
+  const { t } = useTranslation();
+  if (removal !== "package") {
+    return <div className="uninstall__note">{t(`uninstall.sheet.done.${removal}`)}</div>;
+  }
+  const { before, command, after } = packageCommandText(t);
+  return (
+    <div className="uninstall__note">
+      {before}
+      <code className="uninstall__command">{command}</code>
+      {after}
+    </div>
+  );
 }
 
 /** Una riga dell'avanzamento: il segno dello stato e ciò che il passo fa o

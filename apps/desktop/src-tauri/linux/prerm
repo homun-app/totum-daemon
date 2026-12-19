@@ -1,0 +1,106 @@
+#!/bin/sh
+# prerm del pacchetto `totum` (DA7f): porta via dal pacchetto la disinstallazione
+# dell'account prima che i file del programma spariscano.
+#
+# Gli script del manutentore girano come root, senza la sessione dell'utente, e
+# il daemon rifiuta l'account elevato: `prerm` non può disinstallare per
+# l'utente del desktop come farebbe un disinstallatore. Se però riesce a
+# identificare con certezza chi ha chiesto la rimozione -- `SUDO_UID`, cioè
+# `sudo apt remove totum` da terminale -- e quell'utente ha una sessione
+# grafica attiva, esegue per lui la forma da riga di comando
+# (`totum-desktop --uninstall`), cambiando utente con `runuser`, entro
+# `timeout 120`. Altrimenti, e se l'esecuzione fallisce, lo dice: i dati
+# dell'account restano, e la via ordinaria è il foglio dell'applicazione. Un
+# fallimento non ferma mai dpkg.
+#
+# È POSIX sh: lo chiama dpkg come `prerm <azione>`.
+
+set -u
+
+NOTICE="Totum keeps this account's data (phones, identity, hooks in Claude Code). Use Totum › Settings › Uninstall Totum before removing the package."
+
+notice() {
+	printf '%s\n' "$NOTICE"
+}
+
+# Solo la rimozione: in un aggiornamento, in una disconfigurazione e nel
+# fallimento di un aggiornamento il pacchetto resta.
+case "${1:-}" in
+	remove|purge) ;;
+	*) exit 0 ;;
+esac
+
+# Chi ha chiesto la rimozione: lo dice soltanto `sudo`.
+uid="${SUDO_UID:-}"
+[ -n "$uid" ] || { notice; exit 0; }
+user="$(id -nu "$uid" 2>/dev/null)" || { notice; exit 0; }
+entry="$(getent passwd "$uid" 2>/dev/null)"
+home="$(printf '%s\n' "$entry" | cut -d: -f6)"
+shell="$(printf '%s\n' "$entry" | cut -d: -f7)"
+
+# La sessione grafica dell'utente esiste se c'è la sua cartella di runtime, e
+# il programma c'è ancora: `prerm` corre prima che dpkg tolga i file.
+runtime_root=/run/user
+runtime="$runtime_root/$uid"
+app=/usr/bin/totum-desktop
+if [ -z "$user" ] || [ -z "$home" ] || [ ! -x "$app" ] || [ ! -d "$runtime" ]; then
+	notice
+	exit 0
+fi
+
+# L'ambiente della sessione dell'utente, dal suo gestore systemd: è quello che
+# l'accesso grafico ha. Se non si legge, bastano i valori di tutti.
+systemctl_dirs="/usr/bin /bin"
+systemctl=''
+for candidate in $systemctl_dirs; do
+	if [ -x "$candidate/systemctl" ]; then
+		systemctl="$candidate/systemctl"
+		break
+	fi
+done
+session=''
+if [ -n "$systemctl" ]; then
+	session="$(runuser -u "$user" -- /usr/bin/env -i XDG_RUNTIME_DIR="$runtime" "$systemctl" --user show-environment 2>/dev/null)" || session=''
+fi
+
+# Il valore di una variabile della sessione.
+in_session() {
+	printf '%s\n' "$session" | sed -n "s/^$1=//p" | head -n 1
+}
+
+# Il `PATH` della sessione; senza, quello di tutti. Gli strumenti dell'account
+# -- `claude`, che la disinstallazione chiama per togliere il suo plugin --
+# vivono in `~/.local/bin`: ci stanno anche quando la sessione non li ha nel
+# suo `PATH`.
+path="$(in_session PATH)"
+[ -n "$path" ] || path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+case ":$path:" in
+	*":$home/.local/bin:"*) ;;
+	*) path="$home/.local/bin:$path" ;;
+esac
+
+# L'ambiente pulito dell'utente: niente di root, niente `SUDO_*`.
+set -- HOME="$home" USER="$user" LOGNAME="$user" PATH="$path" XDG_RUNTIME_DIR="$runtime"
+[ -n "$shell" ] && set -- "$@" SHELL="$shell"
+# Il bus della sessione: la presa standard se c'è, altrimenti quello che dice.
+if [ -S "$runtime/bus" ]; then
+	set -- "$@" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+else
+	bus="$(in_session DBUS_SESSION_BUS_ADDRESS)"
+	[ -n "$bus" ] && set -- "$@" DBUS_SESSION_BUS_ADDRESS="$bus"
+fi
+# Dove l'utente tiene configurazione e dati: l'applicazione è andata a
+# cercarli lì, e la disinstallazione deve trovare le stesse cartelle.
+for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_CONFIG_DIRS XDG_DATA_DIRS; do
+	value="$(in_session "$name")"
+	[ -n "$value" ] && set -- "$@" "$name=$value"
+done
+
+# La forma da riga di comando, per l'utente: una riga per passo sullo
+# standard error. Esce con 0 se ogni passo è concluso, 1 se uno è fallito.
+timeout 120 runuser -u "$user" -- /usr/bin/env -i "$@" "$app" --uninstall
+status=$?
+if [ "$status" -ne 0 ]; then
+	notice
+fi
+exit 0

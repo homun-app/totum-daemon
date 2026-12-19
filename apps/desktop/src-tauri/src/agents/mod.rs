@@ -152,6 +152,32 @@ pub struct Places {
     pub executable_directory: Option<PathBuf>,
 }
 
+impl Places {
+    /// Le cartelle e l'ambiente di questo processo, con le tre cartelle che
+    /// l'applicazione conosce per conto suo — la casa dell'account, l'area
+    /// dati dell'applicazione e la radice di stato del daemon — e il resto
+    /// letto dall'ambiente: è lo stesso elenco che il comando `uninstall_run`
+    /// legge da Tauri, così la forma da riga di comando della disinstallazione
+    /// (DA7f), che non lo avvia, trova le stesse cose.
+    pub fn environment(home: PathBuf, data: Option<PathBuf>, state_root: PathBuf) -> Self {
+        Self {
+            home,
+            data,
+            state_root,
+            applications: Path::new(SYSTEM_APPLICATIONS).to_path_buf(),
+            system_directories: SYSTEM_DIRECTORIES
+                .iter()
+                .map(|directory| Path::new(directory).to_path_buf())
+                .collect(),
+            path: std::env::var_os("PATH"),
+            adapters_variable: std::env::var_os(ADAPTERS_VARIABLE),
+            executable_directory: std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+        }
+    }
+}
+
 /// La cartella dei binari degli adapter: la variabile
 /// [`ADAPTERS_VARIABLE`], in sviluppo, altrimenti accanto all'eseguibile
 /// dell'applicazione — dove li metteranno i pacchetti di DA7.

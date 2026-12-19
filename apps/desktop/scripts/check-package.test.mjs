@@ -33,6 +33,9 @@ import {
   AGENT_PLIST_SOURCE,
   APP_BINARY,
   DEB_PLUGIN,
+  NSIS_HOOKS,
+  PRERM,
+  PRERM_SOURCE,
   PRODUCT_NAME,
   RELEASE_NOTES,
   RELEASE_NOTES_DIRECTORY,
@@ -42,10 +45,13 @@ import {
   checkDeb,
   checkExecutables,
   checkInstallDir,
+  checkMaintainerScripts,
+  checkNsisHooks,
   checkReleaseNotes,
   debName,
   executables,
   fromArchive,
+  maintainerScripts,
   plistVersion,
 } from "./lib/package-check.mjs";
 import { SIDECAR_NAMES } from "./lib/sidecars.mjs";
@@ -812,6 +818,9 @@ const LONG_MEMBER = "totum-member-with-a-very-long-name.txt";
 const CONTROL_TEXT =
   "Package: totum\nVersion: 0.1.0\nArchitecture: amd64\nInstalled-Size: 1\nMaintainer: Homun\n";
 
+// Il `prerm` del repository (DA7f): è quello che il `.deb` della prova porta.
+const PRERM_TEXT = readFileSync(join(tauriDir, PRERM_SOURCE), "utf8");
+
 const dataEntries = () => [
   { path: "usr", type: "5", mode: 0o755 },
   { path: "usr/bin", type: "5", mode: 0o755 },
@@ -856,12 +865,29 @@ const PATHS = [
   `${NOTES}/it.json`,
 ];
 
-function debBytes({ style = "gnu", extension = "", compress = (data) => data } = {}) {
+// Gli script del manutentore di un `.deb` di prova: il `prerm` del repository,
+// eseguibile; con `scripts` al suo posto quelli dati.
+function controlScripts(scripts = [{ path: PRERM, mode: 0o755, data: Buffer.from(PRERM_TEXT) }]) {
+  return scripts.map((script) => ({ ...script, data: script.data ?? Buffer.alloc(0) }));
+}
+
+function debBytes({
+  style = "gnu",
+  extension = "",
+  compress = (data) => data,
+  scripts,
+} = {}) {
   const members = [
     { name: "debian-binary", data: Buffer.from("2.0\n") },
     {
       name: `control.tar${extension}`,
-      data: compress(tar([{ path: "./", type: "5" }, { path: "control", data: Buffer.from(CONTROL_TEXT) }])),
+      data: compress(
+        tar([
+          { path: "./", type: "5" },
+          { path: "control", data: Buffer.from(CONTROL_TEXT) },
+          ...controlScripts(scripts),
+        ]),
+      ),
     },
     { name: `data.tar${extension}`, data: compress(tar(dataEntries())) },
   ];
@@ -885,8 +911,14 @@ for (const style of ["gnu", "gnu-long", "bsd"]) {
         `data.tar${extension}`,
         ...(style === "gnu" ? [] : [LONG_MEMBER]),
       ]);
-      const { entries, control } = readDeb(path);
+      const { entries, control, scripts } = readDeb(path);
       assert.deepEqual(entries.map((entry) => entry.path), PATHS);
+      // Gli script del manutentore: il solo `prerm`, eseguibile, com'è nel repository.
+      assert.deepEqual(
+        maintainerScripts(scripts).map(({ path, kind, executable }) => [path, kind, executable]),
+        [["control", "file", false], [PRERM, "file", true]],
+      );
+      assert.deepEqual(checkMaintainerScripts(maintainerScripts(scripts), PRERM_TEXT), []);
       // Le cartelle sono quelle dichiarate come tali nell'archivio.
       assert.deepEqual(
         entries.map((entry) => entry.kind),
@@ -899,7 +931,15 @@ for (const style of ["gnu", "gnu-long", "bsd"]) {
         "Installed-Size": "1",
         Maintainer: "Homun",
       });
-      assert.deepEqual(checkDeb(fromArchive(entries), { version: VERSION, control }), []);
+      assert.deepEqual(
+        checkDeb(fromArchive(entries), {
+          version: VERSION,
+          control,
+          scripts: maintainerScripts(scripts),
+          prerm: PRERM_TEXT,
+        }),
+        [],
+      );
       assert.equal(entries[7].size, "totum-adapter-zcode".length);
       assert.equal(entries[2].data.toString(), "app");
       assert.equal(fromArchive(entries)[0].executable, false);
@@ -907,6 +947,101 @@ for (const style of ["gnu", "gnu-long", "bsd"]) {
     });
   }
 }
+
+test("nel .deb c'è il solo prerm, eseguibile e uguale al repository; altrimenti lo dice", (t) => {
+  // Le voci come le dà `readTar`, con il loro tipo.
+  const good = [{ path: PRERM, kind: "file", mode: 0o755, data: Buffer.from(PRERM_TEXT) }];
+  const problems = (scripts, expected = PRERM_TEXT) =>
+    checkMaintainerScripts(maintainerScripts(scripts), expected);
+  assert.deepEqual(problems(good), []);
+  assert.deepEqual(problems([]), ["manca prerm in control.tar"]);
+  assert.deepEqual(
+    problems([{ path: PRERM, kind: "file", mode: 0o644, data: Buffer.from(PRERM_TEXT) }]),
+    ["prerm non è eseguibile"],
+  );
+  assert.deepEqual(
+    problems([{ path: PRERM, kind: "file", mode: 0o755, data: Buffer.from("#!/bin/sh\nexit 0\n") }]),
+    ["prerm non è linux/prerm del repository"],
+  );
+  assert.deepEqual(problems([{ path: PRERM, kind: "dir", mode: 0o755 }]), [
+    "prerm non è un file (dir)",
+  ]);
+  // Un altro script del manutentore è inaspettato: Totum dichiara il solo `prerm`.
+  assert.deepEqual(
+    problems([...good, { path: "postrm", kind: "file", mode: 0o755, data: Buffer.from("x") }]),
+    ["inaspettato in control.tar: postrm (file)"],
+  );
+  assert.deepEqual(problems([{ path: "preinst", kind: "file", mode: 0o755, data: Buffer.from("x") }]), [
+    "inaspettato in control.tar: preinst (file)",
+    "manca prerm in control.tar",
+  ]);
+  // In un `.deb` intero lo legge il lettore, e lo nomina il controllo del pacchetto.
+  const root = scratch(t);
+  const path = join(root, debName(VERSION));
+  writeFileSync(
+    path,
+    debBytes({ scripts: [{ path: PRERM, mode: 0o644, data: Buffer.from(PRERM_TEXT) }] }),
+  );
+  const { entries, control, scripts } = readDeb(path);
+  assert.deepEqual(
+    checkDeb(fromArchive(entries), {
+      version: VERSION,
+      control,
+      scripts: maintainerScripts(scripts),
+      prerm: PRERM_TEXT,
+    }),
+    ["prerm non è eseguibile"],
+  );
+  // Senza gli script il controllo del `.deb` non li nomina.
+  assert.deepEqual(checkDeb(fromArchive(entries), { version: VERSION, control }), []);
+  // Il testo del repository è uno script POSIX sh: l'interprete, la notice e la
+  // forma da riga di comando ci sono.
+  assert.ok(PRERM_TEXT.startsWith("#!/bin/sh\n"));
+  assert.ok(
+    PRERM_TEXT.includes(
+      "Totum keeps this account's data (phones, identity, hooks in Claude Code). Use Totum › Settings › Uninstall Totum before removing the package.",
+    ),
+  );
+  assert.ok(PRERM_TEXT.includes("timeout 120 runuser"));
+  assert.ok(PRERM_TEXT.includes('"$app" --uninstall'));
+});
+
+test("gli hook NSIS: soltanto la macro di Totum, e dentro soltanto i nomi del modello", () => {
+  const hooks = readFileSync(join(tauriDir, NSIS_HOOKS), "utf8");
+  assert.deepEqual(checkNsisHooks(hooks), []);
+  // Ciò che il modello garantisce quando inserisce la macro (DA7f): chiude
+  // l'istanza col suo stesso controllo e chiama la forma da riga di comando
+  // dell'eseguibile dell'applicazione, mai in un aggiornamento.
+  assert.ok(hooks.includes("${If} $UpdateMode <> 1"));
+  assert.ok(hooks.includes('!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"'));
+  assert.ok(hooks.includes('ExecWait \'"$INSTDIR\\${MAINBINARYNAME}.exe" --uninstall\''));
+  assert.deepEqual(
+    checkNsisHooks("!macro NSIS_HOOK_PREUNINSTALL\n  ${If} $UpdateMode <> 1\n    DetailPrint \"x\"\n  ${EndIf}\n!macroend\n"),
+    [],
+  );
+  assert.deepEqual(checkNsisHooks(""), ["manca la macro NSIS_HOOK_PREUNINSTALL"]);
+  assert.deepEqual(
+    checkNsisHooks("!define X 1\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"),
+    ["fuori da una macro: !define X 1"],
+  );
+  assert.deepEqual(
+    checkNsisHooks("!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n!macro NSIS_HOOK_POSTINSTALL\n!macroend\n"),
+    ["macro non prevista: NSIS_HOOK_POSTINSTALL"],
+  );
+  assert.deepEqual(
+    checkNsisHooks("!macro NSIS_HOOK_PREUNINSTALL\n  ${If} $UpdateMode <> 1\n"),
+    ["una macro non è chiusa"],
+  );
+  assert.deepEqual(
+    checkNsisHooks("!macro NSIS_HOOK_PREUNINSTALL\n  ${If} ${UPDATEMODE} = 1\n  ${EndIf}\n!macroend\n"),
+    ["nome fuori dalla macro: ${UPDATEMODE}"],
+  );
+  // Commenti e righe vuote ovunque; un commento dopo una riga di codice resta codice.
+  assert.deepEqual(
+    checkNsisHooks("; commento\n\n!macro NSIS_HOOK_PREUNINSTALL ; x\n  ; dentro\n  DetailPrint \"a ; b\"\n!macroend\n"),
+    [],
+  );
+});
 
 test("un file che non è un pacchetto .deb è un errore chiaro", (t) => {
   const root = scratch(t);
@@ -1061,6 +1196,17 @@ test("la configurazione di Tauri è quella da cui nascono le regole", () => {
   // L'overlay del rilascio (DA7b) accende soltanto gli artefatti dell'updater.
   const release = read(join(appDir, releaseConfig));
   assert.deepEqual(release, { bundle: { createUpdaterArtifacts: true } });
+  // Gli hook NSIS (DA7f) e lo `prerm` del `.deb` (DA7f) stanno nell'overlay,
+  // con la sorgente relativa a `src-tauri` come il plist dell'agente: la CLI
+  // porta lì la cartella di lavoro prima di leggerlo. Sono tutto ciò che
+  // l'overlay dice di Windows e del `.deb`, e la configurazione di base e
+  // quella del rilascio non ne dicono nulla.
+  assert.deepEqual(overlay.bundle.windows, { nsis: { installerHooks: NSIS_HOOKS } });
+  assert.deepEqual(overlay.bundle.linux, { deb: { preRemoveScript: PRERM_SOURCE } });
+  for (const { bundle } of [base, release]) {
+    assert.equal(bundle.windows?.nsis?.installerHooks, undefined);
+    assert.equal(bundle.linux?.deb?.preRemoveScript, undefined);
+  }
   for (const { bundle } of [base, overlay, release]) {
     assert.equal(bundle.resourcesMap, undefined);
     assert.equal(bundle.linux?.deb?.files, undefined);

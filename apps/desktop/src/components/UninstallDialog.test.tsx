@@ -3,10 +3,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import i18n from "../i18n";
 import { plain } from "../testutils";
 import {
+  appImagePlan,
   completed,
   choices,
   halfway,
   installerPlan,
+  packagePlan,
   pending,
   plan,
   resumed,
@@ -220,16 +222,34 @@ describe("foglio della disinstallazione: i passi", () => {
     expect(html.indexOf(">Show in Finder</button>")).toBeLessThan(html.indexOf(">Quit Totum</button>"));
   });
 
-  it("dopo «Try again» i telefoni restano contati, e su Windows e Linux l'ultimo passo è del disinstallatore", () => {
+  it("dopo «Try again» i telefoni restano contati", () => {
     const afterRetry = status("done", mergeProgress(stopped, resumed));
     expect(afterRetry).toContain("2 phones unpaired");
     expect(afterRetry).toContain("Hooks removed, settings restored");
     expect(count(afterRetry, "uninstall__step--done")).toBe(6);
+  });
+
+  it("l'ultimo passo è quello del sistema: il disinstallatore di Windows, il pacchetto Debian o il file dell'AppImage", () => {
+    // Fuori da macOS non c'è «Show in Finder», e l'uscita resta.
     const windows = status("done", completed, installerPlan);
-    expect(windows).toContain("Last step: remove Totum from your system's list of installed apps.");
+    expect(windows).toContain("Last step: remove Totum from Apps › Installed apps.");
     expect(windows).not.toContain("Show in Finder");
     expect(windows).toContain(">Quit Totum</button>");
     expect(windows).toContain("Totum is removed");
+    expect(count(windows, "uninstall__note")).toBe(1);
+    // Col pacchetto Debian il comando si copia, dentro la frase tradotta.
+    const deb = status("done", completed, packagePlan);
+    expect(deb).toContain(
+      'Last step: remove the package: <code class="uninstall__command">sudo apt remove totum</code>.',
+    );
+    expect(deb).not.toContain("Show in Finder");
+    expect(deb).not.toContain("Apps › Installed apps");
+    expect(deb).toContain(">Quit Totum</button>");
+    // L'AppImage non ha disinstallatore: si cancella il file.
+    const image = status("done", completed, appImagePlan);
+    expect(image).toContain("Last step: delete the AppImage file.");
+    expect(image).not.toContain("sudo apt remove");
+    expect(image).not.toContain("Show in Finder");
   });
 
   it("una riga per stato, e il foglio passa da un momento all'altro", () => {
@@ -287,5 +307,13 @@ describe("foglio della disinstallazione in italiano", () => {
     expect(done).toContain("Ultimo passo: trascina Totum da Applicazioni al Cestino.");
     expect(done).toContain(">Mostra nel Finder</button>");
     expect(done).toContain(">Esci da Totum</button>");
+    const windows = status("done", completed, installerPlan);
+    expect(windows).toContain("Ultimo passo: rimuovi Totum da App › App installate.");
+    const deb = status("done", completed, packagePlan);
+    expect(deb).toContain(
+      'Ultimo passo: rimuovi il pacchetto: <code class="uninstall__command">sudo apt remove totum</code>.',
+    );
+    const image = status("done", completed, appImagePlan);
+    expect(image).toContain("Ultimo passo: elimina il file AppImage.");
   });
 });

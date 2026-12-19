@@ -31,9 +31,11 @@ export type UninstallProgress = {
   finished: boolean;
 };
 
-/** Come si tolgono i file del programma: nel Cestino su macOS, col
- * disinstallatore del pacchetto altrove. */
-export type ProgramRemoval = "trash" | "uninstaller";
+/** Come si tolgono i file del programma, e lo dice la schermata finale: nel
+ * Cestino su macOS; con il disinstallatore dell'installer su Windows, da
+ * «Apps › Installed apps»; su Linux con il pacchetto Debian, `sudo apt remove
+ * totum`, oppure cancellando il file, per l'AppImage. */
+export type ProgramRemoval = "trash" | "uninstaller" | "package" | "appImage";
 
 export type UninstallPlan = {
   /** `null` se il registro non si è potuto leggere. */

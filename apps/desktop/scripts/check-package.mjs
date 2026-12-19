@@ -2,9 +2,11 @@
 // I controlli sui pacchetti (DA7a), per la CI: in ogni pacchetto ci sono
 // l'applicazione e i cinque sidecar, eseguibili, e nient'altro dove Totum li
 // mette; dove `resource_dir()` li cerca su quel sistema, le note di rilascio
-// (DA7c); e in `Totum.app`, in `Contents/Library/LaunchAgents/`, il plist
-// dell'agente di avvio del daemon (DA7e), uguale a quello del repository. La
-// riga di comando, con una o più opzioni:
+// (DA7c); in `Totum.app`, in `Contents/Library/LaunchAgents/`, il plist
+// dell'agente di avvio del daemon (DA7e), uguale a quello del repository; nel
+// `.deb`, in `control.tar`, il solo `prerm` della disinstallazione (DA7f),
+// eseguibile e uguale a quello del repository. La riga di comando, con una o
+// più opzioni:
 //
 //   node scripts/check-package.mjs --deb src-tauri/target/release/bundle/deb/Totum_0.1.0_amd64.deb
 //   node scripts/check-package.mjs --appdir squashfs-root
@@ -17,7 +19,8 @@
 // ciò che il bundler e linuxdeploy vi mettono. Sul `.deb` si controllano il
 // nome, i campi di `control` e il contenuto di `data.tar`: gli eseguibili, le
 // note di rilascio e soltanto ciò che il bundler scrive da sé — il file
-// `.desktop`, le icone e il plugin di GStreamer. Su `Totum.app` anche la
+// `.desktop`, le icone e il plugin di GStreamer — e, in `control.tar`, gli
+// script del manutentore. Su `Totum.app` anche la
 // versione di `Info.plist` — la versione è quella dei quattro posti che
 // `check-versions.mjs` confronta — e l'agente: `Contents/Library` contiene
 // soltanto `LaunchAgents/com.homun.totum.daemon.plist`, ed è il file di
@@ -35,6 +38,7 @@ import { listDirectory, listTree, readText } from "./lib/listing.mjs";
 import {
   AGENT_PLIST,
   AGENT_PLIST_SOURCE,
+  PRERM_SOURCE,
   RELEASE_NOTES_DIRECTORY,
   checkAppDir,
   checkAppBundle,
@@ -42,18 +46,20 @@ import {
   checkInstallDir,
   debName,
   fromArchive,
+  maintainerScripts,
 } from "./lib/package-check.mjs";
 import { commonVersion } from "./lib/versions.mjs";
 import { tauriDir } from "./lib/workspace.mjs";
 
 const USAGE = `Uso: node scripts/check-package.mjs (--deb <pacchetto> | --appdir <cartella> | --app <Totum.app> | --installdir <cartella>)...
-  --deb <pacchetto>        il .deb: nome, campi di control e contenuto di data.tar
+  --deb <pacchetto>        il .deb: nome, campi di control, contenuto di data.tar e script del manutentore
   --appdir <cartella>      l'AppImage estratta con --appimage-extract (squashfs-root)
   --app <Totum.app>        il pacchetto di macOS, per esempio dal DMG montato
   --installdir <cartella>  la cartella d'installazione di Windows
 
 In Totum.app c'è anche l'agente di avvio del daemon (DA7e): Contents/Library contiene
-soltanto LaunchAgents/com.homun.totum.daemon.plist, ed è il file src-tauri/macos/ del repository.`;
+soltanto LaunchAgents/com.homun.totum.daemon.plist, ed è il file src-tauri/macos/ del repository.
+Nel .deb c'è il solo script del manutentore prerm (DA7f), eseguibile e uguale a src-tauri/linux/prerm.`;
 
 const OPTIONS = {
   "--deb": { name: "deb", value: true, many: true },
@@ -104,12 +110,19 @@ function main(argv, usage) {
   // `Totum.app`, per `Info.plist`.
   const version = options.deb.length + options.app.length > 0 ? commonVersion() : null;
   const problems = [];
+  // Il `prerm` del repository, byte per byte, è quello che il `.deb` deve avere.
+  const prerm = options.deb.length > 0 ? readText(join(tauriDir, PRERM_SOURCE)) : null;
   for (const deb of options.deb) {
     if (basename(deb) !== debName(version)) {
       problems.push(`${deb}: il nome non è ${debName(version)}`);
     }
-    const { entries, control } = readDeb(deb);
-    for (const problem of checkDeb(fromArchive(entries), { version, control })) {
+    const { entries, control, scripts } = readDeb(deb);
+    for (const problem of checkDeb(fromArchive(entries), {
+      version,
+      control,
+      scripts: maintainerScripts(scripts),
+      prerm,
+    })) {
       problems.push(`${deb}: ${problem}`);
     }
   }

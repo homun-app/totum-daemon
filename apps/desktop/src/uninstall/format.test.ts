@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
 import i18n from "../i18n";
 import { completed, halfway, pending, resumed, stopped } from "./fixtures";
-import { DEFAULT_CHOICES, doneText, failedStep, hooksText, mergeProgress, phonesText, planned, plannedSteps, resumeFrom, withStep } from "./format";
+import { DEFAULT_CHOICES, doneText, failedStep, hooksText, mergeProgress, packageCommandText, phonesText, planned, plannedSteps, resumeFrom, withStep } from "./format";
 import type { UninstallChoices } from "./types";
 
 const t = i18n.t as unknown as TFunction;
@@ -84,8 +84,21 @@ describe("foglio della disinstallazione", () => {
     expect(mergeProgress(pending, completed).steps[0]!.count).toBe(2);
   });
 
+  it("l'ultimo passo col pacchetto Debian: la frase attorno al comando, che non si traduce", () => {
+    expect(packageCommandText(t)).toEqual({
+      before: "Last step: remove the package: ",
+      command: "sudo apt remove totum",
+      after: ".",
+    });
+  });
+
   it("in italiano", async () => {
     await i18n.changeLanguage("it");
+    expect(packageCommandText(t)).toEqual({
+      before: "Ultimo passo: rimuovi il pacchetto: ",
+      command: "sudo apt remove totum",
+      after: ".",
+    });
     expect(hooksText(["claude-code", "zcode"], t)).toBe("Rimuovi gli hook da Claude Code e ZCode");
     expect(phonesText(2, t)).toBe("Scollega 2 telefoni");
     expect(phonesText(1, t)).toBe("Scollega 1 telefono");

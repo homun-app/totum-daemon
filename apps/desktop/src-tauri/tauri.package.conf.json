@@ -13,6 +13,16 @@
       "files": {
         "Library/LaunchAgents/com.homun.totum.daemon.plist": "macos/com.homun.totum.daemon.plist"
       }
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
+    },
+    "linux": {
+      "deb": {
+        "preRemoveScript": "linux/prerm"
+      }
     }
   }
 }

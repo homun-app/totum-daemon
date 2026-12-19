@@ -7,8 +7,14 @@ import type { StepProgress, UninstallProgress } from "./types";
 /** Il piano con due telefoni associati, su macOS. */
 export const plan = { phones: 2, programRemoval: "trash" } as const;
 
-/** Il piano su Windows e Linux, col registro illeggibile. */
+/** Il piano su Windows, col registro illeggibile: il disinstallatore dell'installer. */
 export const installerPlan = { phones: null, programRemoval: "uninstaller" } as const;
+
+/** Il piano con il pacchetto Debian di Linux: l'ultimo passo è `sudo apt remove`. */
+export const packagePlan = { phones: null, programRemoval: "package" } as const;
+
+/** Il piano con l'AppImage di Linux: l'ultimo passo è cancellare il file. */
+export const appImagePlan = { phones: 1, programRemoval: "appImage" } as const;
 
 const error = { kind: "agentNotFound", message: "claude" } as const;
 

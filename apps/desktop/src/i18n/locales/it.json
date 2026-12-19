@@ -774,7 +774,10 @@
       "done": {
         "title": "Totum è stato rimosso",
         "trash": "Ultimo passo: trascina Totum da Applicazioni al Cestino.",
-        "uninstaller": "Ultimo passo: rimuovi Totum dall'elenco delle app installate del sistema.",
+        "uninstaller": "Ultimo passo: rimuovi Totum da App › App installate.",
+        "package": "Ultimo passo: rimuovi il pacchetto: {{command}}.",
+        "packageCommand": "sudo apt remove totum",
+        "appImage": "Ultimo passo: elimina il file AppImage.",
         "showInFinder": "Mostra nel Finder",
         "quit": "Esci da Totum"
       }
