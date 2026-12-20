@@ -4,10 +4,10 @@
 //!
 //! - L'icona nella barra dei menu mostra e nasconde il popover con il clic
 //!   sinistro e apre un menu con il clic destro («Open Totum», «Settings…»,
-//!   «Quit Totum»); su macOS è un'immagine template monocromatica. Ha tre
-//!   aspetti — normale, attesa con un puntino ambra quando qualcosa aspetta
-//!   l'utente, fermo — scelti dalla vista del daemon e dalla finestra di
-//!   pairing.
+//!   «Quit Totum»); su macOS è la mascotte come immagine template
+//!   monocromatica. Ha tre aspetti — normale, attesa con un puntino ambra
+//!   quando qualcosa aspetta l'utente, fermo — scelti dalla vista del daemon
+//!   e dalla finestra di pairing.
 //! - Il popover è 380×616, una finestra trasparente e senza decorazioni — la
 //!   scheda disegna da sé i suoi angoli e su macOS l'ombra la mette il sistema
 //!   su richiesta del processo ([`popover::shadow`], AD-069) —, sempre in

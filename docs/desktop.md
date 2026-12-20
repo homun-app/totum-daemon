@@ -137,6 +137,7 @@ Riferimento visivo: le schermate «Associare un telefono» e «Notifiche, revoca
 ### Icona nella barra
 
 - Tre aspetti, scelti dalla vista del daemon: normale (template), **attesa** (sessioni in `approval`/`input` o pairing in conferma: icona con un puntino ambra `#D97757`, non template), **fermo** (template al 40% di opacità). Su Windows e Linux le stesse tre varianti a colori.
+- Il disegno è la mascotte, il logo di Totum — la stessa di `Mascot` in `Icons.tsx`, coi colori del tema scuro —, al posto della «T» segnaposto: su macOS l'immagine template è `src-tauri/icons/source/tray-template.svg`, nera con gli occhi come buchi, corpo di 18 dei 22 punti; l'icona dell'applicazione, che Windows e Linux mostrano nella barra, è `icons/source/totum.svg`, la mascotte nella griglia delle icone di macOS (corpo di 844 dei 1024 pixel, 90 di margine). `pnpm icons` le rende con la CLI di Tauri, senza strumenti di sistema, e `make-icons.test.mjs` controlla che tutte le icone impegnate vengano da lì.
 
 ### Dipendenze nuove
 
