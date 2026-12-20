@@ -41,11 +41,14 @@ const MENU_SETTINGS: &str = "settings";
 const MENU_UNINSTALL: &str = "uninstall";
 const MENU_QUIT: &str = "quit";
 
-/// Immagine template monocromatica, nera su trasparente: su macOS il sistema
-/// la ricolora in base al tema della barra dei menu.
+/// L'icona nella barra dei menu su macOS: la mascotte di Totum — il corpo
+/// pieno, con i due occhi come buchi — come immagine template, nera su
+/// trasparente, che il sistema ricolora con la barra dei menu.
 ///
-/// È RGBA grezzo, come lo scrive `scripts/make-icons.mjs`: tauri legge i PNG
-/// soltanto con la feature `image-png`, che l'applicazione non accende.
+/// È RGBA grezzo, 44×44 pixel — 22 punti a 2x, con il corpo che ne occupa 36
+/// —, come lo scrive `scripts/make-icons.mjs` da
+/// `icons/source/tray-template.svg`: tauri legge i PNG soltanto con la
+/// feature `image-png`, che l'applicazione non accende.
 const TEMPLATE: &[u8] = include_bytes!("../../icons/tray-template.rgba");
 const TEMPLATE_SIZE: u32 = 44;
 
@@ -464,5 +467,49 @@ mod tests {
     #[test]
     fn the_template_has_one_rgba_pixel_for_each_point_of_the_icon() {
         assert_eq!(TEMPLATE.len(), (TEMPLATE_SIZE * TEMPLATE_SIZE * 4) as usize);
+    }
+
+    /// L'alfa del pixel `x`, `y` del template.
+    fn alpha(x: u32, y: u32) -> u8 {
+        TEMPLATE[((y * TEMPLATE_SIZE + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn the_template_is_black_and_leaves_the_colour_to_the_system() {
+        // Un'immagine template porta soltanto la forma — l'adesivo di
+        // `aspect::sticker` ne legge il contorno da qui —: ogni pixel è nero
+        // e al sistema conta soltanto il suo alfa.
+        for pixel in TEMPLATE.chunks_exact(4) {
+            assert_eq!(&pixel[..3], &[0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn the_template_is_the_mascot_with_the_eyes_as_holes() {
+        // Il corpo occupa 36 dei 44 pixel, al centro: fuori è trasparente.
+        for (x, y) in [
+            (0, 0),
+            (43, 0),
+            (0, 43),
+            (43, 43),
+            (22, 0),
+            (0, 22),
+            (43, 22),
+        ] {
+            assert_eq!(alpha(x, y), 0, "{x},{y}");
+        }
+        // Dentro è pieno: fra gli occhi, sotto e sopra di loro, ai lati.
+        for (x, y) in [(22, 19), (22, 31), (22, 12), (9, 22), (34, 22)] {
+            assert_eq!(alpha(x, y), 255, "{x},{y}");
+        }
+        // Gli occhi sono buchi, che lasciano vedere la barra: un rettangolo di
+        // tre pixel per sei, al centro di ciascuno.
+        for columns in [15..=17, 26..=28] {
+            for y in 16..=21 {
+                for x in columns.clone() {
+                    assert_eq!(alpha(x, y), 0, "{x},{y}");
+                }
+            }
+        }
     }
 }

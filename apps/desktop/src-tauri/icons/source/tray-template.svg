@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="4 4 56 56">
+  <!--
+    L'immagine template dell'icona nella barra dei menu di macOS: nera su trasparente,
+    perché il sistema la ricolora con la barra, e con gli occhi come buchi, che lasciano
+    vedere il fondo. È la mascotte di totum.svg — stesso corpo, stessi occhi — in un
+    quadrato di 44 pixel, cioè 22 punti a 2x (../tray-template.rgba, RGBA grezzo). Il
+    corpo, largo 46 unità, con una finestra di 56 unità occupa 36 dei 44 pixel, 18 punti
+    dei 22: una forma piena pesa più di un tratto, e 18 punti è il peso degli elementi
+    del sistema accanto. `pnpm icons` lo rende e lo scrive nel file che il processo
+    incorpora.
+  -->
+  <defs>
+    <mask id="eyes">
+      <rect x="0" y="0" width="64" height="64" fill="#ffffff" />
+      <rect x="23" y="23" width="5" height="11" rx="2.5" fill="#000000" />
+      <rect x="36" y="23" width="5" height="11" rx="2.5" fill="#000000" />
+    </mask>
+  </defs>
+  <path
+    d="M32 9c13.5 0 23 9.3 23 22.4C55 45 45.3 55 32 55S9 45 9 31.4C9 18.3 18.5 9 32 9z"
+    fill="#000000"
+    mask="url(#eyes)"
+  />
+</svg>

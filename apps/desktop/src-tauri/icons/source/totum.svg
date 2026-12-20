@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="4.1 4.1 55.8 55.8">
+  <!--
+    Il logo di Totum: la mascotte dell'interfaccia (Mascot in src/components/Icons.tsx,
+    disegnata in un quadrato di 64 unità), con gli occhi aperti e i colori del tema
+    scuro (i token color-accent e color-on-accent di src/styles.css). Corpo e occhi
+    sono gli stessi, con le stesse misure: cambia soltanto la finestra, cioè quanto
+    della griglia il corpo occupa. Il corpo è largo 46 unità, da 9 a 55; con una
+    finestra di 55,8 unità sui 1024 pixel dell'icona occupa 844 pixel, con 90 di
+    margine per lato: è la misura delle icone tonde di macOS accanto al corpo di
+    824 delle icone a riquadro. Senza riquadro e senza testo. `pnpm icons` lo rende
+    in ../app-icon.png e da quello scrive il set di piattaforma.
+  -->
+  <path
+    d="M32 9c13.5 0 23 9.3 23 22.4C55 45 45.3 55 32 55S9 45 9 31.4C9 18.3 18.5 9 32 9z"
+    fill="#e5f630"
+  />
+  <rect x="23" y="23" width="5" height="11" rx="2.5" fill="#0d0e09" />
+  <rect x="36" y="23" width="5" height="11" rx="2.5" fill="#0d0e09" />
+</svg>
