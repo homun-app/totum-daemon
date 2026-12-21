@@ -199,3 +199,21 @@ test("del terracotta resta soltanto il colore di Claude Code", () => {
   assert.equal((css.match(/b4532f/gi) ?? []).length, 0);
   assert.equal((css.match(/217,\s*119,\s*87/gi) ?? []).length, 0);
 });
+
+test("il piè del benvenuto è fisso: la finestra non scorre, scorre il contenuto sopra", () => {
+  // Le regole del piè fisso (il feedback del 21 dicembre 2026): la finestra ha
+  // l'altezza della pagina e non la oltrepassa, il piè non si restringe mai,
+  // l'area che scorre è quella con `overflow-y: auto`, e le sfumature si
+  // accendono soltanto con contenuto nascosto.
+  for (const selector of [".welcome", ".pairing"]) {
+    assert.match(block(selector), /height: 100%;/, selector);
+    assert.match(block(selector), /overflow: hidden;/, selector);
+  }
+  for (const selector of [".welcome__footer", ".pairing__bar"]) {
+    assert.match(block(selector), /flex: none;/, selector);
+  }
+  assert.match(block(".scrollArea__page"), /overflow-y: auto;/);
+  assert.match(block(".scrollArea__fade"), /opacity: 0;/);
+  assert.match(block(".scrollArea--more .scrollArea__fade--below"), /opacity: 1;/);
+  assert.match(block(".scrollArea--before .scrollArea__fade--above"), /opacity: 1;/);
+});

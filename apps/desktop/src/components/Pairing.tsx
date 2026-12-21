@@ -3,6 +3,11 @@
 // scansionare, la conferma locale e l'esito. Mostra soltanto ciò che il
 // processo Rust le dà: il QR è un disegno, mai l'URI.
 //
+// Il contenuto scorre sopra ([`ScrollArea`]) e le azioni — le due decisioni,
+// l'esito, «New code» — stanno ferme in fondo, in una barra loro: con un
+// contenuto più alto della finestra non se ne va nessun pulsante, e la
+// sfumatura dice quando sotto c'è contenuto non ancora visto.
+//
 // Da DA5 lo stesso componente sta nel terzo passo del benvenuto: lì, col
 // canale spento, il riquadro offre il pulsante che accende l'ascolto con il
 // percorso delle impostazioni (`onEnableChannel`) invece del comando da
@@ -26,6 +31,7 @@ import type { Outcome } from "../pairing/format";
 import type { PairingOpenedView, PairingView } from "../pairing/types";
 import { ErrorNotice } from "./ErrorNotice";
 import { DashedCircleIcon, Mascot, PhoneIcon, StatusDot } from "./Icons";
+import { ScrollArea } from "./ScrollArea";
 import { stateLabel, toneOf } from "./status";
 
 export type PairingProps = {
@@ -93,25 +99,34 @@ export function Pairing({
   const { t } = useTranslation();
   const title = useConfirmationTitle(status?.state);
 
-  let body: ReactNode;
+  // Ciò che scorre e le azioni, che stanno ferme in fondo: una coppia per
+  // ogni stato della finestra. `centered` tiene al centro un contenuto breve.
+  let content: ReactNode;
+  let actions: ReactNode = null;
+  let centered = false;
+  // La conferma locale ha più aria attorno, nella pila e nella barra.
+  let confirming = false;
   if (opened === null) {
-    // Senza finestra aperta: un rifiuto da mostrare, oppure l'attesa che il
-    // daemon sia pronto.
-    body =
-      error !== null ? (
-        <Centered>
-          <Actions ended>
-            <button type="button" className="button button--primary" onClick={onNewCode}>
-              {t("pairing.outcome.newCode")}
+    if (error !== null) {
+      // Senza finestra aperta e con un rifiuto: lo dice l'avviso in alto, e
+      // restano le due vie.
+      content = null;
+      actions = (
+        <Actions ended>
+          <button type="button" className="button button--primary" onClick={onNewCode}>
+            {t("pairing.outcome.newCode")}
+          </button>
+          {closable && (
+            <button type="button" className="button" onClick={onClose}>
+              {t("pairing.outcome.close")}
             </button>
-            {closable && (
-              <button type="button" className="button" onClick={onClose}>
-                {t("pairing.outcome.close")}
-              </button>
-            )}
-          </Actions>
-        </Centered>
-      ) : (
+          )}
+        </Actions>
+      );
+    } else {
+      // L'attesa che il daemon sia pronto: fermo, o col canale spento.
+      centered = true;
+      content = (
         <Gate
           daemon={daemon}
           busy={busy}
@@ -119,6 +134,7 @@ export function Pairing({
           channelBusy={channelBusy}
         />
       );
+    }
   } else {
     switch (status?.state) {
       case "awaitingConfirmation":
@@ -128,8 +144,9 @@ export function Pairing({
         const expiresAtMs = status.state === "awaitingConfirmation" ? status.expiresAtMs : null;
         // In scrittura la decisione è già presa: i pulsanti restano spenti.
         const locked = busy || status.state === "committing";
-        body = (
-          <Stack confirm>
+        confirming = true;
+        content = (
+          <>
             <header className="pairing__phone">
               <span className="pairing__tile">
                 <PhoneIcon />
@@ -163,20 +180,22 @@ export function Pairing({
                 {t("pairing.confirm.connecting")}
               </p>
             )}
-            <Actions>
-              <button type="button" className="button" disabled={locked} onClick={onDecline}>
-                {t("pairing.confirm.decline")}
-              </button>
-              <button type="button" className="button button--primary" disabled={locked} onClick={onAccept}>
-                {t("pairing.confirm.accept")}
-              </button>
-            </Actions>
             {expiresAtMs !== null && (
               <div className="pairing__detail pairing__detail--center">
                 {t("pairing.confirm.expiresIn", { time: countdown(expiresAtMs, now) })}
               </div>
             )}
-          </Stack>
+          </>
+        );
+        actions = (
+          <Actions>
+            <button type="button" className="button" disabled={locked} onClick={onDecline}>
+              {t("pairing.confirm.decline")}
+            </button>
+            <button type="button" className="button button--primary" disabled={locked} onClick={onAccept}>
+              {t("pairing.confirm.accept")}
+            </button>
+          </Actions>
         );
         break;
       }
@@ -186,8 +205,9 @@ export function Pairing({
         // il motivo si legge in parole.
         const outcome = outcomeOf(status);
         const connected = outcome.key === "connected";
-        body = (
-          <Centered>
+        centered = true;
+        content = (
+          <>
             {connected ? (
               <Mascot className="pairing__mascot" mood="happy" />
             ) : (
@@ -195,30 +215,32 @@ export function Pairing({
             )}
             <h1 className="pairing__title pairing__title--center">{outcomeTitle(t, outcome)}</h1>
             <p className="pairing__detail pairing__detail--center">{outcomeText(t, outcome)}</p>
-            <Actions compact={connected} ended={!connected}>
-              {connected ? (
-                <>
-                  <button type="button" className="button" onClick={onOpenConnections}>
-                    {t("pairing.outcome.openConnections")}
+          </>
+        );
+        actions = (
+          <Actions compact={connected} ended={!connected}>
+            {connected ? (
+              <>
+                <button type="button" className="button" onClick={onOpenConnections}>
+                  {t("pairing.outcome.openConnections")}
+                </button>
+                <button type="button" className="button button--primary" onClick={onClose}>
+                  {t("pairing.outcome.done")}
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="button button--primary" onClick={onNewCode}>
+                  {t("pairing.outcome.newCode")}
+                </button>
+                {closable && (
+                  <button type="button" className="button" onClick={onClose}>
+                    {t("pairing.outcome.close")}
                   </button>
-                  <button type="button" className="button button--primary" onClick={onClose}>
-                    {t("pairing.outcome.done")}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button type="button" className="button button--primary" onClick={onNewCode}>
-                    {t("pairing.outcome.newCode")}
-                  </button>
-                  {closable && (
-                    <button type="button" className="button" onClick={onClose}>
-                      {t("pairing.outcome.close")}
-                    </button>
-                  )}
-                </>
-              )}
-            </Actions>
-          </Centered>
+                )}
+              </>
+            )}
+          </Actions>
         );
         break;
       }
@@ -226,8 +248,8 @@ export function Pairing({
         // In ascolto: il QR, il conto alla rovescia e il codice breve.
         const expiresAtMs = status?.state === "listening" ? status.expiresAtMs : opened.expiresAtMs;
         const left = remainingMs(expiresAtMs, now);
-        body = (
-          <Stack>
+        content = (
+          <>
             {/* Nel benvenuto il titolo l'ha già la finestra. */}
             {!compact && (
               <header className="pairing__head">
@@ -266,8 +288,9 @@ export function Pairing({
                 </div>
               </>
             )}
-          </Stack>
+          </>
         );
+        break;
       }
     }
   }
@@ -275,7 +298,16 @@ export function Pairing({
   return (
     <main className="pairing">
       {error !== null && <ErrorNotice error={error} />}
-      {body}
+      <ScrollArea
+        className={`pairing__stack${centered ? " pairing__stack--center" : ""}`}
+        center={centered}
+        label={t("pairing.region")}
+      >
+        {content}
+      </ScrollArea>
+      {actions !== null && (
+        <div className={`pairing__bar${confirming ? " pairing__bar--confirm" : ""}`}>{actions}</div>
+      )}
     </main>
   );
 }
@@ -343,7 +375,7 @@ function Ring({ fraction: left }: { fraction: number }) {
         cy="11"
         r={radius}
         fill="none"
-        stroke="var(--color-accent)"
+        stroke="var(--color-accent-text)"
         strokeWidth="2.5"
         strokeLinecap="round"
         strokeDasharray={`${circumference * left} ${circumference}`}
@@ -370,23 +402,21 @@ function Gate({
   const { t } = useTranslation();
   if (daemon === null || busy) {
     return (
-      <Centered>
-        <span className="pairing__preparing" role="status">
-          <StatusDot tone="pending" />
-          {t("pairing.preparing")}
-        </span>
-      </Centered>
+      <span className="pairing__preparing" role="status">
+        <StatusDot tone="pending" />
+        {t("pairing.preparing")}
+      </span>
     );
   }
   if (daemon.state !== "running") {
     return (
-      <Centered>
+      <>
         <div className="pairing__status">
           <StatusDot tone={toneOf(daemon)} />
           {stateLabel(daemon, t)}
         </div>
         <p className="pairing__detail pairing__detail--center">{t("pairing.daemonOff.body")}</p>
-      </Centered>
+      </>
     );
   }
   if (daemon.channel?.state === "off") {
@@ -418,32 +448,15 @@ function Gate({
   }
   // In esecuzione col canale acceso: l'apertura sta per partire.
   return (
-    <Centered>
-      <span className="pairing__preparing" role="status">
-        <StatusDot tone="pending" />
-        {t("pairing.preparing")}
-      </span>
-    </Centered>
+    <span className="pairing__preparing" role="status">
+      <StatusDot tone="pending" />
+      {t("pairing.preparing")}
+    </span>
   );
 }
 
-function Stack({
-  children,
-  confirm = false,
-}: {
-  children: ReactNode;
-  /** La conferma locale: più aria attorno. */
-  confirm?: boolean;
-}) {
-  return (
-    <div className={`pairing__stack${confirm ? " pairing__stack--confirm" : ""}`}>{children}</div>
-  );
-}
-
-function Centered({ children }: { children: ReactNode }) {
-  return <div className="pairing__stack pairing__stack--center">{children}</div>;
-}
-
+/** Le azioni di uno stato, in fondo alla finestra: eguali e a tutta larghezza
+ * quando sono due decisioni, larghe quanto il loro testo nell'esito. */
 function Actions({
   children,
   compact = false,
@@ -452,7 +465,7 @@ function Actions({
   children: ReactNode;
   /** L'esito con un'associazione: le azioni larghe quanto il loro testo. */
   compact?: boolean;
-  /** Un'esito senza associazione: «New code» e «Close», più piccole. */
+  /** Un esito senza associazione: «New code» e «Close», più piccole. */
   ended?: boolean;
 }) {
   const variant = compact ? " pairing__actions--compact" : ended ? " pairing__actions--ended" : "";

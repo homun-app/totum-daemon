@@ -1961,41 +1961,102 @@ body[data-window="popover"] {
   color: var(--color-attention-text);
 }
 
+/* --- il contenuto che scorre sopra un piè fisso --------------------------- */
+
+/* La finestra non scorre: scorre questa parte, e sotto di lei le azioni
+   restano ferme. Quando sotto il bordo c'è contenuto che l'utente non ha
+   ancora visto lo dice una sfumatura in fondo — e una in cima quando c'è
+   contenuto già scorso: le accende `useEdges`, dalle misure. Il contenuto
+   breve riempie lo spazio — così `center` lo tiene in mezzo — e quando è
+   più alto della finestra non si restringe: si scorre. */
+.scrollArea {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.scrollArea__page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.scrollArea__content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.scrollArea__content--center {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.scrollArea__fade {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 28px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.scrollArea__fade--below {
+  bottom: 0;
+  background: linear-gradient(to bottom, transparent, var(--color-surface));
+}
+
+.scrollArea__fade--above {
+  top: 0;
+  background: linear-gradient(to top, transparent, var(--color-surface));
+}
+
+.scrollArea--more .scrollArea__fade--below {
+  opacity: 1;
+}
+
+.scrollArea--before .scrollArea__fade--above {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrollArea__fade {
+    transition: none;
+  }
+}
+
 /* --- finestra di pairing (466×598) ---------------------------------------- */
 
 /* Le finestre piccole — pairing e benvenuto — hanno il fondo delle schede,
-   come nella bozza; i riquadri dentro tornano al fondo di sempre. */
+   come nella bozza; i riquadri dentro tornano al fondo di sempre. Il
+   contenuto scorre sopra e le azioni stanno in una barra in fondo, ferma. */
 .pairing {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
-  overflow-y: auto;
+  height: 100%;
+  overflow: hidden;
   background: var(--color-surface);
 }
 
 .pairing__stack {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
   gap: 18px;
   padding: 26px 30px;
 }
 
-/* La conferma locale: più aria attorno, come nella bozza, e le due decisioni
-   in fondo alla finestra. */
+/* La conferma locale ha più aria attorno, come nella bozza. */
 .pairing__stack--confirm {
   gap: 22px;
   padding: 30px;
 }
 
-.pairing__stack--confirm .pairing__actions {
-  margin-top: auto;
-}
-
-.pairing__stack--center {
-  align-items: center;
-  justify-content: center;
-  text-align: center;
+/* Un riquadro in un contenuto centrato prende tutta la larghezza. */
+.pairing__stack--center > .pairing__box {
+  align-self: stretch;
 }
 
 .pairing__title {
@@ -2140,11 +2201,6 @@ body[data-window="popover"] {
   color: var(--color-text-muted);
 }
 
-/* Il riquadro del canale spento sta da solo nella finestra: lo centra. */
-.pairing > .pairing__box {
-  margin-block: auto;
-}
-
 .pairing__verify {
   font-family: var(--font-mono);
   font-size: 44px;
@@ -2163,6 +2219,17 @@ body[data-window="popover"] {
   font-family: var(--font-mono);
   font-size: 13px;
   user-select: text;
+}
+
+/* La barra delle azioni, in fondo alla finestra e ferma: sotto l'area che
+   scorre, col respiro della pila di sempre. */
+.pairing__bar {
+  flex: none;
+  padding: 0 30px 22px;
+}
+
+.pairing__bar--confirm {
+  padding: 0 30px 30px;
 }
 
 .pairing__actions {
@@ -2298,23 +2365,26 @@ body[data-window="popover"] {
 
 /* --- finestra di benvenuto (466×558, DA5) ---------------------------------- */
 
+/* In ogni passo il pulsante principale sta in un piè fisso in fondo alla
+   finestra e il contenuto scorre sopra (`.scrollArea`); nel terzo passo
+   scorre il pairing, che ha le sue azioni in una barra sua. */
 .welcome {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
+  height: 100%;
+  overflow: hidden;
   background: var(--color-surface);
 }
 
-.welcome__body {
+.welcome__fixed {
   display: flex;
   flex: 1;
   flex-direction: column;
-  padding: 28px 30px 22px;
+  min-height: 0;
 }
 
-.welcome__body--center {
-  align-items: center;
-  text-align: center;
+.welcome__page {
+  padding: 28px 30px 22px;
 }
 
 .welcome__mascot {
@@ -2342,7 +2412,7 @@ body[data-window="popover"] {
   line-height: 1.5;
 }
 
-.welcome__body--center .welcome__lead {
+.welcome__page .welcome__lead {
   max-width: 330px;
 }
 
@@ -2375,8 +2445,22 @@ body[data-window="popover"] {
   align-items: center;
   gap: 14px;
   width: 100%;
-  margin-top: auto;
-  padding-top: 16px;
+  padding: 16px 30px 18px;
+}
+
+/* Il terzo passo ha soltanto «Skip for now»: meno aria. */
+.welcome__footer--pairing {
+  gap: 12px;
+  padding: 10px 30px 18px;
+}
+
+/* La riga sotto «Continue» che dice cosa manca. */
+.welcome__missing {
+  margin: -8px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
 }
 
 .welcome__footer--pairing {
@@ -2537,21 +2621,34 @@ body[data-window="popover"] {
 
 /* Il pairing dentro il terzo passo è più stretto: la finestra ha anche il
    titolo e «Skip for now» — e il codice è più piccolo, come nella bozza. */
-.welcome > .pairing {
+.welcome__fixed > .pairing {
   flex: 1;
   min-height: 0;
 }
 
-.welcome > .pairing .pairing__stack {
+.welcome .pairing__stack {
   gap: 14px;
   padding: 20px 30px 8px;
 }
 
-.welcome > .pairing .pairing__qr {
+.welcome .pairing__stack--confirm {
+  gap: 14px;
+  padding: 20px 30px 8px;
+}
+
+.welcome .pairing__bar {
+  padding: 0 30px 8px;
+}
+
+.welcome .pairing__bar--confirm {
+  padding: 0 30px 8px;
+}
+
+.welcome .pairing__qr {
   padding: 12px;
 }
 
-.welcome > .pairing .pairing__qr img {
+.welcome .pairing__qr img {
   width: 200px;
   height: 200px;
 }

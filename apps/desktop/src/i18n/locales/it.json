@@ -588,7 +588,8 @@
       "attempts": "Troppi codici errati",
       "linkLost": "Il telefono si è disconnesso",
       "internal": "Il daemon non ha potuto completare l'associazione"
-    }
+    },
+    "region": "Associa un telefono"
   },
   "notifications": {
     "daemonStopped": {
@@ -851,12 +852,19 @@
         "failed_other": "{{names}} non si sono collegati. Completali dalla pagina Agenti.",
         "openAgents": "Apri Agenti"
       },
-      "continue": "Continua"
+      "continue": "Continua",
+      "missing": "Prima di continuare: {{steps}}.",
+      "missingSteps": {
+        "notifications": "consenti le notifiche",
+        "daemon": "avvia il daemon",
+        "waiting": "aspetta il daemon"
+      }
     },
     "pairing": {
       "title": "Associa il telefono",
       "intro": "Apri Totum sul telefono e scansiona questo codice.",
       "skip": "Salta per ora"
-    }
+    },
+    "region": "Benvenuto"
   }
 }

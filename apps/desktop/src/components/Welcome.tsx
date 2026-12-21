@@ -3,8 +3,17 @@
 // e agenti — e il telefono, col pairing di DA3 dentro la finestra. Mostra
 // soltanto ciò che dicono il processo e i comandi: la riga del daemon segue la
 // vista, quella degli agenti il rilevamento e l'avanzamento, e una riga che
-// non riesce lo dice senza fermare il resto. Le scelte si applicano con
-// «Continue»; il terzo passo è il pairing, con «Skip for now».
+// non riesce lo dice senza fermare il resto.
+//
+// In ogni passo il pulsante principale sta in un piè fisso in fondo alla
+// finestra e il contenuto scorre sopra ([`ScrollArea`]): la sfumatura in fondo
+// dice quando c'è contenuto che l'utente non ha ancora visto, e non è un
+// motivo per spegnere il pulsante. «Continue» è spento finché nella pagina
+// restano passi obbligatori — le notifiche, perché l'utente abbia risposto al
+// sistema, e il daemon in esecuzione — e la riga sotto il pulsante dice cosa
+// manca; l'avvio al login e gli agenti sono scelte dell'utente e non lo
+// spengono mai. Le scelte si applicano con «Continue»; il terzo passo è il
+// pairing, con «Skip for now».
 
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -17,18 +26,10 @@ import type { NotificationPermission } from "../notifications/types";
 import { selectableLanguage } from "../settings/format";
 import type { Language, SettingsView } from "../settings/types";
 import { AutostartNotes } from "./AutostartNotes";
-import { PermissionControl } from "./PermissionControl";
-import {
-  AgentsIcon,
-  BellIcon,
-  CheckIcon,
-  Mascot,
-  PowerIcon,
-  PulseIcon,
-  StatusDot,
-  WarningIcon,
-} from "./Icons";
+import { AgentsIcon, BellIcon, CheckIcon, Mascot, PowerIcon, PulseIcon, StatusDot, WarningIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
+import { PermissionControl } from "./PermissionControl";
+import { ScrollArea } from "./ScrollArea";
 import { Switch } from "./Switch";
 import { stateLabel } from "./status";
 
@@ -41,6 +42,9 @@ export type AgentProgress = {
   done: AgentId[];
   failed: AgentId[];
 };
+
+/** Un passo obbligatorio del secondo passo che non è ancora fatto. */
+export type Missing = "notifications" | "daemon" | "waiting";
 
 /** Il secondo passo, «Set up this computer». */
 export type SetupProps = {
@@ -101,61 +105,76 @@ export function Welcome({
 }: WelcomeProps) {
   const { t } = useTranslation();
 
-  let body: ReactNode;
+  let page: ReactNode;
+  let footer: ReactNode;
+  let scrolled = true;
   if (step === 1) {
-    body = (
-      <main className="welcome__body welcome__body--center">
+    page = (
+      <>
         <Mascot className="welcome__mascot" />
         <h1 className="welcome__tagline">{t("popover.tagline")}</h1>
         <p className="welcome__lead">{t("welcome.intro")}</p>
-        <div className="welcome__footer">
-          <button
-            type="button"
-            className="button button--primary welcome__primary"
-            onClick={onGetStarted}
+      </>
+    );
+    footer = (
+      <>
+        <button
+          type="button"
+          className="button button--primary welcome__primary"
+          onClick={onGetStarted}
+        >
+          {t("welcome.getStarted")}
+        </button>
+        <label className="welcome__language">
+          <span>{t("settings.language.label")}</span>
+          <select
+            className="select welcome__select"
+            value={selectableLanguage(settings)}
+            onChange={(event) => onLanguage(event.target.value as InstalledLanguage)}
           >
-            {t("welcome.getStarted")}
-          </button>
-          <label className="welcome__language">
-            <span>{t("settings.language.label")}</span>
-            <select
-              className="select welcome__select"
-              value={selectableLanguage(settings)}
-              onChange={(event) => onLanguage(event.target.value as InstalledLanguage)}
-            >
-              {INSTALLED.map((code) => (
-                <option key={code} value={code}>
-                  {t(`settings.language.names.${code}`)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Dots step={1} />
-        </div>
-      </main>
+            {INSTALLED.map((code) => (
+              <option key={code} value={code}>
+                {t(`settings.language.names.${code}`)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Dots step={1} />
+      </>
     );
   } else if (step === 2) {
-    body = (
-      <main className="welcome__body">
+    page = (
+      <>
         <h1 className="welcome__title">{t("welcome.setup.title")}</h1>
         <p className="welcome__lead welcome__lead--start">{t("welcome.setup.intro")}</p>
         {setup !== undefined && <Setup {...setup} />}
-      </main>
+      </>
     );
+    footer =
+      setup !== undefined ? (
+        <Continue {...setup} />
+      ) : (
+        <Dots step={2} />
+      );
   } else {
-    body = (
+    // Il terzo passo non scorre da sé: scorre il pairing, che ha le sue
+    // azioni in una barra sua, fissa sopra il piè.
+    scrolled = false;
+    page = (
       <>
         <header className="welcome__head">
           <h1 className="welcome__title">{t("welcome.pairing.title")}</h1>
           <p className="welcome__lead">{t("welcome.pairing.intro")}</p>
         </header>
         {pairing}
-        <div className="welcome__footer welcome__footer--pairing">
-          <button type="button" className="welcome__skip" onClick={onSkip}>
-            {t("welcome.pairing.skip")}
-          </button>
-          <Dots step={3} />
-        </div>
+      </>
+    );
+    footer = (
+      <>
+        <button type="button" className="welcome__skip" onClick={onSkip}>
+          {t("welcome.pairing.skip")}
+        </button>
+        <Dots step={3} />
       </>
     );
   }
@@ -163,9 +182,63 @@ export function Welcome({
   return (
     <>
       <div className="welcome" inert={dialog !== null}>
-        {body}
+        {scrolled ? (
+          <ScrollArea className="welcome__page" center={step === 1} label={t("welcome.region")}>
+            {page}
+          </ScrollArea>
+        ) : (
+          <div className="welcome__fixed">{page}</div>
+        )}
+        <footer className={`welcome__footer${step === 3 ? " welcome__footer--pairing" : ""}`}>
+          {footer}
+        </footer>
       </div>
       {dialog}
+    </>
+  );
+}
+
+/** I passi obbligatori del secondo passo che non sono ancora fatti, nell'ordine
+ * in cui la pagina li mostra. Le notifiche sono fatte quando l'utente ha
+ * risposto al sistema — concesse o negate: una scelta è una scelta — o dove
+ * non si possono chiedere; il daemon quando è in esecuzione. */
+export function missingSteps(setup: SetupProps): Missing[] {
+  const missing: Missing[] = [];
+  if (setup.permission === null || setup.permission === "notDetermined") {
+    missing.push("notifications");
+  }
+  const state = setup.daemon?.state;
+  if (state !== "running") {
+    missing.push(state === "starting" || state === "stopping" ? "waiting" : "daemon");
+  }
+  return missing;
+}
+
+/** «Continue» con la riga di ciò che manca: spento finché c'è un passo
+ * obbligatorio da fare o mentre applica le scelte; la riga nomina i passi. */
+function Continue(props: SetupProps) {
+  const { t } = useTranslation();
+  const missing = missingSteps(props);
+  const blocked = props.busy || missing.length > 0;
+  return (
+    <>
+      <button
+        type="button"
+        className="button button--primary welcome__primary"
+        disabled={blocked}
+        aria-describedby={missing.length > 0 ? "welcome-missing" : undefined}
+        onClick={props.onContinue}
+      >
+        {t("welcome.setup.continue")}
+      </button>
+      {missing.length > 0 && (
+        <p className="welcome__missing" id="welcome-missing">
+          {t("welcome.setup.missing", {
+            steps: missing.map((step) => t(`welcome.setup.missingSteps.${step}`)).join(" · "),
+          })}
+        </p>
+      )}
+      <Dots step={2} />
     </>
   );
 }
@@ -193,7 +266,7 @@ function Setup(props: SetupProps) {
       {props.error !== null && <ErrorNotice error={props.error} />}
       <div className="setup">
         {/* Il permesso nei suoi quattro stati (DA7e), con la via per
-            riaccenderlo quando è negato. */}
+            riaccenerlo quando è negato. */}
         <SetupRow
           icon={<BellIcon />}
           label={t("notificationPermission.label")}
@@ -257,17 +330,6 @@ function Setup(props: SetupProps) {
             />
           </SetupRow>
         )}
-      </div>
-      <div className="welcome__footer">
-        <button
-          type="button"
-          className="button button--primary welcome__primary"
-          disabled={props.busy}
-          onClick={props.onContinue}
-        >
-          {t("welcome.setup.continue")}
-        </button>
-        <Dots step={2} />
       </div>
     </>
   );

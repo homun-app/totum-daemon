@@ -588,7 +588,8 @@
       "attempts": "Too many wrong codes",
       "linkLost": "The phone disconnected",
       "internal": "The daemon could not complete the pairing"
-    }
+    },
+    "region": "Pair a phone"
   },
   "notifications": {
     "daemonStopped": {
@@ -851,12 +852,19 @@
         "failed_other": "{{names}} didn't connect. Finish them from the Agents page.",
         "openAgents": "Open Agents"
       },
-      "continue": "Continue"
+      "continue": "Continue",
+      "missing": "Before you continue: {{steps}}.",
+      "missingSteps": {
+        "notifications": "allow notifications",
+        "daemon": "start the daemon",
+        "waiting": "wait for the daemon"
+      }
     },
     "pairing": {
       "title": "Pair your phone",
       "intro": "Open Totum on your phone and scan this code.",
       "skip": "Skip for now"
-    }
+    },
+    "region": "Welcome"
   }
 }
