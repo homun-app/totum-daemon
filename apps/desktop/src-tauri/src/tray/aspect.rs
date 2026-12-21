@@ -3,7 +3,7 @@
 //!
 //! - **normale**: l'icona dell'applicazione;
 //! - **attesa**: sessioni in `approval` o `input`, oppure un telefono che
-//!   aspetta la conferma del pairing — un puntino ambra `#D97757` in alto a
+//!   aspetta la conferma del pairing — un puntino ambra `#CB7A00` in alto a
 //!   destra;
 //! - **fermo**: la stessa icona al 40% di opacità.
 //!
@@ -28,8 +28,11 @@ pub enum Aspect {
 /// Opacità dell'icona col daemon fermo.
 pub const STOPPED_OPACITY: f32 = 0.4;
 
-/// Il puntino ambra di ciò che aspetta l'utente.
-pub const AMBER: [u8; 3] = [0xd9, 0x77, 0x57];
+/// Il puntino ambra di ciò che aspetta l'utente: `--signal-amber` del sito
+/// (`oklch(65% .16 70)`), lo stesso che il tema chiaro dà a ciò che attende
+/// l'utente. Si vede sulla barra chiara — 3,3:1 sul bianco — e su quella
+/// scura, e lo stencil scuro lo stacca da tutte e due.
+pub const AMBER: [u8; 3] = [0xcb, 0x7a, 0x00];
 
 /// Il contorno dell'adesivo e l'anello del puntino.
 const DARK: [u8; 3] = [0x1a, 0x1a, 0x1a];
@@ -274,11 +277,13 @@ mod tests {
 
     #[test]
     fn the_badge_is_an_amber_dot_with_a_dark_ring_in_the_top_right_corner() {
-        assert_eq!(AMBER, [0xd9, 0x77, 0x57]);
+        // L'ambra è il `--signal-amber` del sito, lo stesso del tema chiaro
+        // (`scripts/theme.test.mjs` legge il token dal foglio di stile).
+        assert_eq!(AMBER, [0xcb, 0x7a, 0x00]);
         let badge = with_badge(&image(None), SIZE, SIZE);
         assert_eq!(badge.len(), (SIZE * SIZE * 4) as usize);
         // Il centro del puntino è ambra e pieno.
-        assert_eq!(pixel(&badge, 36, 7), [0xd9, 0x77, 0x57, 255]);
+        assert_eq!(pixel(&badge, 36, 7), [0xcb, 0x7a, 0x00, 255]);
         // L'anello attorno è scuro, e il puntino lo copre dove c'è.
         assert_eq!(pixel(&badge, 30, 7), [0x1a, 0x1a, 0x1a, 255]);
         // Lontano dal puntino l'immagine resta com'era.
@@ -288,7 +293,7 @@ mod tests {
         // l'immagine data non cambia.
         let white = vec![255; (SIZE * SIZE * 4) as usize];
         let badge = with_badge(&white, SIZE, SIZE);
-        assert_eq!(pixel(&badge, 36, 7), [0xd9, 0x77, 0x57, 255]);
+        assert_eq!(pixel(&badge, 36, 7), [0xcb, 0x7a, 0x00, 255]);
         assert_eq!(pixel(&badge, 22, 22), [255, 255, 255, 255]);
         assert_eq!(pixel(&badge, 30, 7), [0x1a, 0x1a, 0x1a, 255]);
         assert!(white.iter().all(|byte| *byte == 255));
