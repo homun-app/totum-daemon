@@ -11,6 +11,13 @@
 // finché l'utente non cambia qualcosa. Il terzo passo è il pairing di DA3:
 // «Skip for now» e l'associazione riuscita concludono il primo avvio nel
 // processo, che scrive `onboarding` e chiude la finestra.
+//
+// Nel terzo passo, col canale del telefono spento, il riquadro lo accende con
+// un clic (`useChannel`): il percorso delle impostazioni di DA4 — il daemon
+// fermato, `channel.json` scritto sotto lock, il daemon riavviato — senza
+// un'altra conferma, e il pairing parte da solo appena il canale è acceso. La
+// porta di rete si apre soltanto quando l'utente lo chiede da qui: mai
+// all'avvio.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
@@ -21,7 +28,6 @@ import { changeAutostart, fetchAutostart, openLoginItems } from "./autostart/api
 import { connectable, joinNames } from "./autostart/format";
 import type { AutostartView } from "./autostart/types";
 import { ExactChanges } from "./components/AgentDialog";
-import { ChannelDialog } from "./components/ChannelDialog";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Pairing } from "./components/Pairing";
 import {
@@ -41,8 +47,9 @@ import {
 } from "./notifications/api";
 import type { NotificationPermission } from "./notifications/types";
 import { showPage } from "./navigation";
+import { useChannel, type ChannelTurning } from "./pairing/useChannel";
 import { usePairing } from "./pairing/usePairing";
-import { finishOnboarding, setChannel } from "./settings/api";
+import { finishOnboarding } from "./settings/api";
 import { updateSettings, useSettings } from "./settings/useSettings";
 
 /** Ogni volta che il processo mostra la finestra il benvenuto ricomincia dal
@@ -96,10 +103,9 @@ function WelcomeFlow() {
   const [error, setError] = useState<CommandError | null>(null);
   const [exact, setExact] = useState(false);
   const started = useRef(false);
-  // Il canale del telefono, nel terzo passo: la conferma, l'attesa e l'errore.
-  const [confirming, setConfirming] = useState(false);
-  const [channelBusy, setChannelBusy] = useState(false);
-  const [channelError, setChannelError] = useState<CommandError | null>(null);
+  // Il canale del telefono, nel terzo passo: l'attesa e l'errore di chi lo
+  // accende dal riquadro.
+  const channel = useChannel();
 
   const failed = useCallback((failure: unknown) => setError(toCommandError(failure)), []);
 
@@ -228,37 +234,11 @@ function WelcomeFlow() {
   // scrive `onboarding` e chiude la finestra.
   const finish = useCallback(() => void finishOnboarding().catch(failed), [failed]);
 
-  // Il canale del telefono si accende col percorso delle impostazioni: la
-  // conferma, poi il daemon fermato, il canale acceso e il riavvio. Il
-  // pairing parte da solo appena il canale risulta acceso.
-  const turnOn = async () => {
-    setConfirming(false);
-    setChannelBusy(true);
-    setChannelError(null);
-    try {
-      await setChannel(true);
-    } catch (failure: unknown) {
-      setChannelError(toCommandError(failure));
-    } finally {
-      setChannelBusy(false);
-    }
-  };
-
   const candidates = connectable(agents);
-  let dialog = null;
-  if (step === 2 && exact) {
-    dialog = <ExactDialog candidates={candidates} onClose={() => setExact(false)} />;
-  } else if (step === 3 && confirming) {
-    dialog = (
-      <ChannelDialog
-        enabled
-        running={daemon.view?.state === "running"}
-        busy={channelBusy}
-        onCancel={() => setConfirming(false)}
-        onConfirm={() => void turnOn()}
-      />
-    );
-  }
+  // Un dialogo modale è aperto: il passo dice quale.
+  const dialog = step === 2 && exact ? (
+    <ExactDialog candidates={candidates} onClose={() => setExact(false)} />
+  ) : null;
 
   const setup: WelcomeProps["setup"] = {
     daemon: daemon.view,
@@ -295,12 +275,8 @@ function WelcomeFlow() {
       pairing={
         step === 3 ? (
           <PairingStep
-            channelBusy={channelBusy}
-            channelError={channelError}
-            onEnableChannel={() => {
-              setChannelError(null);
-              setConfirming(true);
-            }}
+            channel={channel}
+            onStart={() => void daemon.start()}
             onFinish={finish}
             onError={failed}
           />
@@ -339,19 +315,17 @@ function ExactDialog({ candidates, onClose }: { candidates: AgentRow[]; onClose:
 }
 
 /** Il terzo passo: il pairing di DA3 dentro la finestra. Col canale spento il
- * riquadro offre il pulsante che accende l'ascolto — la conferma e il cambio
+ * riquadro offre il pulsante che accende l'ascolto — il cambio e il suo errore
  * stanno in chi lo mostra — e non c'è «Close»: la finestra ha «Skip for now».
  */
 function PairingStep({
-  channelBusy,
-  channelError,
-  onEnableChannel,
+  channel,
+  onStart,
   onFinish,
   onError,
 }: {
-  channelBusy: boolean;
-  channelError: CommandError | null;
-  onEnableChannel: () => void;
+  channel: ChannelTurning;
+  onStart: () => void;
   onFinish: () => void;
   onError: (error: unknown) => void;
 }) {
@@ -365,7 +339,7 @@ function PairingStep({
       opened={pairing.opened}
       status={pairing.status}
       busy={pairing.busy}
-      error={channelError ?? pairing.error}
+      error={pairing.error}
       now={pairing.now}
       totalMs={pairing.totalMs}
       onAccept={pairing.accept}
@@ -373,8 +347,10 @@ function PairingStep({
       onNewCode={pairing.newCode}
       onClose={onFinish}
       onOpenConnections={openConnectionsThenFinish}
-      onEnableChannel={onEnableChannel}
-      channelBusy={channelBusy}
+      onEnableChannel={channel.turnOn}
+      channelBusy={channel.busy}
+      channelError={channel.error}
+      onStart={onStart}
       closable={false}
       compact
     />

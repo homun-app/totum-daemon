@@ -3,42 +3,66 @@
    effettivo con `data-theme`, quello scelto oppure quello di sistema, così i
    colori si leggono da un solo posto. Prima che le preferenze arrivino dal
    processo valgono i colori chiari e `color-scheme` segue il sistema.
-   Chiaro (dalla specifica di DA2): fondo #F2F2F2, testo #1a1a1a, accento
-   #D97757 per ciò che aspetta l'utente. Scuro (dalla bozza): fondi quasi
-   neri, testo chiaro, accento della marca lime e ambra per ciò che aspetta. */
+
+   I colori del marchio e i neutri del tema chiaro sono quelli del sito
+   (homun.app/totum), letti dal suo foglio di stile il 21 dicembre 2026 e
+   misurati da `scripts/theme.test.mjs`: `--brand-totum-bright` è il lime della
+   mascotte e dei pulsanti primari, con l'inchiostro scuro sopra — il bianco
+   sul lime è 1,25:1 —; `--brand-totum` è il verde che su un fondo chiaro si
+   legge: i collegamenti, i glifi e le linee dell'accento; `--signal-amber` è
+   ciò che aspetta l'utente e `--destructive` il rosso. Il tema chiaro ha il
+   contrasto AA (4,5:1) per ogni testo su ogni superficie. Scuro (dalla
+   bozza, come l'app del telefono): fondi quasi neri, testo chiaro, accento
+   della marca lime e ambra per ciò che aspetta. */
 
 :root {
   color-scheme: light dark;
 
-  --color-background: #f2f2f2;
-  --color-sidebar: #e9e9e9;
+  /* Il marchio e i segnali, dal sito. */
+  --brand-totum-bright: oklch(91% 0.22 124);
+  --brand-totum: oklch(50% 0.145 124);
+  --signal-amber: oklch(65% 0.16 70);
+  --destructive: oklch(56% 0.2 24);
+  /* I neutri del sito: superfici calde, inchiostro freddo. */
+  --site-foreground: oklch(19% 0.018 264);
+  --site-muted-foreground: oklch(47% 0.018 264);
+  --site-ink: oklch(29% 0.02 264);
+  --site-surface-1: oklch(97.2% 0.005 90);
+  --site-surface-2: oklch(94.8% 0.006 90);
+  --site-surface-3: oklch(91.8% 0.008 90);
+
+  --color-background: var(--site-surface-1);
+  --color-sidebar: var(--site-surface-3);
   --color-surface: #ffffff;
-  --color-surface-hover: #ececec;
-  --color-active: #e2e2e2;
-  --color-text: #1a1a1a;
-  --color-text-secondary: #5f5f5f;
-  --color-text-muted: #858585;
-  --color-border: rgba(0, 0, 0, 0.08);
-  --color-border-strong: rgba(0, 0, 0, 0.12);
+  --color-surface-hover: var(--site-surface-2);
+  --color-active: oklch(89% 0.008 90);
+  --color-text: var(--site-foreground);
+  --color-text-secondary: oklch(40% 0.018 264);
+  --color-text-muted: var(--site-muted-foreground);
+  --color-border: oklch(29% 0.02 264 / 0.11);
+  --color-border-strong: oklch(29% 0.02 264 / 0.19);
 
-  /* La marca: mascotte e pulsante primario. */
-  --color-accent: #d97757;
-  --color-on-accent: #1a1a1a;
-  /* Ciò che aspetta l'utente: approvazioni e domande. */
-  --color-attention: #d97757;
-  --color-attention-text: #b4532f;
-  --color-attention-soft: rgba(217, 119, 87, 0.12);
+  /* La marca: mascotte e pulsante primario, con l'inchiostro sopra. */
+  --color-accent: var(--brand-totum-bright);
+  --color-on-accent: var(--site-foreground);
+  /* Ciò che aspetta l'utente: approvazioni e domande — l'ambra per il segno,
+     un ambra più scuro per il testo, che sul fondo chiaro si deve leggere. */
+  --color-attention: var(--signal-amber);
+  --color-attention-text: oklch(50% 0.16 70);
+  --color-attention-soft: oklch(65% 0.16 70 / 0.12);
 
-  --color-running: #1f8a4c;
+  --color-running: oklch(48% 0.12 150);
   --color-question: #2563eb;
-  --color-error: #c8362b;
-  --color-idle: #858585;
-  --color-danger: #b5453a;
-  --color-danger-border: rgba(181, 69, 58, 0.4);
+  /* Il rosso dei testi è il destructive del sito, un passo più scuro: sul
+     bianco e dentro le sue tinte deve leggersi (AA). */
+  --color-error: oklch(52% 0.19 24);
+  --color-idle: var(--site-muted-foreground);
+  --color-danger: oklch(52% 0.19 24);
+  --color-danger-border: oklch(56% 0.2 24 / 0.4);
   /* Il riquadro di un guasto (DA6): il rosso, appena accennato. */
-  --color-error-soft: rgba(200, 54, 43, 0.12);
+  --color-error-soft: oklch(56% 0.2 24 / 0.12);
   /* La pillola di ciò che è collegato (DA7c): il verde, appena accennato. */
-  --color-running-soft: rgba(31, 138, 76, 0.12);
+  --color-running-soft: oklch(48% 0.12 150 / 0.12);
   /* Il velo sotto un dialogo modale. */
   --color-backdrop: rgba(0, 0, 0, 0.32);
 
@@ -47,26 +71,30 @@
   --color-switch-knob: #ffffff;
 
   --tile-1: #e4e4e4;
+  /* Il colore fisso di Claude Code: è il suo, di Anthropic, non un accento
+     di Totum — e per questo il solo arancio che resta nel foglio. */
+  --agent-claude-code: #d97757;
+  --agent-zcode: #494842;
 
-  /* I testi dell'accento — i collegamenti, le didascalie in rilievo — e le
-     tinte appena accennate (dalla bozza). */
-  --color-accent-text: #b4532f;
-  --color-accent-soft: rgba(217, 119, 87, 0.1);
+  /* I testi dell'accento — i collegamenti, i glifi e le linee dell'accento su
+     un fondo — e le tinte appena accennate (dalla bozza). */
+  --color-accent-text: var(--brand-totum);
+  --color-accent-soft: oklch(91% 0.22 124 / 0.1);
   /* Il rosso pieno della revoca e della disinstallazione, e il bordo dell'avviso. */
-  --color-danger-fill: #c8362b;
-  --color-danger-soft: rgba(181, 69, 58, 0.16);
-  --color-error-border: rgba(200, 54, 43, 0.35);
-  --color-attention-border: rgba(217, 119, 87, 0.35);
+  --color-danger-fill: var(--destructive);
+  --color-danger-soft: oklch(56% 0.2 24 / 0.16);
+  --color-error-border: oklch(56% 0.2 24 / 0.35);
+  --color-attention-border: oklch(65% 0.16 70 / 0.35);
   /* La superficie rialzata: popover, fogli e dialoghi, un gradino sopra le
      schede, col suo filetto. */
   --color-raised: #ffffff;
-  --color-raised-border: rgba(0, 0, 0, 0.1);
+  --color-raised-border: oklch(29% 0.02 264 / 0.11);
   --color-raised-shadow: rgba(0, 0, 0, 0.28);
   /* Il testo fra il primario e il secondario: le voci della barra laterale, le
      impronte, i corpi dei dialoghi. */
-  --color-text-high: #404040;
+  --color-text-high: oklch(33% 0.018 264);
   /* Il filetto interno: fra le righe di una tabella e di una scheda. */
-  --color-divider: rgba(0, 0, 0, 0.06);
+  --color-divider: oklch(29% 0.02 264 / 0.06);
 
   --font-family: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   /* Il monospazio della bozza (AD-068): impronte, codici, ora e percorsi, nei
@@ -81,7 +109,9 @@
   color-scheme: light;
 }
 
-/* Il tema effettivo scritto dalla webview (DA4). */
+/* Il tema effettivo scritto dalla webview (DA4). È quello della bozza: lime
+   della marca su fondi quasi neri, come l'app del telefono; i token del sito
+   restano letti dal blocco di sopra. */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
@@ -323,8 +353,8 @@ body {
 }
 
 .tile--0 {
-  background: #d97757;
-  color: #1a1a1a;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
 }
 
 .tile--1 {
@@ -350,12 +380,12 @@ body {
 /* Un agente che Totum sa collegare ha il suo colore fisso, lo stesso della
    pagina Agents, anche dove le piastrelle seguono il nome dell'adapter. */
 .tile[data-agent="claude-code"] {
-  background: #d97757;
+  background: var(--agent-claude-code);
   color: #1a1a1a;
 }
 
 .tile[data-agent="zcode"] {
-  background: #494842;
+  background: var(--agent-zcode);
   color: #fff;
 }
 
@@ -1571,7 +1601,7 @@ body[data-window="popover"] {
 }
 
 .agentRow--connectable {
-  border-color: var(--color-accent);
+  border-color: var(--color-accent-text);
 }
 
 .agentRow__text {
@@ -1699,12 +1729,12 @@ body[data-window="popover"] {
 }
 
 .agentTile[data-agent="claude-code"] {
-  background: #d97757;
+  background: var(--agent-claude-code);
 }
 
 /* ZCode: il grigio scuro della bozza, con l'iniziale bianca. */
 .agentTile[data-agent="zcode"] {
-  background: #494842;
+  background: var(--agent-zcode);
   color: #fff;
 }
 
@@ -1931,41 +1961,102 @@ body[data-window="popover"] {
   color: var(--color-attention-text);
 }
 
+/* --- il contenuto che scorre sopra un piè fisso --------------------------- */
+
+/* La finestra non scorre: scorre questa parte, e sotto di lei le azioni
+   restano ferme. Quando sotto il bordo c'è contenuto che l'utente non ha
+   ancora visto lo dice una sfumatura in fondo — e una in cima quando c'è
+   contenuto già scorso: le accende `useEdges`, dalle misure. Il contenuto
+   breve riempie lo spazio — così `center` lo tiene in mezzo — e quando è
+   più alto della finestra non si restringe: si scorre. */
+.scrollArea {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.scrollArea__page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.scrollArea__content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.scrollArea__content--center {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.scrollArea__fade {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 28px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.scrollArea__fade--below {
+  bottom: 0;
+  background: linear-gradient(to bottom, transparent, var(--color-surface));
+}
+
+.scrollArea__fade--above {
+  top: 0;
+  background: linear-gradient(to top, transparent, var(--color-surface));
+}
+
+.scrollArea--more .scrollArea__fade--below {
+  opacity: 1;
+}
+
+.scrollArea--before .scrollArea__fade--above {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrollArea__fade {
+    transition: none;
+  }
+}
+
 /* --- finestra di pairing (466×598) ---------------------------------------- */
 
 /* Le finestre piccole — pairing e benvenuto — hanno il fondo delle schede,
-   come nella bozza; i riquadri dentro tornano al fondo di sempre. */
+   come nella bozza; i riquadri dentro tornano al fondo di sempre. Il
+   contenuto scorre sopra e le azioni stanno in una barra in fondo, ferma. */
 .pairing {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
-  overflow-y: auto;
+  height: 100%;
+  overflow: hidden;
   background: var(--color-surface);
 }
 
 .pairing__stack {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
   gap: 18px;
   padding: 26px 30px;
 }
 
-/* La conferma locale: più aria attorno, come nella bozza, e le due decisioni
-   in fondo alla finestra. */
+/* La conferma locale ha più aria attorno, come nella bozza. */
 .pairing__stack--confirm {
   gap: 22px;
   padding: 30px;
 }
 
-.pairing__stack--confirm .pairing__actions {
-  margin-top: auto;
-}
-
-.pairing__stack--center {
-  align-items: center;
-  justify-content: center;
-  text-align: center;
+/* Un riquadro in un contenuto centrato prende tutta la larghezza. */
+.pairing__stack--center > .pairing__box {
+  align-self: stretch;
 }
 
 .pairing__title {
@@ -2036,7 +2127,7 @@ body[data-window="popover"] {
 }
 
 .pairing__ring {
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .pairing__manual {
@@ -2070,7 +2161,7 @@ body[data-window="popover"] {
   height: 52px;
   border-radius: 14px;
   background: var(--color-active);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .pairing__tile .icon {
@@ -2110,11 +2201,6 @@ body[data-window="popover"] {
   color: var(--color-text-muted);
 }
 
-/* Il riquadro del canale spento sta da solo nella finestra: lo centra. */
-.pairing > .pairing__box {
-  margin-block: auto;
-}
-
 .pairing__verify {
   font-family: var(--font-mono);
   font-size: 44px;
@@ -2133,6 +2219,41 @@ body[data-window="popover"] {
   font-family: var(--font-mono);
   font-size: 13px;
   user-select: text;
+}
+
+/* La barra delle azioni, in fondo alla finestra e ferma: sotto l'area che
+   scorre, col respiro della pila di sempre. */
+.pairing__bar {
+  flex: none;
+  padding: 0 30px 22px;
+}
+
+.pairing__bar--confirm {
+  padding: 0 30px 30px;
+}
+
+/* L'errore di chi non è riuscito ad accendere il canale sta nel riquadro,
+   col dettaglio tecnico sotto; l'avanzamento è una riga col punto. */
+.pairing__error {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pairing__errorDetail {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pairing__progress {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
 .pairing__actions {
@@ -2268,23 +2389,26 @@ body[data-window="popover"] {
 
 /* --- finestra di benvenuto (466×558, DA5) ---------------------------------- */
 
+/* In ogni passo il pulsante principale sta in un piè fisso in fondo alla
+   finestra e il contenuto scorre sopra (`.scrollArea`); nel terzo passo
+   scorre il pairing, che ha le sue azioni in una barra sua. */
 .welcome {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
+  height: 100%;
+  overflow: hidden;
   background: var(--color-surface);
 }
 
-.welcome__body {
+.welcome__fixed {
   display: flex;
   flex: 1;
   flex-direction: column;
-  padding: 28px 30px 22px;
+  min-height: 0;
 }
 
-.welcome__body--center {
-  align-items: center;
-  text-align: center;
+.welcome__page {
+  padding: 28px 30px 22px;
 }
 
 .welcome__mascot {
@@ -2312,7 +2436,7 @@ body[data-window="popover"] {
   line-height: 1.5;
 }
 
-.welcome__body--center .welcome__lead {
+.welcome__page .welcome__lead {
   max-width: 330px;
 }
 
@@ -2345,8 +2469,22 @@ body[data-window="popover"] {
   align-items: center;
   gap: 14px;
   width: 100%;
-  margin-top: auto;
-  padding-top: 16px;
+  padding: 16px 30px 18px;
+}
+
+/* Il terzo passo ha soltanto «Skip for now»: meno aria. */
+.welcome__footer--pairing {
+  gap: 12px;
+  padding: 10px 30px 18px;
+}
+
+/* La riga sotto «Continue» che dice cosa manca. */
+.welcome__missing {
+  margin: -8px 0 0;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
 }
 
 .welcome__footer--pairing {
@@ -2434,7 +2572,7 @@ body[data-window="popover"] {
   height: 34px;
   border-radius: 9px;
   background: var(--color-active);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .setup__text {
@@ -2507,21 +2645,34 @@ body[data-window="popover"] {
 
 /* Il pairing dentro il terzo passo è più stretto: la finestra ha anche il
    titolo e «Skip for now» — e il codice è più piccolo, come nella bozza. */
-.welcome > .pairing {
+.welcome__fixed > .pairing {
   flex: 1;
   min-height: 0;
 }
 
-.welcome > .pairing .pairing__stack {
+.welcome .pairing__stack {
   gap: 14px;
   padding: 20px 30px 8px;
 }
 
-.welcome > .pairing .pairing__qr {
+.welcome .pairing__stack--confirm {
+  gap: 14px;
+  padding: 20px 30px 8px;
+}
+
+.welcome .pairing__bar {
+  padding: 0 30px 8px;
+}
+
+.welcome .pairing__bar--confirm {
+  padding: 0 30px 8px;
+}
+
+.welcome .pairing__qr {
   padding: 12px;
 }
 
-.welcome > .pairing .pairing__qr img {
+.welcome .pairing__qr img {
   width: 200px;
   height: 200px;
 }
@@ -3141,7 +3292,7 @@ body[data-window="popover"] {
   display: grid;
   place-items: center;
   background: var(--color-active);
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .newCard__tile .icon {
@@ -3219,7 +3370,7 @@ body[data-window="popover"] {
 
 .notes__mark {
   flex: none;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 /* La nota dal bordo tratteggiato: niente si accende da solo. */
@@ -3336,7 +3487,7 @@ body[data-window="popover"] {
 .updateBanner .icon {
   width: 14px;
   height: 14px;
-  color: var(--color-accent);
+  color: var(--color-accent-text);
 }
 
 .updateBanner__text {

@@ -3,13 +3,16 @@
 //
 // Il pairing si apre da qui, una volta per richiesta: quando il daemon è in
 // esecuzione col canale del telefono acceso; lo stato segue dal thread che la
-// osserva (`usePairing`). Chiudere la finestra — anche con Escape — lo dice al
-// processo, che decide se il rifiuto è dovuto.
+// osserva (`usePairing`). Col canale spento la finestra lo accende da sé, con
+// un clic (`useChannel`), e col daemon fermo lo avvia: nessun comando da
+// terminale. Chiudere la finestra — anche con Escape — lo dice al processo,
+// che decide se il rifiuto è dovuto.
 
 import { useCallback, useEffect, useState } from "react";
-import { openConnections, toCommandError } from "./daemon/api";
+import { startDaemon, openConnections, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { closePairing } from "./pairing/api";
+import { useChannel } from "./pairing/useChannel";
 import { usePairing } from "./pairing/usePairing";
 import { Pairing } from "./components/Pairing";
 import { useSettings } from "./settings/useSettings";
@@ -20,6 +23,9 @@ export function PairingWindow() {
   useSettings();
   const pairing = usePairing(true);
   const [commandError, setCommandError] = useState<CommandError | null>(null);
+  // Col canale del telefono spento la finestra lo accende da sé (DA4), con un
+  // clic; col daemon fermo lo avvia dallo stesso percorso del popover.
+  const channel = useChannel();
 
   // Escape chiude la finestra: in ascolto la lascia vivere sul daemon, in
   // conferma è «Decline», come il pulsante.
@@ -64,6 +70,10 @@ export function PairingWindow() {
       onNewCode={pairing.newCode}
       onClose={close}
       onOpenConnections={openConnectionsThenClose}
+      onEnableChannel={channel.turnOn}
+      channelBusy={channel.busy}
+      channelError={channel.error}
+      onStart={() => void startDaemon().catch((failure: unknown) => setCommandError(toCommandError(failure)))}
     />
   );
 }

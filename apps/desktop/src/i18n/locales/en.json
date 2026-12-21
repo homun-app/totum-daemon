@@ -510,9 +510,12 @@
     "channelOff": {
       "title": "The phone channel is off",
       "body": "Phones reach this computer through the TLS channel, which is off.",
-      "command": "To turn it on, stop the daemon, run this from the terminal, then start the daemon again:",
-      "commandLine": "totum channel enable --confirm",
-      "waiting": "Pairing starts by itself here as soon as the channel is on."
+      "waiting": "Pairing starts by itself here as soon as the channel is on.",
+      "turnOn": "Turn on phone channel",
+      "restart": "Turning it on restarts the daemon; phones reconnect on their own.",
+      "turningOn": "Turning on the phone channel…",
+      "stopping": "Stopping the daemon…",
+      "starting": "Starting the daemon…"
     },
     "scan": {
       "title": "Scan this code with Totum",
@@ -588,7 +591,8 @@
       "attempts": "Too many wrong codes",
       "linkLost": "The phone disconnected",
       "internal": "The daemon could not complete the pairing"
-    }
+    },
+    "region": "Pair a phone"
   },
   "notifications": {
     "daemonStopped": {
@@ -851,12 +855,19 @@
         "failed_other": "{{names}} didn't connect. Finish them from the Agents page.",
         "openAgents": "Open Agents"
       },
-      "continue": "Continue"
+      "continue": "Continue",
+      "missing": "Before you continue: {{steps}}.",
+      "missingSteps": {
+        "notifications": "allow notifications",
+        "daemon": "start the daemon",
+        "waiting": "wait for the daemon"
+      }
     },
     "pairing": {
       "title": "Pair your phone",
       "intro": "Open Totum on your phone and scan this code.",
       "skip": "Skip for now"
-    }
+    },
+    "region": "Welcome"
   }
 }

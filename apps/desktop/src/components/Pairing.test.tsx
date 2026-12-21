@@ -177,44 +177,86 @@ describe("prima dell'apertura", () => {
     expect(html).not.toContain("Scan this code");
   });
 
-  it("con il daemon fermo lo dice e non apre nulla", () => {
+  it("con il daemon fermo lo dice e non apre nulla; dove può, lo avvia da lì", () => {
     const html = gate(stopped);
 
     expect(html).toContain("Stopped");
     expect(html).toContain("Start the daemon to pair a phone. Pairing starts by itself as soon as it's running.");
     expect(html).not.toContain("Scan this code");
     expect(html).not.toContain("totum channel enable");
+    // Senza un modo per avviare il daemon la finestra lo dice e basta; con
+    // il modo — l'avvio di DA2 — il pulsante sta nella barra in fondo.
+    expect(html).not.toContain(">Start daemon</button>");
+    const withStart = gate(stopped, { onStart: noop });
+    expect(withStart).toContain(">Start daemon</button>");
+    expect(withStart.indexOf(">Start daemon</button>")).toBeGreaterThan(
+      withStart.indexOf("scrollArea__fade--below"),
+    );
   });
 
-  it("col canale spento mostra il comando e non lo accende da sola", () => {
-    const html = gate({ ...running(), channel: { state: "off" } });
-
-    expect(html).toContain("The phone channel is off");
-    expect(html).toContain("Phones reach this computer through the TLS channel, which is off.");
-    expect(html).toContain("totum channel enable --confirm");
-    expect(html).toContain("Pairing starts by itself here as soon as the channel is on.");
-    // Nessun pulsante che agisca sul daemon.
-    expect(html).not.toContain("<button");
-    expect(html).not.toContain("Scan this code");
-  });
-
-  it("con un modo per accendere il canale, il riquadro lo offre al posto del comando", () => {
+  it("col canale spento lo accende l'applicazione stessa, con un clic: nessun comando da terminale", () => {
     const off = { ...running(), channel: { state: "off" as const } };
     const html = gate(off, { onEnableChannel: noop });
 
-    // Nel benvenuto (DA5) il riquadro si chiama come nelle impostazioni e ha
-    // il pulsante del percorso di DA4, non il comando da terminale.
-    expect(html).toContain("Let phones connect over the network");
+    expect(html).toContain("The phone channel is off");
     expect(html).toContain("Phones reach this computer through the TLS channel, which is off.");
-    expect(html).toContain(">Turn on</button>");
+    // Il cambio riavvia il daemon: lo dice il riquadro, così un clic basta.
+    expect(html).toContain("Turning it on restarts the daemon; phones reconnect on their own.");
+    expect(html).toContain(">Turn on phone channel</button>");
     expect(html).toContain("Pairing starts by itself here as soon as the channel is on.");
-    expect(html).not.toContain("totum channel enable");
-    expect(html).not.toContain("The phone channel is off");
-    expect(html).not.toContain("Scan this code");
-    // Mentre l'ascolto cambia, il pulsante attende.
-    expect(gate(off, { onEnableChannel: noop, channelBusy: true })).toContain(
-      'class="button button--primary" disabled="">Turn on</button>',
+    // Il pulsante sta nella barra fissa in fondo, dopo l'area che scorre.
+    expect(html.indexOf(">Turn on phone channel</button>")).toBeGreaterThan(
+      html.indexOf("scrollArea__fade--below"),
     );
+    expect(html).not.toContain("totum channel enable");
+    expect(html).not.toContain("Let phones connect over the network");
+    expect(html).not.toContain("Scan this code");
+    // Anche senza un modo per accenderlo — un chiamante che non lo passa —
+    // il comando da terminale non torna: il riquadro resta e lo dice.
+    const without = gate(off);
+    expect(without).toContain("The phone channel is off");
+    expect(without).not.toContain("totum channel enable");
+    expect(without).not.toContain("<button");
+  });
+
+  it("mentre accende il canale la finestra segue il daemon: si ferma, si scrive, riparte", () => {
+    const off = { ...running(), channel: { state: "off" as const } };
+    // Il pulsante attende e la riga dice cosa sta succedendo.
+    const turning = gate(off, { onEnableChannel: noop, channelBusy: true });
+    expect(turning).toContain("Turning on the phone channel…");
+    expect(turning).toContain('class="button button--primary" disabled="">Turn on phone channel</button>');
+    // Il daemon che si ferma e riparte: la finestra resta sul riquadro del
+    // canale, non passa al «daemon fermo».
+    const stopping = gate({ state: "stopping" }, { onEnableChannel: noop, channelBusy: true });
+    expect(stopping).toContain("Stopping the daemon…");
+    expect(stopping).not.toContain("Start the daemon to pair a phone");
+    const starting = gate({ state: "starting" }, { onEnableChannel: noop, channelBusy: true });
+    expect(starting).toContain("Starting the daemon…");
+    expect(starting).not.toContain("Start the daemon to pair a phone");
+    expect(starting).not.toContain("Preparing the code");
+    for (const busy of [stopping, starting]) {
+      expect(busy).toContain("The phone channel is off");
+      expect(busy).toContain('class="button button--primary" disabled="">Turn on phone channel</button>');
+    }
+  });
+
+  it("un canale che non si accende lo dice nel riquadro, e il pulsante ritenta", () => {
+    const off = { ...running(), channel: { state: "off" as const } };
+    const failed = gate(off, {
+      onEnableChannel: noop,
+      channelError: { kind: "stateLocked", message: "state.lock: AlreadyRunning" },
+    });
+
+    // L'etichetta della categoria e il dettaglio tecnico, mai un codice grezzo.
+    expect(failed).toContain("Totum's state is in use by another program");
+    expect(failed).toContain("state.lock: AlreadyRunning");
+    expect(failed).toContain('role="alert"');
+    // Il pulsante è di nuovo acceso: è lui che ritenta.
+    expect(failed).toContain(">Turn on phone channel</button>");
+    expect(failed).not.toContain('disabled="">Turn on phone channel');
+    // L'errore sta nel riquadro del canale, non nell'avviso in alto della
+    // finestra: è lì che si corregge.
+    expect(failed.indexOf('role="alert"')).toBeGreaterThan(failed.indexOf("pairing-channel-title"));
   });
 
   it("senza «Close» quando la finestra ha già un altro modo di uscire", () => {

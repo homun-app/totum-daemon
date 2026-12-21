@@ -337,13 +337,111 @@ describe("finestra di benvenuto", () => {
       busy: true,
       error: { kind: "autostart", message: "rifiutato" },
     });
-    expect(busy).toContain('class="button button--primary welcome__primary" disabled="">Continue</button>');
+    expect(continueButton(busy)).toContain('disabled=""');
     expect(switchState(busy, "welcome-login").disabled).toBe(true);
     expect(switchState(busy, "welcome-agents").disabled).toBe(true);
     expect(busy).toContain('class="button button--small button--primary" disabled="">Allow…</button>');
     expect(busy).toContain('role="alert"');
     expect(busy).toContain("Start at login couldn't be set up");
     expect(busy).toContain("rifiutato");
+  });
+});
+
+/** Il pulsante principale del secondo passo, con i suoi attributi. */
+function continueButton(html: string): string {
+  const match = /<button[^>]*class="button button--primary welcome__primary"[^>]*>Continue<\/button>/.exec(html);
+  if (match === null) {
+    throw new Error("«Continue» manca");
+  }
+  return match[0];
+}
+
+describe("il piè fisso del percorso di benvenuto", () => {
+  it("in ogni passo il contenuto scorre sopra un piè fisso, con la sfumatura quando c'è altro sotto", () => {
+    for (const step of [1, 2] as const) {
+      const html = welcome(step);
+      const scroll = html.indexOf('<div class="scrollArea">');
+      const footer = html.indexOf('<footer class="welcome__footer">');
+      expect(scroll, `passo ${step}`).toBeGreaterThan(-1);
+      // Il piè viene dopo l'area che scorre e sta fuori di lei.
+      expect(footer, `passo ${step}`).toBeGreaterThan(scroll);
+      expect(html.slice(scroll, footer)).not.toContain('class="welcome__footer"');
+      // Le sfumature: in fondo e in cima, accese soltanto quando c'è contenuto
+      // nascosto.
+      expect(html).toContain('scrollArea__fade scrollArea__fade--below');
+      expect(html).toContain('scrollArea__fade scrollArea__fade--above');
+    }
+    // Il terzo passo ha il suo piè — «Skip for now» — e il pairing dentro
+    // scorre da sé, con le sue azioni in una barra fissa.
+    const third = welcome(3, {}, pairingContent(running(), listening, opened()));
+    expect(third).toContain('<footer class="welcome__footer welcome__footer--pairing">');
+    expect(third).toContain('<div class="scrollArea">');
+    expect(third.indexOf('<footer class="welcome__footer')).toBeGreaterThan(
+      third.indexOf('class="pairing__qr"'),
+    );
+  });
+
+  it("«Continue» resta spento finché i passi obbligatori non sono fatti, e la riga dice cosa manca", () => {
+    // Le notifiche: obbligatorio è aver risposto alla domanda del sistema.
+    for (const permission of ["notDetermined", null] as const) {
+      const html = welcome(2, { permission });
+      expect(continueButton(html)).toContain('disabled=""');
+      expect(html).toContain("Before you continue: allow notifications.");
+      expect(continueButton(html)).toContain('aria-describedby="welcome-missing"');
+    }
+    // Il daemon: deve essere in esecuzione, perché il telefono ha bisogno di
+    // lui; mentre parte o si ferma si aspetta.
+    const off = welcome(2, { permission: "authorized", daemon: stopped });
+    expect(continueButton(off)).toContain('disabled=""');
+    expect(off).toContain("Before you continue: start the daemon.");
+    const starting = welcome(2, { permission: "authorized", daemon: { state: "starting" } });
+    expect(continueButton(starting)).toContain('disabled=""');
+    expect(starting).toContain("Before you continue: wait for the daemon.");
+    const stopping = welcome(2, { permission: "authorized", daemon: { state: "stopping" } });
+    expect(stopping).toContain("Before you continue: wait for the daemon.");
+    // Mancano entrambi: una riga sola.
+    const both = welcome(2, { permission: null, daemon: stopped });
+    expect(both).toContain("Before you continue: allow notifications · start the daemon.");
+    // Fatti i passi obbligatori: il pulsante è acceso e la riga non c'è.
+    const done = welcome(2, { permission: "authorized" });
+    expect(continueButton(done)).not.toContain("disabled");
+    expect(done).not.toContain("Before you continue");
+    expect(done).not.toContain("welcome-missing");
+  });
+
+  it("i passi facoltativi non bloccano: le notifiche negate, l'avvio al login, gli agenti", () => {
+    // Chi nega le notifiche ha deciso: la riga lo dice e lo accompagna nelle
+    // impostazioni, e «Continue» va avanti.
+    const denied = welcome(2, { permission: "denied" });
+    expect(continueButton(denied)).not.toContain("disabled");
+    expect(denied).toContain(">Turned off in System Settings");
+    // Fuori dal pacchetto installato il permesso non si può chiedere.
+    const outside = welcome(2, { permission: "unavailable" });
+    expect(continueButton(outside)).not.toContain("disabled");
+    // L'avvio al login rifiutato resta sulla riga, con la scelta dell'utente —
+    // spegnere l'interruttore o riprovare —: «Continue» resta acceso.
+    const refused = welcome(2, {
+      permission: "authorized",
+      autostart: foreign,
+      error: { kind: "autostartForeign", message: "manca la riga X-Totum-Owned=true" },
+    });
+    expect(continueButton(refused)).not.toContain("disabled");
+    expect(refused).not.toContain("Before you continue");
+    // Un agente che non si collega non blocca il primo avvio.
+    const agents = welcome(2, {
+      permission: "authorized",
+      agents: [claudeCode, zcode],
+      progress: { connecting: null, done: [], failed: ["claude-code"] },
+    });
+    expect(continueButton(agents)).not.toContain("disabled");
+    expect(agents).not.toContain("Before you continue");
+    expect(agents).toContain("Claude Code didn't connect. Finish it from the Agents page.");
+  });
+
+  it("mentre applica le scelte «Continue» attende, senza la riga di ciò che manca", () => {
+    const busy = welcome(2, { permission: "authorized", busy: true });
+    expect(continueButton(busy)).toContain('disabled=""');
+    expect(busy).not.toContain("Before you continue");
   });
 });
 
@@ -379,14 +477,20 @@ describe("terzo passo: il telefono", () => {
     expect(dialog).toContain("dialogo");
   });
 
-  it("col canale spento offre il pulsante che lo accende, non il comando da terminale", () => {
+  it("col canale spento offre il pulsante che lo accende con un clic, non il comando da terminale", () => {
     const html = welcome(3, {}, pairingContent({ ...running(), channel: { state: "off" } }, listening, null));
-    expect(html).toContain("Let phones connect over the network");
+    expect(html).toContain("The phone channel is off");
     expect(html).toContain("Phones reach this computer through the TLS channel, which is off.");
-    expect(html).toContain(">Turn on</button>");
+    expect(html).toContain("Turning it on restarts the daemon; phones reconnect on their own.");
+    expect(html).toContain(">Turn on phone channel</button>");
     expect(html).toContain("Pairing starts by itself here as soon as the channel is on.");
+    // Il pulsante sta nella barra del pairing, sopra il piè con «Skip for now»
+    // e sotto l'area che scorre: fermo, a portata di clic.
+    const button = html.indexOf(">Turn on phone channel</button>");
+    expect(button).toBeGreaterThan(html.indexOf("scrollArea__fade--below"));
+    expect(button).toBeLessThan(html.indexOf(">Skip for now</button>"));
     expect(html).not.toContain("totum channel enable");
-    expect(html).not.toContain("The phone channel is off");
+    expect(html).not.toContain("Let phones connect over the network");
     expect(html).not.toContain("Scan this code");
   });
 
@@ -462,8 +566,8 @@ describe("finestra di benvenuto in italiano", () => {
       ">Associa il telefono</h1>",
       "Apri Totum sul telefono e scansiona questo codice.",
       ">Salta per ora</button>",
-      "Consenti ai telefoni di collegarsi tramite la rete",
-      ">Accendi</button>",
+      "Il canale del telefono è spento",
+      ">Accendi il canale del telefono</button>",
       'aria-label="Passo 3 di 3"',
     ]) {
       expect(third, text).toContain(text);
