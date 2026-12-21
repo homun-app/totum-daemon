@@ -510,9 +510,12 @@
     "channelOff": {
       "title": "The phone channel is off",
       "body": "Phones reach this computer through the TLS channel, which is off.",
-      "command": "To turn it on, stop the daemon, run this from the terminal, then start the daemon again:",
-      "commandLine": "totum channel enable --confirm",
-      "waiting": "Pairing starts by itself here as soon as the channel is on."
+      "waiting": "Pairing starts by itself here as soon as the channel is on.",
+      "turnOn": "Turn on phone channel",
+      "restart": "Turning it on restarts the daemon; phones reconnect on their own.",
+      "turningOn": "Turning on the phone channel…",
+      "stopping": "Stopping the daemon…",
+      "starting": "Starting the daemon…"
     },
     "scan": {
       "title": "Scan this code with Totum",

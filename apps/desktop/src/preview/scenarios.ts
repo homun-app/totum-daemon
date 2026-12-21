@@ -210,6 +210,14 @@ export function backendOf(scenario: Scenario): (command: string, args?: Record<s
         return data.page ?? "connections";
       case "channel_config":
         return data.channel ?? { enabled: true, port: 7777 };
+      case "set_channel": {
+        // Il percorso di DA4: il canale cambia e il daemon riparte con quello
+        // nuovo in ascolto.
+        const channel = args.enabled === true ? { state: "listening" as const, port: 7777 } : { state: "off" as const };
+        data.channel = { enabled: args.enabled === true, port: 7777 };
+        data.daemon = { ...(data.daemon?.state === "running" ? data.daemon : running()), channel };
+        return data.daemon;
+      }
       case "agents_scan":
         return { agents: data.agents ?? [] };
       case "agents_connect":
@@ -889,12 +897,27 @@ export const SCENARIOS: Scenario[] = [
   },
   {
     name: "pairing-channel-off",
-    title: "Pairing: canale spento",
+    title: "Pairing: canale spento, da accendere con un clic",
     window: "pairing",
     size: sizes.pairing,
     lang: "en",
     theme: "dark",
     data: { daemon: { ...running([adapters[0]!], emptySessions), channel: { state: "off" } } },
+  },
+  {
+    name: "pairing-channel-error",
+    title: "Pairing: il canale non si è acceso",
+    window: "pairing",
+    size: sizes.pairing,
+    lang: "en",
+    theme: "dark",
+    data: {
+      daemon: { ...running([adapters[0]!], emptySessions), channel: { state: "off" } },
+      rejects: { set_channel: { kind: "stateLocked", message: "state.lock: AlreadyRunning" } },
+    },
+    after: async (t) => {
+      await t.click("Turn on phone channel");
+    },
   },
   {
     name: "pairing-daemon-off",
@@ -955,13 +978,56 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    name: "welcome-missing",
+    title: "Benvenuto: «Continue» spento finché mancano i passi obbligatori",
+    window: "welcome",
+    size: sizes.welcome,
+    lang: "en",
+    theme: "dark",
+    // Il daemon non parte — l'avvio del passo è rifiutato — e le notifiche
+    // non sono state chieste: manca tutto.
+    data: {
+      daemon: stopped,
+      agents: setupAgents,
+      autostart: loginOn,
+      rejects: { daemon_start: { kind: "notReady", message: "pid 4321" } },
+    },
+    after: async (t) => {
+      await t.click("Get started");
+    },
+  },
+  {
+    // Il permesso concesso e il daemon in esecuzione: «Continue» è acceso.
     name: "welcome-pairing",
     title: "Benvenuto: «Pair your phone»",
     window: "welcome",
     size: sizes.welcome,
     lang: "en",
     theme: "dark",
-    data: { daemon: running([adapters[0]!], emptySessions), agents: setupAgents },
+    data: {
+      daemon: running([adapters[0]!], emptySessions),
+      agents: setupAgents,
+      permission: "authorized",
+      autostart: loginOn,
+    },
+    after: async (t) => {
+      await t.click("Get started");
+      await t.click("Continue");
+    },
+  },
+  {
+    name: "welcome-channel-off",
+    title: "Benvenuto: «Pair your phone» col canale spento",
+    window: "welcome",
+    size: sizes.welcome,
+    lang: "en",
+    theme: "dark",
+    data: {
+      daemon: { ...running([adapters[0]!], emptySessions), channel: { state: "off" } },
+      agents: setupAgents,
+      permission: "authorized",
+      autostart: loginOn,
+    },
     after: async (t) => {
       await t.click("Get started");
       await t.click("Continue");

@@ -2232,6 +2232,30 @@ body[data-window="popover"] {
   padding: 0 30px 30px;
 }
 
+/* L'errore di chi non è riuscito ad accendere il canale sta nel riquadro,
+   col dettaglio tecnico sotto; l'avanzamento è una riga col punto. */
+.pairing__error {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pairing__errorDetail {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pairing__progress {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
 .pairing__actions {
   display: flex;
   gap: 10px;

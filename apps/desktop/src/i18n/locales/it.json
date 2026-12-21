@@ -510,9 +510,12 @@
     "channelOff": {
       "title": "Il canale del telefono è spento",
       "body": "I telefoni raggiungono questo computer attraverso il canale TLS, che è spento.",
-      "command": "Per accenderlo: ferma il daemon, esegui questo comando dal terminale e poi riavvia il daemon:",
-      "commandLine": "totum channel enable --confirm",
-      "waiting": "L'associazione parte da sola appena il canale è acceso."
+      "waiting": "L'associazione parte da sola appena il canale è acceso.",
+      "turnOn": "Accendi il canale del telefono",
+      "restart": "Accenderlo riavvia il daemon; i telefoni si ricollegano da soli.",
+      "turningOn": "Accensione del canale del telefono…",
+      "stopping": "Arresto del daemon…",
+      "starting": "Avvio del daemon…"
     },
     "scan": {
       "title": "Scansiona questo codice con Totum",

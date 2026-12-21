@@ -477,14 +477,20 @@ describe("terzo passo: il telefono", () => {
     expect(dialog).toContain("dialogo");
   });
 
-  it("col canale spento offre il pulsante che lo accende, non il comando da terminale", () => {
+  it("col canale spento offre il pulsante che lo accende con un clic, non il comando da terminale", () => {
     const html = welcome(3, {}, pairingContent({ ...running(), channel: { state: "off" } }, listening, null));
-    expect(html).toContain("Let phones connect over the network");
+    expect(html).toContain("The phone channel is off");
     expect(html).toContain("Phones reach this computer through the TLS channel, which is off.");
-    expect(html).toContain(">Turn on</button>");
+    expect(html).toContain("Turning it on restarts the daemon; phones reconnect on their own.");
+    expect(html).toContain(">Turn on phone channel</button>");
     expect(html).toContain("Pairing starts by itself here as soon as the channel is on.");
+    // Il pulsante sta nella barra del pairing, sopra il piè con «Skip for now»
+    // e sotto l'area che scorre: fermo, a portata di clic.
+    const button = html.indexOf(">Turn on phone channel</button>");
+    expect(button).toBeGreaterThan(html.indexOf("scrollArea__fade--below"));
+    expect(button).toBeLessThan(html.indexOf(">Skip for now</button>"));
     expect(html).not.toContain("totum channel enable");
-    expect(html).not.toContain("The phone channel is off");
+    expect(html).not.toContain("Let phones connect over the network");
     expect(html).not.toContain("Scan this code");
   });
 
@@ -560,8 +566,8 @@ describe("finestra di benvenuto in italiano", () => {
       ">Associa il telefono</h1>",
       "Apri Totum sul telefono e scansiona questo codice.",
       ">Salta per ora</button>",
-      "Consenti ai telefoni di collegarsi tramite la rete",
-      ">Accendi</button>",
+      "Il canale del telefono è spento",
+      ">Accendi il canale del telefono</button>",
       'aria-label="Passo 3 di 3"',
     ]) {
       expect(third, text).toContain(text);

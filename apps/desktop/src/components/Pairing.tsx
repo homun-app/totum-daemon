@@ -8,10 +8,15 @@
 // contenuto più alto della finestra non se ne va nessun pulsante, e la
 // sfumatura dice quando sotto c'è contenuto non ancora visto.
 //
-// Da DA5 lo stesso componente sta nel terzo passo del benvenuto: lì, col
-// canale spento, il riquadro offre il pulsante che accende l'ascolto con il
-// percorso delle impostazioni (`onEnableChannel`) invece del comando da
-// terminale, e non c'è «Close» — la finestra ha già «Skip for now».
+// Da DA5 lo stesso componente sta nel terzo passo del benvenuto, dove non c'è
+// «Close» — la finestra ha già «Skip for now». Col canale del telefono spento
+// (dal 21 dicembre 2026, dal feedback sul primo DMG) il riquadro offre in
+// entrambe le finestre il pulsante che accende l'ascolto dall'applicazione
+// stessa, con un clic: `onEnableChannel` è il percorso delle impostazioni di
+// DA4 — il daemon fermato, `channel.json` scritto sotto lock, il daemon
+// riavviato —, la finestra ne segue l'avanzamento dalla vista del daemon e un
+// errore resta nel riquadro, col pulsante che ritenta. Il comando da terminale
+// non si mostra più. `onStart`, dove la finestra può, avvia il daemon fermo.
 //
 // In conferma il focus va al titolo, non al pulsante: «Codes match, connect»
 // non si preme per sbaglio con Invio, e «Decline» viene prima nell'ordine di
@@ -53,12 +58,18 @@ export type PairingProps = {
   onNewCode: () => void;
   onClose: () => void;
   onOpenConnections: () => void;
-  /** L'utente vuole accendere l'ascolto del canale: il percorso delle
-   * impostazioni, con la sua conferma. Assente, il riquadro mostra il comando
-   * da terminale come in DA3. */
+  /** L'utente ha premuto «Turn on phone channel»: il percorso delle
+   * impostazioni (DA4), senza un'altra conferma — il riquadro ha già detto
+   * che il daemon riavvia. Assente, il riquadro lo dice e non offre nulla. */
   onEnableChannel?: (() => void) | null;
-  /** L'ascolto sta cambiando: il pulsante attende. */
+  /** L'ascolto sta cambiando: il pulsante attende e la riga dice cosa fa il
+   * daemon. */
   channelBusy?: boolean;
+  /** L'ascolto non si è acceso: lo dice il riquadro, e il pulsante ritenta. */
+  channelError?: CommandError | null;
+  /** Avvia il daemon, dove la finestra può: col daemon fermo il riquadro lo
+   * offre al posto di rimandare altrove. */
+  onStart?: (() => void) | null;
   /** Mostra «Close» dove l'esito non ha un'associazione: la finestra che ha
    * già un altro modo di uscire lo omette. */
   closable?: boolean;
@@ -93,6 +104,8 @@ export function Pairing({
   onOpenConnections,
   onEnableChannel = null,
   channelBusy = false,
+  channelError = null,
+  onStart = null,
   closable = true,
   compact = false,
 }: PairingProps) {
@@ -126,14 +139,16 @@ export function Pairing({
     } else {
       // L'attesa che il daemon sia pronto: fermo, o col canale spento.
       centered = true;
-      content = (
-        <Gate
-          daemon={daemon}
-          busy={busy}
-          onEnableChannel={onEnableChannel}
-          channelBusy={channelBusy}
-        />
-      );
+      const gate = gateOf(t, {
+        daemon,
+        busy,
+        onEnableChannel,
+        channelBusy,
+        channelError,
+        onStart,
+      });
+      content = gate.content;
+      actions = gate.actions;
     }
   } else {
     switch (status?.state) {
@@ -386,73 +401,129 @@ function Ring({ fraction: left }: { fraction: number }) {
 }
 
 /** Prima dell'apertura: il daemon deve essere in esecuzione col canale del
- * telefono acceso. In DA3 l'applicazione non lo accende da sola e mostra il
- * comando; nel benvenuto (DA5) lo accende con il percorso delle impostazioni. */
-function Gate({
-  daemon,
-  busy,
-  onEnableChannel,
-  channelBusy,
-}: {
-  daemon: DaemonView | null;
-  busy: boolean;
-  onEnableChannel: (() => void) | null;
-  channelBusy: boolean;
-}) {
-  const { t } = useTranslation();
-  if (daemon === null || busy) {
-    return (
-      <span className="pairing__preparing" role="status">
-        <StatusDot tone="pending" />
-        {t("pairing.preparing")}
-      </span>
-    );
-  }
-  if (daemon.state !== "running") {
-    return (
-      <>
-        <div className="pairing__status">
-          <StatusDot tone={toneOf(daemon)} />
-          {stateLabel(daemon, t)}
-        </div>
-        <p className="pairing__detail pairing__detail--center">{t("pairing.daemonOff.body")}</p>
-      </>
-    );
-  }
-  if (daemon.channel?.state === "off") {
-    return (
+ * telefono acceso. Non è un componente: restituisce il riquadro per il
+ * contenuto che scorre e l'azione — accendere il canale, avviare il daemon —
+ * per la barra in fondo. Mentre il canale si accende la finestra resta sul
+ * suo riquadro, qualunque cosa stia facendo il daemon, e lo dice. Non è un
+ * componente — restituisce una coppia, non elementi —, così non ha hook
+ * propri: la traduzione gliela dà chi lo chiama. */
+function gateOf(
+  t: TFunction,
+  {
+    daemon,
+    busy,
+    onEnableChannel,
+    channelBusy,
+    channelError,
+    onStart,
+  }: {
+    daemon: DaemonView | null;
+    busy: boolean;
+    onEnableChannel: (() => void) | null;
+    channelBusy: boolean;
+    channelError: CommandError | null;
+    onStart: (() => void) | null;
+  },
+) {
+  const channel = (
+    progress: string,
+    error: CommandError | null = null,
+  ): { content: ReactNode; actions: ReactNode } => ({
+    content: (
       <section className="pairing__box" aria-labelledby="pairing-channel-title">
         <h1 className="pairing__boxTitle" id="pairing-channel-title">
           <DashedCircleIcon className="icon icon--warning" />
-          {onEnableChannel === null ? t("pairing.channelOff.title") : t("settings.channel.network")}
+          {t("pairing.channelOff.title")}
         </h1>
         <p className="pairing__detail">{t("pairing.channelOff.body")}</p>
-        {onEnableChannel === null ? (
-          <>
-            <p className="pairing__detail">{t("pairing.channelOff.command")}</p>
-            <code className="pairing__command">{t("pairing.channelOff.commandLine")}</code>
-          </>
-        ) : (
+        <p className="pairing__detail">{t("pairing.channelOff.restart")}</p>
+        {error !== null && (
+          <p className="pairing__error" role="alert">
+            {t(`errors.${error.kind}`)}
+            {error.message !== "" && <span className="pairing__errorDetail">{error.message}</span>}
+          </p>
+        )}
+        {progress !== "" && (
+          <p className="pairing__note pairing__progress" role="status">
+            <StatusDot tone="pending" />
+            {progress}
+          </p>
+        )}
+        <p className="pairing__note">{t("pairing.channelOff.waiting")}</p>
+      </section>
+    ),
+    actions:
+      onEnableChannel === null ? null : (
+        <Actions>
           <button
             type="button"
             className="button button--primary"
             disabled={channelBusy}
             onClick={onEnableChannel}
           >
-            {t("settings.channel.turnOn")}
+            {t("pairing.channelOff.turnOn")}
           </button>
-        )}
-        <p className="pairing__note">{t("pairing.channelOff.waiting")}</p>
-      </section>
+        </Actions>
+      ),
+  });
+
+  // Il canale si sta accendendo: il daemon si ferma, il file è scritto, il
+  // daemon riparte — e la finestra resta qui, qualunque vista arrivi.
+  if (channelBusy) {
+    const state = daemon?.state;
+    return channel(
+      state === "stopping"
+        ? t("pairing.channelOff.stopping")
+        : state === "starting"
+          ? t("pairing.channelOff.starting")
+          : t("pairing.channelOff.turningOn"),
     );
   }
+  if (daemon === null || busy) {
+    return {
+      content: (
+        <span className="pairing__preparing" role="status">
+          <StatusDot tone="pending" />
+          {t("pairing.preparing")}
+        </span>
+      ),
+      actions: null,
+    };
+  }
+  if (daemon.state !== "running") {
+    return {
+      content: (
+        <>
+          <div className="pairing__status">
+            <StatusDot tone={toneOf(daemon)} />
+            {stateLabel(daemon, t)}
+          </div>
+          <p className="pairing__detail pairing__detail--center">{t("pairing.daemonOff.body")}</p>
+        </>
+      ),
+      actions:
+        onStart === null ? null : (
+          <Actions>
+            <button type="button" className="button button--primary" onClick={onStart}>
+              {t("daemon.start")}
+            </button>
+          </Actions>
+        ),
+    };
+  }
+  if (daemon.channel?.state === "off") {
+    return channel("", channelError);
+  }
   // In esecuzione col canale acceso: l'apertura sta per partire.
-  return (
-    <span className="pairing__preparing" role="status">
-      <StatusDot tone="pending" />
-      {t("pairing.preparing")}
-    </span>
-  );
+  return {
+    content: (
+      <span className="pairing__preparing" role="status">
+        <StatusDot tone="pending" />
+        {t("pairing.preparing")}
+      </span>
+    ),
+    actions: null,
+  };
 }
 
 /** Le azioni di uno stato, in fondo alla finestra: eguali e a tutta larghezza
