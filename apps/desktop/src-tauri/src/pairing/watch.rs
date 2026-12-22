@@ -312,6 +312,7 @@ mod tests {
                 expires_at_ms: Some(1_765_450_000_000),
                 pending: None,
                 reason: (phase == PairingPhase::Expired).then_some(PairingReason::Expired),
+                conflict: None,
             };
             tracker
                 .poll(Poll::Report(&report))
@@ -351,6 +352,7 @@ mod tests {
                 phase: EndPhase::Expired,
                 reason: Some(PairingReason::Expired),
                 name: None,
+                conflict: None,
             }
         );
     }

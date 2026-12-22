@@ -329,6 +329,7 @@ fn controller_kind(code: ControllerErrorCode) -> ErrorKind {
         // L'esito non è noto: va verificato con un nuovo elenco.
         ControllerErrorCode::Timeout => ErrorKind::Timeout,
         ControllerErrorCode::Internal => ErrorKind::Internal,
+        ControllerErrorCode::ConfirmationRequired => ErrorKind::ConfirmationRequired,
     }
 }
 

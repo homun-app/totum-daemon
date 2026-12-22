@@ -33,7 +33,13 @@
 //!   consegna sul canale è persistita (D13 P3); un record già `closed` non
 //!   cambia e ogni altro stato resta intatto;
 //! - il documento schema 1 di D12 resta leggibile: la proposta senza chiave è
-//!   accettata in lettura e ogni scrittura passa allo schema 2;
+//!   accettata in lettura e ogni scrittura passa allo schema corrente;
+//! - da AD-071 il record è schema 3: da `committing` in poi porta i grant
+//!   scelti alla conferma ([`Record::begin_commit`]), così una riconciliazione
+//!   dopo un riavvio crea la voce con i permessi confermati e non con l'insieme
+//!   vuoto. Un documento schema 1 o 2 si legge senza grant — un record
+//!   `committing` di quelle versioni si riconcilia con [`ControllerGrants::none`]
+//!   — e non può portare il campo;
 //! - il modulo non genera chiavi, non deriva chiavi e non verifica MAC. Le
 //!   transizioni ricevono l'istante corrente dal chiamante e non leggono
 //!   orologi impliciti.
@@ -49,7 +55,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::controller_registry::MAX_NAME_CHARS;
+use crate::controller_registry::{ControllerGrants, MAX_NAME_CHARS};
 use crate::platform::{self, PlatformError};
 
 pub mod ceremony;
@@ -62,8 +68,10 @@ pub use store::{Durability, load, save};
 
 /// Nome del file del record nella radice di stato.
 pub const PAIRING_FILE: &str = "pairing.json";
-/// Versione dello schema scritta dal passo P2 di D13.
-pub const SCHEMA_VERSION: u64 = 2;
+/// Versione dello schema scritta da AD-071.
+pub const SCHEMA_VERSION: u64 = 3;
+/// Versione dello schema 2 scritta dal passo P2 di D13, ancora leggibile.
+const STORED_V2_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema 1 scritto da D12, ancora leggibile.
 const STORED_V1_SCHEMA_VERSION: u64 = 1;
 /// Limite di lettura del documento.
@@ -269,6 +277,7 @@ pub struct Record {
     attempts: u32,
     controller: Option<Proposal>,
     outcome: Option<Outcome>,
+    grants: Option<ControllerGrants>,
 }
 
 impl Record {
@@ -304,6 +313,7 @@ impl Record {
             attempts: 0,
             controller: None,
             outcome: None,
+            grants: None,
         })
     }
 
@@ -342,9 +352,16 @@ impl Record {
         self.controller.as_ref()
     }
 
-    /// Esito confermato, presente soltanto in `confirmed`.
+    /// Esito confermato, presente da `committing` in poi.
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+
+    /// I grant con cui l'associazione nasce (AD-071), presenti da `committing`
+    /// in poi; assente nei record scritti dalle versioni precedenti, che si
+    /// riconciliano con l'insieme vuoto.
+    pub fn grants(&self) -> Option<&ControllerGrants> {
+        self.grants.as_ref()
     }
 
     /// Vero se la finestra è ancora aperta allo scambio o alla conferma.
@@ -413,11 +430,16 @@ impl Record {
         Ok(())
     }
 
-    /// Registra la conferma locale e l'esito già calcolato, passando a
-    /// `committing`. Una scadenza sopraggiunta qui risolve la gara nel passo
-    /// della conferma: il record diventa `expired` e l'esito è
+    /// Registra la conferma locale, i grant scelti e l'esito già calcolato,
+    /// passando a `committing`. Una scadenza sopraggiunta qui risolve la gara
+    /// nel passo della conferma: il record diventa `expired` e l'esito è
     /// `alreadyResolved` (G6).
-    pub fn begin_commit(&mut self, now_ms: u64, outcome: Outcome) -> Result<(), PairingError> {
+    pub fn begin_commit(
+        &mut self,
+        now_ms: u64,
+        outcome: Outcome,
+        grants: ControllerGrants,
+    ) -> Result<(), PairingError> {
         if self.expire_if_due(now_ms) {
             return Err(PairingError::AlreadyResolved {
                 state: State::Expired,
@@ -435,6 +457,7 @@ impl Record {
         }
         outcome.validate()?;
         self.outcome = Some(outcome);
+        self.grants = Some(grants);
         self.state = State::Committing;
         Ok(())
     }
@@ -468,6 +491,24 @@ impl Record {
             State::Expired | State::Cancelled | State::Committing => {
                 Err(PairingError::AlreadyResolved { state: self.state })
             }
+            state => Err(PairingError::NotOpen { state }),
+        }
+    }
+
+    /// Abbandona un commit che non potrà mai riuscire: il registro rifiuta
+    /// la voce per un conflitto permanente (stesso identificativo o stessa
+    /// chiave già presenti). Il record passa a `cancelled` senza esito né
+    /// grant, così non blocca più l'apertura di una finestra nuova e nessuna
+    /// associazione viene inventata.
+    pub fn abandon(&mut self) -> Result<(), PairingError> {
+        match self.state {
+            State::Committing => {
+                self.outcome = None;
+                self.grants = None;
+                self.state = State::Cancelled;
+                Ok(())
+            }
+            state if state.is_terminal() => Err(PairingError::AlreadyResolved { state }),
             state => Err(PairingError::NotOpen { state }),
         }
     }
@@ -529,16 +570,16 @@ impl Record {
         }
         match self.state {
             State::Open => {
-                if self.controller.is_some() || self.outcome.is_some() {
+                if self.controller.is_some() || self.outcome.is_some() || self.grants.is_some() {
                     return Err(PairingError::Invalid {
-                        detail: "open con controller o esito".to_owned(),
+                        detail: "open con controller, esito o grant".to_owned(),
                     });
                 }
             }
             State::Proposed => {
-                if self.controller.is_none() || self.outcome.is_some() {
+                if self.controller.is_none() || self.outcome.is_some() || self.grants.is_some() {
                     return Err(PairingError::Invalid {
-                        detail: "proposed senza controller o con esito".to_owned(),
+                        detail: "proposed senza controller o con esito o grant".to_owned(),
                     });
                 }
             }
@@ -548,11 +589,18 @@ impl Record {
                         detail: format!("{} senza controller o esito", self.state),
                     });
                 }
+                // I grant mancano soltanto nei record scritti prima di
+                // AD-071: si leggono, e la riconciliazione usa l'insieme vuoto.
             }
             State::Expired | State::Cancelled => {
                 if self.outcome.is_some() {
                     return Err(PairingError::Invalid {
                         detail: format!("{} con esito", self.state),
+                    });
+                }
+                if self.grants.is_some() {
+                    return Err(PairingError::Invalid {
+                        detail: format!("{} con grant", self.state),
                     });
                 }
             }
@@ -578,11 +626,33 @@ struct Header {
     schema_version: u64,
 }
 
+/// Schema 3 (AD-071): il record porta i grant da `committing` in poi.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document {
     #[serde(rename = "schemaVersion")]
     schema_version: u64,
+    #[serde(rename = "pairingId")]
+    pairing_id: String,
+    state: State,
+    challenge: String,
+    salt: String,
+    #[serde(rename = "expiresAtMs")]
+    expires_at_ms: u64,
+    attempts: u32,
+    controller: Option<Proposal>,
+    outcome: Option<Outcome>,
+    grants: Option<ControllerGrants>,
+}
+
+/// Forma esatta dello schema 2 scritta dal passo P2 di D13: il record non ha
+/// grant. Un documento v2 con quel campo è un rifiuto, non una migrazione
+/// implicita.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DocumentV2 {
+    #[serde(rename = "schemaVersion")]
+    _schema_version: u64,
     #[serde(rename = "pairingId")]
     pairing_id: String,
     state: State,
@@ -659,6 +729,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     };
     match header.schema_version {
         STORED_V1_SCHEMA_VERSION => parse_v1(bytes),
+        STORED_V2_SCHEMA_VERSION => parse_v2(bytes),
         SCHEMA_VERSION => parse_current(bytes),
         schema_version => Parsed::UnsupportedSchema { schema_version },
     }
@@ -687,6 +758,30 @@ fn parse_v1(bytes: &[u8]) -> Parsed {
             public_key: None,
         }),
         outcome: document.outcome,
+        grants: None,
+    };
+    validated(record)
+}
+
+fn parse_v2(bytes: &[u8]) -> Parsed {
+    let document: DocumentV2 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    let record = Record {
+        pairing_id: document.pairing_id,
+        state: document.state,
+        challenge: document.challenge,
+        salt: document.salt,
+        expires_at_ms: document.expires_at_ms,
+        attempts: document.attempts,
+        controller: document.controller,
+        outcome: document.outcome,
+        grants: None,
     };
     validated(record)
 }
@@ -709,6 +804,7 @@ fn parse_current(bytes: &[u8]) -> Parsed {
         attempts: document.attempts,
         controller: document.controller,
         outcome: document.outcome,
+        grants: document.grants,
     };
     validated(record)
 }
@@ -735,6 +831,7 @@ pub(crate) fn serialize(record: &Record) -> Result<Vec<u8>, PairingError> {
         attempts: record.attempts,
         controller: record.controller.clone(),
         outcome: record.outcome.clone(),
+        grants: record.grants.clone(),
     };
     serde_json::to_vec(&document)
         .map(|mut bytes| {
@@ -960,7 +1057,9 @@ mod tests {
         let mut record = started(1_000);
         record.propose(1_100, proposal()).expect("proposta");
         assert_eq!(record.state(), State::Proposed);
-        record.begin_commit(1_200, outcome()).expect("commit");
+        record
+            .begin_commit(1_200, outcome(), ControllerGrants::none())
+            .expect("commit");
         assert_eq!(record.state(), State::Committing);
         record.confirm().expect("conferma");
         assert_eq!(record.state(), State::Confirmed);
@@ -993,7 +1092,9 @@ mod tests {
     fn expiry_is_evaluated_before_the_transition() {
         let mut record = started(0);
         record.propose(TTL_MS - 1, proposal()).expect("proposta");
-        let error = record.begin_commit(TTL_MS, outcome()).unwrap_err();
+        let error = record
+            .begin_commit(TTL_MS, outcome(), ControllerGrants::none())
+            .unwrap_err();
         assert!(matches!(
             error,
             PairingError::AlreadyResolved {
@@ -1010,7 +1111,9 @@ mod tests {
     fn confirmed_does_not_expire_with_time() {
         let mut record = started(0);
         record.propose(1, proposal()).expect("proposta");
-        record.begin_commit(2, outcome()).expect("commit");
+        record
+            .begin_commit(2, outcome(), ControllerGrants::none())
+            .expect("commit");
         record.confirm().expect("conferma");
         assert!(!record.expire_if_due(u64::MAX));
         assert_eq!(record.state(), State::Confirmed);
@@ -1061,7 +1164,9 @@ mod tests {
     fn a_confirmed_record_cannot_be_cancelled() {
         let mut record = started(0);
         record.propose(1, proposal()).expect("proposta");
-        record.begin_commit(2, outcome()).expect("commit");
+        record
+            .begin_commit(2, outcome(), ControllerGrants::none())
+            .expect("commit");
         record.confirm().expect("conferma");
         let error = record.cancel(3).unwrap_err();
         assert!(matches!(
@@ -1076,7 +1181,9 @@ mod tests {
     fn document_round_trips() {
         let mut record = started(1_000);
         record.propose(1_001, proposal()).expect("proposta");
-        record.begin_commit(1_002, outcome()).expect("commit");
+        record
+            .begin_commit(1_002, outcome(), ControllerGrants::none())
+            .expect("commit");
         record.confirm().expect("conferma");
         let bytes = serialize(&record).expect("serializzazione");
         assert!(bytes.ends_with(b"\n"));
@@ -1088,15 +1195,15 @@ mod tests {
 
     #[test]
     fn parse_refuses_a_future_schema() {
-        let bytes = br#"{"schemaVersion":3,"pairingId":"11","state":"open","challenge":"22","salt":"33","expiresAtMs":1,"attempts":0,"controller":null,"outcome":null}"#;
+        let bytes = br#"{"schemaVersion":4,"pairingId":"11","state":"open","challenge":"22","salt":"33","expiresAtMs":1,"attempts":0,"controller":null,"outcome":null,"grants":null}"#;
         assert!(matches!(
             parse(bytes),
-            Parsed::UnsupportedSchema { schema_version: 3 }
+            Parsed::UnsupportedSchema { schema_version: 4 }
         ));
     }
 
     #[test]
-    fn a_v1_record_is_read_without_a_key_and_written_as_schema_two() {
+    fn a_v1_record_is_read_without_a_key_and_written_in_the_current_schema() {
         let v1 = br#"{"schemaVersion":1,"pairingId":"11111111111111111111111111111111","state":"proposed","challenge":"2222222222222222222222222222222222222222222222222222222222222222","salt":"33333333333333333333333333333333","expiresAtMs":121000,"attempts":0,"controller":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Telefono","fingerprint":"bbbbbbbbbbbbbbbb"},"outcome":null}"#;
         let Parsed::Record(record) = parse(v1) else {
             panic!("record v1 non riconosciuto");
@@ -1106,9 +1213,10 @@ mod tests {
         assert_eq!(record.state(), State::Proposed);
         let bytes = serialize(&record).expect("serializzazione");
         let document = String::from_utf8(bytes).expect("UTF-8");
-        assert!(document.contains("\"schemaVersion\":2"), "{document}");
+        assert!(document.contains("\"schemaVersion\":3"), "{document}");
         assert!(document.contains("\"state\":\"proposed\""), "{document}");
         assert!(!document.contains("publicKey"), "{document}");
+        assert!(document.contains("\"grants\":null"), "{document}");
     }
 
     #[test]
@@ -1143,7 +1251,9 @@ mod tests {
     fn close_requires_confirmation_and_is_idempotent() {
         let mut record = started(1_000);
         record.propose(1_001, proposal()).expect("proposta");
-        record.begin_commit(1_002, outcome()).expect("commit");
+        record
+            .begin_commit(1_002, outcome(), ControllerGrants::none())
+            .expect("commit");
         record.confirm().expect("conferma");
         record.close().expect("chiusura");
         assert_eq!(record.state(), State::Closed);
@@ -1166,7 +1276,9 @@ mod tests {
 
         let mut committing = started(1_000);
         committing.propose(1_001, proposal()).expect("proposta");
-        committing.begin_commit(1_002, outcome()).expect("commit");
+        committing
+            .begin_commit(1_002, outcome(), ControllerGrants::none())
+            .expect("commit");
         assert!(matches!(
             committing.close(),
             Err(PairingError::AlreadyResolved {
@@ -1188,7 +1300,9 @@ mod tests {
     fn closed_is_terminal_and_round_trips() {
         let mut record = started(1_000);
         record.propose(1_001, proposal()).expect("proposta");
-        record.begin_commit(1_002, outcome()).expect("commit");
+        record
+            .begin_commit(1_002, outcome(), ControllerGrants::none())
+            .expect("commit");
         record.confirm().expect("conferma");
         let document = String::from_utf8(serialize(&record).expect("serializzazione"))
             .expect("UTF-8")
@@ -1211,6 +1325,67 @@ mod tests {
             panic!("record chiuso non riletto");
         };
         assert_eq!(parsed, closed);
+    }
+
+    /// AD-071: il record conserva i grant scelti da `committing` in poi, nello
+    /// schema 3; un documento più vecchio non può portarli e si legge senza.
+    #[test]
+    fn the_record_keeps_the_grants_of_the_commit_in_schema_three() {
+        let grants = ControllerGrants::with_destinations(totum_contract::RiskClass::High, []);
+        let mut record = started(1_000);
+        record.propose(1_001, proposal()).expect("proposta");
+        record
+            .begin_commit(1_002, outcome(), grants.clone())
+            .expect("commit");
+        assert_eq!(record.grants(), Some(&grants));
+        record.confirm().expect("conferma");
+        let bytes = serialize(&record).expect("serializzazione");
+        let document = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(document.contains("\"schemaVersion\":3"), "{document}");
+        assert!(
+            document.contains("\"grants\":{\"maxClass\":\"high\""),
+            "{document}"
+        );
+        let Parsed::Record(parsed) = parse(&bytes) else {
+            panic!("record non riletto");
+        };
+        assert_eq!(*parsed, record);
+
+        // Abbandonare il commit toglie anche i grant.
+        let mut abandoned = started(1_000);
+        abandoned.propose(1_001, proposal()).expect("proposta");
+        abandoned
+            .begin_commit(1_002, outcome(), grants.clone())
+            .expect("commit");
+        abandoned.abandon().expect("abbandono");
+        assert!(abandoned.grants().is_none());
+        abandoned.validate().expect("record annullato");
+
+        // Un documento di schema 2 si legge senza grant.
+        let v2 = br#"{"schemaVersion":2,"pairingId":"11111111111111111111111111111111","state":"committing","challenge":"2222222222222222222222222222222222222222222222222222222222222222","salt":"33333333333333333333333333333333","expiresAtMs":121000,"attempts":0,"controller":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Telefono","fingerprint":"bbbbbbbbbbbbbbbb"},"outcome":{"nonce":"cccccccccccccccccccccccccccccccc","mac":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}"#;
+        let Parsed::Record(mut legacy) = parse(v2) else {
+            panic!("record v2 non riconosciuto");
+        };
+        assert!(legacy.grants().is_none());
+        let rewritten =
+            String::from_utf8(serialize(&legacy).expect("serializzazione")).expect("UTF-8");
+        assert!(rewritten.contains("\"schemaVersion\":3"), "{rewritten}");
+        assert!(rewritten.contains("\"grants\":null"), "{rewritten}");
+        let _ = &mut legacy;
+        // E non può portarli.
+        let smuggled = String::from_utf8(v2.to_vec()).expect("UTF-8").replace(
+            "\"attempts\":0,",
+            "\"attempts\":0,\"grants\":{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]},",
+        );
+        assert!(matches!(parse(smuggled.as_bytes()), Parsed::Invalid { .. }));
+        // Uno stato senza commit non li ammette.
+        let open = String::from_utf8(serialize(&started(1_000)).expect("serializzazione"))
+            .expect("UTF-8")
+            .replace(
+                "\"grants\":null",
+                "\"grants\":{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}",
+            );
+        assert!(matches!(parse(open.as_bytes()), Parsed::Invalid { .. }));
     }
 
     #[test]

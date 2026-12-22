@@ -4,5 +4,11 @@
   "id": "fixture-pairing-confirm",
   "type": "pairingConfirm",
   "pairingId": "0123456789abcdef0123456789abcdef",
-  "accepted": true
+  "accepted": true,
+  "grants": {
+    "maxClass": "high",
+    "destinations": ["hub"],
+    "kinds": ["approval", "input"],
+    "actions": ["startSession"]
+  }
 }

@@ -111,12 +111,16 @@ pub(super) fn interpret_shutdown(document: &[u8], request: &Envelope) -> Result<
     }
 }
 
-/// Vero per le due richieste dell'amministrazione dei controller (D14): le
-/// loro risposte sono quelle sui controller.
+/// Vero per le richieste dell'amministrazione dei controller (D14 e, da
+/// AD-071, il cambio dei grant e la rinomina): le loro risposte sono quelle
+/// sui controller.
 fn is_controller_request(request: &Envelope) -> bool {
     matches!(
         request.message_type,
-        MessageType::ListControllers | MessageType::RevokeController
+        MessageType::ListControllers
+            | MessageType::RevokeController
+            | MessageType::SetControllerGrants
+            | MessageType::RenameController
     )
 }
 
@@ -129,12 +133,16 @@ fn is_project_request(request: &Envelope) -> bool {
     )
 }
 
-/// Vero per le tre richieste della finestra di pairing: le loro risposte sono
-/// quelle della finestra.
+/// Vero per le quattro richieste della finestra di pairing — `openPairing`,
+/// `pairingStatus`, `pairingConfirm` e, da AD-070, `cancelPairing` —: le loro
+/// risposte sono quelle della finestra.
 fn is_pairing_request(request: &Envelope) -> bool {
     matches!(
         request.message_type,
-        MessageType::OpenPairing | MessageType::PairingStatus | MessageType::PairingConfirm
+        MessageType::OpenPairing
+            | MessageType::PairingStatus
+            | MessageType::PairingConfirm
+            | MessageType::CancelPairing
     )
 }
 
@@ -169,6 +177,8 @@ pub(super) fn interpret_pairing(
         Body::Admin(
             body @ (AdminMessage::ControllerList(_)
             | AdminMessage::ControllerRevoked(_)
+            | AdminMessage::ControllerGrantsSet(_)
+            | AdminMessage::ControllerRenamed(_)
             | AdminMessage::ControllerError(_)),
         ) if is_controller_request(request) => Ok(body),
         Body::Admin(

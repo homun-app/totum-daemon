@@ -115,6 +115,7 @@ mod i18n;
 mod location;
 mod notifications;
 pub mod pairing;
+pub mod permissions;
 mod popover;
 pub mod projects;
 pub mod release_notes;
@@ -220,7 +221,8 @@ pub fn run() {
             commands::projects_pick_folder,
             commands::projects_add,
             commands::projects_remove,
-            commands::set_controller_action,
+            commands::set_controller_permissions,
+            commands::rename_controller,
             commands::open_pairing,
             commands::pairing_open,
             commands::pairing_status,
@@ -277,7 +279,6 @@ pub fn run() {
             // il registro dice da dove si parte.
             eprintln!("totum-desktop: daemon {}", describe(&monitor.current()));
             app.manage(Arc::clone(&monitor));
-
             // Le preferenze prima del menu e dei titoli: i testi nativi
             // nascono già nella lingua in uso. Il documento è quello
             // dell'applicazione, non del daemon: valori iniziali se manca.

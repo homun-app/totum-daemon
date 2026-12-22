@@ -7,12 +7,18 @@
 //! telefono che ha aspettato la conferma resta nominato anche dopo, quando il
 //! rapporto non lo porta più: «<nome> is connected» ha bisogno del nome.
 //!
+//! Da AD-070 una finestra conclusa per conflitto — il telefono porta la chiave
+//! di una voce già attiva — nomina quella voce ([`ConflictView`]): il foglio
+//! offre «Revoke and pair again».
+//!
 //! [`Tracker`] segue una finestra aperta dall'applicazione: è la funzione pura
 //! con cui il thread di osservazione emette soltanto sui cambiamenti, riconosce
 //! una finestra che non c'è più e conta le osservazioni fallite.
 
 use serde::Serialize;
-use totum_contract::surface_a::{PairingPending, PairingPhase, PairingReason, PairingStatusReport};
+use totum_contract::surface_a::{
+    PairingConflict, PairingPending, PairingPhase, PairingReason, PairingStatusReport,
+};
 
 /// Quante osservazioni consecutive possono fallire prima che la finestra si
 /// dia per persa: sei, cioè tre secondi di canale muto.
@@ -57,6 +63,27 @@ impl From<&PairingPending> for PendingView {
     }
 }
 
+/// Il telefono già attivo che porta la stessa chiave di quello che si stava
+/// associando (AD-070): la finestra è finita senza associazione e il foglio
+/// offre di revocarlo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictView {
+    /// Identificativo della voce nel registro.
+    pub controller_id: String,
+    /// Nome della voce.
+    pub name: String,
+}
+
+impl From<&PairingConflict> for ConflictView {
+    fn from(conflict: &PairingConflict) -> Self {
+        Self {
+            controller_id: conflict.controller_id.clone(),
+            name: conflict.name.clone(),
+        }
+    }
+}
+
 /// La finestra di pairing come la mostra l'applicazione.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(
@@ -94,6 +121,10 @@ pub enum PairingView {
         reason: Option<PairingReason>,
         /// L'ultimo telefono che ha aspettato la conferma.
         name: Option<String>,
+        /// La voce attiva con la stessa chiave del telefono (AD-070), soltanto
+        /// con `reason: "alreadyPaired"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conflict: Option<ConflictView>,
     },
 }
 
@@ -204,11 +235,11 @@ impl Tracker {
             return None;
         }
         let report = match poll {
-            Poll::Gone => return self.end(EndPhase::Interrupted, None),
+            Poll::Gone => return self.end(EndPhase::Interrupted, None, None),
             Poll::Failed => {
                 self.failures += 1;
                 return if self.failures >= MAX_FAILURES {
-                    self.end(EndPhase::Interrupted, None)
+                    self.end(EndPhase::Interrupted, None, None)
                 } else {
                     None
                 };
@@ -220,7 +251,7 @@ impl Tracker {
         if report.pairing_id.as_deref() != Some(self.pairing_id.as_str())
             || report.phase == PairingPhase::Inactive
         {
-            return self.end(EndPhase::Interrupted, None);
+            return self.end(EndPhase::Interrupted, None, None);
         }
         // Un rapporto senza scadenza non ne inventa una: vale quella nota.
         let expires_at_ms = report
@@ -249,10 +280,14 @@ impl Tracker {
             }
             PairingPhase::Committing => PairingView::Committing { pairing_id, name },
             PairingPhase::Confirmed => PairingView::Confirmed { pairing_id, name },
-            PairingPhase::Cancelled => return self.end(EndPhase::Cancelled, report.reason),
-            PairingPhase::Failed => return self.end(EndPhase::Failed, report.reason),
-            PairingPhase::Expired => return self.end(EndPhase::Expired, report.reason),
-            PairingPhase::Inactive => return self.end(EndPhase::Interrupted, None),
+            PairingPhase::Cancelled => return self.end(EndPhase::Cancelled, report.reason, None),
+            // Il conflitto con una voce attiva (AD-070) nomina la voce: il
+            // telefono lo sa dal motivo, il computer dalla vista.
+            PairingPhase::Failed => {
+                return self.end(EndPhase::Failed, report.reason, report.conflict.as_ref());
+            }
+            PairingPhase::Expired => return self.end(EndPhase::Expired, report.reason, None),
+            PairingPhase::Inactive => return self.end(EndPhase::Interrupted, None, None),
         };
         self.replace(next)
     }
@@ -263,15 +298,31 @@ impl Tracker {
     /// telefono aspetta non c'è nulla da rifiutare.
     pub fn declined(&mut self) -> Option<String> {
         let pairing_id = self.awaiting()?.to_owned();
-        let _ = self.end(EndPhase::Cancelled, Some(PairingReason::LocalConfirmation));
+        let _ = self.end(
+            EndPhase::Cancelled,
+            Some(PairingReason::LocalConfirmation),
+            None,
+        );
         Some(pairing_id)
     }
 
-    fn end(&mut self, phase: EndPhase, reason: Option<PairingReason>) -> Option<Change> {
+    fn end(
+        &mut self,
+        phase: EndPhase,
+        reason: Option<PairingReason>,
+        conflict: Option<&PairingConflict>,
+    ) -> Option<Change> {
+        // Il conflitto viaggia soltanto col motivo che lo porta: un rapporto
+        // che lo nomina senza `alreadyPaired` non lo fa vedere.
+        let conflict = match reason {
+            Some(PairingReason::AlreadyPaired) => conflict.map(ConflictView::from),
+            _ => None,
+        };
         self.replace(PairingView::Ended {
             phase,
             reason,
             name: self.name.clone(),
+            conflict,
         })
     }
 
@@ -287,10 +338,12 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use totum_contract::surface_a::{
-        PairingPending, PairingPhase, PairingReason, PairingStatusReport,
+        PairingConflict, PairingPending, PairingPhase, PairingReason, PairingStatusReport,
     };
 
-    use super::{EndPhase, MAX_FAILURES, PairingView, PendingView, Poll, Tracker, grouped};
+    use super::{
+        ConflictView, EndPhase, MAX_FAILURES, PairingView, PendingView, Poll, Tracker, grouped,
+    };
 
     const ID: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
     const EXPIRES: u64 = 1_765_450_000_000;
@@ -316,6 +369,7 @@ mod tests {
             expires_at_ms: pairing_id.map(|_| EXPIRES),
             pending,
             reason,
+            conflict: None,
         }
     }
 
@@ -436,6 +490,7 @@ mod tests {
             phase: EndPhase::Cancelled,
             reason: Some(PairingReason::LocalConfirmation),
             name: Some("Pixel 8".to_owned()),
+            conflict: None,
         })
         .expect("serializzabile");
         assert_eq!(json["state"], "ended");
@@ -460,6 +515,7 @@ mod tests {
                 phase,
                 reason: None,
                 name: None,
+                conflict: None,
             })
             .expect("serializzabile");
             assert_eq!(json["phase"], name);
@@ -484,6 +540,7 @@ mod tests {
                 phase: EndPhase::Cancelled,
                 reason: Some(PairingReason::Controller),
                 name: Some("Pixel 8".to_owned()),
+                conflict: None,
             }
         );
         assert!(tracker.is_terminal());
@@ -504,6 +561,7 @@ mod tests {
                 phase: EndPhase::Expired,
                 reason: Some(PairingReason::Expired),
                 name: None,
+                conflict: None,
             }
         );
 
@@ -523,6 +581,66 @@ mod tests {
                 phase: EndPhase::Failed,
                 reason: Some(PairingReason::Internal),
                 name: None,
+                conflict: None,
+            }
+        );
+    }
+
+    /// AD-070: una finestra che finisce per il conflitto con una voce attiva
+    /// nomina quella voce — e soltanto con quel motivo.
+    #[test]
+    fn a_conflict_with_an_active_phone_names_it() {
+        let conflict = PairingConflict {
+            controller_id: "1f2e3d4c5b6a79881f2e3d4c5b6a7988".to_owned(),
+            name: "Fabio's iPhone".to_owned(),
+        };
+        let mut tracker = Tracker::new(ID, EXPIRES);
+        tracker.poll(Poll::Report(&awaiting())).expect("in attesa");
+        let mut failed = report(
+            PairingPhase::Failed,
+            Some(ID),
+            None,
+            Some(PairingReason::AlreadyPaired),
+        );
+        failed.conflict = Some(conflict.clone());
+        let change = tracker.poll(Poll::Report(&failed)).expect("conflitto");
+        assert_eq!(
+            change.next,
+            PairingView::Ended {
+                phase: EndPhase::Failed,
+                reason: Some(PairingReason::AlreadyPaired),
+                name: Some("Pixel 8".to_owned()),
+                conflict: Some(ConflictView {
+                    controller_id: "1f2e3d4c5b6a79881f2e3d4c5b6a7988".to_owned(),
+                    name: "Fabio's iPhone".to_owned(),
+                }),
+            }
+        );
+        let json = serde_json::to_value(tracker.view()).expect("serializzabile");
+        assert_eq!(json["reason"], "alreadyPaired");
+        assert_eq!(json["conflict"]["name"], "Fabio's iPhone");
+        assert_eq!(
+            json["conflict"]["controllerId"],
+            "1f2e3d4c5b6a79881f2e3d4c5b6a7988"
+        );
+
+        // Il conflitto senza il motivo che lo porta non si fa vedere.
+        let mut stray = report(
+            PairingPhase::Failed,
+            Some(ID),
+            None,
+            Some(PairingReason::Internal),
+        );
+        stray.conflict = Some(conflict);
+        let mut tracker = Tracker::new(ID, EXPIRES);
+        let change = tracker.poll(Poll::Report(&stray)).expect("fallita");
+        assert_eq!(
+            change.next,
+            PairingView::Ended {
+                phase: EndPhase::Failed,
+                reason: Some(PairingReason::Internal),
+                name: None,
+                conflict: None,
             }
         );
     }
@@ -545,6 +663,7 @@ mod tests {
                     phase: EndPhase::Interrupted,
                     reason: None,
                     name: None,
+                    conflict: None,
                 },
                 "{other:?}"
             );
@@ -571,6 +690,7 @@ mod tests {
                 phase: EndPhase::Interrupted,
                 reason: None,
                 name: None,
+                conflict: None,
             }
         );
 
@@ -602,6 +722,7 @@ mod tests {
                 phase: EndPhase::Cancelled,
                 reason: Some(PairingReason::LocalConfirmation),
                 name: Some("Pixel 8".to_owned()),
+                conflict: None,
             }
         );
         assert!(tracker.is_terminal());

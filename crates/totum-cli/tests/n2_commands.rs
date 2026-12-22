@@ -485,7 +485,7 @@ fn actions_require_confirmation_and_are_listed() {
     assert!(stdout(&output).contains("grant: controller ctrl-1 con revisione 2."));
     let document = fs::read_to_string(&registry).expect("registro aggiornato");
     assert!(
-        document.contains("\"schemaVersion\":4")
+        document.contains("\"schemaVersion\":5")
             && document.contains("\"actions\":[\"startSession\"]")
             && document.contains("\"maxClass\":\"medium\""),
         "{document}"
@@ -536,7 +536,7 @@ fn local_test_keeps_its_fixed_grants() {
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
     let document = fs::read_to_string(&registry).expect("registro");
     assert!(
-        document.contains("\"schemaVersion\":4") && !document.contains("\"actions\""),
+        document.contains("\"schemaVersion\":5") && !document.contains("\"actions\""),
         "la voce nasce senza azioni: {document}"
     );
     let output = scratch.run(&["controllers"]);

@@ -1,0 +1,9 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-error-confirmation",
+  "correlationId": "fixture-set-controller-grants",
+  "type": "controllerError",
+  "code": "confirmationRequired",
+  "detail": "ampliare i permessi richiede la conferma esplicita"
+}

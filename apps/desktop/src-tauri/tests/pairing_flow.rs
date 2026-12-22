@@ -1,8 +1,9 @@
 //! Prova d'integrazione della finestra di pairing (DA3) con il vero
 //! `totum-daemon` del workspace: l'apertura restituisce l'URI del QR, il codice
 //! breve e la scadenza; lo stato è `listening` con lo stesso identificativo;
-//! una seconda apertura è rifiutata perché una finestra è già viva; una
-//! conferma prima che un telefono si proponga è rifiutata come fuori fase.
+//! una seconda apertura ritrova la stessa finestra (AD-070); una conferma
+//! prima che un telefono si proponga è rifiutata come fuori fase, e la conferma
+//! porta i permessi scelti (AD-071).
 //!
 //! La radice di stato nasce da `HOME`, letta a ogni chiamata: la prova si
 //! esegue di nuovo come figlio con una `HOME` temporanea — sotto `/tmp`,
@@ -25,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use totum_contract::surface_a::{PairingPhase, PairingReason};
 use totum_desktop::daemon::{self, DaemonError, DaemonView, Monitor, phase};
 use totum_desktop::pairing::{self, PairingOpenedView, qr};
+use totum_desktop::permissions::PermissionChoice;
 
 const CHILD: &str = "TOTUM_DA3_PAIRING_CHILD";
 const REQUIRED: &str = "TOTUM_REQUIRE_DAEMON_FLOW";
@@ -69,7 +71,7 @@ fn a_window_opens_is_listened_to_and_refuses_a_second_opening() {
         "opened: id ",
         "view: svg yes, port None",
         "status: Listening",
-        "second open: Pairing { reason: AlreadyOpen",
+        "second open: same window, same code: true",
         "early confirm: Pairing { reason: WrongPhase",
         "stop: stopped",
     ];
@@ -190,19 +192,21 @@ fn child() {
     assert!(report.pending.is_none());
     assert!(report.reason.is_none());
 
-    // Una seconda apertura è rifiutata: una finestra è già viva.
-    let second = pairing::open().expect_err("una seconda finestra");
-    println!("second open: {second:?}");
-    assert!(matches!(
-        second,
-        DaemonError::Pairing {
-            reason: PairingReason::AlreadyOpen,
-            ..
-        }
-    ));
+    // AD-070: una seconda apertura — il benvenuto e «Pair a phone» — ritrova
+    // la stessa finestra: lo stesso identificativo, lo stesso QR e lo stesso
+    // codice breve.
+    let again = pairing::open().expect("la stessa finestra");
+    let same = again.pairing_id == opened.pairing_id
+        && again.qr == opened.qr
+        && again.short_code == opened.short_code
+        && again.expires_at_ms == opened.expires_at_ms;
+    println!("second open: same window, same code: {same}");
+    assert!(same, "la finestra in ascolto è la stessa per chi la chiede");
 
-    // Una conferma prima che un telefono si proponga è fuori fase.
-    let early = pairing::confirm(&opened.pairing_id, true).expect_err("nessun telefono");
+    // Una conferma prima che un telefono si proponga è fuori fase; i permessi
+    // sono quelli scelti nel foglio (AD-071).
+    let early =
+        pairing::confirm(&opened.pairing_id, true, PermissionChoice::DEFAULT).expect_err("nessun telefono");
     println!("early confirm: {early:?}");
     assert!(matches!(
         early,

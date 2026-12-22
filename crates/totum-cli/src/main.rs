@@ -535,6 +535,8 @@ fn daemon_controllers() -> Option<ExitCode> {
                 }
                 let state = match controller.state {
                     ControllerViewState::Active => "active",
+                    // AD-070: associato, in attesa del primo contatto.
+                    ControllerViewState::Pending => "pending",
                     ControllerViewState::Revoked => "revoked",
                 };
                 // Da N2 le azioni concesse seguono i tipi, soltanto quando ci
@@ -2249,9 +2251,14 @@ fn pairing_console(opened: totum_daemon::admin::PairingOpened) -> ExitCode {
                             eprintln!("totum: conferma locale non disponibile: serve un terminale");
                             false
                         });
+                    // AD-071: la console non sceglie permessi — l'associazione
+                    // nasce con l'insieme vuoto e `totum controllers grants`
+                    // li dà poi — ma una accettazione deve dichiararli.
+                    let grants = accepted.then(totum_daemon::admin::GrantSet::none);
                     match admin::pairing_exchange(AdminMessage::PairingConfirm(PairingConfirm {
                         pairing_id: pairing_id.clone(),
                         accepted,
+                        grants,
                     })) {
                         Ok(AdminMessage::PairingDecision(decision)) => {
                             println!(
@@ -2314,6 +2321,8 @@ fn reason_name(reason: totum_daemon::admin::PairingReason) -> &'static str {
         PairingReason::Attempts => "tentativi esauriti",
         PairingReason::LinkLost => "connessione caduta",
         PairingReason::Internal => "guasto interno",
+        PairingReason::AlreadyPaired => "chiave già di un telefono attivo: revocalo",
+        PairingReason::Cancelled => "annullata da questo computer",
     }
 }
 

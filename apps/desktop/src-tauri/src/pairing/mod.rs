@@ -11,10 +11,12 @@
 //! - `watch`: il thread di osservazione e l'evento `pairing-status`;
 //! - `window`: la finestra `pairing` dell'applicazione.
 //!
-//! L'applicazione non annulla una finestra: la superficie A non ha un messaggio
-//! di annullamento e la finestra del daemon scade da sola. Chiudere la finestra
-//! dell'applicazione durante l'ascolto la lascia vivere; durante la conferma
-//! equivale a «Decline».
+//! Chiudere la finestra dell'applicazione durante l'ascolto la lascia vivere
+//! fino alla scadenza; durante la conferma equivale a «Decline».
+//!
+//! Da AD-071 la conferma porta i permessi con cui l'associazione nasce
+//! ([`crate::permissions`]); da AD-070 una finestra conclusa per il conflitto
+//! con un telefono già attivo nomina quella voce ([`pairing::view`]).
 
 pub mod qr;
 pub(crate) mod view;
@@ -32,6 +34,7 @@ use totum_contract::{AdminMessage, OpenPairing, PairingConfirm, PairingStatus};
 use crate::daemon::DaemonError;
 use crate::daemon::channel;
 use crate::daemon::error::pairing_reply;
+use crate::permissions::PermissionChoice;
 
 pub use view::PairingView;
 pub(crate) use view::grouped;
@@ -152,11 +155,18 @@ pub fn open() -> Result<PairingOpened, DaemonError> {
     })
 }
 
-/// Consegna la decisione locale sulla finestra indicata.
-pub fn confirm(pairing_id: &str, accepted: bool) -> Result<PairingDecisionView, DaemonError> {
+/// Consegna la decisione locale sulla finestra indicata, coi permessi con cui
+/// l'associazione nasce (AD-071): un'accettazione porta i grant della scelta,
+/// un rifiuto non ne porta — la scelta è ignorata.
+pub fn confirm(
+    pairing_id: &str,
+    accepted: bool,
+    choice: PermissionChoice,
+) -> Result<PairingDecisionView, DaemonError> {
     let reply = channel::pairing_exchange(AdminMessage::PairingConfirm(PairingConfirm {
         pairing_id: pairing_id.to_owned(),
         accepted,
+        grants: accepted.then(|| choice.grants()),
     }))
     .map_err(DaemonError::Admin)?;
     pairing_reply(reply, |reply| match reply {
@@ -187,7 +197,7 @@ pub fn status() -> Result<PairingStatusReport, PollError> {
 /// chiamante — la finestra è già chiusa — quindi l'esito va soltanto sullo
 /// standard error.
 pub fn decline(pairing_id: &str) {
-    match confirm(pairing_id, false) {
+    match confirm(pairing_id, false, PermissionChoice::NONE) {
         Ok(decision) if decision.accepted => {
             eprintln!("totum-desktop: il rifiuto di {pairing_id} è stato accettato");
         }
@@ -299,6 +309,7 @@ mod tests {
             expires_at_ms: Some(1_765_450_000_000),
             pending: None,
             reason: None,
+            conflict: None,
         };
         assert_eq!(
             status_reply(AdminMessage::PairingStatusReport(report.clone())).expect("rapporto"),

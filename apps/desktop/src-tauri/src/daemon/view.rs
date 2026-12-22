@@ -2,14 +2,16 @@
 //! dell'hub, in tipi serializzabili in `camelCase` e indipendenti dal
 //! contratto di lavoro.
 //!
+//! Da AD-070 una voce dell'elenco può essere `pending` — il telefono è
+//! associato ma non si è ancora presentato — e da AD-072 la vista `running`
+//! porta l'identificativo di build del daemon, che l'applicazione confronta
+//! con quello del `totum-daemon` del proprio pacchetto.
+//!
 //! Le viste nascono dai documenti della superficie A — [`DaemonView`] da uno
 //! `statusReport`, [`ControllerListView`] da un `controllerList` e, da N7,
 //! [`LocalProjectsView`] da un `localProjectList` — e portano soltanto ciò che
 //! il daemon espone: niente è inventato e un campo che il rapporto non ha resta
 //! assente (`null`), invece di diventare uno zero o uno stato presunto.
-//!
-//! Da AD-072 la vista `running` porta l'identificativo di build del daemon, che
-//! l'applicazione confronta con quello del `totum-daemon` del proprio pacchetto.
 //!
 //! [`reconcile`] decide se un'osservazione sostituisce la vista corrente: è
 //! la funzione pura con cui il thread di osservazione emette soltanto sui
@@ -18,8 +20,9 @@
 
 use serde::Serialize;
 use totum_contract::surface_a::{
-    AdapterSummary, ChannelSummary, ControllerList, ControllerView, ControllerViewState,
-    HubSummary, LocalProjectList, ProjectAdded, ProjectRemoved, SessionCounts, StatusReport,
+    AdapterSummary, ChannelSummary, ControllerGrantsSet, ControllerList, ControllerRenamed,
+    ControllerView, ControllerViewState, HubSummary, LocalProjectList, ProjectAdded,
+    ProjectRemoved, SessionCounts, StatusReport,
 };
 use totum_contract::surface_b::ControllerAction;
 use totum_contract::surface_c::SessionState;
@@ -122,6 +125,10 @@ pub enum ErrorKind {
     AutostartApproval,
     /// La firma del pacchetto non è valida per il servizio di accesso (DA7e).
     AgentSignature,
+    /// Un cambiamento dei permessi li avrebbe ampliati senza la conferma
+    /// esplicita (AD-071): l'applicazione conferma sempre dal foglio, quindi
+    /// qui c'è un disguido.
+    ConfirmationRequired,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }
@@ -330,7 +337,12 @@ pub struct ControllerListView {
 pub struct ControllerEntry {
     pub controller_id: String,
     pub name: String,
+    /// `active`, `pending` — associato, in attesa del primo contatto del
+    /// telefono (AD-070) — oppure `revoked`.
     pub state: ControllerState,
+    /// Quando una voce `pending` viene revocata se il telefono non si
+    /// presenta, in millisecondi dall'epoca Unix; `None` negli altri stati.
+    pub pending_expires_at_ms: Option<u64>,
     /// Classe massima che il controller può decidere.
     pub max_class: RiskClass,
     /// Destinazioni visibili: `hub`, `project:<id>` oppure `session:<id>`.
@@ -357,7 +369,53 @@ pub struct ControllerEntry {
 #[serde(rename_all = "camelCase")]
 pub enum ControllerState {
     Active,
+    /// Associato, in attesa del primo contatto del telefono (AD-070): non
+    /// conta come attivo e scade da solo.
+    Pending,
     Revoked,
+}
+
+impl ControllerEntry {
+    /// La scelta del controllo dei permessi che corrisponde ai grant di
+    /// questa voce, e se i grant sono diversi da quelli che la scelta
+    /// produrrebbe — concessi dalla riga di comando, che il controllo non
+    /// sa rappresentare (AD-071).
+    pub fn permission_choice(&self) -> (crate::permissions::PermissionChoice, bool) {
+        use crate::permissions::PermissionChoice;
+
+        let grants = self.grants();
+        let see_and_answer = grants
+            .destinations
+            .iter()
+            .any(|destination| destination == "hub")
+            && grants.kinds.contains(&RequestKind::Approval)
+            && grants.kinds.contains(&RequestKind::Input);
+        let start_sessions = !grants.actions.is_empty();
+        let choice = if see_and_answer {
+            PermissionChoice {
+                see_and_answer: true,
+                start_sessions,
+            }
+        } else {
+            PermissionChoice::NONE
+        };
+        let custom = grants.max_class != choice.grants().max_class
+            || grants.destinations != choice.grants().destinations
+            || grants.kinds != choice.grants().kinds
+            || grants.actions != choice.grants().actions;
+        (choice, custom)
+    }
+
+    /// I grant di questa voce nel formato del contratto: l'intero insieme con
+    /// cui la voce nasce o viene riscritta.
+    pub fn grants(&self) -> totum_contract::GrantSet {
+        totum_contract::GrantSet {
+            max_class: self.max_class,
+            destinations: self.destinations.clone(),
+            kinds: self.kinds.clone(),
+            actions: self.actions.clone(),
+        }
+    }
 }
 
 impl ControllerListView {
@@ -383,8 +441,10 @@ impl ControllerEntry {
             name: controller.name.clone(),
             state: match controller.state {
                 ControllerViewState::Active => ControllerState::Active,
+                ControllerViewState::Pending => ControllerState::Pending,
                 ControllerViewState::Revoked => ControllerState::Revoked,
             },
+            pending_expires_at_ms: controller.pending_expires_at_ms,
             max_class: controller.max_class,
             destinations: controller.destinations.clone(),
             destination_count: controller.destination_count,
@@ -405,6 +465,39 @@ pub struct ControllerRevokedView {
     /// Falso quando la voce era già revocata.
     pub changed: bool,
     pub grant_revision: u64,
+}
+
+/// Esito di un cambiamento a caldo (AD-071): i permessi di un telefono, con
+/// [`crate::daemon::set_permissions`], o il suo nome, con
+/// [`crate::daemon::rename`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerChangedView {
+    pub controller_id: String,
+    /// Falso quando i permessi o il nome erano già quelli: nulla è stato
+    /// scritto.
+    pub changed: bool,
+    pub grant_revision: u64,
+}
+
+impl From<&ControllerGrantsSet> for ControllerChangedView {
+    fn from(applied: &ControllerGrantsSet) -> Self {
+        Self {
+            controller_id: applied.controller_id.clone(),
+            changed: applied.changed,
+            grant_revision: applied.grant_revision,
+        }
+    }
+}
+
+impl From<&ControllerRenamed> for ControllerChangedView {
+    fn from(renamed: &ControllerRenamed) -> Self {
+        Self {
+            controller_id: renamed.controller_id.clone(),
+            changed: renamed.changed,
+            grant_revision: renamed.grant_revision,
+        }
+    }
 }
 
 /// Elenco locale dei progetti consentiti, come lo dà il daemon in esecuzione
@@ -532,12 +625,12 @@ mod tests {
     use totum_contract::{IdentityState, RequestKind, RiskClass};
 
     use super::{
-        AdapterState, ChannelView, ControllerEntry, ControllerListView, ControllerState,
-        DaemonView, ErrorKind, HubState, IdentityView, phase, reconcile,
+        AdapterState, ChannelView, ControllerChangedView, ControllerEntry, ControllerListView,
+        ControllerState, DaemonView, ErrorKind, HubState, IdentityView, phase, reconcile,
     };
+    use totum_contract::surface_b::ControllerAction;
 
     const BUILD_ID: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    use totum_contract::surface_b::ControllerAction;
 
     fn identity() -> IdentityState {
         IdentityState::Present {
@@ -588,6 +681,7 @@ mod tests {
         view.state = match state {
             ControllerState::Active => totum_contract::surface_a::ControllerViewState::Active,
             ControllerState::Revoked => totum_contract::surface_a::ControllerViewState::Revoked,
+            ControllerState::Pending => totum_contract::surface_a::ControllerViewState::Pending,
         };
         view
     }
@@ -604,8 +698,18 @@ mod tests {
             kinds: vec![RequestKind::Approval, RequestKind::Input],
             fingerprint: Some("a41c9e0733d2f810".to_owned()),
             first_contact_ms: Some(1_765_800_000_000),
+            pending_expires_at_ms: None,
             actions: Vec::new(),
         }
+    }
+
+    /// Una voce in attesa del telefono (AD-070).
+    fn pending_full(id: &str, name: &str) -> ControllerView {
+        let mut view = controller_full(id, name);
+        view.state = totum_contract::surface_a::ControllerViewState::Pending;
+        view.first_contact_ms = None;
+        view.pending_expires_at_ms = Some(1_765_900_000_000);
+        view
     }
 
     #[test]
@@ -748,15 +852,17 @@ mod tests {
                     kinds: vec![],
                     fingerprint: None,
                     first_contact_ms: None,
+                    pending_expires_at_ms: None,
                     actions: Vec::new(),
                 },
+                pending_full("77be0c19a2f45d61ea77be0c19a2f4", "Pixel in attesa"),
             ],
             truncated: false,
         };
         let view = ControllerListView::from_list(&list, |id| id == "local-test");
         assert_eq!(view.grant_revision, 4);
         assert!(!view.truncated);
-        assert_eq!(view.controllers.len(), 3);
+        assert_eq!(view.controllers.len(), 4);
 
         let ControllerEntry {
             controller_id,
@@ -769,8 +875,10 @@ mod tests {
             actions,
             fingerprint,
             first_contact_ms,
+            pending_expires_at_ms,
             local_test,
         } = &view.controllers[0];
+        assert_eq!(*pending_expires_at_ms, None);
         assert_eq!(controller_id, "1f2e3d4c5b6a79881f2e3d4c5b6a7988");
         assert_eq!(name, "Fabio's iPhone");
         assert_eq!(*state, ControllerState::Active);
@@ -791,6 +899,12 @@ mod tests {
         assert_eq!(view.controllers[2].first_contact_ms, None);
         assert_eq!(view.controllers[2].kinds, Vec::<RequestKind>::new());
         assert_eq!(view.controllers[2].actions, Vec::<ControllerAction>::new());
+        // AD-070: la voce in attesa porta la sua scadenza e nessun contatto.
+        let waiting = &view.controllers[3];
+        assert_eq!(waiting.state, ControllerState::Pending);
+        assert_eq!(waiting.name, "Pixel in attesa");
+        assert_eq!(waiting.pending_expires_at_ms, Some(1_765_900_000_000));
+        assert_eq!(waiting.first_contact_ms, None);
 
         let json = serde_json::to_value(&view).expect("serializzabile");
         assert_eq!(json["grantRevision"], 4);
@@ -811,11 +925,136 @@ mod tests {
             json["controllers"][0]["firstContactMs"],
             1_765_800_000_000_u64
         );
+        assert_eq!(json["controllers"][3]["state"], "pending");
+        assert_eq!(
+            json["controllers"][3]["pendingExpiresAtMs"],
+            1_765_900_000_000_u64
+        );
+        assert_eq!(
+            json["controllers"][0]["pendingExpiresAtMs"],
+            serde_json::Value::Null
+        );
         assert_eq!(json["controllers"][2]["localTest"], true);
         assert_eq!(
             json["controllers"][2]["fingerprint"],
             serde_json::Value::Null
         );
+    }
+
+    /// AD-071: la scelta del controllo dei permessi si legge dai grant di una
+    /// voce, e i grant che nessuna scelta produce — concessi dalla riga di
+    /// comando — si riconoscono.
+    #[test]
+    fn the_permission_choice_is_read_from_the_grants() {
+        use crate::permissions::PermissionChoice;
+        let list_of = |phone: ControllerView| {
+            ControllerListView::from_list(
+                &ControllerList {
+                    grant_revision: 1,
+                    controllers: vec![phone],
+                    truncated: false,
+                },
+                |_| false,
+            )
+        };
+        // «See and answer» con l'avvio delle sessioni: i grant predefiniti.
+        let mut phone = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Pixel");
+        phone.max_class = RiskClass::High;
+        phone.kinds = vec![RequestKind::Approval, RequestKind::Input];
+        phone.actions = vec![ControllerAction::StartSession];
+        let entry = &list_of(phone).controllers[0];
+        assert_eq!(
+            entry.permission_choice(),
+            (PermissionChoice::DEFAULT, false),
+            "i grant predefiniti sono una scelta del controllo"
+        );
+        assert_eq!(
+            entry.permission_choice().0.grants(),
+            PermissionChoice::DEFAULT.grants()
+        );
+
+        // Senza azioni è l'altra scelta del controllo.
+        let mut plain = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Pixel");
+        plain.max_class = RiskClass::High;
+        plain.kinds = vec![RequestKind::Approval, RequestKind::Input];
+        let without = PermissionChoice {
+            start_sessions: false,
+            ..PermissionChoice::DEFAULT
+        };
+        assert_eq!(
+            list_of(plain).controllers[0].permission_choice(),
+            (without, false)
+        );
+
+        // Un telefono appena associato dalla console, senza nulla.
+        let mut none = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Pixel");
+        none.destinations = Vec::new();
+        none.kinds = Vec::new();
+        none.max_class = RiskClass::High;
+        assert_eq!(
+            list_of(none).controllers[0].permission_choice(),
+            (PermissionChoice::NONE, false)
+        );
+
+        // Classe `medium` concessa dalla riga di comando: i grant sono diversi
+        // da quelli che la scelta produrrebbe, e il controllo lo dice.
+        let mut custom = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Pixel");
+        custom.max_class = RiskClass::Medium;
+        custom.kinds = vec![RequestKind::Approval, RequestKind::Input];
+        let view = list_of(custom);
+        let (choice, is_custom) = view.controllers[0].permission_choice();
+        assert!(
+            choice.see_and_answer && !choice.start_sessions,
+            "{choice:?}"
+        );
+        assert!(is_custom, "una classe diversa è un grant su misura");
+
+        // L'azione `startSession` da sola, senza destinazioni: nessuna scelta
+        // del controllo la produce — senza «See and answer» non ha dove agire
+        // — e il controllo lo dice.
+        let mut stray = controller_full("1f2e3d4c5b6a79881f2e3d4c5b6a7988", "Pixel");
+        stray.destinations = Vec::new();
+        stray.kinds = Vec::new();
+        stray.max_class = RiskClass::High;
+        stray.actions = vec![ControllerAction::StartSession];
+        let (choice, is_custom) = list_of(stray).controllers[0].permission_choice();
+        assert_eq!(choice, PermissionChoice::NONE);
+        assert!(
+            is_custom,
+            "un'azione senza destinazione è un grant su misura"
+        );
+    }
+
+    /// AD-071: l'esito di un cambiamento a caldo è lo stesso per permessi e
+    /// nome.
+    #[test]
+    fn a_hot_change_becomes_the_same_view_for_grants_and_names() {
+        use totum_contract::surface_a::{ControllerGrantsSet, ControllerRenamed};
+        let applied = ControllerGrantsSet {
+            controller_id: "1f2e3d4c5b6a79881f2e3d4c5b6a7988".to_owned(),
+            changed: true,
+            grant_revision: 5,
+        };
+        let view = ControllerChangedView::from(&applied);
+        assert!(view.changed);
+        assert_eq!(view.grant_revision, 5);
+        let json = serde_json::to_value(&view).expect("serializzabile");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988",
+                "changed": true,
+                "grantRevision": 5
+            })
+        );
+        let renamed = ControllerRenamed {
+            controller_id: "1f2e3d4c5b6a79881f2e3d4c5b6a7988".to_owned(),
+            changed: false,
+            grant_revision: 5,
+        };
+        let view = ControllerChangedView::from(&renamed);
+        assert!(!view.changed);
+        assert_eq!(view.grant_revision, 5);
     }
 
     #[test]

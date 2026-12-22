@@ -1,0 +1,10 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-renamed",
+  "correlationId": "fixture-rename-controller",
+  "type": "controllerRenamed",
+  "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988",
+  "changed": true,
+  "grantRevision": 6
+}

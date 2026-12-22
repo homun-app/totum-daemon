@@ -25,7 +25,8 @@
 //! [`Administration::disable_local_test`], con nome e grant fissi. L'altra
 //! voce che l'amministrazione può inserire è quella nata dal pairing (D12
 //! P3), con [`Administration::register_paired`]: inserimento idempotente per
-//! identificativo e grant [`ControllerGrants::none()`]. Ogni altra voce resta
+//! identificativo, con i grant scelti nella cerimonia (AD-071) e in attesa —
+//! `pending` — del primo contatto del telefono (AD-070). Ogni altra voce resta
 //! fuori: l'inserimento libero appartiene soltanto all'amministrazione locale.
 //!
 //! D13 P3 aggiunge due scritture che **non** sono modifiche amministrative:
@@ -33,7 +34,10 @@
 //! relay prima che il canale la consegni, e
 //! [`Administration::record_first_contact`] fissa il primo contatto. Entrambe
 //! non avanzano la revisione dei grant e non pubblicano eventi; sono riservate
-//! al canale e non hanno un comando.
+//! al canale e non hanno un comando. Da AD-070 il primo contatto attiva una
+//! voce `pending`, [`Administration::expire_pending`] revoca quelle scadute e
+//! [`upgrade_registry`] porta alla versione corrente un registro precedente,
+//! ritirando le voci mai contattate che scriveva.
 //!
 //! Dal D16 (AD-058) ogni modifica amministrativa che ha cambiato qualcosa è
 //! anche scritta nel log della radice come `admin.changed`, con l'identificativo
@@ -72,7 +76,7 @@ use totum_contract::ProjectId;
 use totum_contract::surface_b::ControllerAction;
 
 use crate::controller_registry::{
-    self, Change, ControllerState, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
+    self, Change, ControllerState, PENDING_TTL_MS, RELAY_CREDENTIAL_BYTES, Registry, RegistryError,
 };
 use crate::diagnostics::events::{self, Change as AdminChange, Event, EventLog};
 use crate::journal::{Journal, JournalError};
@@ -193,6 +197,9 @@ impl fmt::Debug for DeliveryPreparation {
 pub(crate) struct FirstContactRecorded {
     /// Vero quando questa chiamata ha scritto l'istante.
     pub newly: bool,
+    /// Vero quando la voce era `pending` e questa chiamata l'ha attivata
+    /// (AD-070).
+    pub activated: bool,
 }
 
 /// Esito di una modifica al registro dei controller.
@@ -200,6 +207,11 @@ pub(crate) struct FirstContactRecorded {
 pub struct RegistryApplied {
     /// Modifica in memoria, anche quando non ha cambiato nulla.
     pub change: Change,
+    /// La voce `pending` con la stessa chiave che un inserimento ha revocato
+    /// prima di scrivere quella nuova (AD-070): il suo evento — `revoked` — è
+    /// pubblicato nel journal prima di quello della voce nuova, con la
+    /// revisione che la revoca ha lasciato. Assente in ogni altro caso.
+    pub replaced: Option<Change>,
     /// Durabilità del commit; assente per una richiesta identica.
     pub durability: Option<Durability>,
     /// Sequenza dell'evento pubblicato nel journal.
@@ -211,6 +223,9 @@ pub struct RegistryApplied {
 pub struct RegistryUpgrade {
     /// Vero quando il documento è stato riscritto nella versione corrente.
     pub migrated: bool,
+    /// Vero quando la riscrittura ha portato a `pending` voci `active` mai
+    /// contattate (AD-070).
+    pub retired: bool,
     /// Durabilità della riscrittura; assente quando nulla è cambiato.
     pub durability: Option<Durability>,
 }
@@ -509,6 +524,7 @@ impl Administration {
                     grant_revision: registry.grant_revision(),
                     changed: false,
                 },
+                replaced: None,
                 durability: None,
                 event_seq: None,
             });
@@ -525,29 +541,36 @@ impl Administration {
         })
     }
 
-    /// Inserisce la voce nata da un pairing (D12 P3), in modo idempotente.
+    /// Inserisce la voce nata da un pairing (D12 P3, AD-070), in modo
+    /// idempotente.
     ///
-    /// La voce entra attiva con [`ControllerGrants::none()`]: nessuna
-    /// destinazione, nessun tipo e classe massima `high` finché il ruolo
-    /// predefinito non sarà deciso. Una voce già presente con lo stesso nome,
-    /// attiva, con grant `none` e con la stessa chiave pubblica è un
-    /// inserimento già avvenuto e non cambia nulla; una voce diversa con lo
-    /// stesso identificativo è un conflitto e non viene toccata. Non richiede
-    /// conferma: la conferma della cerimonia è già avvenuta e i grant non
-    /// ampliano nulla.
+    /// La voce nasce `pending`, con i grant scelti nella cerimonia (AD-071) e
+    /// la scadenza data, e si attiva al primo contatto del telefono sul canale.
+    /// Una voce già presente con lo stesso nome, ancora in attesa con gli
+    /// stessi grant, la stessa chiave e la stessa scadenza è un inserimento già
+    /// avvenuto e non cambia nulla; una voce diversa con lo stesso
+    /// identificativo è un conflitto e non viene toccata. Se un'altra voce
+    /// `pending` porta la stessa chiave, è revocata: il registro è scritto una
+    /// volta sola, il journal riceve `controllerChanged` `revoked` per quella
+    /// e `paired` per la nuova, e nel log la prima è `controller.revoked`.
+    /// Non richiede conferma: la conferma della cerimonia è già avvenuta, con
+    /// i grant davanti agli occhi dell'utente.
     pub(crate) fn register_paired(
         &self,
         id: &str,
         name: &str,
         public_key: Option<&str>,
+        grants: &ControllerGrants,
+        pending_expires_at_ms: u64,
         journal: &mut Journal,
     ) -> Result<RegistryApplied, AdminError> {
         let mut registry = load_registry(self.root())?;
         if let Some(existing) = registry.get(id) {
-            let intact = existing.state == crate::controller_registry::ControllerState::Active
+            let intact = existing.state == ControllerState::Pending
                 && existing.name == name
-                && existing.grants == ControllerGrants::none()
-                && existing.public_key.as_deref() == public_key;
+                && existing.grants == *grants
+                && existing.public_key.as_deref() == public_key
+                && existing.pending_expires_at_ms == Some(pending_expires_at_ms);
             if intact {
                 return Ok(RegistryApplied {
                     change: Change {
@@ -556,6 +579,7 @@ impl Administration {
                         grant_revision: registry.grant_revision(),
                         changed: false,
                     },
+                    replaced: None,
                     durability: None,
                     event_seq: None,
                 });
@@ -564,8 +588,53 @@ impl Administration {
                 id: id.to_owned(),
             }));
         }
-        let change = registry.insert_paired(id, name, public_key)?;
-        self.commit_registry(registry, change, journal)
+        let paired =
+            registry.insert_paired(id, name, public_key, grants.clone(), pending_expires_at_ms)?;
+        if let Some(replaced) = &paired.replaced {
+            self.note(Event::ControllerRevoked(replaced.controller.clone()));
+        }
+        self.commit_registry_replacing(registry, paired, journal)
+    }
+
+    /// Revoca ogni voce `pending` la cui scadenza è passata (AD-070), con il
+    /// percorso della revoca: `controllerChanged` `revoked` nel journal, una
+    /// scrittura per voce. Il registro è letto senza lock e aperto soltanto se
+    /// c'è qualcosa da revocare: il residente lo chiama a ogni giro periodico.
+    /// Restituisce gli identificatori delle voci che erano ancora in attesa e
+    /// sono state revocate: è chi chiama a scriverle nel log del processo come
+    /// `controller.revoked`, perché il log è di quel thread.
+    pub fn expire_pending(
+        shared: &SharedRoot,
+        now_ms: u64,
+        journal: &mut Journal,
+    ) -> Result<Vec<String>, AdminError> {
+        let root = shared.verified_root();
+        let expired: Vec<String> = load_registry(root)?
+            .pending_expired(now_ms)
+            .map(|controller| controller.id.clone())
+            .collect();
+        let mut revoked = Vec::new();
+        if expired.is_empty() {
+            return Ok(revoked);
+        }
+        let administration = Self::open(shared)?;
+        for id in expired {
+            // Come la revoca dal canale: un evento che il journal non ha
+            // accettato dopo la scrittura non annulla la revoca, che il
+            // registro riletto conferma.
+            let changed = match administration.revoke(&id, journal) {
+                Ok(applied) => applied.change.changed,
+                Err(AdminError::Stream(_)) => administration
+                    .registry()?
+                    .get(&id)
+                    .is_some_and(|controller| controller.state == ControllerState::Revoked),
+                Err(error) => return Err(error),
+            };
+            if changed {
+                revoked.push(id);
+            }
+        }
+        Ok(revoked)
     }
 
     /// Prepara la prima consegna sul canale del controller (D13 P3).
@@ -576,12 +645,16 @@ impl Administration {
     /// esce mai dall'hub prima di essere persistita. La credenziale non è un
     /// permesso: la revisione dei grant non avanza e nessun evento di journal
     /// viene pubblicato. Una voce assente o revocata è un errore.
-    pub(crate) fn prepare_delivery(&self, id: &str) -> Result<DeliveryPreparation, AdminError> {
+    pub(crate) fn prepare_delivery(
+        &self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<DeliveryPreparation, AdminError> {
         let mut registry = load_registry(self.root())?;
         let controller = registry
             .get(id)
             .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
-        if controller.state != ControllerState::Active {
+        if !controller.accepts_contact(now_ms) {
             return Err(AdminError::Registry(RegistryError::Revoked {
                 id: id.to_owned(),
             }));
@@ -609,12 +682,13 @@ impl Administration {
         })
     }
 
-    /// Registra il primo contatto sul canale (D13 P3).
+    /// Registra il primo contatto sul canale (D13 P3) e attiva la voce
+    /// (AD-070): una `pending` diventa `active`.
     ///
     /// La prima scrittura vince: un `firstContact` già presente non viene
     /// riscritto. La revisione dei grant non avanza
-    /// e nessun evento di journal viene pubblicato. Una voce assente o
-    /// revocata è un errore.
+    /// e nessun evento di journal viene pubblicato. Una voce assente, revocata
+    /// o in attesa scaduta è un errore.
     pub(crate) fn record_first_contact(
         &self,
         id: &str,
@@ -624,18 +698,25 @@ impl Administration {
         let controller = registry
             .get(id)
             .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
-        if controller.state != ControllerState::Active {
+        if !controller.accepts_contact(now_ms) {
             return Err(AdminError::Registry(RegistryError::Revoked {
                 id: id.to_owned(),
             }));
         }
         if controller.first_contact.is_some() {
-            return Ok(FirstContactRecorded { newly: false });
+            return Ok(FirstContactRecorded {
+                newly: false,
+                activated: false,
+            });
         }
+        let activated = controller.state == ControllerState::Pending;
         registry.set_first_contact(id, now_ms)?;
         let bytes = controller_registry::serialize(&registry)?;
         write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
-        Ok(FirstContactRecorded { newly: true })
+        Ok(FirstContactRecorded {
+            newly: true,
+            activated,
+        })
     }
 
     /// Revoca un controller; non richiede conferma. Per il controller di prova
@@ -669,6 +750,7 @@ impl Administration {
         if !change.changed {
             return Ok(RegistryApplied {
                 change,
+                replaced: None,
                 durability: None,
                 event_seq: None,
             });
@@ -915,8 +997,10 @@ impl Administration {
     }
 
     /// Come [`Self::commit_registry`] e, quando la modifica ha cambiato
-    /// qualcosa, la scrive nel log della radice come `admin.changed` (D16)
-    /// con il soggetto restituito da `subject`. Una richiesta identica non
+    /// qualcosa, la scrive come `admin.changed` (D16) con il soggetto
+    /// restituito da `subject`: al log del processo se l'amministrazione ne ha
+    /// uno (`with_log`, come fa il residente da AD-071 per i permessi di un
+    /// telefono), altrimenti al log della radice. Una richiesta identica non
     /// lascia traccia, come non pubblica eventi.
     fn commit_registry_noted(
         &self,
@@ -927,7 +1011,7 @@ impl Administration {
     ) -> Result<RegistryApplied, AdminError> {
         let applied = self.commit_registry(registry, change, journal)?;
         if applied.change.changed {
-            events::note_here(&self.shared, &Event::AdminChanged(subject()));
+            self.note(Event::AdminChanged(subject()));
         }
         Ok(applied)
     }
@@ -941,6 +1025,7 @@ impl Administration {
         if !change.changed {
             return Ok(RegistryApplied {
                 change,
+                replaced: None,
                 durability: None,
                 event_seq: None,
             });
@@ -956,6 +1041,41 @@ impl Administration {
         )?;
         Ok(RegistryApplied {
             change,
+            replaced: None,
+            durability: Some(durability),
+            event_seq: Some(event_seq),
+        })
+    }
+
+    /// L'inserimento di una voce nata dal pairing (AD-070): una scrittura del
+    /// registro, poi gli eventi nell'ordine — prima la revoca della voce
+    /// `pending` con la stessa chiave, se c'è, poi l'abbinamento della nuova.
+    fn commit_registry_replacing(
+        &self,
+        registry: Registry,
+        paired: controller_registry::Paired,
+        journal: &mut Journal,
+    ) -> Result<RegistryApplied, AdminError> {
+        let bytes = controller_registry::serialize(&registry)?;
+        let durability =
+            write_document(self.root(), controller_registry::CONTROLLERS_FILE, &bytes)?;
+        if let Some(replaced) = &paired.replaced {
+            publish_controller_change(
+                journal,
+                Some(&replaced.controller),
+                replaced.kind.as_str(),
+                replaced.grant_revision,
+            )?;
+        }
+        let event_seq = publish_controller_change(
+            journal,
+            Some(&paired.paired.controller),
+            paired.paired.kind.as_str(),
+            paired.paired.grant_revision,
+        )?;
+        Ok(RegistryApplied {
+            change: paired.paired,
+            replaced: paired.replaced,
             durability: Some(durability),
             event_seq: Some(event_seq),
         })
@@ -998,15 +1118,21 @@ pub fn load_registry(root: &VerifiedRoot) -> Result<Registry, AdminError> {
 /// Porta `controllers.json` alla versione corrente, soltanto in avanti.
 ///
 /// Riscrive il documento soltanto quando conserva una versione precedente
-/// ancora leggibile — lo schema 3 di D13 P2 o lo schema 2 di D10, che AD-042
-/// già riscriveva all'avvio —; un registro assente o iniziale resta com'è e
-/// una versione futura resta un rifiuto alla lettura. L'accesso condiviso
-/// trattiene il lock della radice e nessun evento di journal viene
-/// pubblicato: la migrazione non cambia contenuti.
-pub fn upgrade_registry(shared: &SharedRoot) -> Result<RegistryUpgrade, AdminError> {
+/// ancora leggibile — lo schema 4 di N2, lo schema 3 di D13 P2 o lo schema 2
+/// di D10 —; un registro assente o iniziale resta com'è e una versione futura
+/// resta un rifiuto alla lettura. Da AD-070 la riscrittura porta a `pending`,
+/// con la scadenza contata da `now_ms`, le voci `active` con una chiave e
+/// senza primo contatto: le versioni precedenti le scrivevano al commit del
+/// pairing, ed è il residuo di una cerimonia che il telefono può non aver
+/// concluso — se ha l'esito si attiva al primo contatto, altrimenti sparisce.
+/// L'accesso condiviso trattiene il lock della radice e nessun evento di
+/// journal viene pubblicato: chi non si è mai presentato non ha mai visto
+/// quella voce. `pending` è vero quando qualcosa è cambiato oltre alla versione.
+pub fn upgrade_registry(shared: &SharedRoot, now_ms: u64) -> Result<RegistryUpgrade, AdminError> {
     let root = shared.verified_root();
     let unchanged = RegistryUpgrade {
         migrated: false,
+        retired: false,
         durability: None,
     };
     let Some(bytes) = read_document(
@@ -1020,16 +1146,21 @@ pub fn upgrade_registry(shared: &SharedRoot) -> Result<RegistryUpgrade, AdminErr
     if !matches!(
         controller_registry::stored_version(&bytes),
         Some(
-            controller_registry::PREVIOUS_SCHEMA_VERSION | controller_registry::D10_SCHEMA_VERSION
+            controller_registry::PREVIOUS_SCHEMA_VERSION
+                | controller_registry::CHANNEL_SCHEMA_VERSION
+                | controller_registry::D10_SCHEMA_VERSION
         )
     ) {
         return Ok(unchanged);
     }
-    let registry = load_registry(root)?;
+    let mut registry = load_registry(root)?;
+    let pending_expires_at_ms = now_ms.saturating_add(PENDING_TTL_MS);
+    let retired = registry.retire_uncontacted(pending_expires_at_ms);
     let bytes = controller_registry::serialize(&registry)?;
     let durability = write_document(root, controller_registry::CONTROLLERS_FILE, &bytes)?;
     Ok(RegistryUpgrade {
         migrated: true,
+        retired,
         durability: Some(durability),
     })
 }

@@ -833,16 +833,16 @@ fn a_schema_3_registry_is_read_with_empty_actions_and_rewritten_in_schema_4() {
             "{label}: la lettura non riscrive"
         );
 
-        let upgrade = administration::upgrade_registry(&shared).expect("migrazione");
+        let upgrade = administration::upgrade_registry(&shared, 0).expect("migrazione");
         assert!(upgrade.migrated, "{label}");
         assert!(upgrade.durability.is_some(), "{label}");
         let rewritten = String::from_utf8(scratch.read_document(CONTROLLERS_FILE)).expect("UTF-8");
-        assert!(rewritten.contains("\"schemaVersion\":4"), "{label}: {rewritten}");
+        assert!(rewritten.contains("\"schemaVersion\":5"), "{label}: {rewritten}");
         assert!(!rewritten.contains("\"actions\""), "{label}: {rewritten}");
         assert!(rewritten.contains("\"id\":\"ctrl-1\"") && rewritten.contains("\"name\":\"Telefono\""));
         assert!(rewritten.contains("\"maxClass\":\"medium\"") && rewritten.contains("\"kinds\":[\"approval\",\"input\"]"));
 
-        let second = administration::upgrade_registry(&shared).expect("seconda apertura");
+        let second = administration::upgrade_registry(&shared, 0).expect("seconda apertura");
         assert!(!second.migrated);
         assert_eq!(second.durability, None);
         assert_eq!(
@@ -858,7 +858,7 @@ fn a_schema_3_registry_is_read_with_empty_actions_and_rewritten_in_schema_4() {
     {
         scratch.write_document(CONTROLLERS_FILE, SCHEMA_3);
         let shared = scratch.shared();
-        administration::upgrade_registry(&shared).expect("migrazione");
+        administration::upgrade_registry(&shared, 0).expect("migrazione");
         let registry = administration::load_registry(&verified(&scratch)).expect("registro");
         assert_eq!(registry.grant_revision(), 2);
         assert_eq!(registry.controllers().len(), 2);
@@ -882,7 +882,7 @@ fn a_schema_3_registry_is_read_with_empty_actions_and_rewritten_in_schema_4() {
     ] {
         scratch.write_document(CONTROLLERS_FILE, untouched);
         let shared = scratch.shared();
-        let upgrade = administration::upgrade_registry(&shared).expect("lettura");
+        let upgrade = administration::upgrade_registry(&shared, 0).expect("lettura");
         assert!(!upgrade.migrated, "nessuna riscrittura: {untouched:?}");
         assert_eq!(upgrade.durability, None);
         assert_eq!(
@@ -1046,7 +1046,7 @@ fn controller_list_carries_actions_only_when_granted() {
     let daemon = ready(&scratch);
     let rewritten = String::from_utf8(scratch.read_document(CONTROLLERS_FILE)).expect("UTF-8");
     assert!(
-        rewritten.contains("\"schemaVersion\":4") && !rewritten.contains("\"actions\""),
+        rewritten.contains("\"schemaVersion\":5") && !rewritten.contains("\"actions\""),
         "riscritto in schema 4 all'avvio, senza azioni: {rewritten}"
     );
     let list = admin_exchange(
@@ -1091,7 +1091,7 @@ fn controller_list_carries_actions_only_when_granted() {
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
     let granted = String::from_utf8(scratch.read_document(CONTROLLERS_FILE)).expect("UTF-8");
     assert!(
-        granted.contains("\"schemaVersion\":4")
+        granted.contains("\"schemaVersion\":5")
             && granted.contains("\"actions\":[\"startSession\"]"),
         "{granted}"
     );

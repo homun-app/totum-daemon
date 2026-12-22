@@ -10,8 +10,10 @@
 //! percorso rifiutato dalla libreria lo è prima di toccare chiunque. L'avviso
 //! per una cartella fuori dalla radice osservata nasce da `adapters.json`: una
 //! voce con `--observe-root` dice da dove quell'agente non può partire. Nella
-//! tabella dei telefoni, concedere a un telefono l'azione `startSession` è un
-//! ampliamento dei grant: si scrive a daemon fermo, sotto lock, e riavvia.
+//! tabella dei telefoni i permessi si cambiano a caldo (AD-071): dal canale
+//! amministrativo, col daemon acceso, senza riavvio — l'azione `startSession`
+//! è una delle due scelte del controllo, e `local-test` e un telefono
+//! sconosciuto sono rifiutati.
 //!
 //! La radice di stato nasce da `HOME`, letta a ogni chiamata: la prova si
 //! esegue di nuovo come figlio con una `HOME` temporanea — sotto `/tmp`,
@@ -34,10 +36,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use totum_contract::surface_b::ControllerAction;
 use totum_daemon::administration::project_id_for;
 use totum_daemon::platform;
 use totum_desktop::daemon::{self, CommandError, DaemonView, ErrorKind, Monitor, phase};
+use totum_desktop::permissions::PermissionChoice;
 use totum_desktop::projects;
 
 const CHILD: &str = "TOTUM_N6_PROJECTS_CHILD";
@@ -104,14 +106,15 @@ fn projects_are_added_listed_and_removed_with_the_real_library_and_the_daemon_re
         "add a file: ProjectsConfig, revision 2",
         "add locked: StateLocked, revision 2",
         "start: running",
-        "start action with the daemon running: running, actions [startSession]",
-        "start action again: running, actions [startSession], restarts ",
+        "set permissions with the daemon running: running, changed true, actions [startSession], restarts ",
+        "set the same permissions again: running, changed false, restarts ",
+        "set permissions on local-test: UnsupportedController",
+        "set permissions on an unknown phone: UnknownController",
         "stop: stopped",
-        "start action off with the daemon stopped: stopped, actions []",
-        "start action on local-test: Registry",
-        "start action on an unknown phone: Registry",
+        "set permissions with the daemon stopped: NotRunning, stored actions [startSession]",
         "start: running",
-        "list_controllers after the restart: actions []",
+        "reduce with the daemon running: running, changed true, actions []",
+        "list_controllers after the reduction: actions []",
         "remove with the daemon running: running, revision 3, 1 project",
         "remove an absent project: running, revision 3",
         "final stop: stopped",
@@ -124,9 +127,9 @@ fn projects_are_added_listed_and_removed_with_the_real_library_and_the_daemon_re
         });
         position += found + line.len();
     }
-    // Il daemon è stato fermato e riavviato soltanto dalla concessione
-    // dell'azione: dall'N7 le modifiche all'elenco a daemon acceso passano
-    // dal canale amministrativo, senza riavvio.
+    // Il daemon è stato fermato e riavviato dalla prova stessa; le modifiche
+    // all'elenco e i permessi dei telefoni a daemon acceso passano dal canale
+    // amministrativo, senza riavvio.
     for pair in ["(\"running\", \"stopping\")", "(\"stopped\", \"starting\")"] {
         assert!(
             stdout.contains(pair),
@@ -139,7 +142,7 @@ fn projects_are_added_listed_and_removed_with_the_real_library_and_the_daemon_re
 
 /// Ciò che il figlio fa: le funzioni sotto i comandi `projects_list`,
 /// `projects_pick_folder`, `projects_add`, `projects_remove` e
-/// `set_controller_action`.
+/// `set_controller_permissions`.
 fn child() {
     let announced = Arc::new(Mutex::new(Vec::new()));
     let monitor = Arc::new({
@@ -449,102 +452,100 @@ fn child() {
     assert_eq!(error.kind, ErrorKind::StateLocked);
     assert_eq!(projects_document()["revision"], 2);
 
-    // 9. Concedere a un telefono l'azione `startSession` con il daemon in
-    //    esecuzione: grant ampliati sotto lock e daemon riavviato, che
-    //    elenca l'azione; ripeterlo non cambia nulla e non lo riavvia.
+    // 9. I permessi di un telefono si cambiano a caldo (AD-071): dal canale
+    //    amministrativo, col thread dell'hub che li applica subito. Il daemon
+    //    non si ferma e non riparte; l'elenco lo dice. La scelta predefinita
+    //    del controllo è un ampliamento — l'azione `startSession` — e la
+    //    conferma esplicita l'ha data il foglio.
     let started = daemon::start(&monitor, &binary).expect("avvio");
     println!("start: {}", phase(&started));
     let before = restarts();
-    let view = daemon::set_controller_action(
-        &monitor,
-        binary_of,
-        "ctrl-1",
-        ControllerAction::StartSession,
-        true,
-    )
-    .expect("azione concessa");
-    let actions = controller_actions();
+    let applied = daemon::set_permissions("ctrl-1", &PermissionChoice::DEFAULT.grants())
+        .expect("permessi cambiati");
     println!(
-        "start action with the daemon running: {}, actions {}",
-        phase(&view),
-        shown(&actions)
-    );
-    assert!(matches!(view, DaemonView::Running { .. }));
-    assert_eq!(actions, ["startSession"]);
-    assert_eq!(restarts(), before + 1);
-    let actions = controller_actions();
-    let view = daemon::set_controller_action(
-        &monitor,
-        never,
-        "ctrl-1",
-        ControllerAction::StartSession,
-        true,
-    )
-    .expect("azione concessa di nuovo");
-    println!(
-        "start action again: {}, actions {}, restarts {}",
-        phase(&view),
-        shown(&actions),
+        "set permissions with the daemon running: {}, changed {}, actions {}, restarts {}",
+        phase(&monitor.current()),
+        applied.changed,
+        shown(&controller_actions()),
         restarts()
     );
-    assert!(matches!(view, DaemonView::Running { .. }));
+    assert!(applied.changed);
+    assert!(matches!(monitor.current(), DaemonView::Running { .. }));
+    assert_eq!(controller_actions(), ["startSession"]);
     assert_eq!(
         restarts(),
-        before + 1,
-        "la stessa concessione non lo riavvia"
+        before,
+        "il cambio dei permessi a daemon acceso non ferma il daemon"
     );
+    // Gli stessi permessi un'altra volta: nulla è scritto.
+    let applied = daemon::set_permissions("ctrl-1", &PermissionChoice::DEFAULT.grants())
+        .expect("permessi di nuovo");
+    println!(
+        "set the same permissions again: {}, changed {}, restarts {}",
+        phase(&monitor.current()),
+        applied.changed,
+        restarts()
+    );
+    assert!(!applied.changed);
+    assert_eq!(restarts(), before);
+    // I grant fissi di `local-test` e un telefono sconosciuto sono rifiutati.
+    for (what, controller, kind) in [
+        ("local-test", "local-test", ErrorKind::UnsupportedController),
+        ("an unknown phone", "ctrl-9", ErrorKind::UnknownController),
+    ] {
+        let refused = daemon::set_permissions(controller, &PermissionChoice::DEFAULT.grants())
+            .expect_err(what);
+        let error = CommandError::from(refused);
+        println!("set permissions on {}: {}", what, show(&error));
+        assert_eq!(error.kind, kind, "{what}");
+    }
 
-    // 10. A daemon fermo la concessione e la revoca lo lasciano fermo; i
-    //     grant fissi di `local-test` e un telefono sconosciuto sono rifiutati.
+    // 10. I permessi non si cambiano mai fermando il daemon: da fermo il
+    //     canale non c'è, e nulla è scritto.
     daemon::stop(&monitor).expect("arresto");
     println!("stop: {}", phase(&monitor.current()));
-    let view = daemon::set_controller_action(
-        &monitor,
-        never,
-        "ctrl-1",
-        ControllerAction::StartSession,
-        false,
-    )
-    .expect("azione tolta");
-    // Da fermo le azioni si leggono dal registro su disco: non c'è daemon a
-    // cui chiederle.
-    let actions = stored_actions();
+    let refused = daemon::set_permissions("ctrl-1", &PermissionChoice::NONE.grants())
+        .expect_err("daemon fermo");
+    let error = CommandError::from(refused);
     println!(
-        "start action off with the daemon stopped: {}, actions {}",
-        phase(&view),
-        shown(&actions)
+        "set permissions with the daemon stopped: {}, stored actions {}",
+        show(&error),
+        shown(&stored_actions())
     );
-    assert_eq!(view, DaemonView::Stopped);
-    assert!(actions.is_empty());
-    assert!(
-        !std::fs::read_to_string(state_root().join("controllers.json"))
-            .expect("registro")
-            .contains("\"actions\""),
-        "senza azioni il campo non si scrive"
+    assert_eq!(error.kind, ErrorKind::NotRunning);
+    assert_eq!(
+        stored_actions(),
+        ["startSession"],
+        "rifiutato senza scrivere"
     );
-    for (what, controller) in [("local-test", "local-test"), ("an unknown phone", "ctrl-9")] {
-        let refused = daemon::set_controller_action(
-            &monitor,
-            never,
-            controller,
-            ControllerAction::StartSession,
-            true,
-        )
-        .expect_err(what);
-        let error = CommandError::from(refused);
-        println!("start action on {}: {}", what, show(&error));
-        assert_eq!(error.kind, ErrorKind::Registry, "{what}");
-    }
-    assert!(stored_actions().is_empty(), "rifiutato senza scrivere");
 
-    // 11. Il daemon riavviato rilegge il registro: l'azione non c'è più.
+    // 11. Il daemon riavviato rilegge il registro; una riduzione a caldo —
+    //     via l'avvio delle sessioni — vale subito, senza conferma.
     let started = daemon::start(&monitor, &binary).expect("avvio");
     println!("start: {}", phase(&started));
-    let listed = daemon::list_controllers().expect("elenco dal daemon");
-    let actions = controller_actions();
+    assert_eq!(controller_actions(), ["startSession"]);
+    let before_reduce = restarts();
+    let choice = PermissionChoice {
+        start_sessions: false,
+        ..PermissionChoice::DEFAULT
+    };
+    let applied = daemon::set_permissions("ctrl-1", &choice.grants()).expect("riduzione");
     println!(
-        "list_controllers after the restart: actions {}",
-        shown(&actions)
+        "reduce with the daemon running: {}, changed {}, actions {}, restarts ",
+        phase(&monitor.current()),
+        applied.changed,
+        shown(&controller_actions())
+    );
+    assert!(applied.changed);
+    assert_eq!(
+        restarts(),
+        before_reduce,
+        "la riduzione non ferma il daemon"
+    );
+    let listed = daemon::list_controllers().expect("elenco dal daemon");
+    println!(
+        "list_controllers after the reduction: actions {}",
+        shown(&controller_actions())
     );
     assert_eq!(listed.controllers.len(), 1);
     assert!(listed.controllers[0].actions.is_empty());

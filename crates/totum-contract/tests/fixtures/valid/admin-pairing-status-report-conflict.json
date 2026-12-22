@@ -1,0 +1,15 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-pairing-status-report-conflict",
+  "correlationId": "fixture-pairing-status",
+  "type": "pairingStatusReport",
+  "phase": "failed",
+  "pairingId": "0123456789abcdef0123456789abcdef",
+  "expiresAtMs": 1767225600000,
+  "reason": "alreadyPaired",
+  "conflict": {
+    "controllerId": "fedcba9876543210fedcba9876543210",
+    "name": "Fabio's Pixel"
+  }
+}

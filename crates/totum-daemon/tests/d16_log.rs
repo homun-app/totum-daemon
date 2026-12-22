@@ -1217,7 +1217,12 @@ fn l06_pairing_events_follow_the_window() {
         &request(
             "d16.l06.confirm.decision",
             "pairingConfirm",
-            json!({ "pairingId": opened.pairing_id, "accepted": true }),
+            // AD-071: una accettazione dichiara i grant con cui nasce la voce.
+            json!({
+                "pairingId": opened.pairing_id,
+                "accepted": true,
+                "grants": { "maxClass": "high", "destinations": [], "kinds": [], "actions": [] },
+            }),
         ),
     )
     .expect("risposta pairingDecision");

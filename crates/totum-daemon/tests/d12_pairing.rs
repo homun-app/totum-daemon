@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use sha2::{Digest, Sha256};
+use totum_daemon::administration::ControllerGrants;
 use totum_daemon::pairing::{
     self, Durability, FINGERPRINT_BYTES, MAX_DOCUMENT_BYTES, OUTCOME_MAC_BYTES,
     OUTCOME_NONCE_BYTES, Outcome, PAIRING_ID_BYTES, PairingError, Proposal, Record, State, TTL_MS,
@@ -82,7 +83,9 @@ fn outcome() -> Outcome {
 fn confirmed_record() -> Record {
     let mut record = Record::start(1_000).expect("apertura");
     record.propose(1_100, proposal()).expect("proposta");
-    record.begin_commit(1_200, outcome()).expect("commit");
+    record
+        .begin_commit(1_200, outcome(), ControllerGrants::none())
+        .expect("commit");
     record.confirm().expect("conferma");
     record
 }
@@ -132,7 +135,9 @@ fn a_window_survives_reload_and_expiry_is_persisted() {
     assert_eq!(reloaded.controller(), Some(&proposal()));
     assert_eq!(reloaded.expires_at_ms(), TTL_MS);
 
-    let error = reloaded.begin_commit(TTL_MS, outcome()).unwrap_err();
+    let error = reloaded
+        .begin_commit(TTL_MS, outcome(), ControllerGrants::none())
+        .unwrap_err();
     assert!(matches!(
         error,
         PairingError::AlreadyResolved {
@@ -199,12 +204,12 @@ fn an_unusable_document_is_refused() {
     let mut file = root
         .create_file(OsStr::new(pairing::PAIRING_FILE))
         .expect("file di prova");
-    file.write_all(br#"{"schemaVersion":3}"#)
+    file.write_all(br#"{"schemaVersion":4}"#)
         .expect("scrittura");
     drop(file);
     assert!(matches!(
         pairing::load(&root).unwrap_err(),
-        PairingError::UnsupportedSchema { schema_version: 3 }
+        PairingError::UnsupportedSchema { schema_version: 4 }
     ));
 }
 

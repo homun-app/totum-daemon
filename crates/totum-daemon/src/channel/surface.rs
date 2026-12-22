@@ -90,12 +90,12 @@ impl Connection {
 /// Richiesta del thread di una connessione al thread dell'hub.
 #[derive(Debug)]
 pub enum Request {
-    /// Prima richiesta della connessione: l'identità riconosciuta, i grant
-    /// correnti del registro e il canale in uscita.
+    /// Prima richiesta della connessione: l'identità riconosciuta e il canale
+    /// in uscita. I grant non viaggiano: il thread dell'hub li rilegge dal
+    /// registro quando serve la richiesta (AD-071).
     Attach {
         conn: Connection,
         controller: String,
-        grants: ControllerGrants,
         link: SyncSender<Frame>,
     },
     /// Uno `streamOpen` del client.
@@ -124,11 +124,9 @@ pub enum Request {
         conn: Connection,
         lookup: totum_contract::surface_b::CommandLookup,
     },
-    /// I grant della voce sono cambiati nel registro.
-    Grants {
-        conn: Connection,
-        grants: ControllerGrants,
-    },
+    /// I grant della voce sono cambiati nel registro: il thread dell'hub li
+    /// rilegge da lì.
+    Grants { conn: Connection },
     /// La connessione è terminata.
     Detach { conn: Connection },
 }
@@ -228,8 +226,16 @@ impl From<AdminError> for SurfaceError {
 }
 
 /// Broker delle connessioni sul thread dell'hub.
-#[derive(Debug, Default)]
+///
+/// Da AD-071 il registro è l'unica verità anche qui: le richieste `Attach` e
+/// `Grants` non portano i grant che il thread della connessione ha letto —
+/// potrebbero essere quelli di prima di un cambio applicato dall'amministrazione
+/// —, e il broker rilegge stato e grant della voce quando le serve. Una voce
+/// che non è più attiva chiude la connessione; una lettura che fallisce pure,
+/// perché un hub che non sa quali grant dare non ne dà nessuno.
+#[derive(Debug)]
 pub struct Broker {
+    shared: SharedRoot,
     links: BTreeMap<ConnId, Entry>,
 }
 
@@ -245,9 +251,20 @@ struct Entry {
 }
 
 impl Broker {
-    /// Broker senza connessioni.
-    pub fn new() -> Self {
-        Self::default()
+    /// Broker senza connessioni, sulla radice da cui rilegge il registro.
+    pub fn new(shared: SharedRoot) -> Self {
+        Self {
+            shared,
+            links: BTreeMap::new(),
+        }
+    }
+
+    /// Stato e grant correnti di una voce, come li dice il registro ora:
+    /// `None` se la voce non c'è, non è attiva o il registro non si legge.
+    fn current_grants(&self, controller: &str) -> Option<ControllerGrants> {
+        let registry = load_registry(self.shared.verified_root()).ok()?;
+        let entry = registry.get(controller)?;
+        (entry.state == ControllerState::Active).then(|| entry.grants.clone())
     }
 
     /// Numero di connessioni note.
@@ -268,12 +285,20 @@ impl Broker {
             Request::Attach {
                 conn,
                 controller,
-                grants,
                 link,
             } => {
                 if self.links.contains_key(&conn.id()) {
                     return Ok(());
                 }
+                // AD-071: i grant sono quelli del registro adesso, non quelli
+                // che la connessione ha letto prima che l'amministrazione
+                // cambiasse la voce; una voce non più attiva non si collega.
+                let Some(grants) = self.current_grants(&controller) else {
+                    eprintln!(
+                        "totum-daemon: controller {controller} non è più attivo nel registro; la connessione è chiusa"
+                    );
+                    return Ok(());
+                };
                 match hub.sync_controller(&controller, grants) {
                     Ok(()) => {
                         self.links.insert(
@@ -297,11 +322,19 @@ impl Broker {
                 }
                 Ok(())
             }
-            Request::Grants { conn, grants } => {
-                let Some(entry) = self.links.get_mut(&conn.id()) else {
+            Request::Grants { conn } => {
+                let Some(entry) = self.links.get(&conn.id()) else {
                     return Ok(());
                 };
                 let controller = entry.controller.clone();
+                // Come per l'attacco: i grant sono quelli del registro adesso.
+                let Some(grants) = self.current_grants(&controller) else {
+                    eprintln!(
+                        "totum-daemon: controller {controller} non è più attivo nel registro; la connessione è chiusa"
+                    );
+                    self.links.remove(&conn.id());
+                    return Ok(());
+                };
                 match hub.sync_controller(&controller, grants) {
                     Ok(()) => Ok(()),
                     Err(error) => {
@@ -409,6 +442,29 @@ impl Broker {
         }
     }
 
+    /// Chiude le connessioni di un controller che l'hub ha dimenticato
+    /// (AD-071): i suoi canali in uscita sono rilasciati e i thread delle
+    /// connessioni li vedono chiusi. Vero se c'era almeno una connessione.
+    pub fn disconnect_controller(&mut self, hub: &mut Hub, controller: &str) -> bool {
+        let ids: Vec<ConnId> = self
+            .links
+            .iter()
+            .filter(|(_, entry)| entry.controller == controller)
+            .map(|(id, _)| *id)
+            .collect();
+        let found = !ids.is_empty();
+        for id in ids {
+            if let Some(mut entry) = self.links.remove(&id) {
+                let _ = entry.service.serve(
+                    hub,
+                    ServiceRequest::Disconnect { conn: id },
+                    Instant::now(),
+                );
+            }
+        }
+        found
+    }
+
     /// Un giro degli stream aperti: consegne e battiti. Vero se almeno una
     /// connessione ha consegnato qualcosa.
     pub fn poll(&mut self, hub: &mut Hub, now: Instant) -> bool {
@@ -454,7 +510,6 @@ pub fn serve_connection(
     if !sink.send(Request::Attach {
         conn,
         controller: controller_id.clone(),
-        grants: grants.clone(),
         link: outbound,
     }) {
         return Ok(Outcome::Closed);
@@ -554,10 +609,7 @@ pub fn serve_connection(
             match recheck(shared, &public_key, &mut grants) {
                 Ok(Recheck::Active) => {}
                 Ok(Recheck::Changed) => {
-                    if !sink.send(Request::Grants {
-                        conn,
-                        grants: grants.clone(),
-                    }) {
+                    if !sink.send(Request::Grants { conn }) {
                         break 'connection Ok(Outcome::Closed);
                     }
                 }

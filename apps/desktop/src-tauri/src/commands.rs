@@ -72,18 +72,18 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use totum_contract::surface_b::ControllerAction;
 
 use crate::agents::{self, Agent, AgentsView, Places};
 use crate::autostart::{self, AutostartView};
 use crate::connections;
 use crate::daemon::{
-    self, ChannelConfigView, CommandError, ControllerListView, ControllerRevokedView, DaemonError,
-    DaemonView, Monitor, ResetView,
+    self, ChannelConfigView, CommandError, ControllerChangedView, ControllerListView,
+    ControllerRevokedView, DaemonError, DaemonView, ErrorKind, Monitor, ResetView,
 };
 use crate::diagnostics::{self, DiagnosticsView, LogFilter, LogView};
 use crate::notifications::{self, Permission};
 use crate::pairing::{self, PairingDecisionView, PairingOpenedView, PairingView, Watcher};
+use crate::permissions::PermissionChoice;
 use crate::popover;
 use crate::projects::{self, PickedView, ProjectsView};
 use crate::release_notes::{self, ReleaseNotes, WhatsNewView};
@@ -359,17 +359,22 @@ pub async fn open_notification_settings() -> Result<(), CommandError> {
     on_worker(|| notifications::open_system_settings().map_err(CommandError::internal)).await
 }
 
-/// Il primo avvio è concluso (DA5): «Skip for now» oppure il telefono
-/// associato. Il benvenuto non si apre più all'avvio e la finestra si chiude.
+/// Il primo avvio è concluso (DA5): «Skip for now», il telefono associato
+/// oppure, con `close` falso, il computer configurato al passo 2. Il benvenuto
+/// non si apre più all'avvio; con `close` la finestra si chiude, altrimenti
+/// resta sul passo del telefono, che si può sempre riaprire da «Pair a phone».
 #[tauri::command]
 pub async fn onboarding_finish(
     app: AppHandle,
     store: State<'_, Arc<Store>>,
+    close: Option<bool>,
 ) -> Result<(), CommandError> {
     let store = store.inner().clone();
     on_worker(move || {
         change_onboarding(&app, &store, Onboarding::Done)?;
-        welcome::close(&app);
+        if close.unwrap_or(true) {
+            welcome::close(&app);
+        }
         Ok(())
     })
     .await
@@ -555,30 +560,32 @@ pub async fn projects_remove(
     .await
 }
 
-/// Concede a un telefono un'azione — oggi il solo `startSession` — o gliela
-/// toglie (N6), come `totum controllers grants --actions`: il daemon è fermato
-/// se è in esecuzione, i grant sono riscritti sotto lock e il daemon è
-/// riavviato. Concedere è un ampliamento e la conferma esplicita è già stata
-/// data dall'utente nella webview.
+/// Cambia i permessi di un telefono (AD-071) — «Edit permissions» di
+/// Connections — con lo stesso controllo del foglio di pairing: l'intero
+/// insieme dei grant è riscritto e il thread dell'hub lo applica subito, a
+/// daemon acceso. Il daemon non si ferma mai; un ampliamento esige la conferma
+/// esplicita, che l'utente ha dato nel foglio.
 #[tauri::command]
-pub async fn set_controller_action(
-    monitor: State<'_, Arc<Monitor>>,
+pub async fn set_controller_permissions(
     controller_id: String,
-    action: ControllerAction,
-    allowed: bool,
-) -> Result<DaemonView, CommandError> {
-    let monitor = monitor.inner().clone();
+    choice: PermissionChoice,
+) -> Result<ControllerChangedView, CommandError> {
     on_worker(move || {
-        daemon::set_controller_action(
-            &monitor,
-            daemon::daemon_binary,
-            controller_id.trim(),
-            action,
-            allowed,
-        )
-        .map_err(CommandError::from)
+        daemon::set_permissions(controller_id.trim(), &choice.grants()).map_err(CommandError::from)
     })
     .await
+}
+
+/// Cambia il nome di un telefono (AD-071): «Rename» dalla tabella di
+/// Connections, a daemon acceso. Il nome resta quello dichiarato dal telefono
+/// finché l'utente non lo cambia.
+#[tauri::command]
+pub async fn rename_controller(
+    controller_id: String,
+    name: String,
+) -> Result<ControllerChangedView, CommandError> {
+    on_worker(move || daemon::rename(controller_id.trim(), name.trim()).map_err(CommandError::from))
+        .await
 }
 
 /// Apre la finestra di pairing, dal popover o dall'intestazione di
@@ -607,15 +614,31 @@ pub fn pairing_status(watcher: State<'_, Arc<Watcher>>) -> Option<PairingView> {
     watcher.current()
 }
 
-/// Consegna la conferma o il rifiuto locale sulla finestra indicata (D12): un
+/// Consegna la conferma o il rifiuto locale sulla finestra indicata (D12),
+/// coi permessi con cui l'associazione nasce (AD-071). La scelta è la
+/// conferma esplicita dell'ampliamento (ADR-035): con `accepted` è obbligatoria
+/// — il daemon non ne inventa una — e col rifiuto non si guarda. Un
 /// `pairingError` del daemon torna tipizzato, col suo motivo.
 #[tauri::command]
 pub async fn pairing_confirm(
     pairing_id: String,
     accepted: bool,
+    choice: Option<PermissionChoice>,
 ) -> Result<PairingDecisionView, CommandError> {
-    on_worker(move || pairing::confirm(pairing_id.trim(), accepted).map_err(CommandError::from))
-        .await
+    let choice = match choice {
+        Some(choice) => choice,
+        None if !accepted => PermissionChoice::NONE,
+        None => {
+            return Err(CommandError::new(
+                ErrorKind::ConfirmationRequired,
+                "the permissions are required to accept the pairing".to_owned(),
+            ));
+        }
+    };
+    on_worker(move || {
+        pairing::confirm(pairing_id.trim(), accepted, choice).map_err(CommandError::from)
+    })
+    .await
 }
 
 /// Chiude la finestra di pairing. In ascolto la finestra del daemon resta

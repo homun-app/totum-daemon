@@ -630,6 +630,7 @@ mod tests {
             expires_at_ms: Some(EXPIRES),
             pending,
             reason: None,
+            conflict: None,
         }
     }
 

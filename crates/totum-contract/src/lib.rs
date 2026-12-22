@@ -86,15 +86,16 @@ pub use ids::{
 pub use limits::MAX_MESSAGE_BYTES;
 pub use message::{AdapterMessage, AdminMessage, Body, ControllerMessage, Message};
 pub use surface_a::{
-    AdapterSummary, AdapterSummaryState, AddProject, AdminShutdown, ChannelSummary,
-    ControllerError, ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView,
-    ControllerViewState, Fingerprint, GetHubIdentity, GetStatus, HubIdentityReport, HubSummary,
-    HubSummaryState, IdentityState, ListControllers, ListLocalProjects, LocalProject,
-    LocalProjectList, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord, LogRecords,
-    LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
-    PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport, ProjectAdded,
-    ProjectError, ProjectErrorCode, ProjectRemoved, ReadLog, RemoveProject, RevokeController,
-    SessionCounts, SessionStateCount, ShutdownAccepted, StatusReport,
+    AdapterSummary, AdapterSummaryState, AddProject, AdminShutdown, CancelPairing, ChannelSummary,
+    ControllerError, ControllerErrorCode, ControllerGrantsSet, ControllerList, ControllerRenamed,
+    ControllerRevoked, ControllerView, ControllerViewState, Fingerprint, GetHubIdentity, GetStatus,
+    GrantSet, HubIdentityReport, HubSummary, HubSummaryState, IdentityState, ListControllers,
+    ListLocalProjects, LocalProject, LocalProjectList, LogError, LogErrorCode, LogLevel,
+    LogMinLevel, LogRecord, LogRecords, LogSummary, OpenPairing, PairingConfirm, PairingConflict,
+    PairingDecision, PairingError, PairingOpened, PairingPending, PairingPhase, PairingReason,
+    PairingStatus, PairingStatusReport, ProjectAdded, ProjectError, ProjectErrorCode,
+    ProjectRemoved, ReadLog, RemoveProject, RenameController, RevokeController, SessionCounts,
+    SessionStateCount, SetControllerGrants, ShutdownAccepted, StatusReport,
 };
 pub use surface_b::{
     ActionDigest, CommandBody, CommandLookup, CommandLookupOutcome, CommandLookupResult,

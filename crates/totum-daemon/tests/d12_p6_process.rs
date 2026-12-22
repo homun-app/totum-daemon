@@ -33,8 +33,8 @@ use totum_contract::surface_a::{
     OpenPairing, PairingConfirm, PairingOpened, PairingPhase, PairingStatus, PairingStatusReport,
 };
 use totum_contract::{
-    ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, Envelope, Message, MessageId, decode,
-    encode,
+    ADMIN_SURFACE_VERSION, AdminMessage, ApiSurface, Body, Envelope, GrantSet, Message, MessageId,
+    decode, encode,
 };
 use totum_daemon::administration::{Administration, ControllerGrants};
 use totum_daemon::controller_registry::ControllerState;
@@ -328,6 +328,7 @@ fn p6_08_the_resident_pairs_a_controller_and_registers_it_without_grants() {
         AdminMessage::PairingConfirm(PairingConfirm {
             pairing_id: opened.pairing_id.clone(),
             accepted: true,
+            grants: Some(GrantSet::none()),
         }),
     );
     match decision.body {
@@ -365,9 +366,12 @@ fn p6_08_the_resident_pairs_a_controller_and_registers_it_without_grants() {
     assert_eq!(registry.controllers().len(), 1);
     let entry = &registry.controllers()[0];
     assert_eq!(entry.name, CONTROLLER_NAME);
-    assert_eq!(entry.state, ControllerState::Active);
+    // AD-070: la voce nasce in attesa del primo contatto del telefono, coi
+    // grant della conferma (AD-071) — qui l'insieme vuoto.
+    assert_eq!(entry.state, ControllerState::Pending);
     assert_eq!(entry.grants, ControllerGrants::none());
     assert!(entry.public_key.is_some());
+    assert!(entry.pending_expires_at_ms.is_some());
 }
 
 /// D12 P7-02: con il canale abilitato il QR porta la porta del listener che

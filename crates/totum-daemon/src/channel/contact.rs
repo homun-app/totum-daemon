@@ -30,6 +30,13 @@
 //! `welcomeAck`, l'hub risponde soltanto `appError revoked` e non consegna né
 //! persiste nulla. Lo stesso vale per un riscontro ripetuto dopo la revoca.
 //!
+//! Attivazione (AD-070): una voce `pending` — nata dal pairing, in attesa del
+//! telefono — è riconosciuta come una attiva, perché questo contatto
+//! autenticato con la sua chiave è la prova di possesso che la attiva: il
+//! riscontro `welcomeAck` la porta ad `active` nello stesso passo che scrive
+//! `firstContact`. Una `pending` la cui scadenza è passata riceve `appError
+//! revoked`, come una revocata, finché la pulizia del residente non la revoca.
+//!
 //! I documenti di questo modulo (`welcome`, `welcomeAck`, `ackOk`) sono del
 //! canale e non della superficie B: schema 1, campo `type`, framing condiviso a
 //! quattro byte big-endian, limite di 64 KiB. Come `appError`, non appartengono
@@ -49,7 +56,7 @@ use super::access;
 use super::cert::COMPRESSED_KEY_BYTES;
 use super::server::Session;
 use crate::administration::{AdminError, Administration};
-use crate::controller_registry::{ControllerGrants, ControllerState, RegistryError, hex_lower};
+use crate::controller_registry::{ControllerGrants, RegistryError, hex_lower};
 use crate::pairing::{self, PairingError, State, save as save_pairing};
 use crate::platform::SharedRoot;
 use totum_contract::frame::{FrameError, read_frame, write_frame};
@@ -148,6 +155,9 @@ pub enum Acceptance {
     Recorded {
         /// Vero quando questa chiamata ha scritto `firstContact`.
         first_contact: bool,
+        /// Vero quando questa chiamata ha attivato una voce `pending`
+        /// (AD-070): il telefono si è presentato per la prima volta.
+        activated: bool,
         /// Vero quando questa chiamata ha portato il record a `closed`.
         pairing_closed: bool,
     },
@@ -162,6 +172,9 @@ pub enum Outcome {
     Delivered {
         /// Vero quando `welcome` è stato inviato con `firstDelivery: true`.
         first_delivery: bool,
+        /// Vero quando questo contatto ha attivato una voce `pending`
+        /// (AD-070).
+        activated: bool,
     },
     /// Rifiuto `revoked` inviato e sessione da chiudere.
     Refused,
@@ -246,6 +259,7 @@ impl From<io::Error> for ContactError {
 pub fn prepare(
     shared: &SharedRoot,
     spki: Option<[u8; COMPRESSED_KEY_BYTES]>,
+    now_ms: u64,
 ) -> Result<Lookup, ContactError> {
     let Some(spki) = spki else {
         return Ok(Lookup::Unknown);
@@ -258,10 +272,12 @@ pub fn prepare(
         return Ok(Lookup::Unknown);
     };
     let id = controller.id.clone();
-    if controller.state != ControllerState::Active {
+    // Una voce in attesa del primo contatto si attiva qui (AD-070); una in
+    // attesa scaduta vale come revocata finché la pulizia non la revoca.
+    if !controller.accepts_contact(now_ms) {
         return Ok(Lookup::Revoked { controller: id });
     }
-    match administration.prepare_delivery(&id) {
+    match administration.prepare_delivery(&id, now_ms) {
         Ok(delivery) => Ok(Lookup::Ready(Prepared {
             controller: id,
             public_key,
@@ -302,6 +318,7 @@ pub fn accept(
     let pairing_closed = close_pairing(shared, prepared)?;
     Ok(Acceptance::Recorded {
         first_contact: recorded.newly,
+        activated: recorded.activated,
         pairing_closed,
     })
 }
@@ -428,7 +445,7 @@ pub fn run(
     session: &mut Session,
     now_ms: u64,
 ) -> Result<Outcome, ContactError> {
-    let prepared = match prepare(shared, session.peer_spki())? {
+    let prepared = match prepare(shared, session.peer_spki(), now_ms)? {
         Lookup::Ready(prepared) => prepared,
         Lookup::Revoked { .. } => {
             access::refuse(session, access::REVOKED_CODE)?;
@@ -444,9 +461,12 @@ pub fn run(
             access::refuse(session, access::REVOKED_CODE)?;
             Ok(Outcome::Refused)
         }
-        Acceptance::Recorded { .. } => {
+        Acceptance::Recorded { activated, .. } => {
             send_ack_ok(session)?;
-            Ok(Outcome::Delivered { first_delivery })
+            Ok(Outcome::Delivered {
+                first_delivery,
+                activated,
+            })
         }
     }
 }
