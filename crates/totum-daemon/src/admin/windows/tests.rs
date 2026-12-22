@@ -252,6 +252,7 @@ fn respond(pipe: Pipe) {
             hub: None,
             channel: None,
             log: None,
+            build_id: None,
         })),
     };
     let text = encode(&response).expect("risposta codificabile");
