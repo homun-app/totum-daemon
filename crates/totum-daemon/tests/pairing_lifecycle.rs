@@ -920,12 +920,11 @@ fn b_a_commit_the_phone_never_saw_leaves_a_pending_entry_that_a_new_pairing_revo
     let admin = Admin::new(&scratch);
     let phone = Phone::new();
 
-    // 1. La cerimonia arriva al payload e il telefono se ne va; l'utente
-    //    conferma e l'hub scrive l'associazione, ma l'esito non raggiunge il
-    //    telefono.
+    // 1. Il telefono arriva al codice di verifica; l'utente conferma e l'hub
+    //    scrive l'associazione, ma l'esito non raggiunge il telefono.
     let opened = admin.open().expect("finestra");
     let qr = controller::parse_qr(&opened.qr);
-    let handle = spawn_phone(&qr, &phone, controller::Exit::AfterPayload);
+    let handle = spawn_phone(&qr, &phone, controller::Exit::LosesOutcome);
     wait_phase(&admin, PairingPhase::AwaitingConfirmation);
     admin.confirm(&opened.pairing_id, &default_grants());
     let (side, _) = handle.join().expect("telefono");

@@ -288,6 +288,11 @@ pub enum Exit {
     /// Subito dopo il payload cifrato: il telefono non riceve né il codice di
     /// verifica né l'esito del commit.
     AfterPayload,
+    /// Dopo il codice di verifica: il telefono resta collegato mentre l'utente
+    /// conferma sul computer, ma l'esito non lo legge — l'app chiusa o il
+    /// collegamento perso nel momento sbagliato. Scarta ciò che arriva finché
+    /// l'hub chiude.
+    LosesOutcome,
 }
 
 /// Controller di prova sulla porta con la chiave pubblica fissa di sempre.
@@ -435,6 +440,22 @@ pub fn pair_with_key(
     let hub_public_key = decode_hex(verify["hubPublicKey"].as_str().expect("chiave hub"));
     let expected_code = verification_code(&session_key, &hub_public_key, &controller_public_key);
     assert_eq!(verify["code"], expected_code);
+
+    if exit == Exit::LosesOutcome {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        drop(writer);
+        return (
+            Side {
+                pairing_id,
+                code: expected_code,
+                fingerprint,
+                nonce,
+                mac: String::new(),
+                cancelled: None,
+            },
+            received,
+        );
+    }
 
     let final_message = read_message(&mut reader, &mut received);
     if approve && final_message["kind"] == "cancelled" {
