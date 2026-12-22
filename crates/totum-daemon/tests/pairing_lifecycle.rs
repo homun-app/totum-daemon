@@ -601,13 +601,22 @@ fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
     }
 }
 
+#[track_caller]
 fn wait_phase(admin: &Admin, expected: PairingPhase) -> PairingStatusReport {
-    let mut report = admin.status();
-    wait_until(&format!("fase {expected:?}"), || {
-        report = admin.status();
-        report.phase == expected
-    });
-    report
+    let caller = std::panic::Location::caller();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let report = admin.status();
+        if report.phase == expected {
+            return report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fase {expected:?} non è avvenuta entro {PATIENCE:?} (attesa da {caller}); \
+             ultimo rapporto: {report:?}"
+        );
+        thread::sleep(POLL);
+    }
 }
 
 /// Attende una fase, ma fermandosi anche se la finestra finisce in un'altra
@@ -677,6 +686,7 @@ fn spawn_phone(
 
 /// Apre una finestra, il telefono fa la cerimonia sulla porta del QR, il
 /// foglio mostra nome e impronta, la conferma arriva dal canale coi grant.
+#[track_caller]
 fn pair(admin: &Admin, phone: &Phone, grants: &GrantSet) -> PairingOpened {
     let opened = admin.open().expect("finestra aperta");
     assert!(opened.qr.starts_with("totum://pair/1?"));
