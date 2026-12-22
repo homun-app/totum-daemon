@@ -144,7 +144,9 @@ enum State {
     // Lo stato di Windows: altrove non si costruisce mai.
     #[cfg_attr(not(windows), allow(dead_code))]
     Unsupported(Option<PathBuf>),
+    #[cfg_attr(windows, allow(dead_code))]
     NoBundle,
+    #[cfg_attr(windows, allow(dead_code))]
     Ready {
         target: PathBuf,
         link: PathBuf,
@@ -154,6 +156,7 @@ enum State {
 
 /// Che cosa c'è al posto del collegamento.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 enum Found {
     Absent,
     /// Il collegamento c'è e punta al `totum` di questa applicazione.
@@ -167,6 +170,7 @@ enum Found {
 fn state(home: &Path, executable_directory: Option<&Path>) -> State {
     #[cfg(windows)]
     {
+        let _ = home;
         State::Unsupported(bundled_binary(executable_directory))
     }
     #[cfg(not(windows))]
@@ -186,6 +190,7 @@ fn state(home: &Path, executable_directory: Option<&Path>) -> State {
 
 /// La decisione, dallo stato del percorso del collegamento e dal `totum` del
 /// pacchetto.
+#[cfg_attr(windows, allow(dead_code))]
 fn classify(link: &Path, target: &Path) -> Found {
     let Ok(metadata) = std::fs::symlink_metadata(link) else {
         return Found::Absent;

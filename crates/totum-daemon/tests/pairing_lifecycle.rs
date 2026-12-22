@@ -76,7 +76,8 @@ use controller::Side;
 use phone::{Client, PHONE_NAME, Phone};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
-const PATIENCE: Duration = Duration::from_secs(30);
+// Ampia: sui runner condivisi della CI sei daemon partono in parallelo.
+const PATIENCE: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(50);
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -1212,7 +1213,7 @@ fn f_pending_entries_expire_on_their_own() {
         "bb".repeat(16),
         registry_grants_json(),
         soon.public_key(),
-        now + 4_000,
+        now + 20_000,
     );
     scratch.write_document(CONTROLLERS_FILE, registry.as_bytes());
     let (daemon, port) = started(&scratch);

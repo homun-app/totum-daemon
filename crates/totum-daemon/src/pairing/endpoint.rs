@@ -1522,19 +1522,16 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::SeqCst)
             ));
             let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir(&path).expect("radice di prova");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                    .expect("0700 alla radice di prova");
-            }
+            std::fs::create_dir(&path).expect("cartella di prova");
             Self(path)
         }
 
-        /// La radice bloccata e condivisa, come nel residente.
+        /// La radice bloccata e condivisa, come nel residente. La crea
+        /// `prepare_root`, che le dà i permessi privati di ogni piattaforma
+        /// (0700 su Unix, DACL protetta su Windows).
         fn shared(&self) -> SharedRoot {
-            let verified = platform::prepare_root(&self.0).expect("radice verificata");
+            let verified =
+                platform::prepare_root(&self.0.join("state")).expect("radice verificata");
             platform::lock(verified).expect("lock").share()
         }
     }
