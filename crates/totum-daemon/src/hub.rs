@@ -869,13 +869,7 @@ impl Hub {
         if self.grants.contains_key(id) {
             return Err(HubError::DuplicateController);
         }
-        for destination in &grants.destinations {
-            if let Destination::Session(session_id) = destination
-                && self.registry.session_by_id(session_id).is_none()
-            {
-                return Err(HubError::UnknownDestination);
-            }
-        }
+        self.check_destinations(&grants)?;
         let mut grant = Grant::new(id, grants.max_class);
         for destination in grants.destinations.iter().cloned() {
             grant = grant.with_destination(destination);
@@ -903,13 +897,7 @@ impl Hub {
     /// come in [`Hub::register_controller`].
     pub fn sync_controller(&mut self, id: &str, grants: ControllerGrants) -> Result<(), HubError> {
         self.require_healthy()?;
-        for destination in &grants.destinations {
-            if let Destination::Session(session_id) = destination
-                && self.registry.session_by_id(session_id).is_none()
-            {
-                return Err(HubError::UnknownDestination);
-            }
-        }
+        self.check_destinations(&grants)?;
         if !self.grants.contains_key(id) {
             return self.register_controller(id, grants);
         }
@@ -928,6 +916,42 @@ impl Hub {
             .set_controller_grants(id, grants.destinations)
             .map_err(HubError::Stream)?;
         Ok(())
+    }
+
+    /// Le destinazioni di sessione dei grant devono esistere nel catalogo,
+    /// per [`Hub::register_controller`] come per [`Hub::sync_controller`].
+    fn check_destinations(&self, grants: &ControllerGrants) -> Result<(), HubError> {
+        for destination in &grants.destinations {
+            if let Destination::Session(session_id) = destination
+                && self.registry.session_by_id(session_id).is_none()
+            {
+                return Err(HubError::UnknownDestination);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifica che i grant possano applicarsi a un controller (AD-071) senza
+    /// mutare nulla: la stessa regola di [`Hub::sync_controller`] — hub
+    /// funzionante e destinazioni di sessione note al catalogo. È il controllo
+    /// che precede la scrittura del registro quando i permessi di un telefono
+    /// cambiano con il daemon acceso: un rifiuto qui lascia il registro
+    /// intatto. Il controller non deve essere collegato: i grant si cambiano
+    /// anche a telefono spento.
+    pub fn check_controller_grants(&self, grants: &ControllerGrants) -> Result<(), HubError> {
+        self.require_healthy()?;
+        self.check_destinations(grants)
+    }
+
+    /// Toglie un controller dall'hub senza scrivere il journal (AD-071):
+    /// nessun grant in memoria e gli stream chiusi. È ciò che segue a una
+    /// modifica dei grant che il registro ha già accettato e l'hub non riesce
+    /// ad applicare — il telefono resta senza accesso finché non si ricollega
+    /// e rilegge il registro — e vale anche a hub bloccato. Vero se il
+    /// controller era registrato.
+    pub fn forget_controller(&mut self, id: &str) -> bool {
+        let registered = self.grants.remove(id).is_some();
+        self.streams.forget_controller(id) | registered
     }
 
     /// Snapshot coerente alla posizione corrente del journal, limitato ai
@@ -2678,6 +2702,85 @@ mod tests {
         // Le letture non sono mutazioni e restano possibili.
         hub.snapshot("first").expect("le letture restano ammesse");
         drop(hub);
+    }
+
+    /// AD-071: i grant si verificano senza mutare nulla — una destinazione di
+    /// sessione che il catalogo non ha è rifiutata dal controllo e da
+    /// `sync_controller`, che non lascia traccia — e un controller che l'hub
+    /// non può più servire si dimentica: nessun grant, stream chiusi, nessuna
+    /// lettura, anche a hub bloccato.
+    #[test]
+    fn grants_are_checked_before_writing_and_a_controller_can_be_forgotten() {
+        let scratch = Scratch::new();
+        let mut hub = hub_on_a_journal(&scratch.root());
+        hub.register_controller("phone", ControllerGrants::none())
+            .expect("controller registrato");
+        let good = ControllerGrants::with_destinations(
+            totum_contract::RiskClass::High,
+            [Destination::hub()],
+        );
+        hub.check_controller_grants(&good)
+            .expect("grant applicabili");
+        // Un telefono non collegato si controlla lo stesso: i permessi si
+        // cambiano anche a telefono spento.
+        hub.check_controller_grants(&ControllerGrants::none())
+            .expect("un controller sconosciuto all'hub non è un ostacolo");
+
+        let unknown_session: SessionId = "session-1".parse().expect("sessione");
+        let mut unknown = good.clone();
+        unknown.destinations = BTreeSet::from([Destination::session(unknown_session)]);
+        assert!(matches!(
+            hub.check_controller_grants(&unknown),
+            Err(HubError::UnknownDestination)
+        ));
+        assert!(matches!(
+            hub.sync_controller("phone", unknown.clone()),
+            Err(HubError::UnknownDestination)
+        ));
+        assert_eq!(
+            hub.streams
+                .grants("phone")
+                .map(|grants| grants.destinations().clone()),
+            Some(BTreeSet::new()),
+            "un rifiuto non lascia traccia"
+        );
+
+        hub.sync_controller("phone", good.clone())
+            .expect("grant applicati");
+        let snapshot = hub.snapshot("phone").expect("snapshot");
+        assert!(hub.forget_controller("phone"));
+        assert!(
+            !hub.forget_controller("phone"),
+            "dimenticare due volte non è un errore"
+        );
+        assert!(
+            matches!(
+                hub.poll(snapshot.stream, 8),
+                Err(HubError::Stream(StreamError::Closed(_)))
+            ),
+            "lo stream aperto è chiuso"
+        );
+        assert!(matches!(
+            hub.snapshot("phone"),
+            Err(HubError::UnknownController)
+        ));
+        // Registrato di nuovo dai grant del registro, torna a essere servito.
+        hub.register_controller("phone", good.clone())
+            .expect("registrato di nuovo");
+        hub.snapshot("phone")
+            .expect("snapshot dopo la registrazione");
+
+        // A hub bloccato il controllo rifiuta — nulla si scrive — e il
+        // controller si dimentica lo stesso.
+        assert!(matches!(
+            hub.blocked(HubError::Journal(JournalError::InvalidBatch)),
+            HubError::Journal(_)
+        ));
+        assert!(matches!(
+            hub.check_controller_grants(&good),
+            Err(HubError::Faulted { .. })
+        ));
+        assert!(hub.forget_controller("phone"));
     }
 
     /// La riconciliazione all'avvio (C4, AD-037) chiude soltanto le richieste

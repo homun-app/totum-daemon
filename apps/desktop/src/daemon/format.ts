@@ -31,6 +31,24 @@ export function waitingCount(counts: SessionCounts): number {
   return WAITING_STATES.reduce((total, state) => total + countByState(counts, state), 0);
 }
 
+/** Le sessioni «di stato sconosciuto» (M1): osservate in una vita precedente
+ * e non più seguite (AD-071). Non sono aperte: un adapter a hook le riporta
+ * vive soltanto al prossimo evento. */
+export function unobservedCount(counts: SessionCounts): number {
+  return countByState(counts, "unknown");
+}
+
+/** Le sessioni aperte: quelle in corso, meno le non più osservate. */
+export function openCount(counts: SessionCounts): number {
+  return Math.max(0, counts.total - counts.ended - unobservedCount(counts));
+}
+
+/** L'identificativo di build del daemon (AD-072), corto: le prime otto cifre
+ * dell'impronta. `null` senza identificativo. */
+export function shortBuildId(buildId: string | null): string | null {
+  return buildId === null ? null : buildId.slice(0, 8);
+}
+
 /** `a41c9e0733d2f810` diventa `a41c 9e07 33d2 f810`. */
 export function groupHex(value: string): string {
   return value.replace(/(.{4})(?=.)/g, "$1 ");

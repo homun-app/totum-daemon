@@ -260,7 +260,7 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
     use super::{ResidentHandle, respond};
     use crate::pairing::endpoint;
     use totum_contract::surface_a::{
-        OpenPairing, PairingConfirm, PairingPhase, PairingReason, PairingStatus,
+        CancelPairing, OpenPairing, PairingConfirm, PairingPhase, PairingReason, PairingStatus,
         PairingStatusReport,
     };
 
@@ -329,19 +329,22 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
         Some("pair.open")
     );
 
+    // AD-070: una seconda apertura restituisce la stessa finestra in ascolto
+    // — stesso identificativo, stesso QR, stesso codice breve —, così chi la
+    // chiede la riprende.
     let response = respond(
         &status,
         &handle,
         pairing_envelope(MessageType::OpenPairing, "pair.again"),
         Body::Admin(AdminMessage::OpenPairing(OpenPairing {})),
     )
-    .expect("rifiuto disponibile");
-    let Body::Admin(AdminMessage::PairingError(error)) = &response.body else {
-        panic!("atteso un pairingError");
+    .expect("finestra ripresa");
+    let Body::Admin(AdminMessage::PairingOpened(again)) = &response.body else {
+        panic!("atteso un pairingOpened, ricevuto {:?}", response.body);
     };
-    assert_eq!(error.code, PairingReason::AlreadyOpen);
+    assert_eq!(again, opened);
 
-    // La conferma in fase di ascolto è `wrongPhase`.
+    // La conferma in fase di ascolto è `wrongPhase`, anche con i grant.
     let response = respond(
         &status,
         &handle,
@@ -349,6 +352,7 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
         Body::Admin(AdminMessage::PairingConfirm(PairingConfirm {
             pairing_id: opened.pairing_id.clone(),
             accepted: true,
+            grants: Some(totum_contract::GrantSet::none()),
         })),
     )
     .expect("rifiuto disponibile");
@@ -361,6 +365,7 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
     let Body::Admin(AdminMessage::PairingStatusReport(PairingStatusReport {
         phase,
         pairing_id,
+        conflict,
         ..
     })) = respond(
         &status,
@@ -375,6 +380,52 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
     };
     assert_eq!(phase, PairingPhase::Listening);
     assert_eq!(pairing_id.as_deref(), Some(opened.pairing_id.as_str()));
+    assert!(conflict.is_none());
+
+    // AD-070: `cancelPairing` chiude la finestra in ascolto e risponde con il
+    // rapporto dopo l'annullamento; l'apertura successiva è una finestra nuova.
+    let Body::Admin(AdminMessage::PairingStatusReport(cancelled)) = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::CancelPairing, "pair.cancel"),
+        Body::Admin(AdminMessage::CancelPairing(CancelPairing {})),
+    )
+    .expect("finestra annullata")
+    .body
+    else {
+        panic!("atteso un pairingStatusReport");
+    };
+    assert_eq!(cancelled.phase, PairingPhase::Cancelled);
+    assert_eq!(cancelled.reason, Some(PairingReason::Cancelled));
+    assert_eq!(
+        cancelled.pairing_id.as_deref(),
+        Some(opened.pairing_id.as_str())
+    );
+    // Senza servizio anche l'annullamento è `unavailable`.
+    let response = respond(
+        &status,
+        &empty,
+        pairing_envelope(MessageType::CancelPairing, "pair.cancel.empty"),
+        Body::Admin(AdminMessage::CancelPairing(CancelPairing {})),
+    )
+    .expect("rifiuto disponibile");
+    let Body::Admin(AdminMessage::PairingError(error)) = &response.body else {
+        panic!("atteso un pairingError");
+    };
+    assert_eq!(error.code, PairingReason::Unavailable);
+
+    let Body::Admin(AdminMessage::PairingOpened(fresh)) = respond(
+        &status,
+        &handle,
+        pairing_envelope(MessageType::OpenPairing, "pair.fresh"),
+        Body::Admin(AdminMessage::OpenPairing(OpenPairing {})),
+    )
+    .expect("finestra nuova")
+    .body
+    else {
+        panic!("atteso un pairingOpened");
+    };
+    assert_ne!(fresh.pairing_id, opened.pairing_id);
 
     // `getStatus` resta servito con la correlazione.
     let Body::Admin(AdminMessage::StatusReport(report)) = respond(
@@ -391,6 +442,21 @@ fn pairing_requests_are_routed_with_their_correlation_and_refusals() {
         panic!("atteso uno statusReport");
     };
     assert_eq!(report.hub_version, env!("CARGO_PKG_VERSION"));
+    // AD-072: l'identificativo di build è l'impronta dell'eseguibile del
+    // processo — qui quello delle prove.
+    let expected = super::build_id_of(&std::env::current_exe().expect("eseguibile"))
+        .expect("impronta dell'eseguibile");
+    assert_eq!(report.build_id.as_deref(), Some(expected.as_str()));
+    assert_eq!(status.build_id(), Some(expected.as_str()));
+    let mut encoded = serde_json::to_value(&report).expect("serializzabile");
+    assert_eq!(encoded["buildId"], expected);
+    encoded.as_object_mut().expect("oggetto").remove("buildId");
+    assert!(
+        !serde_json::to_string(&encoded)
+            .expect("serializzabile")
+            .contains("buildId"),
+        "senza il campo il rapporto non lo scrive"
+    );
 }
 
 #[test]
@@ -411,6 +477,24 @@ fn controller_requests_without_a_resident_link_are_refused_as_unavailable() {
             "manage.revoke",
             AdminMessage::RevokeController(RevokeController {
                 controller_id: "aa".repeat(16),
+            }),
+        ),
+        // AD-071: i permessi e il nome, come la revoca.
+        (
+            MessageType::SetControllerGrants,
+            "manage.grants",
+            AdminMessage::SetControllerGrants(totum_contract::SetControllerGrants {
+                controller_id: "aa".repeat(16),
+                grants: totum_contract::GrantSet::none(),
+                confirmed: true,
+            }),
+        ),
+        (
+            MessageType::RenameController,
+            "manage.rename",
+            AdminMessage::RenameController(totum_contract::RenameController {
+                controller_id: "aa".repeat(16),
+                name: "Telefono".to_owned(),
             }),
         ),
     ] {
@@ -556,14 +640,17 @@ fn project_requests_without_a_resident_link_are_refused_as_unavailable() {
 }
 
 /// Il «thread dell'hub» della prova: serve i lavori dell'amministrazione con
-/// le funzioni vere, sul journal della radice, e risponde.
+/// le funzioni vere, su un hub senza adapter aperto sul journal della radice,
+/// e risponde.
 fn servant(
     shared: platform::SharedRoot,
     log: Option<crate::diagnostics::events::EventLog>,
 ) -> (mpsc::Sender<manage::Job>, thread::JoinHandle<()>) {
     let (jobs, receiver) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let (mut journal, _) = crate::journal::Journal::open(shared.clone()).expect("journal");
+        let (journal, _) = crate::journal::Journal::open(shared.clone()).expect("journal");
+        let mut hub = crate::hub::Hub::open(journal, Vec::new(), crate::hub::HubOptions::default())
+            .expect("hub della prova");
         for job in receiver {
             match job {
                 manage::Job::AddProject {
@@ -574,7 +661,7 @@ fn servant(
                 } => {
                     let _ = reply.send(projects::serve_add_project(
                         &shared,
-                        &mut journal,
+                        hub.journal_mut(),
                         log.as_ref(),
                         &path,
                         label.as_deref(),
@@ -584,12 +671,52 @@ fn servant(
                 manage::Job::RemoveProject { project_id, reply } => {
                     let _ = reply.send(projects::serve_remove_project(
                         &shared,
-                        &mut journal,
+                        hub.journal_mut(),
                         log.as_ref(),
                         &project_id,
                     ));
                 }
-                manage::Job::Revoke { .. } => panic!("nessuna revoca in questa prova"),
+                manage::Job::Revoke {
+                    controller_id,
+                    reply,
+                } => {
+                    let _ = reply.send(manage::serve_revoke(
+                        &shared,
+                        &controller_id,
+                        hub.journal_mut(),
+                    ));
+                }
+                manage::Job::SetGrants {
+                    controller_id,
+                    grants,
+                    confirmed,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        manage::serve_set_grants(
+                            &shared,
+                            &mut hub,
+                            &controller_id,
+                            &grants,
+                            confirmed,
+                            log.as_ref(),
+                        )
+                        .result,
+                    );
+                }
+                manage::Job::Rename {
+                    controller_id,
+                    name,
+                    reply,
+                } => {
+                    let _ = reply.send(manage::serve_rename(
+                        &shared,
+                        &controller_id,
+                        &name,
+                        hub.journal_mut(),
+                        log.as_ref(),
+                    ));
+                }
             }
         }
     });
@@ -1083,4 +1210,279 @@ fn a_log_list_that_does_not_fit_loses_the_oldest_records() {
         truncated: false,
     };
     assert_eq!(fit(small.clone()), small);
+}
+
+/// AD-071: i permessi e il nome di un telefono passano dal thread dell'hub
+/// con la stessa amministrazione di `totum controllers grants` e `totum
+/// controllers rename` a daemon fermo. Un telefono appena associato è in
+/// attesa e non ha nulla: il cambio confermato è scritto e subito nell'elenco,
+/// ripeterlo non cambia nulla, una riduzione non chiede conferma, un
+/// ampliamento senza conferma è `confirmationRequired` e non scrive, una
+/// destinazione di sessione che il catalogo non ha è rifiutata **prima** della
+/// scrittura, un telefono sconosciuto e il controller di prova sono rifiutati,
+/// e la rinomina cambia il nome nell'elenco.
+#[test]
+fn controller_grants_and_names_are_served_by_the_hub_thread() {
+    use totum_contract::surface_a::{
+        ChannelSummary, ControllerErrorCode, ControllerGrantsSet, ControllerRenamed,
+        ControllerViewState, ListControllers, SetControllerGrants,
+    };
+    use totum_contract::surface_b::{ControllerAction, RequestKind, RiskClass};
+
+    let scratch = PairingScratch::new();
+    let shared = scratch.shared();
+    let id = "ab".repeat(16);
+    let expiry = 4_102_444_800_000_u64;
+    // Un telefono appena associato, in attesa del primo contatto e senza
+    // permessi: la voce è quella che il commit del pairing scrive.
+    {
+        let (mut journal, _) = crate::journal::Journal::open(shared.clone()).expect("journal");
+        crate::administration::Administration::open(&shared)
+            .expect("amministrazione")
+            .register_paired(
+                &id,
+                "Pixel 8",
+                Some(&format!("02{}", "11".repeat(32))),
+                &crate::controller_registry::ControllerGrants::none(),
+                expiry,
+                &mut journal,
+            )
+            .expect("voce del telefono");
+    }
+    let service =
+        crate::diagnostics::events::LogService::start(shared.clone(), std::time::UNIX_EPOCH)
+            .expect("log avviato");
+    let log = service.log();
+    let (jobs, hub_thread) = servant(shared.clone(), Some(log.clone()));
+    let handle = ResidentHandle::default();
+    handle.attach_manage(manage::Link {
+        shared: shared.clone(),
+        jobs,
+        channel: ChannelSummary::Off,
+    });
+    let status = Status::new(&identity::Identity::initial());
+
+    let set = |grants: &SetControllerGrants, request: &str| {
+        ask(
+            &status,
+            &handle,
+            MessageType::SetControllerGrants,
+            request,
+            AdminMessage::SetControllerGrants(grants.clone()),
+        )
+    };
+    // Ciò che l'elenco dice del telefono.
+    let listed = |request: &str| {
+        let Body::Admin(AdminMessage::ControllerList(list)) = ask(
+            &status,
+            &handle,
+            MessageType::ListControllers,
+            request,
+            AdminMessage::ListControllers(ListControllers {}),
+        )
+        .body
+        else {
+            panic!("atteso un controllerList");
+        };
+        let phone = list
+            .controllers
+            .iter()
+            .find(|controller| controller.controller_id == id)
+            .expect("il telefono nell'elenco")
+            .clone();
+        (phone, list.grant_revision)
+    };
+    let grants =
+        |destinations: &[&str], kinds: &[RequestKind], actions: &[ControllerAction], confirmed| {
+            SetControllerGrants {
+                controller_id: id.clone(),
+                grants: totum_contract::GrantSet {
+                    max_class: RiskClass::High,
+                    destinations: destinations
+                        .iter()
+                        .map(|value| (*value).to_owned())
+                        .collect(),
+                    kinds: kinds.to_vec(),
+                    actions: actions.to_vec(),
+                },
+                confirmed,
+            }
+        };
+    let both = [RequestKind::Approval, RequestKind::Input];
+
+    // In attesa, senza permessi: la scadenza è quella del commit.
+    let (phone, revision) = listed("grants.before");
+    assert_eq!(phone.state, ControllerViewState::Pending);
+    assert_eq!(phone.pending_expires_at_ms, Some(expiry));
+    assert_eq!(
+        (
+            phone.max_class,
+            phone.destinations.clone(),
+            phone.kinds.clone(),
+            phone.actions.clone()
+        ),
+        (RiskClass::High, vec![], vec![], vec![])
+    );
+    assert_eq!((phone.revision, revision), (1, 1));
+
+    // L'ampliamento confermato — vedere tutto e rispondere —: scritto, e
+    // subito nell'elenco; la voce resta in attesa con la sua scadenza.
+    let full = grants(&["hub"], &both, &[], true);
+    let Body::Admin(AdminMessage::ControllerGrantsSet(applied)) = set(&full, "grants.widen").body
+    else {
+        panic!("atteso un controllerGrantsSet");
+    };
+    assert_eq!(
+        applied,
+        ControllerGrantsSet {
+            controller_id: id.clone(),
+            changed: true,
+            grant_revision: 2,
+        }
+    );
+    let (phone, revision) = listed("grants.after-widen");
+    assert_eq!(phone.state, ControllerViewState::Pending);
+    assert_eq!(phone.pending_expires_at_ms, Some(expiry));
+    assert_eq!(phone.destinations, vec!["hub".to_owned()]);
+    assert_eq!(phone.kinds, both.to_vec());
+    assert_eq!((phone.revision, revision), (2, 2));
+    // Ripeterlo non cambia nulla.
+    let Body::Admin(AdminMessage::ControllerGrantsSet(again)) = set(&full, "grants.again").body
+    else {
+        panic!("atteso un controllerGrantsSet");
+    };
+    assert!(!again.changed);
+    assert_eq!(again.grant_revision, 2);
+
+    // La riduzione — soltanto le approvazioni — non chiede conferma.
+    let mut reduced = grants(&["hub"], &[RequestKind::Approval], &[], false);
+    reduced.grants.max_class = RiskClass::Medium;
+    let Body::Admin(AdminMessage::ControllerGrantsSet(reduced_applied)) =
+        set(&reduced, "grants.reduce").body
+    else {
+        panic!("atteso un controllerGrantsSet");
+    };
+    assert!(reduced_applied.changed);
+    assert_eq!(reduced_applied.grant_revision, 3);
+    let (phone, _) = listed("grants.after-reduce");
+    assert_eq!(phone.kinds, vec![RequestKind::Approval]);
+    assert_eq!(phone.max_class, RiskClass::Medium);
+
+    // L'ampliamento senza conferma — l'azione `startSession` — è rifiutato e
+    // nulla è scritto.
+    let mut widened = reduced.clone();
+    widened.grants.actions = vec![ControllerAction::StartSession];
+    let Body::Admin(AdminMessage::ControllerError(error)) =
+        set(&widened, "grants.unconfirmed").body
+    else {
+        panic!("atteso un controllerError");
+    };
+    assert_eq!(error.code, ControllerErrorCode::ConfirmationRequired);
+    let (phone, revision) = listed("grants.after-refusal");
+    assert!(phone.actions.is_empty());
+    assert_eq!((phone.revision, revision), (3, 3));
+
+    // Con la conferma l'azione entra.
+    widened.confirmed = true;
+    let Body::Admin(AdminMessage::ControllerGrantsSet(with_action)) =
+        set(&widened, "grants.action").body
+    else {
+        panic!("atteso un controllerGrantsSet");
+    };
+    assert!(with_action.changed);
+    assert_eq!(
+        listed("grants.after-action").0.actions,
+        vec![ControllerAction::StartSession]
+    );
+
+    // Una destinazione di sessione che il catalogo non ha è rifiutata prima
+    // della scrittura: l'hub non potrebbe applicarla.
+    let mut dangling = widened.clone();
+    dangling.grants.destinations = vec!["session:ses.0123456789abcdef".to_owned()];
+    let Body::Admin(AdminMessage::ControllerError(error)) = set(&dangling, "grants.dangling").body
+    else {
+        panic!("atteso un controllerError");
+    };
+    assert_eq!(error.code, ControllerErrorCode::Internal);
+    let (phone, revision) = listed("grants.after-dangling");
+    assert_eq!(phone.destinations, vec!["hub".to_owned()]);
+    assert_eq!((phone.revision, revision), (4, 4));
+
+    // Un telefono che non c'è e il controller di prova sono rifiutati.
+    let mut unknown = widened.clone();
+    unknown.controller_id = "ff".repeat(16);
+    let Body::Admin(AdminMessage::ControllerError(error)) = set(&unknown, "grants.unknown").body
+    else {
+        panic!("atteso un controllerError");
+    };
+    assert_eq!(error.code, ControllerErrorCode::UnknownController);
+    let mut local = widened.clone();
+    local.controller_id = crate::controller_registry::LOCAL_TEST_ID.to_owned();
+    let Body::Admin(AdminMessage::ControllerError(error)) = set(&local, "grants.local-test").body
+    else {
+        panic!("atteso un controllerError");
+    };
+    assert_eq!(error.code, ControllerErrorCode::Unsupported);
+
+    // La rinomina: il nome nuovo nell'elenco, la revisione avanzata, il
+    // secondo nome identico non cambia nulla, un telefono che non c'è è
+    // rifiutato e un nome fuori formato non supera il contratto.
+    let Body::Admin(AdminMessage::ControllerRenamed(renamed)) = ask(
+        &status,
+        &handle,
+        MessageType::RenameController,
+        "rename.first",
+        AdminMessage::RenameController(totum_contract::RenameController {
+            controller_id: id.clone(),
+            name: "Fabio's Pixel".to_owned(),
+        }),
+    )
+    .body
+    else {
+        panic!("atteso un controllerRenamed");
+    };
+    assert_eq!(
+        renamed,
+        ControllerRenamed {
+            controller_id: id.clone(),
+            changed: true,
+            grant_revision: 5,
+        }
+    );
+    let (phone, _) = listed("rename.after");
+    assert_eq!(phone.name, "Fabio's Pixel");
+    let Body::Admin(AdminMessage::ControllerRenamed(same)) = ask(
+        &status,
+        &handle,
+        MessageType::RenameController,
+        "rename.same",
+        AdminMessage::RenameController(totum_contract::RenameController {
+            controller_id: id.clone(),
+            name: " Fabio's Pixel ".to_owned(),
+        }),
+    )
+    .body
+    else {
+        panic!("atteso un controllerRenamed");
+    };
+    assert!(!same.changed);
+    assert_eq!(same.grant_revision, 5);
+    let Body::Admin(AdminMessage::ControllerError(error)) = ask(
+        &status,
+        &handle,
+        MessageType::RenameController,
+        "rename.unknown",
+        AdminMessage::RenameController(totum_contract::RenameController {
+            controller_id: "ff".repeat(16),
+            name: "Nessuno".to_owned(),
+        }),
+    )
+    .body
+    else {
+        panic!("atteso un controllerError");
+    };
+    assert_eq!(error.code, ControllerErrorCode::UnknownController);
+
+    drop(handle);
+    hub_thread.join().expect("il thread dell'hub della prova");
 }

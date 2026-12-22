@@ -375,7 +375,8 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
     // D13 P2: un registro della versione precedente viene riscritto nella
     // corrente sotto lo stesso lock, prima della configurazione e del journal.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    administration::upgrade_registry(&shared).map_err(StartupError::RegistryUpgrade)?;
+    administration::upgrade_registry(&shared, now_unix_ms())
+        .map_err(StartupError::RegistryUpgrade)?;
 
     let (store, config_startup) =
         Store::open_shared(shared.clone(), coherence).map_err(StartupError::Configuration)?;
@@ -409,6 +410,17 @@ pub fn open(mut locked: LockedRoot) -> Result<Startup, StartupError> {
         log,
         log_failure,
     })
+}
+
+/// L'istante corrente in millisecondi dall'epoca, per la scadenza che la
+/// migrazione del registro dà alle voci mai contattate (AD-070).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |passed| {
+            u64::try_from(passed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Legge il registro e decide l'endpoint del controller (M3.2, M3.3): esiste

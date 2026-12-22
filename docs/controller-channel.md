@@ -614,6 +614,13 @@ di possesso lato server è coperta da TB-02 e TB-04; il client reale, i vettori 
 la verifica sul telefono arrivano con i passi successivi e sono una condizione
 della release, non della chiusura di D13 lato Rust.
 
+## Stato della voce e grant riletti sul thread dell'hub (AD-070, AD-071)
+
+- Una voce `pending` — associata al commit della cerimonia, in attesa del telefono — è riconosciuta dall'handshake e **si attiva al primo contatto autenticato**: è la prova di possesso della chiave. `contact::accept` la tratta come una `active` per la prima consegna e scrive il `firstContact`, e da lì la voce è `active`. Una `pending` scaduta — revocata dal residente, o in attesa che il giro periodico la raggiunga — e una `revoked` ricevono il solo `appError revoked`.
+- Il `welcome` porta i grant correnti del registro, che sono quelli scelti alla conferma della cerimonia o cambiati da `setControllerGrants`.
+- **`Attach` e `Grants` non portano i grant.** Il thread di una connessione legge il registro quando apre e lo rilegge ogni secondo; ma ciò che mette in coda al thread dell'hub sono soltanto l'identità e la connessione, ed è il thread dell'hub a rileggere stato e grant della voce dal registro quando serve la richiesta. Un cambio applicato dall'amministrazione fra le due letture non viene annullato dalla richiesta più vecchia; una voce non più attiva chiude la connessione; una lettura che fallisce pure, perché un hub che non sa quali grant dare non ne dà nessuno. È la chiusura della nota di sicurezza del 22 dicembre 2026 ([decisions.md](decisions.md), AD-071), provata da `ad071_the_grants_of_a_queued_attach_are_those_of_the_registry_now` in `src/channel/tests.rs`.
+- **Cambio dei grant a caldo.** `setControllerGrants` è servito dal thread dell'hub: verifica i grant, scrive il registro e chiama `Hub::sync_controller`; una riduzione chiude gli stream aperti con `resyncRequired` `grantsChanged`, come la primitiva di D9. Se l'hub non riesce ad applicare ciò che il registro ha accettato, il controller è dimenticato (`Hub::forget_controller`) e le sue connessioni chiuse dal broker: il telefono resta scollegato finché non si ricollega e rilegge il registro.
+
 ## Dipendenze
 
 Le dipendenze nuove, tutte dal registro pubblico e con versione esatta, sono:

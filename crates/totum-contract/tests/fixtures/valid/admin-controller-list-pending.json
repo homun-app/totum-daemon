@@ -1,0 +1,24 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-controller-list-pending",
+  "correlationId": "fixture-list-controllers",
+  "type": "controllerList",
+  "grantRevision": 4,
+  "controllers": [
+    {
+      "controllerId": "1f2e3d4c5b6a79881f2e3d4c5b6a7988",
+      "name": "Pixel di prova",
+      "state": "pending",
+      "revision": 4,
+      "maxClass": "high",
+      "destinations": ["hub"],
+      "destinationCount": 1,
+      "kinds": ["approval", "input"],
+      "actions": ["startSession"],
+      "fingerprint": "0123456789abcdef",
+      "pendingExpiresAtMs": 1767226200000
+    }
+  ],
+  "truncated": false
+}

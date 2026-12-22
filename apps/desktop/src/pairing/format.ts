@@ -2,7 +2,7 @@
 // forme che l'interfaccia mostra. Nessun testo qui: i testi vengono dai file di
 // lingua nei componenti.
 
-import type { PairingView } from "./types";
+import type { PairingConflict, PairingView } from "./types";
 
 /** `482913` diventa `482 913`: il codice breve si legge a gruppi di tre. */
 export function groupShortCode(code: string): string {
@@ -53,12 +53,20 @@ export type OutcomeKey =
   | "expired"
   | "declined"
   | "cancelled"
+  | "cancelledHere"
   | "attempts"
   | "linkLost"
+  | "alreadyPaired"
   | "failed"
   | "interrupted";
 
-export type Outcome = { key: OutcomeKey; name: string | null };
+export type Outcome = {
+  key: OutcomeKey;
+  name: string | null;
+  /** La voce attiva con la stessa chiave del telefono (AD-070), soltanto con
+   * `alreadyPaired`: è quella che «Revoke and pair again» revoca. */
+  conflict?: PairingConflict | null;
+};
 
 /** Il testo dell'esito da una finestra conclusa. Un motivo che non si
  * riconosce non si inventa: vale il guasto generico. */
@@ -79,11 +87,22 @@ export function outcomeOf(view: Extract<PairingView, { state: "confirmed" | "end
       if (view.reason === "controller") {
         return { key: "cancelled", name };
       }
+      // Annullata da questo computer (`cancelPairing`, AD-070).
+      if (view.reason === "cancelled") {
+        return { key: "cancelledHere", name };
+      }
       if (view.reason === "attempts") {
         return { key: "attempts", name };
       }
       if (view.reason === "linkLost") {
         return { key: "linkLost", name };
+      }
+      return { key: "failed", name };
+    case "failed":
+      // Il telefono porta la chiave di una voce già attiva (AD-070): la
+      // finestra nomina quella voce.
+      if (view.reason === "alreadyPaired" && view.conflict != null) {
+        return { key: "alreadyPaired", name, conflict: view.conflict };
       }
       return { key: "failed", name };
     default:

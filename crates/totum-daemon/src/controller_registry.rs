@@ -1,4 +1,4 @@
-//! Registro persistito dei controller, schema 4 (N2, AD-059).
+//! Registro persistito dei controller, schema 5 (AD-070).
 //!
 //! D3 P7 conservava soltanto il contenitore iniziale
 //! `{"schemaVersion":1,"grantRevision":0,"controllers":[]}` e rinviava lo
@@ -10,12 +10,16 @@
 //! credenziale opaca del relay, tutti assenti nelle voci create da D10. N2
 //! aggiunge lo schema 4: i grant portano l'insieme facoltativo `actions`, le
 //! azioni concesse che non sono decisioni su una richiesta dell'agente — oggi
-//! il solo `startSession` —, vuoto in ogni voce che non le ha ricevute.
+//! il solo `startSession` —, vuoto in ogni voce che non le ha ricevute. Lo
+//! schema 5 (AD-070) aggiunge lo stato `pending` e il campo facoltativo
+//! `pendingExpiresAtMs`: una voce nata dal pairing è `pending` finché il
+//! telefono non si presenta al canale con la propria chiave — il primo
+//! contatto è la prova di possesso e la attiva — e scade da sola.
 //!
 //! Regole:
 //!
 //! - il documento è un oggetto JSON con campi esatti, senza duplicati né campi
-//!   sconosciuti; una versione diversa da 1, 2, 3 o 4 è uno schema futuro;
+//!   sconosciuti; una versione diversa da 1, 2, 3, 4 o 5 è uno schema futuro;
 //! - il v1 resta quello di D3: vuoto e a revisione zero è iniziale, ogni altro
 //!   contenuto è non iniziale e non viene migrato qui;
 //! - il v2 è valido soltanto se identificativi, nomi, destinazioni, classi e
@@ -32,6 +36,13 @@
 //! - il v4 aggiunge `grants.actions`, facoltativo e scritto soltanto quando
 //!   non è vuoto; un documento v2 o v3 che lo portasse è un rifiuto, non una
 //!   migrazione implicita, come per i campi del canale nello schema 2;
+//! - il v5 ammette lo stato `pending` e il campo `pendingExpiresAtMs` di una
+//!   voce; un documento v2, v3 o v4 che li portasse è un rifiuto. Una `pending`
+//!   ha una chiave, nessun primo contatto e una scadenza futura; ogni altro
+//!   stato non porta la scadenza. La migrazione all'avvio
+//!   ([`Registry::retire_uncontacted`]) porta a `pending` le voci `active`
+//!   con chiave e senza primo contatto che le versioni precedenti scrivevano
+//!   al commit del pairing;
 //! - gli identificativi dei controller sono opachi, senza spazi, al massimo di
 //!   128 caratteri; i nomi sono testo stampabile di al massimo 64 caratteri;
 //! - il modulo è puro: non legge file, non usa orologi e non genera
@@ -62,10 +73,12 @@ use crate::streaming::Destination;
 
 /// Nome del file del registro nella radice di stato.
 pub const CONTROLLERS_FILE: &str = "controllers.json";
-/// Versione dello schema scritta da N2 (AD-059).
-pub const SCHEMA_VERSION: u64 = 4;
+/// Versione dello schema scritta da AD-070.
+pub const SCHEMA_VERSION: u64 = 5;
+/// Versione dello schema scritta da N2 (AD-059), ancora leggibile.
+pub const PREVIOUS_SCHEMA_VERSION: u64 = 4;
 /// Versione dello schema scritta da D13 P2, ancora leggibile.
-pub const PREVIOUS_SCHEMA_VERSION: u64 = 3;
+pub const CHANNEL_SCHEMA_VERSION: u64 = 3;
 /// Versione dello schema scritta da D10, ancora leggibile.
 pub const D10_SCHEMA_VERSION: u64 = 2;
 /// Versione dello schema iniziale di D3.
@@ -78,6 +91,11 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const PUBLIC_KEY_BYTES: usize = 33;
 /// Lunghezza della credenziale del relay in byte.
 pub const RELAY_CREDENTIAL_BYTES: usize = 32;
+/// Quanto a una voce `pending` per presentarsi al canale dal commit
+/// dell'associazione (AD-070): dieci minuti. Passati senza un primo contatto
+/// la voce è revocata.
+pub const PENDING_TTL_MS: u64 = 10 * 60 * 1_000;
+
 /// Identificativo riservato al controller di prova locale (M3.1): la voce che
 /// l'amministrazione locale abilita e disabilita.
 pub const LOCAL_TEST_ID: &str = "local-test";
@@ -90,6 +108,10 @@ pub const LOCAL_TEST_NAME: &str = "Prova locale";
 pub enum ControllerState {
     /// Controller associato e attivo.
     Active,
+    /// Associato dal pairing, in attesa del primo contatto del telefono
+    /// (AD-070): non conta come attivo, non riceve nulla oltre al primo
+    /// contatto sul canale e scade da solo.
+    Pending,
     /// Controller revocato: resta nel registro per diagnostica, non riceve
     /// più grant nuovi e gli stream vanno chiusi.
     Revoked,
@@ -100,6 +122,7 @@ impl ControllerState {
     pub fn as_str(self) -> &'static str {
         match self {
             ControllerState::Active => "active",
+            ControllerState::Pending => "pending",
             ControllerState::Revoked => "revoked",
         }
     }
@@ -130,6 +153,13 @@ pub struct ControllerGrants {
     /// Azioni concesse, senza duplicati (N2).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub actions: BTreeSet<ControllerAction>,
+}
+
+/// L'insieme vuoto è quello che non concede nulla.
+impl Default for ControllerGrants {
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 impl ControllerGrants {
@@ -207,9 +237,34 @@ pub struct Controller {
     /// persistita alla prima consegna (D13 P3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_credential: Option<String>,
+    /// Quando una voce `pending` viene revocata se il telefono non si presenta
+    /// (AD-070), in millisecondi dall'epoca Unix; assente in ogni altro stato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_expires_at_ms: Option<u64>,
 }
 
 impl Controller {
+    /// Vero se la voce è `pending` e la sua scadenza è passata all'istante
+    /// dato (AD-070).
+    pub fn is_pending_expired(&self, now_ms: u64) -> bool {
+        self.state == ControllerState::Pending
+            && self
+                .pending_expires_at_ms
+                .is_some_and(|expires_at| now_ms >= expires_at)
+    }
+
+    /// Vero se la chiave di questa voce può iniziare un contatto sul canale
+    /// all'istante dato: una voce attiva, oppure una `pending` non scaduta —
+    /// il contatto stesso è ciò che la attiva (AD-070). Una `pending` scaduta
+    /// vale come revocata finché la pulizia non la revoca.
+    pub fn accepts_contact(&self, now_ms: u64) -> bool {
+        match self.state {
+            ControllerState::Active => true,
+            ControllerState::Pending => !self.is_pending_expired(now_ms),
+            ControllerState::Revoked => false,
+        }
+    }
+
     /// Crea una voce attiva con grant minimi e senza chiave.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Result<Self, RegistryError> {
         let controller = Self {
@@ -221,6 +276,7 @@ impl Controller {
             public_key: None,
             first_contact: None,
             relay_credential: None,
+            pending_expires_at_ms: None,
         };
         controller.validate()?;
         Ok(controller)
@@ -236,11 +292,42 @@ impl Controller {
         if self.id == LOCAL_TEST_ID
             && (self.public_key.is_some()
                 || self.first_contact.is_some()
-                || self.relay_credential.is_some())
+                || self.relay_credential.is_some()
+                || self.state == ControllerState::Pending)
         {
             return Err(RegistryError::Invalid {
                 detail: "la voce local-test non porta chiavi né credenziali del canale".to_owned(),
             });
+        }
+        match self.state {
+            ControllerState::Pending => {
+                if self.public_key.is_none() {
+                    return Err(RegistryError::Invalid {
+                        detail: format!("voce pending {} senza chiave pubblica", self.id),
+                    });
+                }
+                if self.first_contact.is_some() {
+                    return Err(RegistryError::Invalid {
+                        detail: format!("voce pending {} con primo contatto", self.id),
+                    });
+                }
+                if self.pending_expires_at_ms.is_none_or(|value| value == 0) {
+                    return Err(RegistryError::Invalid {
+                        detail: format!("voce pending {} senza scadenza", self.id),
+                    });
+                }
+            }
+            ControllerState::Active | ControllerState::Revoked => {
+                if self.pending_expires_at_ms.is_some() {
+                    return Err(RegistryError::Invalid {
+                        detail: format!(
+                            "voce {} {} con la scadenza di una pending",
+                            self.state.as_str(),
+                            self.id
+                        ),
+                    });
+                }
+            }
         }
         if let Some(public_key) = &self.public_key {
             validate_public_key(public_key)?;
@@ -369,54 +456,130 @@ impl Registry {
         Ok(())
     }
 
-    /// Inserisce la voce nata da un pairing: attiva, grant `none` e revisione
-    /// nuova, come ogni altra modifica del registro (D12 P3).
+    /// Inserisce la voce nata da un pairing (D12 P3, AD-070): `pending`, con i
+    /// grant scelti nella cerimonia e la scadenza data, e revisione nuova
+    /// come ogni altra modifica del registro.
     ///
-    /// Dal passo P2 di D13 la voce porta anche la chiave pubblica compressa
-    /// fissata dalla cerimonia. L'identificativo è quello scelto dall'hub; una
-    /// voce con lo stesso identificativo o con la stessa chiave non viene mai
-    /// sovrascritta.
+    /// Dal passo P2 di D13 la voce porta la chiave pubblica compressa fissata
+    /// dalla cerimonia. L'identificativo è quello scelto dall'hub; una voce
+    /// con lo stesso identificativo non viene mai sovrascritta. Con la stessa
+    /// chiave: una voce revocata — per revoca o per scadenza — è legittima da
+    /// associare di nuovo e cede la chiave, che resta unica nel registro; una
+    /// voce `pending` — il telefono che si associa di nuovo prima di essersi
+    /// presentato — è **revocata** con [`Registry::revoke`] e cede la chiave,
+    /// e il cambio torna in [`Paired::replaced`] perché chi chiama lo
+    /// pubblichi e lo scriva nel log; una voce attiva è un conflitto
+    /// ([`RegistryError::DuplicateKey`]) e non si sostituisce mai.
     pub fn insert_paired(
         &mut self,
         id: &str,
         name: &str,
         public_key: Option<&str>,
-    ) -> Result<Change, RegistryError> {
+        grants: ControllerGrants,
+        pending_expires_at_ms: u64,
+    ) -> Result<Paired, RegistryError> {
         validate_id(id)?;
         validate_name(name)?;
         if let Some(public_key) = public_key {
             validate_public_key(public_key)?;
         }
+        for destination in &grants.destinations {
+            validate_destination(destination)?;
+        }
+        if pending_expires_at_ms == 0 {
+            return Err(RegistryError::Invalid {
+                detail: "scadenza della voce pending nullo".to_owned(),
+            });
+        }
         if self.get(id).is_some() {
             return Err(RegistryError::Duplicate { id: id.to_owned() });
         }
-        if let Some(public_key) = public_key
-            && self.by_public_key(public_key).is_some()
-        {
-            return Err(RegistryError::DuplicateKey);
+        let existing = public_key.and_then(|public_key| self.by_public_key(public_key));
+        // La voce che porta la chiave non è mai `local-test`, che chiavi non
+        // ne ha: il controllo l'ha già rifiutato altrove.
+        let (replaced, key_to_cede) = match existing {
+            None => (None, None),
+            Some(existing) => {
+                let existing_id = existing.id.clone();
+                let key = existing.public_key.clone();
+                match existing.state {
+                    ControllerState::Active => return Err(RegistryError::DuplicateKey),
+                    ControllerState::Pending => (Some(self.revoke(&existing_id)?), key),
+                    ControllerState::Revoked => (None, key),
+                }
+            }
+        };
+        if let Some(key) = key_to_cede.as_deref() {
+            self.cede_key(key);
         }
         let next_revision = self.next_revision()?;
         self.insert(Controller {
             id: id.to_owned(),
             name: name.to_owned(),
-            state: ControllerState::Active,
+            state: ControllerState::Pending,
             revision: next_revision,
-            grants: ControllerGrants::none(),
+            grants,
             public_key: public_key.map(str::to_owned),
             first_contact: None,
             relay_credential: None,
+            pending_expires_at_ms: Some(pending_expires_at_ms),
         })?;
         self.grant_revision = next_revision;
-        Ok(Change {
-            controller: id.to_owned(),
-            kind: ChangeKind::Paired,
-            grant_revision: next_revision,
-            changed: true,
+        Ok(Paired {
+            paired: Change {
+                controller: id.to_owned(),
+                kind: ChangeKind::Paired,
+                grant_revision: next_revision,
+                changed: true,
+            },
+            replaced,
         })
     }
 
-    /// Fissa la credenziale del relay di una voce attiva nata dal pairing
-    /// (D13 P3).
+    /// Toglie la chiave — con credenziale, primo contatto e scadenza — alla
+    /// voce che la portava, che resta nello storico senza più chiave.
+    fn cede_key(&mut self, public_key: &str) {
+        for controller in &mut self.controllers {
+            if controller.public_key.as_deref() == Some(public_key) {
+                controller.public_key = None;
+                controller.relay_credential = None;
+                controller.first_contact = None;
+                controller.pending_expires_at_ms = None;
+            }
+        }
+    }
+
+    /// Le voci `pending` la cui scadenza è passata all'istante dato, in ordine
+    /// di identificativo (AD-070): la pulizia le revoca.
+    pub fn pending_expired(&self, now_ms: u64) -> impl Iterator<Item = &Controller> {
+        self.controllers
+            .iter()
+            .filter(move |controller| controller.is_pending_expired(now_ms))
+    }
+
+    /// Porta a `pending`, con la scadenza data, le voci `active` con una
+    /// chiave e senza primo contatto: è ciò che le versioni precedenti allo
+    /// schema 5 scrivevano al commit del pairing (AD-070). Le voci `active`
+    /// con un primo contatto restano tali. Vero se qualcosa è cambiato; la
+    /// revisione non avanza, perché la migrazione non è una modifica
+    /// amministrativa e non pubblica eventi.
+    pub fn retire_uncontacted(&mut self, pending_expires_at_ms: u64) -> bool {
+        let mut changed = false;
+        for controller in &mut self.controllers {
+            if controller.state == ControllerState::Active
+                && controller.public_key.is_some()
+                && controller.first_contact.is_none()
+            {
+                controller.state = ControllerState::Pending;
+                controller.pending_expires_at_ms = Some(pending_expires_at_ms);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Fissa la credenziale del relay di una voce attiva o in attesa nata dal
+    /// pairing (D13 P3, AD-070).
     ///
     /// La credenziale non è un permesso: la revisione della voce e quella del
     /// registro non avanzano e nessun [`Change`] viene prodotto. Una voce già
@@ -455,13 +618,14 @@ impl Registry {
         Ok(true)
     }
 
-    /// Fissa l'istante del primo contatto di una voce attiva, se manca
-    /// (D13 P3).
+    /// Fissa l'istante del primo contatto, se manca, e attiva la voce
+    /// (D13 P3, AD-070): una `pending` diventa `active` e perde la scadenza.
     ///
     /// Il primo contatto è un fatto, non un permesso: la prima scrittura vince
-    /// e la revisione non avanza. Un istante nullo, una voce revocata o
-    /// assente e una voce senza credenziale sono rifiuti che non toccano il
-    /// registro.
+    /// e la revisione non avanza. Un istante nullo, una voce revocata — o
+    /// `pending` scaduta, che finché la pulizia non la revoca vale come tale —
+    /// o assente e una voce senza credenziale sono rifiuti che non toccano il
+    /// registro. Vero se questa chiamata ha scritto l'istante.
     pub fn set_first_contact(&mut self, id: &str, now_ms: u64) -> Result<bool, RegistryError> {
         if now_ms == 0 {
             return Err(RegistryError::Invalid {
@@ -473,7 +637,7 @@ impl Registry {
             .iter_mut()
             .find(|controller| controller.id == id)
             .ok_or_else(|| RegistryError::Unknown { id: id.to_owned() })?;
-        if controller.state == ControllerState::Revoked {
+        if !controller.accepts_contact(now_ms) {
             return Err(RegistryError::Revoked { id: id.to_owned() });
         }
         if controller.relay_credential.is_none() {
@@ -485,6 +649,8 @@ impl Registry {
             return Ok(false);
         }
         controller.first_contact = Some(now_ms);
+        controller.state = ControllerState::Active;
+        controller.pending_expires_at_ms = None;
         Ok(true)
     }
 
@@ -518,7 +684,7 @@ impl Registry {
         })
     }
 
-    /// Sostituisce i grant di un controller attivo.
+    /// Sostituisce i grant di un controller attivo o in attesa (AD-070).
     ///
     /// Un insieme identico non cambia nulla; ogni differenza avanza la
     /// revisione — anche un'azione concessa o tolta (N2). Un controller
@@ -591,6 +757,7 @@ impl Registry {
             .find(|controller| controller.id == id)
             .expect("la voce è stata trovata sopra");
         controller.state = ControllerState::Revoked;
+        controller.pending_expires_at_ms = None;
         controller.revision = next_revision;
         self.grant_revision = next_revision;
         Ok(Change {
@@ -639,6 +806,7 @@ impl Registry {
                 public_key: None,
                 first_contact: None,
                 relay_credential: None,
+                pending_expires_at_ms: None,
             }),
             Some(controller) => {
                 controller.state = ControllerState::Active;
@@ -648,6 +816,7 @@ impl Registry {
                 controller.public_key = None;
                 controller.first_contact = None;
                 controller.relay_credential = None;
+                controller.pending_expires_at_ms = None;
             }
         }
         self.grant_revision = next_revision;
@@ -719,6 +888,17 @@ fn unchanged(controller: &str, kind: ChangeKind, grant_revision: u64) -> Change 
         grant_revision,
         changed: false,
     }
+}
+
+/// Esito dell'inserimento di una voce nata dal pairing (AD-070): la voce
+/// nuova e, se portava la stessa chiave di una `pending`, la revoca di quella.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paired {
+    /// La voce inserita.
+    pub paired: Change,
+    /// La voce `pending` con la stessa chiave che questo inserimento ha
+    /// revocata, con la revisione che la revoca ha lasciato.
+    pub replaced: Option<Change>,
 }
 
 /// Esito di una modifica al registro.
@@ -838,7 +1018,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
     match header.schema_version {
         INITIAL_SCHEMA_VERSION => parse_v1(bytes),
         D10_SCHEMA_VERSION => parse_v2(bytes),
-        PREVIOUS_SCHEMA_VERSION => parse_v3(bytes),
+        CHANNEL_SCHEMA_VERSION => parse_v3(bytes),
+        PREVIOUS_SCHEMA_VERSION => parse_v4(bytes),
         SCHEMA_VERSION => parse_current(bytes),
         version => Parsed::UnsupportedSchema {
             schema_version: version,
@@ -926,7 +1107,7 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
     struct ControllerV2 {
         id: String,
         name: String,
-        state: ControllerState,
+        state: LegacyState,
         revision: u64,
         grants: GrantsBeforeActions,
     }
@@ -952,12 +1133,13 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
             .map(|controller| Controller {
                 id: controller.id,
                 name: controller.name,
-                state: controller.state,
+                state: controller.state.into(),
                 revision: controller.revision,
                 grants: controller.grants.into(),
                 public_key: None,
                 first_contact: None,
                 relay_credential: None,
+                pending_expires_at_ms: None,
             })
             .collect(),
     })
@@ -966,7 +1148,7 @@ fn parse_v2(bytes: &[u8]) -> Parsed {
 /// Schema 3 scritto da D13 P2: i campi del canale compaiono, facoltativi; i
 /// grant non portano ancora le azioni. In lettura il registro è quello
 /// corrente, con le azioni vuote; la prima modifica persistita e l'avvio del
-/// daemon lo riscrivono nella versione corrente (N2).
+/// daemon lo riscrivono nella versione corrente (N2, AD-070).
 fn parse_v3(bytes: &[u8]) -> Parsed {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -983,7 +1165,7 @@ fn parse_v3(bytes: &[u8]) -> Parsed {
     struct ControllerV3 {
         id: String,
         name: String,
-        state: ControllerState,
+        state: LegacyState,
         revision: u64,
         grants: GrantsBeforeActions,
         #[serde(default)]
@@ -995,6 +1177,70 @@ fn parse_v3(bytes: &[u8]) -> Parsed {
     }
 
     let document: DocumentV3 = match serde_json::from_slice(bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Parsed::Invalid {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if document.schema_version != CHANNEL_SCHEMA_VERSION {
+        return Parsed::Invalid {
+            detail: "schemaVersion non coerente".to_owned(),
+        };
+    }
+    registered(Registry {
+        grant_revision: document.grant_revision,
+        controllers: document
+            .controllers
+            .into_iter()
+            .map(|controller| Controller {
+                id: controller.id,
+                name: controller.name,
+                state: controller.state.into(),
+                revision: controller.revision,
+                grants: controller.grants.into(),
+                public_key: controller.public_key,
+                first_contact: controller.first_contact,
+                relay_credential: controller.relay_credential,
+                pending_expires_at_ms: None,
+            })
+            .collect(),
+    })
+}
+
+/// Schema 4 scritto da N2: i grant portano `actions`, facoltativo. La voce
+/// non conosce ancora lo stato `pending` né la sua scadenza: un documento v4
+/// che li portasse è un rifiuto. L'avvio del daemon lo riscrive nella
+/// versione corrente e porta a `pending` le voci mai contattate (AD-070).
+fn parse_v4(bytes: &[u8]) -> Parsed {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DocumentV4 {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u64,
+        #[serde(rename = "grantRevision")]
+        grant_revision: u64,
+        controllers: Vec<ControllerV4>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ControllerV4 {
+        id: String,
+        name: String,
+        state: LegacyState,
+        revision: u64,
+        grants: ControllerGrants,
+        #[serde(default)]
+        public_key: Option<String>,
+        #[serde(default)]
+        first_contact: Option<u64>,
+        #[serde(default)]
+        relay_credential: Option<String>,
+    }
+
+    let document: DocumentV4 = match serde_json::from_slice(bytes) {
         Ok(document) => document,
         Err(error) => {
             return Parsed::Invalid {
@@ -1015,18 +1261,38 @@ fn parse_v3(bytes: &[u8]) -> Parsed {
             .map(|controller| Controller {
                 id: controller.id,
                 name: controller.name,
-                state: controller.state,
+                state: controller.state.into(),
                 revision: controller.revision,
-                grants: controller.grants.into(),
+                grants: controller.grants,
                 public_key: controller.public_key,
                 first_contact: controller.first_contact,
                 relay_credential: controller.relay_credential,
+                pending_expires_at_ms: None,
             })
             .collect(),
     })
 }
 
-/// Schema 4, la versione corrente (N2): i grant portano `actions`, facoltativo.
+/// Stato di una voce negli schemi 2, 3 e 4: prima di AD-070 una voce era
+/// attiva o revocata.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum LegacyState {
+    Active,
+    Revoked,
+}
+
+impl From<LegacyState> for ControllerState {
+    fn from(state: LegacyState) -> Self {
+        match state {
+            LegacyState::Active => Self::Active,
+            LegacyState::Revoked => Self::Revoked,
+        }
+    }
+}
+
+/// Schema 5, la versione corrente (AD-070): una voce può essere `pending`, con
+/// la sua scadenza.
 fn parse_current(bytes: &[u8]) -> Parsed {
     let document: Document = match serde_json::from_slice(bytes) {
         Ok(document) => document,
@@ -1266,8 +1532,17 @@ mod tests {
         ControllerGrants::with_destinations(RiskClass::Medium, [Destination::hub()])
     }
 
+    /// La scadenza di una voce `pending` nelle prove: un istante lontano.
+    const EXPIRY: u64 = 10_000_000;
+
+    fn paired(registry: &mut Registry, id: &str, name: &str, key: &str) -> Paired {
+        registry
+            .insert_paired(id, name, Some(key), ControllerGrants::none(), EXPIRY)
+            .expect("voce nata dal pairing")
+    }
+
     #[test]
-    fn the_v1_container_is_initial_the_v2_document_is_read_and_the_v4_round_trips() {
+    fn the_v1_container_is_initial_the_v2_document_is_read_and_the_v5_round_trips() {
         assert!(matches!(
             parse(br#"{"schemaVersion":1,"grantRevision":0,"controllers":[]}"#),
             Parsed::Initial
@@ -1286,14 +1561,17 @@ mod tests {
         );
 
         let mut keyed = migrated;
-        keyed
-            .insert_paired("ctrl-2", "Tablet", Some(&public_key(0x02)))
-            .expect("voce");
+        paired(&mut keyed, "ctrl-2", "Tablet", &public_key(0x02));
         keyed.revoke("ctrl-1").expect("revoca");
         let bytes = serialize(&keyed).expect("serializzazione");
         let document = String::from_utf8(bytes.clone()).expect("UTF-8");
-        assert!(document.contains("\"schemaVersion\":4"), "{document}");
+        assert!(document.contains("\"schemaVersion\":5"), "{document}");
         assert!(document.contains("\"publicKey\":\"02"), "{document}");
+        assert!(document.contains("\"state\":\"pending\""), "{document}");
+        assert!(
+            document.contains(&format!("\"pendingExpiresAtMs\":{EXPIRY}")),
+            "{document}"
+        );
         assert!(
             !document.contains("\"actions\""),
             "nessuna azione concessa, nessun campo: {document}"
@@ -1330,8 +1608,9 @@ mod tests {
         );
         let rewritten = String::from_utf8(serialize(&registry).expect("serializzazione"))
             .expect("registro UTF-8");
-        assert!(rewritten.contains("\"schemaVersion\":4"), "{rewritten}");
+        assert!(rewritten.contains("\"schemaVersion\":5"), "{rewritten}");
         assert!(!rewritten.contains("\"actions\""), "{rewritten}");
+        assert!(!rewritten.contains("pendingExpiresAtMs"), "{rewritten}");
 
         // Lo schema 3 non può portare le azioni dello schema 4: è un rifiuto,
         // non una migrazione implicita. Lo stesso vale per lo schema 2.
@@ -1383,10 +1662,10 @@ mod tests {
         let unknown = br#"{"schemaVersion":4,"grantRevision":2,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":2,"grants":{"maxClass":"high","destinations":[],"kinds":[],"actions":["stopSession"]}}]}"#;
         assert!(matches!(parse(unknown), Parsed::Invalid { .. }));
 
-        // Lo schema 5 non esiste.
+        // Lo schema 6 non esiste.
         assert!(matches!(
-            parse(br#"{"schemaVersion":5,"grantRevision":0,"controllers":[]}"#),
-            Parsed::UnsupportedSchema { schema_version: 5 }
+            parse(br#"{"schemaVersion":6,"grantRevision":0,"controllers":[]}"#),
+            Parsed::UnsupportedSchema { schema_version: 6 }
         ));
     }
 
@@ -1422,15 +1701,31 @@ mod tests {
         assert!(matches!(parse(with_key), Parsed::Invalid { .. }));
 
         let mut registry = Registry::empty();
+        paired(&mut registry, "ctrl-1", "Telefono", &public_key(0x02));
         registry
-            .insert_paired("ctrl-1", "Telefono", Some(&public_key(0x02)))
-            .expect("prima voce");
+            .set_relay_credential("ctrl-1", &"aa".repeat(RELAY_CREDENTIAL_BYTES))
+            .expect("credenziale");
+        registry
+            .set_first_contact("ctrl-1", 1_000)
+            .expect("primo contatto");
         assert!(matches!(
-            registry.insert_paired("ctrl-2", "Tablet", Some(&public_key(0x02))),
+            registry.insert_paired(
+                "ctrl-2",
+                "Tablet",
+                Some(&public_key(0x02)),
+                ControllerGrants::none(),
+                EXPIRY
+            ),
             Err(RegistryError::DuplicateKey)
         ));
         assert!(matches!(
-            registry.insert_paired("ctrl-3", "Altro", Some(&public_key(0x04))),
+            registry.insert_paired(
+                "ctrl-3",
+                "Altro",
+                Some(&public_key(0x04)),
+                ControllerGrants::none(),
+                EXPIRY
+            ),
             Err(RegistryError::Invalid { .. })
         ));
         let entry = |id: &str| {
@@ -1487,12 +1782,155 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_entry_gives_its_key_and_channel_fields_to_a_new_pairing() {
+        let credential = "aa".repeat(RELAY_CREDENTIAL_BYTES);
+        let key = public_key(0x02);
+        let mut registry = Registry::empty();
+        paired(&mut registry, "ctrl-1", "Telefono", &key);
+        registry
+            .set_relay_credential("ctrl-1", &credential)
+            .expect("credenziale");
+        registry
+            .set_first_contact("ctrl-1", 1_000)
+            .expect("primo contatto");
+        assert!(matches!(
+            registry.insert_paired(
+                "ctrl-2",
+                "Telefono",
+                Some(&key),
+                ControllerGrants::none(),
+                EXPIRY
+            ),
+            Err(RegistryError::DuplicateKey)
+        ));
+        registry.revoke("ctrl-1").expect("revoca");
+        let paired = paired(&mut registry, "ctrl-2", "Telefono", &key);
+        assert!(
+            paired.replaced.is_none(),
+            "una revocata non si revoca di nuovo"
+        );
+
+        let old = registry.get("ctrl-1").expect("storico");
+        assert!(old.public_key.is_none() && old.relay_credential.is_none());
+        assert!(old.first_contact.is_none());
+        validate_registry(&registry).expect("registro coerente");
+        assert!(serialize(&registry).is_ok());
+    }
+
+    /// AD-070: una voce nata dal pairing è `pending`; una `pending` con la
+    /// stessa chiave è revocata dalla cerimonia nuova — con il percorso della
+    /// revoca e la revisione avanzata — e una volta attivata la stessa chiave
+    /// è un conflitto.
+    #[test]
+    fn a_new_pairing_revokes_a_pending_entry_with_the_same_key() {
+        let key = public_key(0x02);
+        let mut registry = Registry::empty();
+        let first = paired(&mut registry, "ctrl-1", "Telefono", &key);
+        assert!(first.replaced.is_none());
+        assert_eq!(first.paired.grant_revision, 1);
+        let entry = registry.get("ctrl-1").expect("voce");
+        assert_eq!(entry.state, ControllerState::Pending);
+        assert_eq!(entry.pending_expires_at_ms, Some(EXPIRY));
+        assert!(entry.first_contact.is_none());
+        // Una `pending` non è attiva e non è revocata: accetta il contatto.
+        assert!(entry.accepts_contact(0));
+        assert!(!entry.accepts_contact(EXPIRY));
+        assert_eq!(registry.pending_expired(EXPIRY - 1).count(), 0);
+        assert_eq!(registry.pending_expired(EXPIRY).count(), 1);
+
+        let second = paired(&mut registry, "ctrl-2", "Telefono", &key);
+        let replaced = second.replaced.expect("la pending è revocata");
+        assert_eq!(replaced.controller, "ctrl-1");
+        assert_eq!(replaced.kind, ChangeKind::Revoked);
+        assert!(replaced.changed);
+        assert_eq!(replaced.grant_revision, 2);
+        assert_eq!(second.paired.kind, ChangeKind::Paired);
+        assert_eq!(second.paired.grant_revision, 3);
+        assert_eq!(registry.grant_revision(), 3);
+        let ghost = registry.get("ctrl-1").expect("storico");
+        assert_eq!(ghost.state, ControllerState::Revoked);
+        assert_eq!(ghost.revision, 2);
+        assert!(ghost.public_key.is_none());
+        assert!(ghost.pending_expires_at_ms.is_none());
+        assert_eq!(
+            registry.by_public_key(&key).expect("voce nuova").id,
+            "ctrl-2"
+        );
+        validate_registry(&registry).expect("registro coerente");
+
+        // Una voce già attiva resta un conflitto.
+        let credential = "aa".repeat(RELAY_CREDENTIAL_BYTES);
+        registry
+            .set_relay_credential("ctrl-2", &credential)
+            .expect("credenziale");
+        registry
+            .set_first_contact("ctrl-2", 1_000)
+            .expect("primo contatto");
+        assert_eq!(
+            registry.get("ctrl-2").expect("voce").state,
+            ControllerState::Active
+        );
+        assert!(matches!(
+            registry.insert_paired(
+                "ctrl-3",
+                "Telefono",
+                Some(&key),
+                ControllerGrants::none(),
+                EXPIRY
+            ),
+            Err(RegistryError::DuplicateKey)
+        ));
+        // Lo stesso identificativo non si sovrascrive mai.
+        assert!(matches!(
+            registry.insert_paired(
+                "ctrl-2",
+                "Altro",
+                Some(&public_key(0x03)),
+                ControllerGrants::none(),
+                EXPIRY
+            ),
+            Err(RegistryError::Duplicate { .. })
+        ));
+    }
+
+    /// AD-071: la voce nasce con i grant scelti.
+    #[test]
+    fn a_paired_entry_keeps_the_grants_of_the_ceremony() {
+        let grants = ControllerGrants::with_destinations(RiskClass::High, [Destination::hub()]);
+        let mut registry = Registry::empty();
+        registry
+            .insert_paired(
+                "ctrl-1",
+                "Telefono",
+                Some(&public_key(0x02)),
+                grants.clone(),
+                EXPIRY,
+            )
+            .expect("voce");
+        assert_eq!(registry.get("ctrl-1").expect("voce").grants, grants);
+        // Cambiarli prima del primo contatto vale come per una attiva.
+        let change = registry
+            .set_grants("ctrl-1", ControllerGrants::none())
+            .expect("grant");
+        assert!(change.changed);
+        // Senza scadenza non è una `pending`.
+        assert!(matches!(
+            registry.insert_paired(
+                "ctrl-2",
+                "Telefono",
+                Some(&public_key(0x03)),
+                ControllerGrants::none(),
+                0
+            ),
+            Err(RegistryError::Invalid { .. })
+        ));
+    }
+
+    #[test]
     fn the_credential_and_the_first_contact_never_advance_the_revision() {
         let credential = "aa".repeat(RELAY_CREDENTIAL_BYTES);
         let mut registry = Registry::empty();
-        registry
-            .insert_paired("ctrl-1", "Telefono", Some(&public_key(0x02)))
-            .expect("voce");
+        paired(&mut registry, "ctrl-1", "Telefono", &public_key(0x02));
         let revision = registry.grant_revision();
 
         assert!(matches!(
@@ -1509,15 +1947,11 @@ mod tests {
                 .set_relay_credential("ctrl-1", &credential)
                 .expect("credenziale identica")
         );
+        // Il primo contatto attiva la voce (AD-070).
         assert!(
             registry
                 .set_first_contact("ctrl-1", 1_000)
                 .expect("primo contatto")
-        );
-        assert!(
-            !registry
-                .set_first_contact("ctrl-1", 2_000)
-                .expect("primo contatto già fissato")
         );
 
         let controller = registry.get("ctrl-1").expect("voce");
@@ -1526,8 +1960,15 @@ mod tests {
             Some(credential.as_str())
         );
         assert_eq!(controller.first_contact, Some(1_000));
+        assert_eq!(controller.state, ControllerState::Active);
+        assert!(controller.pending_expires_at_ms.is_none());
         assert_eq!(controller.revision, revision, "nessuna revisione nuova");
         assert_eq!(registry.grant_revision(), revision);
+        assert!(
+            !registry
+                .set_first_contact("ctrl-1", 2_000)
+                .expect("primo contatto già fissato")
+        );
 
         assert!(matches!(
             registry.set_relay_credential("ctrl-1", "AA".repeat(RELAY_CREDENTIAL_BYTES).as_str()),
@@ -1542,6 +1983,106 @@ mod tests {
             registry.set_first_contact("ctrl-1", 3_000),
             Err(RegistryError::Revoked { .. })
         ));
+    }
+
+    /// AD-070: una `pending` scaduta non si attiva più, e la pulizia la
+    /// revoca come ogni altra revoca.
+    #[test]
+    fn a_pending_entry_past_its_expiry_is_revoked_by_the_sweep() {
+        let credential = "aa".repeat(RELAY_CREDENTIAL_BYTES);
+        let mut registry = Registry::empty();
+        paired(&mut registry, "ctrl-1", "Telefono", &public_key(0x02));
+        registry
+            .set_relay_credential("ctrl-1", &credential)
+            .expect("credenziale");
+        assert!(matches!(
+            registry.set_first_contact("ctrl-1", EXPIRY),
+            Err(RegistryError::Revoked { .. })
+        ));
+        assert_eq!(registry.pending_expired(EXPIRY).count(), 1);
+        let change = registry.revoke("ctrl-1").expect("revoca");
+        assert_eq!(change.kind, ChangeKind::Revoked);
+        let entry = registry.get("ctrl-1").expect("voce");
+        assert_eq!(entry.state, ControllerState::Revoked);
+        assert!(entry.pending_expires_at_ms.is_none());
+        assert!(!entry.accepts_contact(0));
+        assert_eq!(registry.pending_expired(u64::MAX).count(), 0);
+    }
+
+    /// AD-070: gli schemi precedenti al 5 non conoscono `pending` né la sua
+    /// scadenza; la migrazione porta a `pending` le voci attive con una chiave
+    /// e senza primo contatto e lascia le altre.
+    #[test]
+    fn earlier_schemas_cannot_carry_pending_and_the_migration_retires_the_uncontacted() {
+        for smuggled in [
+            br#"{"schemaVersion":4,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"pending","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"publicKey":"021111111111111111111111111111111111111111111111111111111111111111","pendingExpiresAtMs":10}]}"#.as_slice(),
+            br#"{"schemaVersion":4,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"pendingExpiresAtMs":10}]}"#.as_slice(),
+            br#"{"schemaVersion":3,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"pending","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]}}]}"#.as_slice(),
+        ] {
+            assert!(matches!(parse(smuggled), Parsed::Invalid { .. }), "{smuggled:?}");
+        }
+        for incoherent in [
+            // `pending` senza scadenza.
+            br#"{"schemaVersion":5,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"pending","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"publicKey":"021111111111111111111111111111111111111111111111111111111111111111"}]}"#.as_slice(),
+            // `pending` senza chiave.
+            br#"{"schemaVersion":5,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"pending","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"pendingExpiresAtMs":10}]}"#.as_slice(),
+            // `active` con la scadenza.
+            br#"{"schemaVersion":5,"grantRevision":1,"controllers":[{"id":"ctrl-1","name":"Telefono","state":"active","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"pendingExpiresAtMs":10}]}"#.as_slice(),
+            // `local-test` in attesa.
+            br#"{"schemaVersion":5,"grantRevision":1,"controllers":[{"id":"local-test","name":"Prova locale","state":"pending","revision":1,"grants":{"maxClass":"high","destinations":[],"kinds":[]},"pendingExpiresAtMs":10}]}"#.as_slice(),
+        ] {
+            assert!(
+                matches!(parse(incoherent), Parsed::Invalid { .. }),
+                "{incoherent:?}"
+            );
+        }
+
+        // Uno schema 4 con due voci mai contattate e una davvero attiva.
+        let key = public_key(0x02);
+        let v4 = format!(
+            "{{\"schemaVersion\":4,\"grantRevision\":3,\"controllers\":[{{\"id\":\"ctrl-1\",\"name\":\"Telefono\",\"state\":\"active\",\"revision\":1,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}},\"publicKey\":\"{key}\"}},{{\"id\":\"ctrl-2\",\"name\":\"Tablet\",\"state\":\"active\",\"revision\":2,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}}}},{{\"id\":\"ctrl-3\",\"name\":\"Altro\",\"state\":\"active\",\"revision\":3,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[],\"kinds\":[]}},\"publicKey\":\"{}\",\"firstContact\":1000,\"relayCredential\":\"{}\"}}]}}",
+            public_key(0x03),
+            "aa".repeat(RELAY_CREDENTIAL_BYTES)
+        );
+        let Parsed::Registered(mut migrated) = parse(v4.as_bytes()) else {
+            panic!("registro v4 non riconosciuto");
+        };
+        assert!(migrated.retire_uncontacted(EXPIRY), "la prima volta ritira");
+        assert!(
+            !migrated.retire_uncontacted(EXPIRY + 1),
+            "una seconda volta non cambia nulla"
+        );
+        assert_eq!(
+            migrated.get("ctrl-1").expect("voce").state,
+            ControllerState::Pending
+        );
+        assert_eq!(
+            migrated.get("ctrl-1").expect("voce").pending_expires_at_ms,
+            Some(EXPIRY)
+        );
+        assert_eq!(
+            migrated.get("ctrl-2").expect("voce").state,
+            ControllerState::Active,
+            "senza chiave non è una voce nata dal pairing"
+        );
+        assert_eq!(
+            migrated.get("ctrl-3").expect("voce").state,
+            ControllerState::Active,
+            "con un primo contatto la voce è davvero attiva"
+        );
+        assert_eq!(
+            migrated.grant_revision(),
+            3,
+            "la migrazione non fa avanzare la revisione"
+        );
+        let rewritten = String::from_utf8(serialize(&migrated).expect("serializzazione"))
+            .expect("registro UTF-8");
+        assert!(rewritten.contains("\"schemaVersion\":5"), "{rewritten}");
+        assert!(rewritten.contains("\"state\":\"pending\""), "{rewritten}");
+        let Parsed::Registered(parsed) = parse(rewritten.as_bytes()) else {
+            panic!("registro non riconosciuto");
+        };
+        assert_eq!(parsed, migrated);
     }
 
     #[test]

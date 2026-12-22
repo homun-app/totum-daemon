@@ -210,7 +210,7 @@ describe("problema in evidenza", () => {
     expect(headlineActions(protections.headline)).toEqual([]);
     expect(headlineOffersExport(protections.headline)).toBe(false);
     expect(headlineText(protections.headline, t)?.body).toBe(
-      "Totum needs its state folder open to your account only. Check it with totum doctor from the terminal; Totum won't change the permissions for you.",
+      "Totum needs its state folder open to your account only. Fix the folder's permissions yourself: Totum won't change them for you.",
     );
 
     const healthy = diagnostics(healthyChecks);

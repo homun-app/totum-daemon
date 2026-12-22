@@ -4,7 +4,15 @@ import { Connections } from "./components/Connections";
 import { PhoneRow } from "./components/PhoneRow";
 import { RevokeDialog } from "./components/RevokeDialog";
 import { StopDaemonDialog } from "./components/StopDaemonDialog";
-import { activePhone, localTest, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
+import {
+  activePhone,
+  localTest,
+  pendingPhone,
+  revokedPhone,
+  running,
+  stopped,
+  waitingSessions,
+} from "./daemon/fixtures";
 import i18n from "./i18n";
 import { plain } from "./testutils";
 
@@ -19,7 +27,8 @@ const handlers = {
   onRestart: noop,
   onPair: noop,
   onRevoke: async () => true,
-  onStartSessions: async () => true,
+  onSetPermissions: async () => true,
+  onRename: async () => true,
   onNavigate: noop,
   onDismissError: noop,
 };
@@ -151,8 +160,8 @@ describe("Connections", () => {
           phone={activePhone}
           busy={false}
           onRevoke={noop}
-          onAllowStart={noop}
-          onWithholdStart={noop}
+          onEditPermissions={noop}
+          onRename={noop}
           locale="en"
         />,
       ),
@@ -160,6 +169,64 @@ describe("Connections", () => {
     expect(idle.match(/>Revoke<\/button>/g)).toHaveLength(1);
     expect(idle).not.toContain("It loses access");
     expect(idle).not.toContain(">Cancel</button>");
+  });
+
+  it("una voce in attesa del telefono non conta fra gli attivi e lo dice (AD-070)", () => {
+    const html = plain(
+      renderToString(
+        <Connections
+          view={running()}
+          controllers={{ grantRevision: 4, controllers: [revokedPhone, pendingPhone, activePhone], truncated: false }}
+          {...handlers}
+        />,
+      ),
+    );
+
+    // Attivi, poi in attesa, poi revocati; e la voce in attesa non è «attiva».
+    expect(html.indexOf("Fabio's iPhone")).toBeLessThan(html.indexOf("Pixel 8"));
+    expect(html.indexOf("Pixel 8")).toBeLessThan(html.indexOf("Old iPad"));
+    expect(html).toContain("1 active, 1 waiting for the phone, 1 revoked");
+    expect(html).toContain("Waiting for the phone…");
+    expect(html.match(/>Active</g)).toHaveLength(1);
+    // La voce in attesa ha già i permessi scelti alla conferma, e mai il giorno
+    // del primo contatto.
+    expect(html).toContain("Approves up to high risk");
+    expect(html).toContain("Can start sessions");
+    // Si può revocare anche se il telefono non si è mai presentato.
+    expect(html.match(/>Revoke<\/button>/g)).toHaveLength(2);
+  });
+
+  it("le sessioni non più osservate non sono aperte e si contano a parte (AD-071)", () => {
+    const stale = {
+      total: 15,
+      ended: 1,
+      byState: [
+        { state: "unknown" as const, count: 13 },
+        { state: "working" as const, count: 1 },
+      ],
+    };
+    const html = plain(renderToString(<Connections view={running(stale)} controllers={null} {...handlers} />));
+
+    expect(html).toContain("1 open · 1 ended");
+    expect(html).toContain("13 no longer observed");
+    expect(html).not.toContain("14 open");
+    // Senza sessioni non più osservate la riga non c'è.
+    const fresh = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
+    expect(fresh).not.toContain("no longer observed");
+  });
+
+  it("la scheda del daemon porta l'identificativo di build quando il daemon lo dichiara (AD-072)", () => {
+    const base = running();
+    if (base.state !== "running") {
+      throw new Error("la fixture è una vista in esecuzione");
+    }
+    const withBuild = { ...base, buildId: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" };
+    const html = plain(renderToString(<Connections view={withBuild} controllers={null} {...handlers} />));
+    expect(html).toContain("Version 0.1.0");
+    expect(html).toContain("build e3b0c442");
+    // Senza identificativo — un daemon più vecchio — non se ne inventa uno.
+    const bare = plain(renderToString(<Connections view={base} controllers={null} {...handlers} />));
+    expect(bare).not.toContain("build ");
   });
 
   it("le schede mostrano versione, identità, canale e conteggi delle sessioni", () => {

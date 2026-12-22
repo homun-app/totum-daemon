@@ -574,6 +574,22 @@ impl HubStream {
         })
     }
 
+    /// Toglie un controller e chiude i suoi stream senza scrivere il journal
+    /// (AD-071, [`Hub::forget_controller`](crate::hub::Hub::forget_controller)):
+    /// i cursori emessi non valgono più. Vero se il controller era registrato.
+    pub fn forget_controller(&mut self, controller: &str) -> bool {
+        let registered = self.controllers.remove(controller).is_some();
+        for stream in self.streams.values_mut() {
+            if stream.controller == controller {
+                stream.subscriptions.clear();
+                stream.closed = Some(CloseReason::GrantsChanged);
+            }
+        }
+        self.cursors
+            .retain(|_, cursor| cursor.controller != controller);
+        registered
+    }
+
     /// Sottoscrizione di dettaglio: al più quanto i grant consentono.
     pub fn subscribe(
         &mut self,

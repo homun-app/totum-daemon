@@ -48,10 +48,11 @@ Tre richieste e una risposta di errore, versione 1.0 come il resto della superfi
 | Richiesta | Risposta | Campi |
 | --- | --- | --- |
 | `openPairing` | `pairingOpened` | `pairingId`, `qr`, `manual` (indirizzi della porta manuale), `shortCode` (6 cifre), `expiresAtMs` |
-| `pairingStatus` | `pairingStatusReport` | `phase`, `pairingId`, `expiresAtMs`, `pending` facoltativo `{code, name, fingerprint, controllerId}`, `reason` facoltativo |
-| `pairingConfirm` | `pairingDecision` | `accepted`, `reason` facoltativo |
+| `pairingStatus` | `pairingStatusReport` | `phase`, `pairingId`, `expiresAtMs`, `pending` facoltativo `{code, name, fingerprint, controllerId}`, `reason` facoltativo, `conflict` facoltativo `{controllerId, name}` (AD-070) |
+| `pairingConfirm` | `pairingDecision` | `accepted`, `reason` facoltativo; la richiesta porta `grants {maxClass, destinations, kinds, actions}` con `accepted: true` e non li porta col rifiuto (AD-071) |
+| `cancelPairing` (AD-070) | `pairingStatusReport` | nessun campo: è la finestra che il rapporto dichiara |
 
-`phase` è uno fra `inactive`, `listening`, `awaitingConfirmation`, `committing`, `confirmed`, `cancelled`, `failed`, `expired`. `reason` è uno fra `alreadyOpen`, `unavailable`, `noWindow`, `wrongPhase`, `pairingMismatch`, `expired`, `localConfirmation`, `controller`, `attempts`, `linkLost`, `internal`. Ogni richiesta non ammessa riceve `pairingError {code, detail}` con la stessa correlazione; il client chiude e il listener resta in servizio, come oggi.
+`phase` è uno fra `inactive`, `listening`, `awaitingConfirmation`, `committing`, `confirmed`, `cancelled`, `failed`, `expired`. `reason` è uno fra `alreadyOpen`, `unavailable`, `noWindow`, `wrongPhase`, `pairingMismatch`, `expired`, `localConfirmation`, `controller`, `attempts`, `linkLost`, `internal`, `alreadyPaired` e `cancelled` (AD-070). `conflict` compare soltanto con `reason: "alreadyPaired"`. Ogni richiesta non ammessa riceve `pairingError {code, detail}` con la stessa correlazione; il client chiude e il listener resta in servizio, come oggi.
 
 La risposta `openPairing` arriva entro lo scambio di 5 secondi: il bind delle due porte è immediato e l'accettazione avviene su thread propri. La console interroga `pairingStatus` ogni 500 ms; ogni richiesta è una connessione breve, senza connessioni lunghe e senza cambiare la cornice.
 
@@ -61,10 +62,10 @@ La risposta `openPairing` arriva entro lo scambio di 5 secondi: il bind delle du
 2. **Accettazione.** Ogni porta accetta al massimo una connessione entro la scadenza; la prima vince e l'altra viene chiusa. La porta QR parla senza `window`, la porta manuale invia `window` senza `longCode` né `shortCode` e poi attende `share`. Un secondo client sulla porta socchiusa è chiuso senza messaggi.
 3. **Cerimonia.** Il thread della connessione guida il flusso di D12 (NDJSON, schema 1, 64 KiB per riga) con l'aiuto condiviso di `pairing::flow`, senza duplicare la macchina: `shareV`, `refused`, `cancelled` e `error` sono quelli esistenti.
 4. **Conferma locale.** Al `payload` valido il servizio passa in `awaitingConfirmation` con il codice di verifica di 8 cifre e i dati del controller; `pairingConfirm` con il `pairingId` corrente risolve la conferma. Un rifiuto locale cancella il record e risponde `cancelled` con `localConfirmation`. La decisione deve arrivare entro la scadenza della finestra.
-5. **Commit.** Accettata la conferma, la cerimonia invia il lavoro di commit al thread dell'hub, che registra il controller (senza grant), pubblica `controllerChanged` e persiste il record `confirmed`; il filo riceve `confirmed` con nonce e MAC. La fase diventa `confirmed` e resta osservabile fino alla finestra successiva.
+5. **Commit.** Accettata la conferma, la cerimonia invia il lavoro di commit al thread dell'hub, che registra il controller — dal 22 dicembre 2026 (AD-070, AD-071) come voce `pending` con i grant della conferma —, pubblica `controllerChanged` e persiste il record `confirmed`; il filo riceve `confirmed` con nonce e MAC. La fase diventa `confirmed` e resta osservabile fino alla finestra successiva.
 6. **Scadenza e guasti.** Alla scadenza il record diventa `expired`, il filo riceve `error: expired` se connesso, le porte si chiudono e la fase è `expired`. La caduta della connessione prima del commit cancella il record e porta `cancelled` con `linkLost`; un guasto del commit è `failed` con `internal`, senza inventare un'associazione.
 
-Il record resta quello di D12, schema 2, senza campi nuovi. Il primo contatto TLS (D13 P3) lo chiude come oggi.
+Il record resta quello di D12 — dal 22 dicembre 2026 nello schema 3, coi grant della conferma ([d12-pairing.md](d12-pairing.md)). Il primo contatto TLS (D13 P3) lo chiude come oggi.
 
 ## Sicurezza
 
@@ -116,4 +117,17 @@ Unica dipendenza nuova: **`qrcodegen = "1.8.0"`** (MIT, di Project Nayuki, zero 
 - Le due porte ascoltano su tutte le interfacce (`::` dual-stack, con ripiego su `0.0.0.0`): chiunque raggiunga la macchina sulla rete locale può occupare l'unica connessione di una porta e impedire quella del controller legittimo fino alla scadenza. Senza il codice la cerimonia non si completa, e i cinque tentativi limitano le prove, ma il primo arrivato consuma la porta.
 - Il firewall di Windows può chiedere l'autorizzazione alla prima finestra.
 - Con il canale spento il QR non porta `tls` e il client C2 rifiuterà l'accoppiamento: il canale va abilitato con `totum channel` e il QR rigenerato.
-- La console non annulla una finestra che nessun controller ha ancora contattato; attende la scadenza o chiude con `Ctrl-C` lasciando scadere la finestra.
+- La console `totum pair` non annulla una finestra che nessun controller ha ancora contattato: attende la scadenza o chiude con `Ctrl-C` lasciando scadere la finestra. L'amministrazione può, con `cancelPairing` (AD-070).
+
+## Dal 22 dicembre 2026: finestra ripresa o sostituita, conflitto esplicito, permessi nella conferma (AD-070, AD-071)
+
+Le regole in cima al modulo cambiano così:
+
+- **Una finestra aperta non blocca mai.** `openPairing` su una finestra viva in `listening` restituisce **la stessa** finestra — stesso `pairingId`, stesso QR e stesso codice breve, le stesse porte in ascolto —: chi la chiede la riprende. Il benvenuto e «Pair a phone» mostrano lo stesso codice, e un'applicazione riavviata ritrova quella dell'esecuzione precedente. Su una finestra in `awaitingConfirmation` o `committing` rifiuta con `alreadyOpen`; l'applicazione riprende quella che segue e, per una che non segue, offre `cancelPairing` e una finestra nuova.
+- **Il QR è quello della finestra davvero aperta**: le porte degli `addr` sono quelle dei listener correnti, e dopo un riavvio del daemon la finestra di prima non c'è più — le sue porte sono chiuse — e l'apertura dà un codice nuovo. Lo prova `apps/desktop/src-tauri/tests/pairing_flow.rs`.
+- **`cancelPairing`** chiude la finestra corrente: in `listening` ferma il thread di accettazione, chiude le porte e annulla il record con il motivo `cancelled`; in `awaitingConfirmation` vale «Decline» — il telefono riceve `cancelled` con `localConfirmation` — e l'annullamento attende che la cerimonia lo registri, entro 3 secondi; in `committing` non può nulla. Risponde con il rapporto dopo l'annullamento.
+- **Il conflitto è esplicito.** Un telefono che porta la chiave di una voce `active` riceve `cancelled` con `alreadyPaired`, il record è annullato (`Record::abandon` se il registro lo rifiuta anche all'inserimento) e la fase va a `failed` con quel motivo; il rapporto porta `conflict` con l'identificativo e il nome della voce attiva. La finestra successiva si apre.
+- **La conferma porta i permessi.** `pairingConfirm` con `accepted: true` porta `grants`: il daemon non ne inventa uno, e senza è rifiutato in decodifica. Il clic di conferma è la conferma esplicita dell'ampliamento (ADR-035); i grant entrano nella voce — che nasce `pending` — nello stesso commit che la crea.
+- **Scritture sotto il lock della finestra** (revisione di sicurezza): ogni scrittura di `pairing.json` passa dal lock dello stato della finestra e avviene soltanto se il thread è ancora quello della finestra corrente; `openPairing` cambia il token prima di toccare il record; il thread della cerimonia legge l'annullamento a ogni giro e prima di ogni riga.
+
+Le prove: `crates/totum-daemon/tests/pairing_lifecycle.rs` (sei scenari col binario vero), `d12_p6_endpoint.rs` (la seconda apertura restituisce la stessa finestra, `cancelPairing`, il conflitto), le unitarie di `pairing/endpoint.rs` (`a_ceremony_of_a_replaced_window_cannot_write_the_record`, `a_halted_channel_closes_even_with_a_line_waiting`) e del contratto in `crates/totum-contract/tests/ad070_acceptance.rs`.

@@ -61,11 +61,22 @@ pub enum MessageType {
     PairingConfirm,
     PairingDecision,
     PairingError,
+    /// Annullamento della finestra di pairing corrente dal computer (AD-070);
+    /// la risposta è il rapporto della finestra dopo l'annullamento.
+    CancelPairing,
     ListControllers,
     ControllerList,
     RevokeController,
     ControllerRevoked,
     ControllerError,
+    /// Cambio dei grant di un telefono con il daemon acceso e il suo esito
+    /// (AD-071); il rifiuto riusa `controllerError`.
+    SetControllerGrants,
+    ControllerGrantsSet,
+    /// Nuovo nome di un telefono con il daemon acceso e il suo esito
+    /// (AD-071); il rifiuto riusa `controllerError`.
+    RenameController,
+    ControllerRenamed,
     /// Elenco locale, aggiunta e rimozione dei progetti consentiti con il
     /// daemon acceso (N7, AD-059), con il rifiuto tipizzato. L'elenco ha un
     /// nome proprio — `listLocalProjects`, non il `listProjects` del
@@ -147,11 +158,16 @@ impl MessageType {
             Self::PairingConfirm => "pairingConfirm",
             Self::PairingDecision => "pairingDecision",
             Self::PairingError => "pairingError",
+            Self::CancelPairing => "cancelPairing",
             Self::ListControllers => "listControllers",
             Self::ControllerList => "controllerList",
             Self::RevokeController => "revokeController",
             Self::ControllerRevoked => "controllerRevoked",
             Self::ControllerError => "controllerError",
+            Self::SetControllerGrants => "setControllerGrants",
+            Self::ControllerGrantsSet => "controllerGrantsSet",
+            Self::RenameController => "renameController",
+            Self::ControllerRenamed => "controllerRenamed",
             Self::ListLocalProjects => "listLocalProjects",
             Self::LocalProjectList => "localProjectList",
             Self::AddProject => "addProject",
@@ -217,11 +233,16 @@ impl MessageType {
             | Self::PairingConfirm
             | Self::PairingDecision
             | Self::PairingError
+            | Self::CancelPairing
             | Self::ListControllers
             | Self::ControllerList
             | Self::RevokeController
             | Self::ControllerRevoked
             | Self::ControllerError
+            | Self::SetControllerGrants
+            | Self::ControllerGrantsSet
+            | Self::RenameController
+            | Self::ControllerRenamed
             | Self::ListLocalProjects
             | Self::LocalProjectList
             | Self::AddProject
@@ -268,11 +289,16 @@ impl MessageType {
             "pairingConfirm" => Self::PairingConfirm,
             "pairingDecision" => Self::PairingDecision,
             "pairingError" => Self::PairingError,
+            "cancelPairing" => Self::CancelPairing,
             "listControllers" => Self::ListControllers,
             "controllerList" => Self::ControllerList,
             "revokeController" => Self::RevokeController,
             "controllerRevoked" => Self::ControllerRevoked,
             "controllerError" => Self::ControllerError,
+            "setControllerGrants" => Self::SetControllerGrants,
+            "controllerGrantsSet" => Self::ControllerGrantsSet,
+            "renameController" => Self::RenameController,
+            "controllerRenamed" => Self::ControllerRenamed,
             "listLocalProjects" => Self::ListLocalProjects,
             "localProjectList" => Self::LocalProjectList,
             "addProject" => Self::AddProject,
@@ -349,6 +375,10 @@ impl MessageType {
             | Self::ControllerList
             | Self::ControllerRevoked
             | Self::ControllerError
+            // `controllerGrantsSet` e `controllerRenamed` rispondono a
+            // `setControllerGrants` e `renameController` (AD-071).
+            | Self::ControllerGrantsSet
+            | Self::ControllerRenamed
             // Le risposte sui progetti consentiti (N7).
             | Self::LocalProjectList
             | Self::ProjectAdded

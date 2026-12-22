@@ -373,6 +373,7 @@ mod tests {
             identity: crate::daemon::IdentityView::NotInitialized,
             hub: None,
             channel: None,
+            build_id: None,
         };
         let report = compose(&inputs).report();
         assert_eq!(report.daemon.version, None);

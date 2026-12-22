@@ -5,7 +5,8 @@
 (M3.2, AD-032; su Windows M3.3, AD-033); `adapters.json` schema 2 dal M7.1, 8
 dicembre 2026 (AD-035); registro schema 3 dal D13 P2, 11 dicembre 2026
 (AD-042); registro schema 4 e progetti consentiti dal 18 dicembre 2026 (N2,
-AD-059).** Descrive il registro dei controller schema 4, la policy locale,
+AD-059); registro schema 5 dal 22 dicembre 2026 (AD-070).** Descrive il
+registro dei controller schema 5, la policy locale,
 l'elenco degli adapter abilitati, l'elenco dei progetti consentiti, le
 conferme esplicite, gli eventi pubblicati nel journal e i comandi di `totum`
 che li espongono. Non descrive
@@ -24,7 +25,7 @@ richiedono la radice libera, quindi sono rifiutate con una diagnosi esplicita
 (uscita 1) finché `state.lock` è detenuto dal daemon. Nessun comando scrive
 sotto un'altra radice e nessuno crea una radice che non esista già.
 
-## Registro dei controller, schema 4
+## Registro dei controller, schemi 4 e 5
 
 `controllers.json` conserva al più un documento JSON con campi esatti e senza
 duplicati:
@@ -78,6 +79,35 @@ duplicati:
 Il registro è puro: `controller_registry` non legge file, non usa orologi e non
 genera identificativi. Persistenza, lock ed eventi appartengono ad
 `administration`.
+
+### Schema 5: la voce in attesa (AD-070, 22 dicembre 2026)
+
+Dal 22 dicembre 2026 il registro è nello **schema 5**. `state` ammette anche
+`pending` — la voce nata al commit della cerimonia, prima che il telefono si
+presenti al canale — e la voce porta `pendingExpiresAtMs`, l'istante in
+millisecondi oltre il quale la voce in attesa viene revocata: presente
+soltanto in una `pending`, e sempre con la chiave e senza `firstContact`. Una
+voce in qualsiasi altro stato non lo porta. Gli schemi 2, 3 e 4 restano
+leggibili, non possono portare né lo stato né il campo — un documento più
+vecchio che li portasse è un rifiuto — e sono riscritti nel 5 all'avvio, sotto
+lo stesso lock e soltanto in avanti. **La migrazione 4 → 5 converte le voci
+«fantasma»** di prima: una voce `active` con chiave e senza primo contatto —
+ciò che le versioni precedenti scrivevano al commit — diventa `pending` con la
+scadenza contata dall'avvio; se quel telefono ha davvero l'esito, al primo
+contatto si attiva, altrimenti sparisce. Le voci `active` con primo contatto
+restano tali.
+
+`Administration::register_paired` riceve dal commit i grant scelti e l'istante
+di scadenza e inserisce la voce come `pending`; se una `pending` con la stessa
+chiave c'è già, la revoca con `Registry::revoke` — `controllerChanged`
+`revoked` con la revisione avanzata — le cede la chiave e inserisce quella
+nuova, e il log del processo scrive `controller.revoked` per la sostituita.
+Una `active` con la stessa chiave è un conflitto (`RegistryError::DuplicateKey`)
+e non si sostituisce mai. `Administration::expire_pending` revoca le voci in
+attesa scadute con il percorso della revoca, e il residente la chiama sul
+thread dell'hub al primo giro e ogni dieci secondi. Il commit del pairing
+scrive la voce con i grant della conferma (AD-071) e non più con l'insieme
+vuoto; `totum pair` dalla console conferma con l'insieme vuoto.
 
 ## Controller di prova `local-test` (M3.1)
 
@@ -310,7 +340,7 @@ non esiste un nuovo tentativo automatico.
 | --- | --- |
 | `totum controllers [list]` | elenca i controller con stato, revisione, classe massima, tipi, azioni concesse (`actions=…`, soltanto quando ci sono) e destinazioni |
 | `totum controllers rename <id> <nome>` | rinomina una voce |
-| `totum controllers grants <id> --max-class <classe> [--destinations <lista>] [--kinds <lista>] [--actions <lista>] [--confirm]` | sostituisce i grant della voce; le liste sono separate da virgole. `--actions` (N2) concede le azioni: oggi `startSession`; è un ampliamento e richiede `--confirm`, ometterlo toglie ogni azione senza conferma |
+| `totum controllers grants <id> --max-class <classe> [--destinations <lista>] [--kinds <lista>] [--actions <lista>] [--confirm]` | sostituisce i grant della voce; le liste sono separate da virgole. `--actions` (N2) concede le azioni: oggi `startSession`; è un ampliamento e richiede `--confirm`, ometterlo toglie ogni azione senza conferma. A daemon acceso la stessa modifica passa dal canale amministrativo (`setControllerGrants`, AD-071: [d14-admin.md](d14-admin.md)) e vale subito |
 | `totum controllers revoke <id>` | revoca una voce senza conferma |
 | `totum controllers local-test enable [--confirm]` | crea o riporta attivo il controller di prova `local-test`, a nome e grant fissi (M3.1); l'abilitazione richiede `--confirm` |
 | `totum controllers local-test disable` | disabilita `local-test`, come una revoca (M3.1) |

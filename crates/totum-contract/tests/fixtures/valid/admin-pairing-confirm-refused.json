@@ -1,0 +1,8 @@
+{
+  "surface": "admin",
+  "version": { "major": 1, "minor": 0 },
+  "id": "fixture-pairing-confirm-refused",
+  "type": "pairingConfirm",
+  "pairingId": "0123456789abcdef0123456789abcdef",
+  "accepted": false
+}

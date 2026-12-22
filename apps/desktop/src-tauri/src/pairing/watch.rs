@@ -10,6 +10,11 @@
 //! la finestra non ha il focus e, quando la finestra si conclude, le finestre
 //! ricaricano i controller — un'associazione può essere stata scritta.
 //!
+//! Da AD-070 una finestra aperta non blocca mai: [`Watcher::open`] su un
+//! `alreadyOpen` riprende la finestra che questo processo già segue — quello
+//! che il daemon ha aperto è la stessa — e [`Watcher::replace`] annulla dal
+//! computer la finestra orfana e ne apre una nuova.
+//!
 //! Il ciclo è [`follow`]: una funzione pura rispetto al thread — prende un
 //! passo che interroga e uno che annuncia — così le prove lo percorrono senza
 //! Tauri e senza attendere.
@@ -20,7 +25,7 @@ use std::thread;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
-use totum_contract::surface_a::PairingStatusReport;
+use totum_contract::surface_a::{PairingReason, PairingStatusReport};
 
 use super::qr;
 use super::view::{Change, Poll, Tracker};
@@ -55,6 +60,9 @@ pub struct Watcher {
 struct State {
     /// La finestra seguita: viva, sospesa oppure appena conclusa.
     tracker: Option<Tracker>,
+    /// La finestra com'è stata aperta, finché il tracker la segue: chi la
+    /// chiede di nuovo riceve questa (AD-070).
+    opened: Option<PairingOpenedView>,
     /// Quale thread è quello corrente: un thread superato non pubblica più.
     generation: u64,
     running: bool,
@@ -71,8 +79,32 @@ impl Watcher {
     }
 
     /// Apre la finestra sul daemon, la disegna e comincia a seguirla.
+    ///
+    /// Su una finestra in ascolto il daemon restituisce la stessa (AD-070):
+    /// è un codice nuovo per chi la chiede e lo stesso per chi la vede. Su
+    /// una che aspetta la conferma o è in commit rifiuta con `alreadyOpen`;
+    /// se è quella che questo processo segue, la riprende — la vista di prima
+    /// e il thread di osservazione —, altrimenti il rifiuto arriva alla webview,
+    /// che offre di annullarla ([`Self::replace`]).
     pub fn open(self: &Arc<Self>) -> Result<PairingOpenedView, DaemonError> {
-        let opened = super::open()?;
+        let opened = match super::open() {
+            Ok(opened) => opened,
+            Err(DaemonError::Pairing {
+                reason: PairingReason::AlreadyOpen,
+                detail,
+            }) => {
+                let report = super::status().ok();
+                if let Some(view) = self.followed(report.as_ref()) {
+                    self.resume();
+                    return Ok(view);
+                }
+                return Err(DaemonError::Pairing {
+                    reason: PairingReason::AlreadyOpen,
+                    detail,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let drawing = qr::svg(&opened.qr)
             .map_err(|_| DaemonError::internal("il QR del pairing non è generabile"))?;
         let view = PairingOpenedView::new(&opened, drawing);
@@ -80,11 +112,40 @@ impl Watcher {
         {
             let mut state = locked(&self.state);
             state.tracker = Some(tracker);
+            state.opened = Some(view.clone());
             state.generation += 1;
             state.running = true;
         }
         self.spawn();
         Ok(view)
+    }
+
+    /// Annulla dal computer la finestra che il daemon tiene — orfana di questa
+    /// applicazione, o una la cui conferma l'utente non vuole dare — e apre
+    /// una finestra nuova (AD-070): `cancelPairing`, poi `openPairing`. In
+    /// commit l'annullamento non può nulla e l'apertura resta rifiutata: lo
+    /// dice l'errore che arriva. Il tracker di prima non pubblica più nulla.
+    pub fn replace(self: &Arc<Self>) -> Result<PairingOpenedView, DaemonError> {
+        {
+            let mut state = locked(&self.state);
+            state.generation += 1;
+            state.running = false;
+            state.wake.take();
+        }
+        super::cancel()?;
+        self.open()
+    }
+
+    /// La finestra che il daemon ha aperta, se è quella che questo processo
+    /// segue e non è conclusa: la vista di prima, da riprendere.
+    fn followed(&self, report: Option<&PairingStatusReport>) -> Option<PairingOpenedView> {
+        let report = report?;
+        let state = locked(&self.state);
+        let tracker = state.tracker.as_ref()?;
+        if tracker.is_terminal() || report.pairing_id.as_deref() != Some(tracker.pairing_id()) {
+            return None;
+        }
+        state.opened.clone()
     }
 
     /// L'ultima vista della finestra, anche dopo che si è conclusa.
@@ -271,10 +332,13 @@ fn announce(app: &AppHandle, change: &Change) {
         notifications::show(app, &notice);
     }
     tray::refresh(app);
-    if change.next.is_terminal()
-        && let Err(error) = app.emit(CONTROLLERS_EVENT, ())
-    {
-        eprintln!("totum-desktop: {error}");
+    if change.next.is_terminal() {
+        if let Err(error) = app.emit(CONTROLLERS_EVENT, ()) {
+            eprintln!("totum-desktop: {error}");
+        }
+        // AD-072: una cerimonia conclusa libera il riavvio del daemon che
+        // l'identificativo di build stava aspettando.
+        crate::daemon::build::supervise(app);
     }
 }
 
@@ -312,6 +376,7 @@ mod tests {
                 expires_at_ms: Some(1_765_450_000_000),
                 pending: None,
                 reason: (phase == PairingPhase::Expired).then_some(PairingReason::Expired),
+                conflict: None,
             };
             tracker
                 .poll(Poll::Report(&report))
@@ -351,6 +416,7 @@ mod tests {
                 phase: EndPhase::Expired,
                 reason: Some(PairingReason::Expired),
                 name: None,
+                conflict: None,
             }
         );
     }

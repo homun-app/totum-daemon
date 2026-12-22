@@ -25,7 +25,7 @@ use pakery_spake2plus::{Prover, Spake2PlusCiphersuite};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use totum_contract::surface_b::RiskClass;
-use totum_daemon::administration::{Administration, ControllerGrants};
+use totum_daemon::administration::{self, Administration, ControllerGrants};
 use totum_daemon::controller_registry::ControllerState;
 use totum_daemon::identity;
 use totum_daemon::journal::Journal;
@@ -377,7 +377,13 @@ fn the_channel_pairs_a_controller_and_commits_the_association() {
     assert_eq!(registry.controllers().len(), 1);
     let controller = &registry.controllers()[0];
     assert_eq!(controller.name, CONTROLLER_NAME);
-    assert_eq!(controller.state, ControllerState::Active);
+    // AD-070: la voce nasce in attesa del primo contatto del telefono, con i
+    // grant della cerimonia — qui quelli della console, cioè nessuno.
+    assert_eq!(controller.state, ControllerState::Pending);
+    assert!(
+        controller.pending_expires_at_ms.is_some(),
+        "la voce in attesa ha una scadenza"
+    );
     assert_eq!(controller.grants, ControllerGrants::none());
     assert_eq!(controller.grants.max_class, RiskClass::High);
     assert!(controller.grants.destinations.is_empty());
@@ -534,7 +540,14 @@ fn reconcile_completes_a_commit_interrupted_after_the_intent() {
     record
         .propose(NOW + 2, description.proposal(id))
         .expect("proposta");
-    let outcome = commit::prepare(&mut record, NOW + 3, &session, &description).expect("esito");
+    let outcome = commit::prepare(
+        &mut record,
+        NOW + 3,
+        &session,
+        &description,
+        &ControllerGrants::none(),
+    )
+    .expect("esito");
     assert_eq!(record.state(), pairing::State::Committing);
     pairing::save(&scratch.root(), &record).expect("intento persistito");
     let expected_nonce = hex(&RECOVERY_NONCE);
@@ -547,14 +560,14 @@ fn reconcile_completes_a_commit_interrupted_after_the_intent() {
     let mut reloaded = pairing::load(&scratch.root())
         .expect("ricarica")
         .expect("record");
-    let committed = commit::reconcile(&shared, &mut reloaded, &mut journal)
+    let committed = commit::reconcile(&shared, &mut reloaded, NOW + 4, &mut journal, None)
         .expect("riconciliazione")
         .expect("commit riconciliato");
     assert_eq!(reloaded.state(), pairing::State::Confirmed);
     assert!(committed.applied.change.changed);
     assert_eq!(committed.outcome, outcome);
     assert!(
-        commit::reconcile(&shared, &mut reloaded, &mut journal)
+        commit::reconcile(&shared, &mut reloaded, NOW + 5, &mut journal, None)
             .expect("seconda riconciliazione")
             .is_none(),
         "la seconda riconciliazione non ripete il commit"
@@ -567,6 +580,8 @@ fn reconcile_completes_a_commit_interrupted_after_the_intent() {
     assert_eq!(registry.controllers().len(), 1);
     assert_eq!(registry.controllers()[0].name, "Tablet");
     assert_eq!(registry.controllers()[0].grants, ControllerGrants::none());
+    // AD-070: la riconciliazione crea al massimo una voce in attesa.
+    assert_eq!(registry.controllers()[0].state, ControllerState::Pending);
 
     let mac = outcome_mac(
         &session_key,
@@ -720,4 +735,267 @@ fn the_channel_counts_refusals_and_respects_the_message_allowlist() {
         .registry()
         .expect("registro");
     assert!(registry.controllers().is_empty());
+}
+
+/// Porta un record nuovo fino a `committing` con la chiave del controller
+/// derivata da `key_byte`, e lo salva.
+fn committing_record(scratch: &Scratch, now: u64, key_byte: u8) -> Record {
+    let mut record = Record::start(now).expect("apertura");
+    pairing::save(&scratch.root(), &record).expect("record aperto");
+    let codes = ceremony::codes(&record).expect("codici");
+    let password = ceremony::password_scalars(codes.long(), record.salt()).expect("password");
+    let mut rng = PlatformRng::new().expect("entropia");
+    let context = ceremony::context(record.pairing_id());
+    let (share_p, prover) = Prover::<Suite>::start(
+        &password.w0,
+        &password.w1,
+        &context,
+        ID_PROVER,
+        ID_VERIFIER,
+        &mut rng,
+    )
+    .expect("prover");
+    let (response, waiting) =
+        ceremony::start(&mut record, now + 1, CodeChoice::Long, &share_p).expect("verifier");
+    let output = prover
+        .finish(&response.share_v, &response.confirm_v)
+        .expect("conferma");
+    let session = waiting.finish(&output.confirm_p).expect("sessione");
+    let cipher =
+        Aes256Gcm::new_from_slice(&aead_key(output.session_key.as_bytes())).expect("chiave");
+    let sealed = cipher
+        .encrypt(
+            &Nonce::<U12>::from([0x43; 12]),
+            Payload {
+                msg: json!({
+                    "schemaVersion": 1,
+                    "name": "Telefono",
+                    "publicKey": hex(&public_key(key_byte)),
+                    "recoveryNonce": hex(&RECOVERY_NONCE),
+                })
+                .to_string()
+                .as_bytes(),
+                aad: &context,
+            },
+        )
+        .expect("payload");
+    let mut message = vec![0x43; 12];
+    message.extend_from_slice(&sealed);
+    let description = session.open(&message).expect("descrizione");
+    let mut id = [0u8; pairing::PAIRING_ID_BYTES];
+    platform::random_bytes(&mut id).expect("id");
+    record
+        .propose(now + 2, description.proposal(id))
+        .expect("proposta");
+    commit::prepare(
+        &mut record,
+        now + 3,
+        &session,
+        &description,
+        &ControllerGrants::none(),
+    )
+    .expect("esito");
+    pairing::save(&scratch.root(), &record).expect("intento persistito");
+    record
+}
+
+/// Gli eventi `controllerChanged` del journal, dal più vecchio al più nuovo.
+fn controller_changes(journal: &Journal) -> Vec<serde_json::Value> {
+    let floor = journal.statistics().expect("statistiche").floor;
+    let mut sequence = floor;
+    let mut changes = Vec::new();
+    loop {
+        let page = journal.read_after(sequence, 16).expect("pagina");
+        if page.is_empty() {
+            break;
+        }
+        for event in &page {
+            sequence = event.sequence;
+            if let totum_daemon::streaming::Decoded::Event(stream_event) =
+                totum_daemon::streaming::decode(&event.payload).expect("evento")
+                && let Ok(document) =
+                    serde_json::from_str::<serde_json::Value>(&stream_event.payload)
+                && document["kind"] == "controllerChanged"
+            {
+                changes.push(document);
+            }
+        }
+    }
+    changes
+}
+
+/// AD-070: un telefono che si associa di nuovo con la stessa chiave prima di
+/// essersi presentato sostituisce la voce in attesa — revocata dal percorso
+/// della revoca, con la revisione avanzata, e che cede la chiave —, la voce
+/// nuova resta in attesa, e il journal ha i due eventi nell'ordine: `revoked`
+/// per la prima e `paired` per la seconda.
+#[test]
+fn a_new_pairing_with_the_same_key_revokes_the_pending_entry() {
+    use totum_daemon::controller_registry::ChangeKind;
+
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let (mut journal, _) = Journal::open(shared.clone()).expect("journal");
+
+    let mut first = committing_record(&scratch, NOW, 4);
+    commit::reconcile(&shared, &mut first, NOW + 4, &mut journal, None)
+        .expect("prima riconciliazione")
+        .expect("primo commit");
+    let before = administration::load_registry(&scratch.root()).expect("registro");
+    let old_id = before.controllers()[0].id.clone();
+    assert_eq!(before.controllers()[0].state, ControllerState::Pending);
+
+    // Lo stesso telefono, con la stessa chiave, ripete il pairing: il commit
+    // del record nuovo revoca la voce in attesa e ne inserisce una nuova.
+    let mut second = committing_record(&scratch, NOW + 10, 4);
+    let committed = commit::reconcile(&shared, &mut second, NOW + 14, &mut journal, None)
+        .expect("seconda riconciliazione")
+        .expect("il telefono si associa di nuovo");
+    assert_eq!(second.state(), pairing::State::Confirmed);
+    let replaced = committed
+        .applied
+        .replaced
+        .as_ref()
+        .expect("la voce in attesa è revocata");
+    assert_eq!(replaced.controller, old_id);
+    assert_eq!(replaced.kind, ChangeKind::Revoked);
+    assert_eq!(replaced.grant_revision, 2);
+    assert_eq!(committed.applied.change.kind, ChangeKind::Paired);
+    assert_eq!(committed.applied.change.grant_revision, 3);
+
+    let registry = administration::load_registry(&scratch.root()).expect("registro");
+    assert_eq!(registry.controllers().len(), 2);
+    assert_eq!(registry.grant_revision(), 3);
+    let old = registry.get(&old_id).expect("voce sostituita");
+    assert_eq!(old.state, ControllerState::Revoked);
+    assert_eq!(old.revision, 2);
+    assert!(
+        old.public_key.is_none(),
+        "la voce sostituita cede la chiave"
+    );
+    assert!(old.pending_expires_at_ms.is_none());
+    let new = registry
+        .by_public_key(&hex(&public_key(4)))
+        .expect("voce nuova");
+    assert_ne!(new.id, old_id);
+    assert_eq!(new.state, ControllerState::Pending);
+    assert_eq!(new.revision, 3);
+
+    // Il journal: `revoked` per la voce vecchia, poi `paired` per la nuova.
+    let changes: Vec<serde_json::Value> = controller_changes(&journal);
+    assert_eq!(changes.len(), 3, "paired, revoked, paired: {changes:?}");
+    assert_eq!(changes[0]["change"], "paired");
+    assert_eq!(changes[1]["change"], "revoked");
+    assert_eq!(changes[1]["controller"], old_id.as_str());
+    assert_eq!(changes[1]["grantRevision"], 2);
+    assert_eq!(changes[2]["change"], "paired");
+    assert_eq!(changes[2]["controller"], new.id.as_str());
+    assert_eq!(changes[2]["grantRevision"], 3);
+}
+
+/// AD-070: il telefono si è presentato e la sua voce è attiva; un pairing con
+/// la stessa chiave è un conflitto che nessun tentativo supera — il record è
+/// abbandonato, la voce attiva non si tocca e la finestra successiva si apre.
+#[test]
+fn a_commit_for_the_key_of_an_active_phone_is_abandoned_instead_of_blocking() {
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let (mut journal, _) = Journal::open(shared.clone()).expect("journal");
+
+    let mut first = committing_record(&scratch, NOW, 4);
+    commit::reconcile(&shared, &mut first, NOW + 4, &mut journal, None)
+        .expect("prima riconciliazione")
+        .expect("primo commit");
+    // Il telefono si presenta: la voce si attiva.
+    {
+        let registry_path = scratch.0.join("controllers.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&registry_path).expect("registro"))
+                .expect("JSON");
+        let entry = &mut document["controllers"][0];
+        entry["state"] = serde_json::json!("active");
+        entry["firstContact"] = serde_json::json!(NOW + 5);
+        entry["relayCredential"] = serde_json::json!("aa".repeat(32));
+        entry
+            .as_object_mut()
+            .expect("oggetto")
+            .remove("pendingExpiresAtMs");
+        std::fs::write(
+            &registry_path,
+            serde_json::to_vec(&document).expect("serializzazione"),
+        )
+        .expect("registro attivo");
+    }
+    assert_eq!(
+        administration::load_registry(&scratch.root())
+            .expect("registro")
+            .controllers()[0]
+            .state,
+        ControllerState::Active
+    );
+
+    committing_record(&scratch, NOW + 10, 4);
+    let mut stuck = pairing::load(&scratch.root())
+        .expect("ricarica")
+        .expect("record");
+    assert_eq!(stuck.state(), pairing::State::Committing);
+    assert!(
+        commit::reconcile(&shared, &mut stuck, NOW + 14, &mut journal, None)
+            .expect("il conflitto permanente non è un errore")
+            .is_none()
+    );
+    let reloaded = pairing::load(&scratch.root())
+        .expect("ricarica")
+        .expect("record");
+    assert_eq!(reloaded.state(), pairing::State::Cancelled);
+    assert!(reloaded.grants().is_none(), "abbandonato senza grant");
+
+    let registry = administration::load_registry(&scratch.root()).expect("registro");
+    assert_eq!(registry.controllers().len(), 1, "nessuna voce inventata");
+    assert_eq!(
+        registry.controllers()[0].state,
+        ControllerState::Active,
+        "la voce attiva non si tocca"
+    );
+}
+
+#[test]
+fn a_revoked_phone_pairs_again_with_the_same_key() {
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let (mut journal, _) = Journal::open(shared.clone()).expect("journal");
+
+    let mut first = committing_record(&scratch, NOW, 4);
+    commit::reconcile(&shared, &mut first, NOW + 4, &mut journal, None)
+        .expect("prima riconciliazione")
+        .expect("primo commit");
+    let administration = Administration::open(&shared).expect("amministrazione");
+    let old_id = administration.registry().expect("registro").controllers()[0]
+        .id
+        .clone();
+    administration
+        .revoke(&old_id, &mut journal)
+        .expect("revoca");
+    drop(administration);
+
+    let mut second = committing_record(&scratch, NOW + 10, 4);
+    commit::reconcile(&shared, &mut second, NOW + 14, &mut journal, None)
+        .expect("seconda riconciliazione")
+        .expect("il telefono revocato si associa di nuovo");
+    assert_eq!(second.state(), pairing::State::Confirmed);
+
+    let registry = Administration::open(&shared)
+        .expect("amministrazione")
+        .registry()
+        .expect("registro");
+    assert_eq!(registry.controllers().len(), 2);
+    let old = registry.get(&old_id).expect("voce revocata nello storico");
+    assert!(old.public_key.is_none(), "la voce revocata cede la chiave");
+    assert_eq!(
+        registry
+            .by_public_key(&hex(&public_key(4)))
+            .expect("voce nuova")
+            .state,
+        ControllerState::Pending,
+    );
 }

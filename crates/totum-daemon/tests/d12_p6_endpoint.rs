@@ -104,6 +104,7 @@ fn start_hub(shared: SharedRoot) -> Sender<endpoint::Job> {
                     mut record,
                     session,
                     description,
+                    grants,
                     reply,
                 } => {
                     let outcome = commit::run(
@@ -112,20 +113,23 @@ fn start_hub(shared: SharedRoot) -> Sender<endpoint::Job> {
                         now_ms(),
                         &session,
                         &description,
+                        &grants,
                         &mut journal,
+                        None,
                     )
                     .map(|committed| (committed, (*record).clone()))
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| endpoint::JobFailure::of(&error));
                     let _ = reply.send(outcome);
                 }
                 endpoint::Job::Reconcile { mut record, reply } => {
-                    let outcome = commit::reconcile(&shared, &mut record, &mut journal)
-                        .map_err(|error| error.to_string())
-                        .and_then(|committed| {
-                            committed
-                                .map(|committed| (committed, (*record).clone()))
-                                .ok_or_else(|| "il record non è in commit".to_owned())
-                        });
+                    let outcome =
+                        commit::reconcile(&shared, &mut record, now_ms(), &mut journal, None)
+                            .map_err(|error| endpoint::JobFailure::of(&error))
+                            .and_then(|committed| {
+                                committed
+                                    .map(|committed| (committed, (*record).clone()))
+                                    .ok_or_else(|| "il record non è in commit".to_owned().into())
+                            });
                     let _ = reply.send(outcome);
                 }
             }
@@ -250,6 +254,13 @@ fn the_qr_satisfies_the_client_rules_and_parses_back() {
 
     assert_eq!(opened.short_code.len(), 6);
     assert!(opened.short_code.bytes().all(|byte| byte.is_ascii_digit()));
+    // AD-070: lo stato dichiara la stessa finestra che l'apertura ha consegnato.
+    let status = service.status();
+    assert_eq!(
+        status.pairing_id.as_deref(),
+        Some(opened.pairing_id.as_str())
+    );
+    assert_eq!(status.expires_at_ms, Some(opened.expires_at_ms));
     assert_eq!(
         controller::short_code_of(&controller::decode_hex(&qr.long_code)),
         opened.short_code,
@@ -281,10 +292,8 @@ fn opening_follows_the_phase_rules_and_expires_without_a_controller() {
         service.status().pairing_id.as_deref(),
         Some(opened.pairing_id.as_str())
     );
-    assert_eq!(
-        service.open(now_ms()).unwrap_err().reason,
-        PairingReason::AlreadyOpen
-    );
+    assert!(service.status().is_active());
+    assert!(!endpoint::StatusView::inactive().is_active());
 
     let expired = wait_phase(&service, PairingPhase::Expired);
     assert_eq!(expired.reason, Some(PairingReason::Expired));
@@ -335,10 +344,12 @@ fn concurrent_openings_leave_one_window_and_one_record() {
             second.join().expect("seconda apertura"),
         )
     });
+    // AD-070: le aperture sono serializzate e la seconda ritrova la finestra
+    // della prima — la stessa, non una seconda.
     let opened = match (first, second) {
-        (Ok(opened), Err(error)) | (Err(error), Ok(opened)) => {
-            assert_eq!(error.reason, PairingReason::AlreadyOpen);
-            opened
+        (Ok(first), Ok(second)) => {
+            assert_eq!(first, second, "una sola finestra per entrambe");
+            first
         }
         other => panic!("attesa una sola finestra: {other:?}"),
     };
@@ -373,7 +384,7 @@ fn pair_on_the_qr_port(
     assert!(controller::is_lower_hex(&pending.fingerprint, 16));
     assert_eq!(pending.code.len(), 8);
     let decision = service
-        .confirm(&qr.pairing_id, approve)
+        .confirm(&qr.pairing_id, approve.then_some(&ControllerGrants::none()))
         .expect("decisione consegnata");
     assert_eq!(decision.accepted, approve);
     let (side, received) = handle.join().expect("controller");
@@ -424,7 +435,9 @@ fn a_controller_on_the_qr_port_pairs_and_verifies_the_commit() {
     assert_eq!(registry.controllers().len(), 1);
     let entry = &registry.controllers()[0];
     assert_eq!(entry.name, controller::CONTROLLER_NAME);
-    assert_eq!(entry.state, ControllerState::Active);
+    // AD-070: la voce nasce in attesa del primo contatto del telefono.
+    assert_eq!(entry.state, ControllerState::Pending);
+    assert!(entry.first_contact.is_none());
     assert_eq!(entry.grants, ControllerGrants::none());
     assert!(entry.public_key.is_some(), "la chiave è nel registro");
 }
@@ -446,7 +459,7 @@ fn the_manual_port_sends_a_window_without_codes_then_pairs() {
     let pending = wait_pending(&service);
     assert_eq!(pending.name, controller::CONTROLLER_NAME);
     let decision = service
-        .confirm(&opened.pairing_id, true)
+        .confirm(&opened.pairing_id, Some(&ControllerGrants::none()))
         .expect("decisione");
     assert!(decision.accepted);
     let (side, received) = handle.join().expect("controller");
@@ -463,6 +476,53 @@ fn the_manual_port_sends_a_window_without_codes_then_pairs() {
         .expect("registro");
     assert_eq!(registry.controllers().len(), 1);
     assert_eq!(registry.controllers()[0].grants, ControllerGrants::none());
+}
+
+/// AD-070: una seconda apertura di una finestra in ascolto restituisce la
+/// stessa finestra — stesso QR e stesso codice breve —; `cancel` la chiude e
+/// l'apertura successiva è una finestra nuova, il cui codice breve è un altro.
+#[test]
+fn an_open_window_is_resumed_by_the_next_open_and_cancel_opens_a_new_one() {
+    let scratch = Scratch::new();
+    let shared = scratch.shared();
+    let jobs = start_hub(shared.clone());
+    let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
+
+    let first = service.open(now_ms()).expect("finestra");
+    let again = service.open(now_ms()).expect("la stessa finestra");
+    assert_eq!(again, first, "chi la chiede la riprende");
+    assert_eq!(
+        service.status().reason,
+        None,
+        "una finestra ripresa non è conclusa"
+    );
+
+    let cancelled = service.cancel(now_ms());
+    assert_eq!(cancelled.phase, PairingPhase::Cancelled);
+    assert_eq!(cancelled.reason, Some(PairingReason::Cancelled));
+    let record = wait_record_state(&scratch, State::Cancelled);
+
+    let second = service.open(now_ms()).expect("finestra nuova");
+    assert_ne!(second.pairing_id, first.pairing_id);
+    assert_ne!(second.qr, first.qr);
+    assert_eq!(record.state(), State::Cancelled);
+    assert_eq!(service.status().phase, PairingPhase::Listening);
+    // Il codice breve è quello del record nuovo: la finestra mostrata è
+    // quella aperta.
+    let record = pairing::load(&scratch.root())
+        .expect("record")
+        .expect("record");
+    assert_eq!(record.pairing_id(), second.pairing_id);
+    assert_eq!(
+        controller::short_code_of(&controller::decode_hex(&parse_qr(&second.qr).long_code)),
+        second.short_code
+    );
+    // Annullare la finestra nuova la chiude; annullare una finestra conclusa
+    // non cambia nulla.
+    assert_eq!(service.cancel(now_ms()).phase, PairingPhase::Cancelled);
+    let again = service.cancel(now_ms());
+    assert_eq!(again.phase, PairingPhase::Cancelled);
+    assert_eq!(again.reason, Some(PairingReason::Cancelled));
 }
 
 #[test]
@@ -554,14 +614,17 @@ fn confirm_checks_the_window_and_the_identifier() {
     let service = Arc::new(endpoint::Service::new(shared.clone(), jobs, None));
 
     assert_eq!(
-        service.confirm(&"00".repeat(16), true).unwrap_err().reason,
+        service
+            .confirm(&"00".repeat(16), Some(&ControllerGrants::none()))
+            .unwrap_err()
+            .reason,
         PairingReason::NoWindow
     );
 
     let opened = service.open(now_ms()).expect("finestra");
     assert_eq!(
         service
-            .confirm(&opened.pairing_id, true)
+            .confirm(&opened.pairing_id, Some(&ControllerGrants::none()))
             .unwrap_err()
             .reason,
         PairingReason::WrongPhase
@@ -574,16 +637,19 @@ fn confirm_checks_the_window_and_the_identifier() {
     wait_pending(&service);
 
     assert_eq!(
-        service.confirm(&"11".repeat(16), true).unwrap_err().reason,
+        service
+            .confirm(&"11".repeat(16), Some(&ControllerGrants::none()))
+            .unwrap_err()
+            .reason,
         PairingReason::PairingMismatch
     );
     let decision = service
-        .confirm(&opened.pairing_id, true)
+        .confirm(&opened.pairing_id, Some(&ControllerGrants::none()))
         .expect("decisione corretta");
     assert!(decision.accepted);
     assert_eq!(
         service
-            .confirm(&opened.pairing_id, true)
+            .confirm(&opened.pairing_id, Some(&ControllerGrants::none()))
             .unwrap_err()
             .reason,
         PairingReason::WrongPhase,
@@ -654,7 +720,14 @@ fn a_root_pending_commit_is_reconciled_before_a_new_window() {
     record
         .propose(now_ms() + 2, description.proposal(id))
         .expect("proposta");
-    commit::prepare(&mut record, now_ms() + 3, &session, &description).expect("esito");
+    commit::prepare(
+        &mut record,
+        now_ms() + 3,
+        &session,
+        &description,
+        &ControllerGrants::none(),
+    )
+    .expect("esito");
     assert_eq!(record.state(), State::Committing);
     pairing::save(&scratch.root(), &record).expect("intento persistito");
 
@@ -674,6 +747,8 @@ fn a_root_pending_commit_is_reconciled_before_a_new_window() {
     assert_eq!(registry.controllers().len(), 1);
     assert_eq!(registry.controllers()[0].name, "Tablet");
     assert_eq!(registry.controllers()[0].grants, ControllerGrants::none());
+    // AD-070: al massimo una voce in attesa, mai attiva.
+    assert_eq!(registry.controllers()[0].state, ControllerState::Pending);
 }
 
 fn aead_key(session_key: &[u8]) -> [u8; 32] {

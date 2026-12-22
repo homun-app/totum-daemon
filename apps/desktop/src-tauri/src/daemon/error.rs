@@ -329,6 +329,7 @@ fn controller_kind(code: ControllerErrorCode) -> ErrorKind {
         // L'esito non è noto: va verificato con un nuovo elenco.
         ControllerErrorCode::Timeout => ErrorKind::Timeout,
         ControllerErrorCode::Internal => ErrorKind::Internal,
+        ControllerErrorCode::ConfirmationRequired => ErrorKind::ConfirmationRequired,
     }
 }
 
@@ -635,6 +636,7 @@ mod tests {
             hub: None,
             channel: None,
             log: None,
+            build_id: None,
         }))
         .expect_err("uno statusReport non è una revoca");
         assert!(
@@ -791,6 +793,7 @@ mod tests {
                 hub: None,
                 channel: None,
                 log: None,
+                build_id: None,
             }),
             |reply| match reply {
                 AdminMessage::PairingDecision(_) => Some(()),

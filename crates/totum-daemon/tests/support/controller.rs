@@ -1,6 +1,12 @@
 //! Attrezzatura condivisa delle prove D12 P6: il QR riletto, il controller
 //! SPAKE2+ su TCP e le derivazioni indipendenti di codici, chiavi e MAC.
 //!
+//! Da AD-070 [`pair_with_key`] è la cerimonia con una chiave pubblica scelta
+//! da chi chiama — il telefono simulato di `support/phone.rs`, che della
+//! stessa chiave deve poi presentarsi al canale TLS — e [`Exit`] dice quando il
+//! controller smette di leggere: dopo l'esito, oppure subito dopo il payload,
+//! come un telefono che perde l'esito del commit.
+//!
 //! Il file non è una prova a sé: le prove lo includono con
 //! `#[path = "support/controller.rs"] mod controller;`. Il controller ripete
 //! lato client la cerimonia di D12, così un'etichetta HKDF o un campo del QR
@@ -144,6 +150,9 @@ pub struct Qr {
     pub exp: u64,
     pub pin: String,
     pub name: String,
+    /// La porta del canale TLS, `tls=<porta>` (D12 P7): assente col canale
+    /// spento.
+    pub tls: Option<u16>,
     pub addresses: Vec<String>,
 }
 
@@ -174,6 +183,7 @@ pub fn parse_qr(uri: &str) -> Qr {
     let mut exp = None;
     let mut pin = None;
     let mut name = None;
+    let mut tls = None;
     let mut addresses = Vec::new();
     for pair in rest.split('&') {
         let (key, value) = pair.split_once('=').expect("coppia del QR");
@@ -186,9 +196,21 @@ pub fn parse_qr(uri: &str) -> Qr {
             "pin" => pin = Some(value),
             "name" => name = Some(value),
             "addr" => addresses.push(value),
+            "tls" => tls = Some(value),
             other => panic!("campo inatteso nel QR: {other}"),
         }
     }
+    // La porta del canale è canonica — cifre, nessuno zero iniziale — e sta
+    // nell'intervallo del canale (D13 P1).
+    let tls = tls.map(|value| {
+        assert!(
+            !value.is_empty() && (value.len() == 1 || !value.starts_with('0')),
+            "porta del canale non canonica: {value}"
+        );
+        let port = value.parse::<u16>().expect("porta del canale");
+        assert!((1024..=65535).contains(&port), "porta del canale: {port}");
+        port
+    });
     Qr {
         pairing_id: pairing_id.expect("id"),
         long_code: long_code.expect("code"),
@@ -196,6 +218,7 @@ pub fn parse_qr(uri: &str) -> Qr {
         exp: exp.expect("exp"),
         pin: pin.expect("pin"),
         name: name.expect("name"),
+        tls,
         addresses,
     }
 }
@@ -227,6 +250,9 @@ pub struct Side {
     pub fingerprint: String,
     pub nonce: String,
     pub mac: String,
+    /// Il motivo di un `cancelled` ricevuto quando l'associazione era attesa
+    /// (AD-070): `alreadyPaired` per la chiave di una voce attiva.
+    pub cancelled: Option<String>,
 }
 
 /// Come il controller entra nella finestra: con il codice lungo del QR sulla
@@ -254,9 +280,45 @@ impl Entry {
     }
 }
 
-/// Controller di prova sulla porta: verifica indipendente di codice di
-/// verifica e MAC; restituisce le righe ricevute.
+/// Quando il controller di prova smette di leggere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// Dopo l'esito dell'hub: `confirmed` o `cancelled`.
+    Outcome,
+    /// Subito dopo il payload cifrato: il telefono non riceve né il codice di
+    /// verifica né l'esito del commit.
+    AfterPayload,
+    /// Dopo il codice di verifica: il telefono resta collegato mentre l'utente
+    /// conferma sul computer, ma l'esito non lo legge — l'app chiusa o il
+    /// collegamento perso nel momento sbagliato. Scarta ciò che arriva finché
+    /// l'hub chiude.
+    LosesOutcome,
+}
+
+/// Controller di prova sulla porta con la chiave pubblica fissa di sempre.
 pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<String>) {
+    pair_with_key(
+        stream,
+        entry,
+        approve,
+        &public_key(3),
+        CONTROLLER_NAME,
+        Exit::Outcome,
+    )
+}
+
+/// Controller di prova sulla porta, con la chiave pubblica e il nome indicati:
+/// verifica indipendente di codice di verifica e MAC; restituisce le righe
+/// ricevute.
+#[allow(clippy::too_many_arguments)]
+pub fn pair_with_key(
+    stream: TcpStream,
+    entry: Entry,
+    approve: bool,
+    public_key: &[u8],
+    name: &str,
+    exit: Exit,
+) -> (Side, Vec<String>) {
     let mut writer = stream.try_clone().expect("clone");
     let mut reader = BufReader::new(stream);
     let mut received = Vec::new();
@@ -325,8 +387,9 @@ pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<
         }),
     );
 
-    let controller_public_key = public_key(3);
+    let controller_public_key = public_key.to_vec();
     let nonce = hex(&RECOVERY_NONCE);
+    let fingerprint = hex(&Sha256::digest(&controller_public_key)[..8]);
     let context = ceremony::context(&pairing_id);
     let cipher = Aes256Gcm::new_from_slice(&aead_key(&session_key)).expect("chiave");
     let sealed = cipher
@@ -335,7 +398,7 @@ pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<
             Payload {
                 msg: json!({
                     "schemaVersion": 1,
-                    "name": CONTROLLER_NAME,
+                    "name": name,
                     "publicKey": hex(&controller_public_key),
                     "recoveryNonce": nonce,
                 })
@@ -351,18 +414,65 @@ pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<
         &mut writer,
         json!({"schemaVersion": 1, "kind": "payload", "message": hex(&message)}),
     );
+    if exit == Exit::AfterPayload {
+        // Il telefono se ne va prima che l'hub risponda: le righe ricevute
+        // finiscono qui e l'esito — se il commit avviene — non lo raggiunge.
+        drop(writer);
+        drop(reader);
+        return (
+            Side {
+                pairing_id,
+                code: String::new(),
+                fingerprint,
+                nonce,
+                mac: String::new(),
+                cancelled: None,
+            },
+            received,
+        );
+    }
 
     let verify = read_message(&mut reader, &mut received);
     assert_eq!(verify["kind"], "verify");
     assert_eq!(verify["pairingId"], pairing_id);
-    assert_eq!(verify["name"], CONTROLLER_NAME);
-    let fingerprint = hex(&Sha256::digest(&controller_public_key)[..8]);
+    assert_eq!(verify["name"], name);
     assert_eq!(verify["fingerprint"], fingerprint);
     let hub_public_key = decode_hex(verify["hubPublicKey"].as_str().expect("chiave hub"));
     let expected_code = verification_code(&session_key, &hub_public_key, &controller_public_key);
     assert_eq!(verify["code"], expected_code);
 
+    if exit == Exit::LosesOutcome {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        drop(writer);
+        return (
+            Side {
+                pairing_id,
+                code: expected_code,
+                fingerprint,
+                nonce,
+                mac: String::new(),
+                cancelled: None,
+            },
+            received,
+        );
+    }
+
     let final_message = read_message(&mut reader, &mut received);
+    if approve && final_message["kind"] == "cancelled" {
+        // L'hub ha chiuso la cerimonia prima del commit: il motivo è nel
+        // messaggio e il telefono lo mostra.
+        return (
+            Side {
+                pairing_id,
+                code: expected_code,
+                fingerprint,
+                nonce,
+                mac: String::new(),
+                cancelled: final_message["reason"].as_str().map(str::to_owned),
+            },
+            received,
+        );
+    }
     if approve {
         assert_eq!(final_message["kind"], "confirmed");
         assert_eq!(final_message["pairingId"], pairing_id);
@@ -377,6 +487,7 @@ pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<
                 fingerprint,
                 nonce,
                 mac,
+                cancelled: None,
             },
             received,
         )
@@ -390,6 +501,7 @@ pub fn controller(stream: TcpStream, entry: Entry, approve: bool) -> (Side, Vec<
                 fingerprint,
                 nonce,
                 mac: String::new(),
+                cancelled: Some("localConfirmation".to_owned()),
             },
             received,
         )

@@ -246,7 +246,8 @@ describe("puntino sulla voce della barra laterale", () => {
     onRestart: noop,
     onPair: noop,
     onRevoke: async () => true,
-    onStartSessions: async () => true,
+    onSetPermissions: async () => true,
+    onRename: async () => true,
     onNavigate: noop,
     onDismissError: noop,
   };

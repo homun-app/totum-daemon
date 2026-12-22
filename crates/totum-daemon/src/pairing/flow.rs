@@ -14,7 +14,9 @@
 //! - `refused`: `attempts`, `maxAttempts` — scambio o conferma falliti;
 //! - `verify`: `hubPublicKey`, `code`, `name`, `fingerprint`, `controllerId`;
 //! - `confirmed`: `pairingId`, `nonce`, `state`, `mac`;
-//! - `cancelled`: `reason`;
+//! - `cancelled`: `reason` — `localConfirmation`, `controller`, `attempts`, e
+//!   da AD-070 `alreadyPaired`, quando il telefono porta la chiave di una voce
+//!   già attiva e va revocata dal computer;
 //! - `error`: `code`, `detail`.
 //!
 //! Messaggi del controller: `share` (`code`, `shareP`), `confirm` (`confirmP`),
@@ -36,6 +38,7 @@ use serde_json::{Value, json};
 use super::ceremony::{self, CodeChoice, ControllerDescription, Session, Waiting};
 use super::commit::{self, CommitError, Committed};
 use super::{PairingError, Record, State, hex_lower, load, save};
+use crate::controller_registry::ControllerGrants;
 use crate::identity::{self, IdentityError};
 use crate::journal::{Journal, JournalError};
 use crate::platform::{self, SharedRoot, VerifiedRoot};
@@ -73,17 +76,22 @@ pub trait Host {
     fn awaiting(&mut self, pending: &Pending);
     /// La conferma locale è acquisita: il commit sta per iniziare.
     fn committing(&mut self, pairing_id: &str);
-    /// Esegue il commit dell'associazione. La sessione e la descrizione sono
-    /// consumate: dopo il commit il driver non le usa più.
+    /// Esegue il commit dell'associazione, che nasce con `grants`. La sessione
+    /// e la descrizione sono consumate: dopo il commit il driver non le usa più.
     fn commit(
         &mut self,
         record: &mut Record,
         now_ms: u64,
         session: Session,
         description: ControllerDescription,
+        grants: &ControllerGrants,
     ) -> Result<Committed, FlowError>;
     /// La cerimonia si è chiusa senza commit.
     fn cancelled(&mut self, _reason: &'static str) {}
+    /// Il telefono porta la chiave di una voce già attiva (AD-070): la
+    /// cerimonia sta per chiudersi con il motivo `alreadyPaired`, e qui si
+    /// sanno quale voce e con quale nome.
+    fn conflicted(&mut self, _controller_id: &str, _name: &str) {}
     /// La cerimonia è conclusa, con l'esito che il record porta.
     fn finished(&mut self, record: &Record);
 }
@@ -112,7 +120,8 @@ where
     if let Some(mut record) = load(shared.verified_root()).map_err(FlowError::Pairing)?
         && record.state() == State::Committing
     {
-        commit::reconcile(shared, &mut record, &mut journal).map_err(FlowError::Commit)?;
+        commit::reconcile(shared, &mut record, clock(), &mut journal, None)
+            .map_err(FlowError::Commit)?;
     }
     if let Some(mut record) = load(shared.verified_root()).map_err(FlowError::Pairing)? {
         if record.expire_if_due(clock()) {
@@ -145,7 +154,15 @@ where
         shared,
         journal: &mut journal,
     };
-    run_channel(&mut record, &mut channel, clock, confirm, &mut host)
+    run_channel(
+        &mut record,
+        &mut channel,
+        clock,
+        // La console a stdio non sceglie permessi (AD-071): l'associazione
+        // nasce con l'insieme vuoto, e `totum controllers grants` li dà poi.
+        |pending| confirm(pending).then(ControllerGrants::none),
+        &mut host,
+    )
 }
 
 /// Guida la cerimonia su un canale, con il record già creato e persistito.
@@ -153,7 +170,8 @@ where
 /// Il driver non emette il messaggio `window`: chi lo chiama ha già consegnato
 /// la finestra — a standard output con i due codici, oppure sulla porta
 /// manuale senza codici, oppure nel QR. Ogni transizione del record passa da
-/// [`Host::persist`], ogni esito terminale da [`Host::finished`].
+/// [`Host::persist`], ogni esito terminale da [`Host::finished`]. `confirm` è
+/// la conferma locale: `Some` con i grant scelti accetta, `None` rifiuta.
 pub fn run_channel<C, F, H, T>(
     record: &mut Record,
     channel: &mut T,
@@ -163,7 +181,7 @@ pub fn run_channel<C, F, H, T>(
 ) -> Result<FlowOutcome, FlowError>
 where
     C: Fn() -> u64,
-    F: FnOnce(&Pending) -> bool,
+    F: FnOnce(&Pending) -> Option<ControllerGrants>,
     H: Host,
     T: Channel,
 {
@@ -367,7 +385,7 @@ where
                     "controllerId": pending.controller_id,
                 }))?;
                 host.awaiting(&pending);
-                if !confirm(&pending) {
+                let Some(grants) = confirm(&pending) else {
                     if record.expire_if_due(clock()) {
                         host.persist(record)?;
                         let _ = channel.send(&json!({
@@ -389,10 +407,35 @@ where
                     }))?;
                     host.finished(record);
                     return Err(FlowError::Refused);
-                }
+                };
                 host.committing(record.pairing_id());
                 let open_session = session.take().expect("sessione verificata");
-                let committed = host.commit(record, clock(), open_session, description)?;
+                let committed =
+                    match host.commit(record, clock(), open_session, description, &grants) {
+                        Ok(committed) => committed,
+                        Err(FlowError::Commit(CommitError::Conflict {
+                            controller_id,
+                            name,
+                        })) => {
+                            // AD-070: una voce attiva porta la stessa chiave. Il
+                            // telefono lo sa dal motivo, il computer dalla voce.
+                            host.conflicted(&controller_id, &name);
+                            host.cancelled("alreadyPaired");
+                            cancel_record(record, clock()).map_err(FlowError::Pairing)?;
+                            host.persist(record)?;
+                            channel.send(&json!({
+                                "schemaVersion": CHANNEL_SCHEMA_VERSION,
+                                "kind": "cancelled",
+                                "reason": "alreadyPaired",
+                            }))?;
+                            host.finished(record);
+                            return Err(FlowError::AlreadyPaired {
+                                controller_id,
+                                name,
+                            });
+                        }
+                        Err(error) => return Err(error),
+                    };
                 channel.send(&json!({
                     "schemaVersion": CHANNEL_SCHEMA_VERSION,
                     "kind": "confirmed",
@@ -434,7 +477,8 @@ pub fn cancel(shared: &SharedRoot, now_ms: u64) -> Result<Option<State>, FlowErr
     };
     if record.state() == State::Committing {
         let (mut journal, _) = Journal::open(shared.clone()).map_err(FlowError::Journal)?;
-        commit::reconcile(shared, &mut record, &mut journal).map_err(FlowError::Commit)?;
+        commit::reconcile(shared, &mut record, now_ms, &mut journal, None)
+            .map_err(FlowError::Commit)?;
     }
     if matches!(record.state(), State::Open | State::Proposed) {
         cancel_record(&mut record, now_ms).map_err(FlowError::Pairing)?;
@@ -526,6 +570,7 @@ impl Host for JournalHost<'_> {
         now_ms: u64,
         session: Session,
         description: ControllerDescription,
+        grants: &ControllerGrants,
     ) -> Result<Committed, FlowError> {
         commit::run(
             self.shared,
@@ -533,7 +578,9 @@ impl Host for JournalHost<'_> {
             now_ms,
             &session,
             &description,
+            grants,
             self.journal,
+            None,
         )
         .map_err(FlowError::Commit)
     }
@@ -683,6 +730,14 @@ pub enum FlowError {
     Platform(platform::PlatformError),
     /// Esiste una finestra ancora viva.
     AlreadyOpen { state: State },
+    /// Il telefono porta la chiave di una voce attiva (AD-070): la cerimonia
+    /// è chiusa col motivo `alreadyPaired` e nessuna associazione è scritta.
+    AlreadyPaired {
+        /// Identificativo della voce attiva.
+        controller_id: String,
+        /// Nome della voce attiva.
+        name: String,
+    },
     /// Il controller ha chiuso il flusso senza concludere.
     Closed,
     /// La conferma locale ha rifiutato l'associazione.
@@ -715,6 +770,10 @@ impl fmt::Display for FlowError {
             Self::AlreadyOpen { state } => {
                 write!(formatter, "finestra di pairing ancora presente: {state:?}")
             }
+            Self::AlreadyPaired { name, .. } => write!(
+                formatter,
+                "chiave già di un telefono attivo ({name}): revocalo da questo computer"
+            ),
             Self::Closed => write!(formatter, "il controller ha chiuso il canale"),
             Self::Refused => write!(formatter, "associazione rifiutata dalla conferma locale"),
             Self::Cancelled => write!(formatter, "pairing annullato"),

@@ -37,7 +37,7 @@ import {
   type WelcomeStep,
 } from "./components/Welcome";
 import { canStart } from "./components/status";
-import { onWindowShown, openConnections, toCommandError } from "./daemon/api";
+import { onWindowShown, openConnections, revokePhone, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { useDaemon } from "./daemon/useDaemon";
 import {
@@ -175,9 +175,12 @@ function WelcomeFlow() {
     }
   };
 
-  // «Continue»: l'avvio al login, poi gli agenti uno dopo l'altro. Si passa al
-  // passo successivo soltanto se nulla è stato rifiutato; gli agenti già
-  // tentati non si ritentano, così il «Continue» dopo un fallimento va avanti.
+  // «Continue»: l'avvio al login, poi gli agenti uno dopo l'altro. L'avvio al
+  // login è facoltativo: se il sistema lo rifiuta l'errore resta visibile ma
+  // non ferma il benvenuto. Un agente rifiutato ferma il passaggio una volta;
+  // gli agenti già tentati non si ritentano, così il «Continue» dopo un
+  // fallimento va avanti. Superato questo passo il computer è configurato e il
+  // primo avvio è concluso, anche se l'utente chiude prima di associare.
   const apply = async () => {
     setBusy(true);
     setError(null);
@@ -187,7 +190,6 @@ function WelcomeFlow() {
         setAutostart(await changeAutostart(true));
       } catch (failure: unknown) {
         failed(failure);
-        blocked = true;
         await readAutostart();
       }
     }
@@ -211,6 +213,7 @@ function WelcomeFlow() {
     setBusy(false);
     if (!blocked) {
       setStep(3);
+      void finishOnboarding(false).catch(failed);
     }
   };
 
@@ -333,6 +336,12 @@ function PairingStep({
   const openConnectionsThenFinish = () => {
     void openConnections().then(onFinish).catch(onError);
   };
+  // «Revoke and pair again» (AD-070): la revoca, poi un codice nuovo.
+  const revokeAndPair = (controllerId: string) => {
+    void revokePhone(controllerId)
+      .then(() => pairing.newCode())
+      .catch(onError);
+  };
   return (
     <Pairing
       daemon={pairing.view}
@@ -347,6 +356,8 @@ function PairingStep({
       onNewCode={pairing.newCode}
       onClose={onFinish}
       onOpenConnections={openConnectionsThenFinish}
+      onReplace={pairing.replace}
+      onRevokeAndPair={revokeAndPair}
       onEnableChannel={channel.turnOn}
       channelBusy={channel.busy}
       channelError={channel.error}

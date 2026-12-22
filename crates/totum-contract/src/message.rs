@@ -6,11 +6,12 @@ use serde_json::Value;
 use crate::envelope::{ApiSurface, Correlation, Envelope, MessageType};
 use crate::error::{DecodeError, EncodeError, ValidationError};
 use crate::surface_a::{
-    AddProject, AdminShutdown, ControllerError, ControllerList, ControllerRevoked, GetHubIdentity,
-    GetStatus, HubIdentityReport, ListControllers, ListLocalProjects, LocalProjectList, LogError,
-    LogRecords, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
-    PairingStatus, PairingStatusReport, ProjectAdded, ProjectError, ProjectRemoved, ReadLog,
-    RemoveProject, RevokeController, ShutdownAccepted, StatusReport,
+    AddProject, AdminShutdown, CancelPairing, ControllerError, ControllerGrantsSet, ControllerList,
+    ControllerRenamed, ControllerRevoked, GetHubIdentity, GetStatus, HubIdentityReport,
+    ListControllers, ListLocalProjects, LocalProjectList, LogError, LogRecords, OpenPairing,
+    PairingConfirm, PairingDecision, PairingError, PairingOpened, PairingStatus,
+    PairingStatusReport, ProjectAdded, ProjectError, ProjectRemoved, ReadLog, RemoveProject,
+    RenameController, RevokeController, SetControllerGrants, ShutdownAccepted, StatusReport,
 };
 use crate::surface_b::{
     CommandLookup, CommandLookupResult, CommandReceipt, CommandSubmit, Heartbeat, ListProjects,
@@ -38,11 +39,22 @@ pub enum AdminMessage {
     PairingConfirm(PairingConfirm),
     PairingDecision(PairingDecision),
     PairingError(PairingError),
+    /// Annullamento della finestra corrente (AD-070): risponde
+    /// `pairingStatusReport`.
+    CancelPairing(CancelPairing),
     ListControllers(ListControllers),
     ControllerList(ControllerList),
     RevokeController(RevokeController),
     ControllerRevoked(ControllerRevoked),
     ControllerError(ControllerError),
+    /// Cambio dei grant e del nome di un telefono con il daemon acceso
+    /// (AD-071): `setControllerGrants` risponde `controllerGrantsSet`,
+    /// `renameController` risponde `controllerRenamed` e il rifiuto di
+    /// entrambi è `controllerError`.
+    SetControllerGrants(SetControllerGrants),
+    ControllerGrantsSet(ControllerGrantsSet),
+    RenameController(RenameController),
+    ControllerRenamed(ControllerRenamed),
     /// Elenco locale, aggiunta e rimozione dei progetti consentiti con il
     /// daemon acceso (N7, AD-059): `listLocalProjects` risponde
     /// `localProjectList` — con i percorsi, che restano sul computer — e il
@@ -79,11 +91,16 @@ impl AdminMessage {
             Self::PairingConfirm(_) => MessageType::PairingConfirm,
             Self::PairingDecision(_) => MessageType::PairingDecision,
             Self::PairingError(_) => MessageType::PairingError,
+            Self::CancelPairing(_) => MessageType::CancelPairing,
             Self::ListControllers(_) => MessageType::ListControllers,
             Self::ControllerList(_) => MessageType::ControllerList,
             Self::RevokeController(_) => MessageType::RevokeController,
             Self::ControllerRevoked(_) => MessageType::ControllerRevoked,
             Self::ControllerError(_) => MessageType::ControllerError,
+            Self::SetControllerGrants(_) => MessageType::SetControllerGrants,
+            Self::ControllerGrantsSet(_) => MessageType::ControllerGrantsSet,
+            Self::RenameController(_) => MessageType::RenameController,
+            Self::ControllerRenamed(_) => MessageType::ControllerRenamed,
             Self::ListLocalProjects(_) => MessageType::ListLocalProjects,
             Self::LocalProjectList(_) => MessageType::LocalProjectList,
             Self::AddProject(_) => MessageType::AddProject,
@@ -133,6 +150,21 @@ impl AdminMessage {
             MessageType::PairingError => {
                 Ok(Self::PairingError(PairingError::from_payload(reader)?))
             }
+            MessageType::CancelPairing => {
+                Ok(Self::CancelPairing(CancelPairing::from_payload(reader)?))
+            }
+            MessageType::SetControllerGrants => Ok(Self::SetControllerGrants(
+                SetControllerGrants::from_payload(reader)?,
+            )),
+            MessageType::ControllerGrantsSet => Ok(Self::ControllerGrantsSet(
+                ControllerGrantsSet::from_payload(reader)?,
+            )),
+            MessageType::RenameController => Ok(Self::RenameController(
+                RenameController::from_payload(reader)?,
+            )),
+            MessageType::ControllerRenamed => Ok(Self::ControllerRenamed(
+                ControllerRenamed::from_payload(reader)?,
+            )),
             MessageType::ListControllers => Ok(Self::ListControllers(
                 ListControllers::from_payload(reader)?,
             )),
@@ -197,6 +229,11 @@ impl AdminMessage {
             Self::PairingConfirm(body) => body.validate(),
             Self::PairingDecision(body) => body.validate(),
             Self::PairingError(body) => body.validate(),
+            Self::CancelPairing(body) => body.validate(),
+            Self::SetControllerGrants(body) => body.validate(),
+            Self::ControllerGrantsSet(body) => body.validate(),
+            Self::RenameController(body) => body.validate(),
+            Self::ControllerRenamed(body) => body.validate(),
             Self::ListControllers(body) => body.validate(),
             Self::ControllerList(body) => body.validate(),
             Self::RevokeController(body) => body.validate(),
@@ -230,6 +267,11 @@ impl AdminMessage {
             Self::PairingConfirm(body) => to_value(body),
             Self::PairingDecision(body) => to_value(body),
             Self::PairingError(body) => to_value(body),
+            Self::CancelPairing(body) => to_value(body),
+            Self::SetControllerGrants(body) => to_value(body),
+            Self::ControllerGrantsSet(body) => to_value(body),
+            Self::RenameController(body) => to_value(body),
+            Self::ControllerRenamed(body) => to_value(body),
             Self::ListControllers(body) => to_value(body),
             Self::ControllerList(body) => to_value(body),
             Self::RevokeController(body) => to_value(body),

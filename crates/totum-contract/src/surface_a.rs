@@ -24,6 +24,13 @@
 //! differenza del `projectList` del controller, porta i percorsi —,
 //! `addProject`/`projectAdded`, `removeProject`/`projectRemoved` e il rifiuto
 //! `projectError`.
+//!
+//! Dal 22 dicembre 2026 (AD-070, AD-071) lo `statusReport` porta
+//! l'identificativo di build del daemon (`buildId`), una voce dell'elenco può
+//! essere `pending` — associata, in attesa del primo contatto del telefono —,
+//! `pairingConfirm` porta i grant con cui l'associazione nasce, `cancelPairing`
+//! annulla la finestra corrente, e `setControllerGrants` e `renameController`
+//! cambiano i permessi e il nome di un telefono con il daemon acceso.
 
 use std::fmt;
 
@@ -70,6 +77,11 @@ pub struct StatusReport {
     /// rapporto senza il campo resta valido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogSummary>,
+    /// Identificativo di build del daemon (AD-072): l'impronta SHA-256 del suo
+    /// eseguibile, 64 esadecimali minuscoli. Facoltativo come `hub`: un
+    /// rapporto senza il campo resta valido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 impl StatusReport {
@@ -80,6 +92,7 @@ impl StatusReport {
             hub: reader.take_optional("hub")?,
             channel: reader.take_optional("channel")?,
             log: reader.take_optional("log")?,
+            build_id: reader.take_optional("buildId")?,
         })
     }
 
@@ -90,6 +103,14 @@ impl StatusReport {
         }
         if let Some(channel) = &self.channel {
             channel.validate()?;
+        }
+        if let Some(build_id) = &self.build_id
+            && !is_lower_hex(build_id, 64)
+        {
+            return Err(ValidationError::invalid(
+                "buildId",
+                "must contain 64 lowercase hexadecimal characters",
+            ));
         }
         Ok(())
     }
@@ -406,6 +427,10 @@ pub struct PairingStatusReport {
     /// Motivo dell'ultima conclusione o di un rifiuto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PairingReason>,
+    /// Il telefono già attivo con la stessa chiave (AD-070): soltanto con
+    /// `reason: "alreadyPaired"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<PairingConflict>,
 }
 
 impl PairingStatusReport {
@@ -416,6 +441,7 @@ impl PairingStatusReport {
             expires_at_ms: reader.take_optional("expiresAtMs")?,
             pending: reader.take_optional("pending")?,
             reason: reader.take_optional("reason")?,
+            conflict: reader.take_optional("conflict")?,
         };
         reader.ensure_empty()?;
         Ok(report)
@@ -470,7 +496,35 @@ impl PairingStatusReport {
         if let Some(pending) = &self.pending {
             pending.validate()?;
         }
+        if self.conflict.is_some() && self.reason != Some(PairingReason::AlreadyPaired) {
+            return Err(ValidationError::invalid(
+                "conflict",
+                "is only used when the reason is alreadyPaired",
+            ));
+        }
+        if let Some(conflict) = &self.conflict {
+            conflict.validate()?;
+        }
         Ok(())
+    }
+}
+
+/// Il telefono già attivo che porta la stessa chiave di quello che si sta
+/// associando (AD-070): la finestra è finita senza associazione e il foglio
+/// offre di revocarlo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairingConflict {
+    /// Identificativo della voce attiva nel registro.
+    pub controller_id: String,
+    /// Nome della voce attiva.
+    pub name: String,
+}
+
+impl PairingConflict {
+    fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("conflict.controllerId", &self.controller_id)?;
+        validate_display_name("conflict.name", &self.name)
     }
 }
 
@@ -524,13 +578,86 @@ impl PairingPending {
     }
 }
 
+/// Insieme dei grant di un controller come viaggia sull'amministrazione locale
+/// (AD-071): con quali nasce l'associazione (`pairingConfirm`) e con quali
+/// viene riscritta (`setControllerGrants`). È l'intero insieme — classe
+/// massima, destinazioni, tipi di richiesta e azioni — nella stessa forma
+/// dell'elenco dei controller; un campo sconosciuto è rifiutato.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrantSet {
+    /// Classe massima che il telefono può decidere.
+    pub max_class: crate::surface_b::RiskClass,
+    /// Destinazioni visibili (`hub`, `project:<id>`, `session:<id>`),
+    /// distinte: l'insieme vuoto non dà visibilità su nulla.
+    pub destinations: Vec<String>,
+    /// Tipi di richiesta ammessi, distinti.
+    pub kinds: Vec<crate::surface_b::RequestKind>,
+    /// Azioni concesse, distinte.
+    pub actions: Vec<crate::surface_b::ControllerAction>,
+}
+
+impl GrantSet {
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        for destination in &self.destinations {
+            validate_destination("destinations", destination)?;
+        }
+        let mut destinations = std::collections::BTreeSet::new();
+        for destination in &self.destinations {
+            if !destinations.insert(destination.as_str()) {
+                return Err(ValidationError::invalid(
+                    "destinations",
+                    "must not repeat a destination",
+                ));
+            }
+        }
+        let mut kinds = std::collections::BTreeSet::new();
+        for kind in &self.kinds {
+            if !kinds.insert(*kind) {
+                return Err(ValidationError::invalid(
+                    "kinds",
+                    "must not repeat a request kind",
+                ));
+            }
+        }
+        let mut actions = std::collections::BTreeSet::new();
+        for action in &self.actions {
+            if !actions.insert(*action) {
+                return Err(ValidationError::invalid(
+                    "actions",
+                    "must not repeat an action",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// L'insieme che non concede nulla: nessuna destinazione, nessun tipo,
+    /// nessuna azione e classe `high` per prudenza. È quello con cui conferma
+    /// la console della CLI, che non sceglie permessi.
+    pub fn none() -> Self {
+        Self {
+            max_class: crate::surface_b::RiskClass::High,
+            destinations: Vec::new(),
+            kinds: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+}
+
 /// Conferma o rifiuto locale dell'associazione proposta.
+///
+/// Da AD-071 una accettazione porta i `grants` con cui l'associazione nasce:
+/// il clic di conferma è la conferma esplicita dell'ampliamento (ADR-035) e il
+/// daemon non ne inventa uno. Un rifiuto non li porta.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingConfirm {
     /// Identificativo della finestra a cui la decisione si riferisce.
     pub pairing_id: String,
     pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<GrantSet>,
 }
 
 impl PairingConfirm {
@@ -538,6 +665,7 @@ impl PairingConfirm {
         let confirm = Self {
             pairing_id: reader.take("pairingId")?,
             accepted: reader.take("accepted")?,
+            grants: reader.take_optional("grants")?,
         };
         reader.ensure_empty()?;
         Ok(confirm)
@@ -549,6 +677,22 @@ impl PairingConfirm {
                 "pairingId",
                 "must contain 32 lowercase hexadecimal characters",
             ));
+        }
+        match (&self.grants, self.accepted) {
+            (None, true) => {
+                return Err(ValidationError::invalid(
+                    "grants",
+                    "is required to accept: the association is born with these grants",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(ValidationError::invalid(
+                    "grants",
+                    "is only used by an acceptance",
+                ));
+            }
+            (Some(grants), true) => grants.validate()?,
+            (None, false) => {}
         }
         Ok(())
     }
@@ -607,6 +751,23 @@ impl PairingError {
     }
 }
 
+/// Annullamento della finestra di pairing corrente dal computer (AD-070). Non
+/// ha campi: è la finestra che il rapporto dichiara. La risposta è il
+/// `pairingStatusReport` dopo l'annullamento.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CancelPairing {}
+
+impl CancelPairing {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        reader.ensure_empty()?;
+        Ok(Self {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        Ok(())
+    }
+}
+
 /// Fase osservabile della finestra di pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -655,6 +816,13 @@ pub enum PairingReason {
     LinkLost,
     /// Guasto interno del servizio o del commit.
     Internal,
+    /// Il telefono porta la chiave di una voce già attiva (AD-070): va revocata
+    /// dal computer prima di associarlo di nuovo. Il rapporto porta il
+    /// conflitto.
+    AlreadyPaired,
+    /// La finestra è stata annullata da questo computer (`cancelPairing`,
+    /// AD-070).
+    Cancelled,
 }
 
 /// Richiesta dell'elenco dei controller associati (D14). Non ha campi.
@@ -755,12 +923,46 @@ pub struct ControllerView {
     /// Prima consegna sul canale, in millisecondi dall'epoca Unix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_contact_ms: Option<u64>,
+    /// Quando una voce `pending` viene revocata se il telefono non si presenta
+    /// (AD-070), in millisecondi dall'epoca Unix; assente in ogni altro stato.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_expires_at_ms: Option<u64>,
 }
 
 impl ControllerView {
     fn validate(&self, grant_revision: u64) -> Result<(), ValidationError> {
         limits::validate_identifier("controllers.controllerId", &self.controller_id)?;
         validate_display_name("controllers.name", &self.name)?;
+        match self.state {
+            ControllerViewState::Pending => {
+                if self.controller_id == "local-test" || self.fingerprint.is_none() {
+                    return Err(ValidationError::invalid(
+                        "controllers.state",
+                        "only a paired phone can be pending",
+                    ));
+                }
+                if self.first_contact_ms.is_some() {
+                    return Err(ValidationError::invalid(
+                        "controllers.firstContactMs",
+                        "a pending phone has no first contact",
+                    ));
+                }
+                if self.pending_expires_at_ms.is_none_or(|value| value == 0) {
+                    return Err(ValidationError::invalid(
+                        "controllers.pendingExpiresAtMs",
+                        "is required while the phone is pending",
+                    ));
+                }
+            }
+            ControllerViewState::Active | ControllerViewState::Revoked => {
+                if self.pending_expires_at_ms.is_some() {
+                    return Err(ValidationError::invalid(
+                        "controllers.pendingExpiresAtMs",
+                        "is only used while the phone is pending",
+                    ));
+                }
+            }
+        }
         if self.revision > grant_revision {
             return Err(ValidationError::invalid(
                 "controllers.revision",
@@ -781,7 +983,7 @@ impl ControllerView {
         }
         let mut seen = std::collections::BTreeSet::new();
         for destination in &self.destinations {
-            validate_destination(destination)?;
+            validate_destination("controllers.destinations", destination)?;
             if !seen.insert(destination.as_str()) {
                 return Err(ValidationError::invalid(
                     "controllers.destinations",
@@ -830,7 +1032,21 @@ impl ControllerView {
 #[serde(rename_all = "camelCase")]
 pub enum ControllerViewState {
     Active,
+    /// Associato, in attesa del primo contatto del telefono (AD-070): scade
+    /// da solo.
+    Pending,
     Revoked,
+}
+
+impl ControllerViewState {
+    /// Nome wire dello stato, come compare in `controllerList`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Pending => "pending",
+            Self::Revoked => "revoked",
+        }
+    }
 }
 
 /// Revoca di un controller nel daemon in esecuzione (D14).
@@ -878,13 +1094,7 @@ impl ControllerRevoked {
 
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         limits::validate_identifier("controllerId", &self.controller_id)?;
-        if self.changed && self.grant_revision == 0 {
-            return Err(ValidationError::invalid(
-                "grantRevision",
-                "a revocation that changed the registry advances the revision",
-            ));
-        }
-        Ok(())
+        check_changed_revision(self.changed, self.grant_revision)
     }
 }
 
@@ -928,6 +1138,148 @@ pub enum ControllerErrorCode {
     Timeout,
     /// Guasto interno nella lettura o nella scrittura del registro.
     Internal,
+    /// `setControllerGrants` che amplia i grant senza la conferma esplicita
+    /// (AD-071): nulla è scritto.
+    ConfirmationRequired,
+}
+
+impl ControllerErrorCode {
+    /// Nome wire del codice, come compare in `controllerError`.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::UnknownController => "unknownController",
+            Self::Unsupported => "unsupported",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal",
+            Self::ConfirmationRequired => "confirmationRequired",
+        }
+    }
+}
+
+/// Cambio dei grant di un telefono con il daemon in esecuzione (AD-071): ciò
+/// che `totum controllers grants` scrive a daemon fermo. L'intero insieme dei
+/// grant è riscritto, come dalla CLI. La conferma esplicita che ampliare i
+/// grant richiede (ADR-035) arriva nel documento: senza, un ampliamento è
+/// rifiutato con `confirmationRequired` e nulla è scritto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetControllerGrants {
+    pub controller_id: String,
+    pub grants: GrantSet,
+    /// La conferma esplicita dell'utente su questo computer.
+    pub confirmed: bool,
+}
+
+impl SetControllerGrants {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let request = Self {
+            controller_id: reader.take("controllerId")?,
+            grants: reader.take("grants")?,
+            confirmed: reader.take("confirmed")?,
+        };
+        reader.ensure_empty()?;
+        Ok(request)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)?;
+        self.grants.validate()
+    }
+}
+
+/// Grant applicati, oppure già in vigore quando `changed` è falso (AD-071).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerGrantsSet {
+    pub controller_id: String,
+    /// Falso quando i grant erano già quelli: nulla è stato scritto.
+    pub changed: bool,
+    /// Revisione complessiva dei grant dopo la richiesta.
+    pub grant_revision: u64,
+}
+
+impl ControllerGrantsSet {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let applied = Self {
+            controller_id: reader.take("controllerId")?,
+            changed: reader.take("changed")?,
+            grant_revision: reader.take("grantRevision")?,
+        };
+        reader.ensure_empty()?;
+        Ok(applied)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)?;
+        check_changed_revision(self.changed, self.grant_revision)
+    }
+}
+
+/// Nuovo nome di un telefono con il daemon in esecuzione (AD-071): ciò che
+/// `totum controllers rename` scrive a daemon fermo.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameController {
+    pub controller_id: String,
+    /// Nome scelto localmente, da 1 a 64 caratteri senza controlli.
+    pub name: String,
+}
+
+impl RenameController {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let request = Self {
+            controller_id: reader.take("controllerId")?,
+            name: reader.take("name")?,
+        };
+        reader.ensure_empty()?;
+        Ok(request)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)?;
+        validate_display_name("name", &self.name)
+    }
+}
+
+/// Nome applicato, oppure era già quello quando `changed` è falso (AD-071).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerRenamed {
+    pub controller_id: String,
+    /// Falso quando il nome era già quello: nulla è stato scritto.
+    pub changed: bool,
+    /// Revisione complessiva dei grant dopo la richiesta.
+    pub grant_revision: u64,
+}
+
+impl ControllerRenamed {
+    pub(crate) fn from_payload(reader: &mut PayloadReader) -> Result<Self, DecodeError> {
+        let applied = Self {
+            controller_id: reader.take("controllerId")?,
+            changed: reader.take("changed")?,
+            grant_revision: reader.take("grantRevision")?,
+        };
+        reader.ensure_empty()?;
+        Ok(applied)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), ValidationError> {
+        limits::validate_identifier("controllerId", &self.controller_id)?;
+        check_changed_revision(self.changed, self.grant_revision)
+    }
+}
+
+/// Una modifica che ha cambiato qualcosa fa avanzare la revisione del
+/// registro: è la regola comune alle risposte di revoca, grant e nome.
+fn check_changed_revision(changed: bool, grant_revision: u64) -> Result<(), ValidationError> {
+    if changed && grant_revision == 0 {
+        return Err(ValidationError::invalid(
+            "grantRevision",
+            "a change that was applied advances the revision",
+        ));
+    }
+    Ok(())
 }
 
 /// Richiesta dell'elenco locale dei progetti consentiti, con il daemon in
@@ -1520,9 +1872,9 @@ fn validate_display_name(field: &str, name: &str) -> Result<(), ValidationError>
     Ok(())
 }
 
-/// Destinazione di un grant: `hub`, `project:<id>` o `session:<id>`.
-fn validate_destination(destination: &str) -> Result<(), ValidationError> {
-    const FIELD: &str = "controllers.destinations";
+/// Destinazione di un grant: `hub`, `project:<id>` o `session:<id>`, col
+/// nome del campo che la contiene.
+fn validate_destination(field: &str, destination: &str) -> Result<(), ValidationError> {
     if destination == "hub" {
         return Ok(());
     }
@@ -1530,9 +1882,9 @@ fn validate_destination(destination: &str) -> Result<(), ValidationError> {
         .strip_prefix("project:")
         .or_else(|| destination.strip_prefix("session:"))
         .ok_or_else(|| {
-            ValidationError::invalid(FIELD, "must be hub, project:<id> or session:<id>")
+            ValidationError::invalid(field, "must be hub, project:<id> or session:<id>")
         })?;
-    limits::validate_identifier(FIELD, id)
+    limits::validate_identifier(field, id)
 }
 
 /// Vero se `value` è esadecimale minuscolo della lunghezza in caratteri data.

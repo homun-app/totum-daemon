@@ -98,7 +98,9 @@ export function Popover({
   const detail = hub
     ? waitingDetail(WAITING_STATES.map((state) => ({ state, count: countByState(hub.sessions, state) })), t)
     : "";
-  const phones = controllers?.filter((entry) => entry.state === "active") ?? [];
+  // Una voce in attesa del telefono (AD-070) non è un telefono attivo: si
+  // mostra con la sua attesa, senza permessi.
+  const phones = controllers?.filter((entry) => entry.state !== "revoked") ?? [];
   // Durante un avvio o un arresto il corpo aspetta l'esito; senza un dato dal
   // processo non si mostra né lo stato vuoto né i dati.
   const empty = view !== null && running === null && view.state !== "starting" && view.state !== "stopping";
@@ -169,7 +171,11 @@ export function Popover({
                     <div className="list__text">
                       <div className="list__name">{phone.name}</div>
                       <div className="list__note">
-                        {phone.localTest ? t("phones.localTest") : shortPermissions(phone, t)}
+                        {phone.localTest
+                          ? t("phones.localTest")
+                          : phone.state === "pending"
+                            ? t("phones.status.pending")
+                            : shortPermissions(phone, t)}
                       </div>
                     </div>
                   </li>

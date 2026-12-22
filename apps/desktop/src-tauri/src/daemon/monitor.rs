@@ -1,6 +1,7 @@
 //! Osservazione del daemon e azioni su di esso: la vista condivisa fra le
 //! finestre, il thread che la tiene aggiornata e i flussi di avvio, arresto,
-//! riavvio, elenco e revoca.
+//! riavvio, elenco e revoca. Da AD-071 anche i permessi e il nome di un
+//! telefono, cambiati a caldo dal thread dell'hub: il daemon non si ferma mai.
 //!
 //! L'applicazione non contiene il daemon: lo guarda dal canale amministrativo
 //! e lo governa con i messaggi di D14 e D15. La vista vive in un solo posto —
@@ -19,14 +20,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use totum_contract::{
-    AddProject, AdminMessage, ListControllers, ListLocalProjects, RemoveProject, RevokeController,
+    AddProject, AdminMessage, GrantSet, ListControllers, ListLocalProjects, RemoveProject,
+    RenameController, RevokeController, SetControllerGrants,
 };
 
 use super::channel::{self, Presence, launch};
 use super::error::{self, DaemonError};
 use super::view::{
-    ControllerListView, ControllerRevokedView, DaemonView, ErrorKind, LocalProjectsView,
-    ProjectChangedView, reconcile,
+    ControllerChangedView, ControllerListView, ControllerRevokedView, DaemonView, ErrorKind,
+    LocalProjectsView, ProjectChangedView, reconcile,
 };
 
 /// Quanto passa fra due osservazioni del thread.
@@ -299,6 +301,9 @@ pub fn start_with(monitor: &Monitor, binary: &Binary) -> Result<DaemonView, Daem
 pub fn stop(monitor: &Monitor) -> Result<DaemonView, DaemonError> {
     monitor.publish(DaemonView::Stopping);
     let outcome = shutdown(STOP_TIMEOUT);
+    if outcome.is_ok() {
+        super::offline::await_released();
+    }
     let settled = monitor.settle();
     outcome.map(|_| settled)
 }
@@ -331,6 +336,44 @@ pub fn revoke(controller_id: &str) -> Result<ControllerRevokedView, DaemonError>
     }))
     .map_err(DaemonError::Admin)?;
     error::revoked_view(reply)
+}
+
+/// Cambia i permessi di un telefono con il daemon in esecuzione (AD-071):
+/// l'intero insieme dei grant è riscritto — è ciò che `totum controllers
+/// grants` scrive a daemon fermo — dal thread dell'hub, che lo applica subito.
+/// La conferma esplicita che un ampliamento richiede è già stata data
+/// dall'utente nel foglio. Il daemon non si ferma: se l'hub non riesce ad
+/// applicare ciò che il registro ha accettato, il telefono è scollegato e
+/// l'errore lo dice — mai un successo con l'hub che la pensa diversamente.
+pub fn set_permissions(
+    controller_id: &str,
+    grants: &GrantSet,
+) -> Result<ControllerChangedView, DaemonError> {
+    let reply = channel::admin_exchange(AdminMessage::SetControllerGrants(SetControllerGrants {
+        controller_id: controller_id.to_owned(),
+        grants: grants.clone(),
+        confirmed: true,
+    }))
+    .map_err(DaemonError::Admin)?;
+    error::controller_reply(reply, |reply| match reply {
+        AdminMessage::ControllerGrantsSet(applied) => Some(ControllerChangedView::from(&applied)),
+        _ => None,
+    })
+}
+
+/// Cambia il nome di un telefono con il daemon in esecuzione (AD-071), come
+/// `totum controllers rename` a daemon fermo: `changed` è falso se era già
+/// quello.
+pub fn rename(controller_id: &str, name: &str) -> Result<ControllerChangedView, DaemonError> {
+    let reply = channel::admin_exchange(AdminMessage::RenameController(RenameController {
+        controller_id: controller_id.to_owned(),
+        name: name.to_owned(),
+    }))
+    .map_err(DaemonError::Admin)?;
+    error::controller_reply(reply, |reply| match reply {
+        AdminMessage::ControllerRenamed(renamed) => Some(ControllerChangedView::from(&renamed)),
+        _ => None,
+    })
 }
 
 /// Elenco locale dei progetti consentiti dal daemon in esecuzione (N7): lo

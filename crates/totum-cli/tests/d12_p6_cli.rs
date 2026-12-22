@@ -198,6 +198,7 @@ fn serve(listener: UnixListener, opened: PairingOpened, check: String) {
                         expires_at_ms: Some(opened.expires_at_ms),
                         pending: None,
                         reason: None,
+                        conflict: None,
                     }
                 } else {
                     PairingStatusReport {
@@ -211,6 +212,7 @@ fn serve(listener: UnixListener, opened: PairingOpened, check: String) {
                             controller_id: hex(0x3c, 32),
                         }),
                         reason: None,
+                        conflict: None,
                     }
                 };
                 respond(

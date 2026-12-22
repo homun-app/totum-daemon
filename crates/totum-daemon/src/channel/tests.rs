@@ -945,6 +945,7 @@ fn confirmed_record(controller: &Controller) -> Record {
                 nonce: "cc".repeat(pairing::OUTCOME_NONCE_BYTES),
                 mac: "dd".repeat(pairing::OUTCOME_MAC_BYTES),
             },
+            crate::controller_registry::ControllerGrants::none(),
         )
         .expect("commit");
     record.confirm().expect("conferma");
@@ -982,7 +983,8 @@ fn the_first_delivery_persists_the_credential_before_the_welcome() {
     );
     let shared = shared_root(&hub);
 
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"));
     assert_eq!(prepared.controller(), controller_id());
     assert_eq!(prepared.relay_credential().len(), 64);
     assert!(
@@ -1015,6 +1017,7 @@ fn the_first_delivery_persists_the_credential_before_the_welcome() {
         acceptance,
         Acceptance::Recorded {
             first_contact: true,
+            activated: false,
             pairing_closed: false,
         }
     );
@@ -1025,7 +1028,7 @@ fn the_first_delivery_persists_the_credential_before_the_welcome() {
         prepared.relay_credential()
     );
 
-    let repeated = ready(contact::prepare(&shared, Some(controller.spki)).expect("ripetizione"));
+    let repeated = ready(contact::prepare(&shared, Some(controller.spki), 0).expect("ripetizione"));
     assert_eq!(repeated.relay_credential(), prepared.relay_credential());
     assert!(!repeated.first_delivery());
     let welcome = parsed_frame(&contact::welcome_document(&repeated));
@@ -1053,7 +1056,7 @@ fn a_crash_before_the_credential_is_persisted_sends_nothing() {
 
     fs::set_permissions(root_path(&hub), fs::Permissions::from_mode(0o500))
         .expect("radice di sola lettura");
-    let failed = contact::prepare(&shared, Some(controller.spki));
+    let failed = contact::prepare(&shared, Some(controller.spki), 0);
     fs::set_permissions(root_path(&hub), fs::Permissions::from_mode(0o700))
         .expect("radice ripristinata");
     assert!(
@@ -1066,7 +1069,7 @@ fn a_crash_before_the_credential_is_persisted_sends_nothing() {
         "nessuna credenziale è stata persistita"
     );
 
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("riprova"));
+    let prepared = ready(contact::prepare(&shared, Some(controller.spki), 0).expect("riprova"));
     assert_eq!(prepared.relay_credential().len(), 64);
     assert!(prepared.first_delivery());
     assert_eq!(
@@ -1089,14 +1092,14 @@ fn a_restart_after_persisting_reuses_the_same_credential() {
     );
     let credential = {
         let shared = shared_root(&hub);
-        ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"))
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"))
             .relay_credential()
             .to_owned()
     };
 
     let restarted = shared_root(&hub);
     let prepared =
-        ready(contact::prepare(&restarted, Some(controller.spki)).expect("dopo il riavvio"));
+        ready(contact::prepare(&restarted, Some(controller.spki), 0).expect("dopo il riavvio"));
     assert_eq!(prepared.relay_credential(), credential);
     assert!(prepared.first_delivery());
     assert_eq!(
@@ -1121,12 +1124,12 @@ fn a_reconnect_before_the_ack_repeats_the_same_delivery() {
     pairing::save(shared.verified_root(), &confirmed_record(&controller))
         .expect("record di pairing");
 
-    let first = ready(contact::prepare(&shared, Some(controller.spki)).expect("prima"));
+    let first = ready(contact::prepare(&shared, Some(controller.spki), 0).expect("prima"));
     let first_document = contact::welcome_document(&first);
     drop(shared);
 
     let restarted = shared_root(&hub);
-    let second = ready(contact::prepare(&restarted, Some(controller.spki)).expect("seconda"));
+    let second = ready(contact::prepare(&restarted, Some(controller.spki), 0).expect("seconda"));
     assert_eq!(contact::welcome_document(&second), first_document);
 
     let acceptance = contact::accept(&restarted, &second, 7_000).expect("riscontro");
@@ -1134,6 +1137,7 @@ fn a_reconnect_before_the_ack_repeats_the_same_delivery() {
         acceptance,
         Acceptance::Recorded {
             first_contact: true,
+            activated: false,
             pairing_closed: true,
         }
     );
@@ -1148,6 +1152,7 @@ fn a_reconnect_before_the_ack_repeats_the_same_delivery() {
         repeated,
         Acceptance::Recorded {
             first_contact: false,
+            activated: false,
             pairing_closed: false,
         },
         "un riscontro ripetuto non riscrive nulla"
@@ -1171,7 +1176,8 @@ fn a_delivered_first_contact_is_never_overwritten() {
     );
     let shared = shared_root(&hub);
 
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"));
     contact::accept(&shared, &prepared, 5_000).expect("primo riscontro");
     contact::accept(&shared, &prepared, 6_000).expect("secondo riscontro");
     assert_eq!(
@@ -1179,7 +1185,7 @@ fn a_delivered_first_contact_is_never_overwritten() {
         5_000
     );
 
-    let next = ready(contact::prepare(&shared, Some(controller.spki)).expect("ripetizione"));
+    let next = ready(contact::prepare(&shared, Some(controller.spki), 0).expect("ripetizione"));
     assert!(!next.first_delivery());
 }
 
@@ -1199,12 +1205,14 @@ fn the_pairing_record_closes_only_for_its_controller() {
     pairing::save(shared.verified_root(), &confirmed_record(&other))
         .expect("record di un altro controller");
 
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"));
     let acceptance = contact::accept(&shared, &prepared, 3_000).expect("riscontro");
     assert_eq!(
         acceptance,
         Acceptance::Recorded {
             first_contact: true,
+            activated: false,
             pairing_closed: false,
         }
     );
@@ -1224,12 +1232,14 @@ fn the_pairing_record_closes_only_for_its_controller() {
     let shared = shared_root(&matching);
     pairing::save(shared.verified_root(), &confirmed_record(&controller))
         .expect("record del controller");
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"));
     let acceptance = contact::accept(&shared, &prepared, 4_000).expect("riscontro");
     assert_eq!(
         acceptance,
         Acceptance::Recorded {
             first_contact: true,
+            activated: false,
             pairing_closed: true,
         }
     );
@@ -1256,7 +1266,7 @@ fn two_simultaneous_first_connections_share_one_credential() {
         let barrier = Arc::clone(&barrier);
         workers.push(std::thread::spawn(move || {
             barrier.wait();
-            contact::prepare(&shared, Some(spki))
+            contact::prepare(&shared, Some(spki), 0)
         }));
     }
     let mut prepared = Vec::new();
@@ -1279,6 +1289,7 @@ fn two_simultaneous_first_connections_share_one_credential() {
         first,
         Acceptance::Recorded {
             first_contact: true,
+            activated: false,
             pairing_closed: false,
         }
     );
@@ -1286,6 +1297,7 @@ fn two_simultaneous_first_connections_share_one_credential() {
         second,
         Acceptance::Recorded {
             first_contact: false,
+            activated: false,
             pairing_closed: false,
         }
     );
@@ -1308,7 +1320,8 @@ fn a_revoked_controller_is_refused_before_and_after_the_welcome() {
         &registry_document(&controller, "active", ""),
     );
     let shared = shared_root(&hub);
-    let prepared = ready(contact::prepare(&shared, Some(controller.spki)).expect("preparazione"));
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"));
 
     write_root_document(
         &hub,
@@ -1321,7 +1334,7 @@ fn a_revoked_controller_is_refused_before_and_after_the_welcome() {
     );
 
     assert!(matches!(
-        contact::prepare(&shared, Some(controller.spki)).expect("preparazione"),
+        contact::prepare(&shared, Some(controller.spki), 0).expect("preparazione"),
         Lookup::Revoked { .. }
     ));
     assert_eq!(
@@ -1377,7 +1390,8 @@ fn the_delivery_over_tls_keeps_the_credential_out_of_the_recorded_bytes() {
     assert_eq!(
         outcome,
         ContactOutcome::Delivered {
-            first_delivery: true
+            first_delivery: true,
+            activated: false
         }
     );
     let registry = registry_value(&hub);
@@ -1899,7 +1913,7 @@ fn p4_the_snapshot_and_the_request_delivery_cross_the_channel() {
             P4_HUB_GRANTS,
         )],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared.clone(), sink);
     let (ready_tx, ready_rx) = channel::<()>();
     let request = raised_request("req.one", None);
@@ -1966,7 +1980,7 @@ fn p4_tb05_two_controllers_share_one_request_and_the_first_decision_wins() {
             (bob_id.as_str(), "Tablet", &bob, "active", P4_HUB_GRANTS),
         ],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound_a, worker_a) = spawn_connection(&hub, shared.clone(), sink.clone());
     let (bound_b, worker_b) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
@@ -2052,7 +2066,7 @@ fn confirmation_round(
             P4_HUB_GRANTS,
         )],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
     let request = raised_request("req.one", reported);
@@ -2141,7 +2155,7 @@ fn p4_tb24_a_grant_reduction_resyncs_without_closing_the_connection() {
             P4_HUB_GRANTS,
         )],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
 
@@ -2230,7 +2244,7 @@ fn p4_a_revocation_during_the_connection_writes_only_the_error() {
             P4_HUB_GRANTS,
         )],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared, sink);
     let (ready_tx, ready_rx) = channel::<()>();
 
@@ -2308,6 +2322,126 @@ fn p4_an_unknown_key_is_closed_without_bytes() {
     assert_eq!(
         worker.join().expect("thread").expect("connessione"),
         SurfaceOutcome::Unknown
+    );
+}
+
+/// AD-071, revisione di sicurezza: i grant che l'hub applica a `Attach` e a
+/// `Grants` sono quelli del registro quando il thread dell'hub serve la
+/// richiesta, non quelli che il thread della connessione ha letto prima. Un
+/// cambio scritto dall'amministrazione fra le due letture — in coda c'è una
+/// richiesta con i grant vecchi — non viene annullato: lo stream che segue
+/// è quello dei grant nuovi, e una voce non più attiva chiude la connessione.
+#[test]
+fn ad071_the_grants_of_a_queued_attach_are_those_of_the_registry_now() {
+    let hub = Hub::new("ad071-attach");
+    let alice = controller_certificate();
+    let alice_id = "aa".repeat(16);
+    let (mut core, _peer, shared, sink, receiver) = p4_fixture(
+        &hub,
+        &[(
+            alice_id.as_str(),
+            "Telefono",
+            &alice,
+            "active",
+            P4_HUB_GRANTS,
+        )],
+    );
+    let mut broker = Broker::new(shared.clone());
+    let (bound, worker) = spawn_connection(&hub, shared.clone(), sink.clone());
+    let (bound_revoked, worker_revoked) = spawn_connection(&hub, shared, sink);
+
+    std::thread::scope(|scope| {
+        // 1. La connessione ha letto `hub` e ha messo in coda l'`Attach`; la
+        //    riduzione è scritta nel registro prima che l'hub lo serva.
+        let client = scope.spawn(|| {
+            let mut stream = connect(bound, &hub, &alice);
+            contact_client(&mut stream);
+            open_snapshot(&mut stream, "totum.ad071.open.stale")
+        });
+        let attach = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Attach in coda");
+        rewrite_root_document(
+            &hub,
+            "controllers.json",
+            &registry_entries(&[(
+                alice_id.as_str(),
+                "Telefono",
+                &alice,
+                "active",
+                P4_NO_GRANTS,
+            )]),
+        );
+        broker
+            .serve(&mut core, attach, Instant::now())
+            .expect("Attach servito");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "tempo esaurito");
+            p4_step(&mut broker, &mut core, &receiver);
+        }
+        let events = client.join().expect("client");
+        assert!(
+            events.is_empty(),
+            "i grant applicati sono quelli del registro: nessuna destinazione, snapshot vuoto: {events:?}"
+        );
+    });
+    assert_eq!(
+        worker.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
+    );
+
+    // 2. Una voce revocata prima che l'hub serva l'`Attach`: la connessione
+    //    si chiude senza uno stream, qualunque grant portasse la richiesta.
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut stream = connect(bound_revoked, &hub, &alice);
+            contact_client(&mut stream);
+            let message = Message {
+                envelope: Envelope::new(
+                    ApiSurface::Controller,
+                    ADMIN_SURFACE_VERSION,
+                    MessageId::new("totum.ad071.open.revoked").expect("identificativo"),
+                    MessageType::StreamOpen,
+                ),
+                body: Body::Controller(ControllerMessage::StreamOpen(StreamOpen { cursor: None })),
+            };
+            send_message(&mut stream, &message);
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            rest
+        });
+        let attach = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Attach in coda");
+        rewrite_root_document(
+            &hub,
+            "controllers.json",
+            &registry_entries(&[(
+                alice_id.as_str(),
+                "Telefono",
+                &alice,
+                "revoked",
+                P4_HUB_GRANTS,
+            )]),
+        );
+        broker
+            .serve(&mut core, attach, Instant::now())
+            .expect("Attach servito");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "tempo esaurito");
+            p4_step(&mut broker, &mut core, &receiver);
+        }
+        let rest = client.join().expect("client");
+        assert!(
+            rest.is_empty(),
+            "nessuno stream per una voce revocata: {rest:?}"
+        );
+    });
+    assert_eq!(
+        worker_revoked.join().expect("thread").expect("connessione"),
+        SurfaceOutcome::Closed
     );
 }
 
@@ -2702,7 +2836,7 @@ fn n3_a_controller_with_the_action_starts_a_session_and_sees_it_live() {
             N3_GRANTS_START,
         )],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared.clone(), sink.clone());
     let (bound_again, worker_again) = spawn_connection(&hub, shared, sink);
 
@@ -2794,7 +2928,7 @@ fn n3_a_controller_without_the_action_is_refused_and_sees_an_empty_list() {
         &hub,
         &[(bob_id.as_str(), "Tablet", &bob, "active", P4_HUB_GRANTS)],
     );
-    let mut broker = Broker::new();
+    let mut broker = Broker::new(shared.clone());
     let (bound, worker) = spawn_connection(&hub, shared, sink);
 
     std::thread::scope(|scope| {
@@ -2887,4 +3021,89 @@ fn n3_a_start_or_a_list_before_the_stream_closes_the_connection() {
             "{what}: esito inatteso"
         );
     }
+}
+
+/// Il registro nello schema 5 con una voce `pending` del controller di prova,
+/// che scade all'istante dato (AD-070).
+fn pending_document(controller: &Controller, pending_expires_at_ms: u64) -> Vec<u8> {
+    format!(
+        "{{\"schemaVersion\":5,\"grantRevision\":0,\"controllers\":[{{\"id\":\"{}\",\"name\":\"Telefono\",\"state\":\"pending\",\"revision\":0,\"grants\":{{\"maxClass\":\"high\",\"destinations\":[{{\"kind\":\"hub\"}}],\"kinds\":[\"approval\",\"input\"]}},\"publicKey\":\"{}\",\"pendingExpiresAtMs\":{pending_expires_at_ms}}}]}}\n",
+        controller_id(),
+        hex(&controller.spki)
+    )
+    .into_bytes()
+}
+
+/// AD-070: una voce `pending` — nata dal pairing, in attesa del telefono — è
+/// riconosciuta dal canale, riceve la consegna con i suoi grant e si attiva al
+/// riscontro: dopo l'`ackOk` il registro la dice `active`, col primo contatto e
+/// senza più la scadenza. La scadenza non è passata: `pending` è ancora in
+/// tempo.
+#[test]
+fn a_pending_entry_is_activated_by_its_first_contact() {
+    let hub = Hub::new("pending");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &pending_document(&controller, 10_000),
+    );
+    let shared = shared_root(&hub);
+
+    let prepared =
+        ready(contact::prepare(&shared, Some(controller.spki), 9_000).expect("preparazione"));
+    assert!(prepared.first_delivery());
+    let welcome = parsed_frame(&contact::welcome_document(&prepared));
+    assert_eq!(welcome["grants"]["destinations"][0]["kind"], "hub");
+
+    let acceptance = contact::accept(&shared, &prepared, 9_500).expect("riscontro");
+    assert_eq!(
+        acceptance,
+        Acceptance::Recorded {
+            first_contact: true,
+            activated: true,
+            pairing_closed: false,
+        }
+    );
+    let registry = registry_value(&hub);
+    assert_eq!(registry["schemaVersion"], 5);
+    assert_eq!(registry["controllers"][0]["state"], "active");
+    assert_eq!(registry["controllers"][0]["firstContact"], 9_500);
+    assert!(registry["controllers"][0]["pendingExpiresAtMs"].is_null());
+    // Il secondo contatto non attiva più nulla.
+    let repeated =
+        ready(contact::prepare(&shared, Some(controller.spki), 9_600).expect("ripetizione"));
+    assert!(!repeated.first_delivery());
+    assert_eq!(
+        contact::accept(&shared, &repeated, 9_700).expect("riscontro"),
+        Acceptance::Recorded {
+            first_contact: false,
+            activated: false,
+            pairing_closed: false,
+        }
+    );
+}
+
+/// AD-070: una `pending` la cui scadenza è passata riceve il solo `appError
+/// revoked`, come una revocata, e non si attiva più — finché la pulizia del
+/// residente non la revoca sul registro.
+#[test]
+fn a_pending_entry_past_its_expiry_is_refused_as_revoked() {
+    let hub = Hub::new("pending-expired");
+    let controller = controller_certificate();
+    write_root_document(
+        &hub,
+        "controllers.json",
+        &pending_document(&controller, 10_000),
+    );
+    let shared = shared_root(&hub);
+
+    assert!(matches!(
+        contact::prepare(&shared, Some(controller.spki), 10_000).expect("preparazione"),
+        Lookup::Revoked { .. }
+    ));
+    assert!(matches!(
+        contact::prepare(&shared, Some(controller.spki), 9_999).expect("preparazione"),
+        Lookup::Ready(_)
+    ));
 }

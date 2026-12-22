@@ -1132,12 +1132,15 @@ fn journal_write_failed(log: Option<&EventLog>, error: &HubError) {
 struct PairingWorker {
     jobs: mpsc::Receiver<endpoint::Job>,
     shared: SharedRoot,
+    /// Il log del processo (D16): la revoca di una `pending` sostituita da
+    /// una cerimonia nuova vi è scritta (AD-070).
+    log: Option<EventLog>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl PairingWorker {
-    fn new(jobs: mpsc::Receiver<endpoint::Job>, shared: SharedRoot) -> Self {
-        Self { jobs, shared }
+    fn new(jobs: mpsc::Receiver<endpoint::Job>, shared: SharedRoot, log: Option<EventLog>) -> Self {
+        Self { jobs, shared, log }
     }
 
     /// Serve i lavori già in coda; vero se ne ha servito almeno uno.
@@ -1153,6 +1156,7 @@ impl PairingWorker {
                     mut record,
                     session,
                     description,
+                    grants,
                     reply,
                 } => {
                     let result = crate::pairing::commit::run(
@@ -1161,21 +1165,25 @@ impl PairingWorker {
                         now_unix_ms(),
                         &session,
                         &description,
+                        &grants,
                         hub.journal_mut(),
+                        self.log.as_ref(),
                     )
                     .map(|committed| (committed, *record))
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| endpoint::JobFailure::of(&error));
                     let _ = reply.send(result);
                 }
                 endpoint::Job::Reconcile { mut record, reply } => {
                     let result = match crate::pairing::commit::reconcile(
                         &self.shared,
                         &mut record,
+                        now_unix_ms(),
                         hub.journal_mut(),
+                        self.log.as_ref(),
                     ) {
                         Ok(Some(committed)) => Ok((committed, *record)),
-                        Ok(None) => Err("il record non è più in commit".to_owned()),
-                        Err(error) => Err(error.to_string()),
+                        Ok(None) => Err("il record non è più in commit".to_owned().into()),
+                        Err(error) => Err(endpoint::JobFailure::of(&error)),
                     };
                     let _ = reply.send(result);
                 }
@@ -1184,6 +1192,11 @@ impl PairingWorker {
     }
 }
 
+/// Ogni quanto il residente revoca le associazioni in attesa scadute
+/// (AD-070): la lettura del registro è senza lock e una voce scaduta non ha
+/// fretta — il canale la rifiuta comunque come una revocata.
+pub const PENDING_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Lavori dell'amministrazione dei controller serviti dal thread dell'hub
 /// (D14): la revoca scrive il registro e pubblica l'evento nel journal, che ha
 /// un solo proprietario (AD-029). Dal D16 (AD-058) una revoca che ha cambiato
@@ -1191,12 +1204,17 @@ impl PairingWorker {
 /// stesso thread serve le modifiche all'elenco dei progetti consentiti, con
 /// le stesse funzioni della libreria di `totum projects`: l'hub prende in
 /// carico l'elenco com'è rimasto scritto, e la traccia `admin.changed` la
-/// lascia l'amministrazione nel log del processo.
+/// lascia l'amministrazione nel log del processo. Da AD-070 lo stesso giro
+/// revoca le voci `pending` scadute — `controllerChanged` `revoked` nel
+/// journal e `controller.revoked` nel log — e da AD-071 serve il cambio dei
+/// grant e la rinomina di un telefono, applicando i grant all'hub subito.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct ManageWorker {
     jobs: mpsc::Receiver<crate::admin::manage::Job>,
     shared: SharedRoot,
     log: Option<EventLog>,
+    /// Quando è stata l'ultima pulizia delle associazioni in attesa scadute.
+    swept: Option<Instant>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1206,11 +1224,18 @@ impl ManageWorker {
         shared: SharedRoot,
         log: Option<EventLog>,
     ) -> Self {
-        Self { jobs, shared, log }
+        Self {
+            jobs,
+            shared,
+            log,
+            swept: None,
+        }
     }
 
-    /// Serve i lavori già in coda; vero se ne ha servito almeno uno.
-    fn drain(&mut self, hub: &mut Hub) -> bool {
+    /// Serve i lavori già in coda e, ogni [`PENDING_SWEEP_INTERVAL`] — e al
+    /// primo giro, che è l'avvio —, revoca le associazioni in attesa scadute
+    /// (AD-070); vero se ha fatto qualcosa.
+    fn drain(&mut self, hub: &mut Hub, mut broker: Option<&mut surface::Broker>) -> bool {
         let mut served = false;
         while let Ok(job) = self.jobs.try_recv() {
             served = true;
@@ -1271,9 +1296,81 @@ impl ManageWorker {
                     }
                     let _ = reply.send(result);
                 }
+                // AD-071: i permessi sono verificati dall'hub, scritti nel
+                // registro e applicati all'hub senza riavvio. Se l'hub non li
+                // ha applicati, il telefono è dimenticato: la sua connessione
+                // si chiude qui.
+                crate::admin::manage::Job::SetGrants {
+                    controller_id,
+                    grants,
+                    confirmed,
+                    reply,
+                } => {
+                    let outcome = crate::admin::manage::serve_set_grants(
+                        &self.shared,
+                        hub,
+                        &controller_id,
+                        &grants,
+                        confirmed,
+                        self.log.as_ref(),
+                    );
+                    if outcome.forgotten
+                        && let Some(broker) = broker.take()
+                    {
+                        broker.disconnect_controller(hub, &controller_id);
+                    }
+                    let _ = reply.send(outcome.result);
+                }
+                crate::admin::manage::Job::Rename {
+                    controller_id,
+                    name,
+                    reply,
+                } => {
+                    let result = crate::admin::manage::serve_rename(
+                        &self.shared,
+                        &controller_id,
+                        &name,
+                        hub.journal_mut(),
+                        self.log.as_ref(),
+                    );
+                    let _ = reply.send(result);
+                }
             }
         }
+        let now = Instant::now();
+        if self
+            .swept
+            .is_none_or(|last| now.duration_since(last) >= PENDING_SWEEP_INTERVAL)
+        {
+            self.swept = Some(now);
+            self.sweep(hub);
+        }
         served
+    }
+
+    /// Revoca le associazioni in attesa scadute (AD-070): una lettura senza
+    /// lock del registro e, solo se c'è qualcosa da revocare, la revoca vera
+    /// — `controllerChanged` `revoked` nel journal e `controller.revoked` nel
+    /// log del processo. Un errore è segnalato e ritentato al giro successivo:
+    /// una voce scaduta è già rifiutata dal canale come una revocata.
+    fn sweep(&self, hub: &mut Hub) {
+        match administration::Administration::expire_pending(
+            &self.shared,
+            now_unix_ms(),
+            hub.journal_mut(),
+        ) {
+            Ok(revoked) => {
+                if let Some(log) = &self.log {
+                    for id in revoked {
+                        log.record(Event::ControllerRevoked(id));
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "totum-daemon: associazioni in attesa scadute non revocate: {}",
+                error
+            ),
+        }
     }
 }
 
@@ -1317,6 +1414,7 @@ enum First {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Requests {
     fn new(
+        shared: SharedRoot,
         inbox: mpsc::Receiver<controller::Request>,
         surface: Option<mpsc::Receiver<surface::Request>>,
         pairing: Option<PairingWorker>,
@@ -1328,7 +1426,9 @@ impl Requests {
             service: controller::Service::new(controller_registry::LOCAL_TEST_ID),
             connected: true,
             surface_open: surface.is_some(),
-            broker: surface.as_ref().map(|_| surface::Broker::new()),
+            // AD-071: il broker rilegge stato e grant delle voci dal registro
+            // quando serve `Attach` e `Grants`.
+            broker: surface.as_ref().map(|_| surface::Broker::new(shared)),
             surface,
             pairing,
         }
@@ -1340,7 +1440,7 @@ impl Requests {
             None => false,
         };
         if let Some(manage) = &mut self.manage {
-            served |= manage.drain(hub);
+            served |= manage.drain(hub, self.broker.as_mut());
         }
         let mut budget = controller::REQUEST_BATCH;
         let first = self.wait_for_first(wait);
@@ -1777,11 +1877,13 @@ pub fn start(
     // D16: il canale amministrativo legge il log e ne dichiara lo stato.
     startup.admin().pairing().attach_log(log.clone());
     let inbox = Requests::new(
+        startup.shared(),
         requests,
         surface,
         Some(PairingWorker::new(
             pairing_receiver,
             startup.shared().clone(),
+            log.clone(),
         )),
         Some(ManageWorker::new(
             manage_receiver,

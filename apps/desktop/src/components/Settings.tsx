@@ -13,6 +13,8 @@
 // Updates, con la vista del processo degli aggiornamenti. Da DA7e, su macOS in
 // pacchetto, la didascalia dell'interruttore che dice che spegnerlo ferma il
 // daemon, e in Notifiche la riga «Allow notifications» con il permesso vero.
+// Da AD-070 la riga facoltativa «Command line tool»: il collegamento a `totum`
+// nella cartella dell'account, che non serve per usare Totum.
 
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -25,6 +27,7 @@ import type { Channel, UpdateView } from "../updates/types";
 import type {
   Appearance,
   ChannelConfig,
+  CliToolView,
   Language,
   NotificationPreferences,
   ResetOutcome,
@@ -90,6 +93,11 @@ export type SettingsProps = {
   onReset: () => void;
   /** «Uninstall…» (DA6): apre il foglio della disinstallazione. */
   onUninstall: () => void;
+  /** Lo stato del collegamento a `totum` (AD-070); `null` finché non è letto. */
+  cliTool: CliToolView | null;
+  cliToolBusy: boolean;
+  /** «Install…»: crea il collegamento al `totum` del pacchetto. */
+  onInstallCliTool: () => void;
   /** La sezione Updates (DA7d): la vista del processo, `null` prima della
    * prima risposta. */
   update: UpdateView | null;
@@ -130,6 +138,9 @@ export function Settings({
   onRestart,
   onReset,
   onUninstall,
+  cliTool,
+  cliToolBusy,
+  onInstallCliTool,
   uninstall,
   update,
   onUpdateChannel,
@@ -425,6 +436,12 @@ export function Settings({
               </Row>
             </Section>
 
+            <Section id="settings-cli" title={t("settings.cliTool.label")}>
+              <Row label={t("settings.cliTool.title")} note={<CliToolNote cliTool={cliTool} />}>
+                <CliToolControl cliTool={cliTool} busy={cliToolBusy} onInstall={onInstallCliTool} />
+              </Row>
+            </Section>
+
             <Updates
               view={update}
               updates={settings.updates}
@@ -441,4 +458,47 @@ export function Settings({
       </main>
     </Shell>
   );
+}
+
+/** La didascalia della riga dello strumento da riga di comando: facoltativo,
+ * e dove porta il collegamento; un rifiuto dice cosa c'è al suo posto. */
+function CliToolNote({ cliTool }: { cliTool: CliToolView | null }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {t("settings.cliTool.note")}
+      {cliTool?.reason === "noBundle" && <div>{t("settings.cliTool.noBundle")}</div>}
+      {cliTool?.reason === "unsupported" && <div>{t("settings.cliTool.unsupported")}</div>}
+      {cliTool?.reason === "occupied" && cliTool.link !== null && (
+        <div className="setting-row__warning">{t("settings.cliTool.occupied", { link: cliTool.link })}</div>
+      )}
+    </>
+  );
+}
+
+/** Lo stato del collegamento: installato, da installare, o che non si può. */
+function CliToolControl({
+  cliTool,
+  busy,
+  onInstall,
+}: {
+  cliTool: CliToolView | null;
+  busy: boolean;
+  onInstall: () => void;
+}) {
+  const { t } = useTranslation();
+  if (cliTool === null) {
+    return null;
+  }
+  if (cliTool.installed) {
+    return <span className="state state--active">{t("settings.cliTool.installed")}</span>;
+  }
+  if (cliTool.available) {
+    return (
+      <button type="button" className="button button--small" disabled={busy} onClick={onInstall}>
+        {t("settings.cliTool.install")}
+      </button>
+    );
+  }
+  return null;
 }

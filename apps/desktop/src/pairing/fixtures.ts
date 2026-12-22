@@ -1,7 +1,7 @@
 // Fixture della finestra di pairing per le prove: gli stessi documenti che il
 // processo Rust invia alla webview, con dati inventati di prova.
 
-import type { PairingOpenedView, PairingReason, PairingView } from "./types";
+import type { PairingConflict, PairingOpenedView, PairingReason, PairingView } from "./types";
 
 /** Il 18 dicembre 2026, alle 10:00 UTC: l'istante dell'apertura. */
 export const openedAt = Date.UTC(2026, 11, 18, 10);
@@ -50,6 +50,10 @@ export function ended(
   phase: "expired" | "cancelled" | "failed" | "interrupted",
   reason: PairingReason | null = null,
   name: string | null = null,
+  conflict: PairingConflict | null = null,
 ): PairingView {
-  return { state: "ended", phase, reason, name };
+  return { state: "ended", phase, reason, name, conflict };
 }
+
+/** Il telefono già attivo con la stessa chiave (AD-070). */
+export const conflict = { controllerId: "1f2e3d4c5b6a79881f2e3d4c5b6a7988", name: "Fabio's iPhone" };

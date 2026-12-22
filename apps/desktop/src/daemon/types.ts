@@ -52,6 +52,10 @@ export type ErrorKind =
   | "autostartApproval"
   /** DA7e: la firma del pacchetto non è valida per il servizio di accesso. */
   | "agentSignature"
+  /** AD-071: un ampliamento dei permessi senza la conferma esplicita. */
+  | "confirmationRequired"
+  /** Al posto del collegamento a `totum` c'è qualche cosa d'altro. */
+  | "cliToolOccupied"
   | "internal";
 
 export type DaemonView =
@@ -66,6 +70,9 @@ export type DaemonView =
       hub: HubView | null;
       /** `null` quando il rapporto non dichiara il canale. */
       channel: ChannelView | null;
+      /** L'identificativo di build del daemon (AD-072): l'impronta del suo
+       * eseguibile; `null` quando il rapporto non lo dichiara. */
+      buildId: string | null;
     }
   | { state: "error"; kind: ErrorKind; message: string };
 
@@ -114,7 +121,8 @@ export type ControllerAction = "startSession";
 export type ControllerEntry = {
   controllerId: string;
   name: string;
-  state: "active" | "revoked";
+  /** `pending` (AD-070): associato, in attesa del primo contatto del telefono. */
+  state: "active" | "pending" | "revoked";
   maxClass: "low" | "medium" | "high";
   /** `hub`, `project:<id>` oppure `session:<id>`. */
   destinations: string[];
@@ -123,6 +131,9 @@ export type ControllerEntry = {
   actions: ControllerAction[];
   fingerprint: string | null;
   firstContactMs: number | null;
+  /** Quando una voce `pending` viene revocata se il telefono non si presenta;
+   * `null` negli altri stati. */
+  pendingExpiresAtMs: number | null;
   /** Il controller di prova locale: non è un telefono e non si revoca qui. */
   localTest: boolean;
 };
@@ -138,6 +149,10 @@ export type ControllerRevoked = {
   changed: boolean;
   grantRevision: number;
 };
+
+/** L'esito di un cambiamento a caldo (AD-071): i permessi o il nome di un
+ * telefono. `changed` è falso se erano già quelli. */
+export type ControllerChanged = ControllerRevoked;
 
 /** Errore tipizzato di un comando: l'etichetta viene da `kind` — per un
  * rifiuto del pairing dal suo `reason` — e il messaggio è un dettaglio tecnico. */

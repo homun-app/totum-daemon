@@ -14,9 +14,14 @@
 //! - [`offline`]: le modifiche che richiedono il daemon fermo (DA4) — canale
 //!   del controller, azzeramento dell'identità e voci di `adapters.json`
 //!   (DA4b) —, le letture senza lock e, da DA6, i telefoni associati letti dal
-//!   registro e la loro revoca a daemon fermo; da N6 anche le azioni concesse a
-//!   un telefono;
-//! - [`error`]: gli errori tipizzati dei comandi.
+//!   registro e la loro revoca a daemon fermo;
+//! - [`error`]: gli errori tipizzati dei comandi;
+//! - [`build`]: l'identificativo di build del daemon (AD-072), confrontato con
+//!   quello del `totum-daemon` del pacchetto: diverso, il daemon riparte dal
+//!   pacchetto — mai durante una cerimonia di pairing.
+//!
+//! Da AD-071 i permessi e il nome di un telefono si cambiano a caldo, col
+//! daemon acceso ([`set_permissions`], [`rename`]): mai fermandolo.
 //!
 //! Gli agenti che l'applicazione collega — Claude Code e ZCode — sono in
 //! [`super::agents`], che usa le funzioni di [`offline`] per le voci; la pagina
@@ -24,6 +29,7 @@
 //! diagnostica e la disinstallazione (DA6) sono in [`super::diagnostics`] e
 //! [`super::uninstall`].
 
+pub(crate) mod build;
 pub(crate) mod channel;
 pub(crate) mod error;
 mod monitor;
@@ -33,24 +39,24 @@ mod view;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub use build::{Check as BuildCheck, Decision as BuildDecision, RECHECK as BUILD_RECHECK, decide};
 pub use channel::Presence;
 pub use error::{CommandError, DaemonError, Step};
 pub use monitor::{
     Binary, Monitor, OnChange, POLL, START_TIMEOUT, STOP_TIMEOUT, ShutdownOutcome, add_project,
-    list_controllers, list_projects, presence, remove_project, restart, revoke, shutdown, start,
-    start_with, stop,
+    list_controllers, list_projects, presence, remove_project, rename, restart, revoke,
+    set_permissions, shutdown, start, start_with, stop,
 };
 pub(crate) use offline::LOCK_PATIENCE;
 pub use offline::{
     ChannelConfigView, ResetView, adapters_config, channel_config, disable_adapter, enable_adapter,
-    open_state_root, paired_phones, reset_identity, revoke_stopped, set_channel,
-    set_controller_action, state_root,
+    open_state_root, paired_phones, reset_identity, revoke_stopped, set_channel, state_root,
 };
 pub use view::{
-    AdapterState, AdapterView, ChannelView, ControllerEntry, ControllerListView,
-    ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState, HubView, IdentityView,
-    LocalProjectView, LocalProjectsView, ProjectChangedView, SessionCountsView,
-    SessionStateCountView, phase, waiting,
+    AdapterState, AdapterView, ChannelView, ControllerChangedView, ControllerEntry,
+    ControllerListView, ControllerRevokedView, ControllerState, DaemonView, ErrorKind, HubState,
+    HubView, IdentityView, LocalProjectView, LocalProjectsView, ProjectChangedView,
+    SessionCountsView, SessionStateCountView, phase, waiting,
 };
 
 /// Variabile che, in sviluppo, punta al binario del daemon da avviare.

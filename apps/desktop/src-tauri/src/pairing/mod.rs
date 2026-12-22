@@ -11,10 +11,17 @@
 //! - `watch`: il thread di osservazione e l'evento `pairing-status`;
 //! - `window`: la finestra `pairing` dell'applicazione.
 //!
-//! L'applicazione non annulla una finestra: la superficie A non ha un messaggio
-//! di annullamento e la finestra del daemon scade da sola. Chiudere la finestra
-//! dell'applicazione durante l'ascolto la lascia vivere; durante la conferma
-//! equivale a «Decline».
+//! Chiudere la finestra dell'applicazione durante l'ascolto la lascia vivere
+//! fino alla scadenza; durante la conferma equivale a «Decline».
+//!
+//! Da AD-070 una finestra aperta non blocca mai: `openPairing` su una finestra
+//! in ascolto restituisce la stessa — stesso codice —, e su una che aspetta la
+//! conferma o è in commit rifiuta con `alreadyOpen`; allora [`Watcher::open`]
+//! riprende quella che questa applicazione segue, e [`Watcher::replace`]
+//! annulla dal computer — `cancelPairing`, che in attesa della conferma vale
+//! «Decline» — la finestra orfana e apre una finestra nuova. Da AD-071 la
+//! conferma porta i permessi con cui l'associazione nasce
+//! ([`crate::permissions`]).
 
 pub mod qr;
 pub(crate) mod view;
@@ -25,13 +32,14 @@ use std::fmt;
 
 use serde::Serialize;
 use totum_contract::surface_a::{
-    PairingDecision, PairingOpened, PairingReason, PairingStatusReport,
+    CancelPairing, PairingDecision, PairingOpened, PairingPhase, PairingReason, PairingStatusReport,
 };
 use totum_contract::{AdminMessage, OpenPairing, PairingConfirm, PairingStatus};
 
 use crate::daemon::DaemonError;
 use crate::daemon::channel;
 use crate::daemon::error::pairing_reply;
+use crate::permissions::PermissionChoice;
 
 pub use view::PairingView;
 pub(crate) use view::grouped;
@@ -130,6 +138,16 @@ impl fmt::Display for PollError {
     }
 }
 
+impl From<PollError> for DaemonError {
+    fn from(error: PollError) -> Self {
+        match error {
+            PollError::Admin(error) => Self::Admin(error),
+            PollError::Refused { reason, detail } => Self::Pairing { reason, detail },
+            PollError::Unexpected { found } => Self::UnexpectedReply { found },
+        }
+    }
+}
+
 impl From<DaemonError> for PollError {
     fn from(error: DaemonError) -> Self {
         match error {
@@ -152,11 +170,18 @@ pub fn open() -> Result<PairingOpened, DaemonError> {
     })
 }
 
-/// Consegna la decisione locale sulla finestra indicata.
-pub fn confirm(pairing_id: &str, accepted: bool) -> Result<PairingDecisionView, DaemonError> {
+/// Consegna la decisione locale sulla finestra indicata, coi permessi con cui
+/// l'associazione nasce (AD-071): un'accettazione porta i grant della scelta,
+/// un rifiuto non ne porta — la scelta è ignorata.
+pub fn confirm(
+    pairing_id: &str,
+    accepted: bool,
+    choice: PermissionChoice,
+) -> Result<PairingDecisionView, DaemonError> {
     let reply = channel::pairing_exchange(AdminMessage::PairingConfirm(PairingConfirm {
         pairing_id: pairing_id.to_owned(),
         accepted,
+        grants: accepted.then(|| choice.grants()),
     }))
     .map_err(DaemonError::Admin)?;
     pairing_reply(reply, |reply| match reply {
@@ -182,12 +207,33 @@ pub fn status() -> Result<PairingStatusReport, PollError> {
     )
 }
 
+/// Vero se un rapporto dichiara una finestra viva: in ascolto, in attesa della
+/// conferma o in commit. È ciò che l'identificativo di build (AD-072) guarda
+/// prima di fermare il daemon: una cerimonia in corso non si interrompe.
+pub fn window_alive(report: &PairingStatusReport) -> bool {
+    matches!(
+        report.phase,
+        PairingPhase::Listening | PairingPhase::AwaitingConfirmation | PairingPhase::Committing
+    )
+}
+
+/// Annulla dal computer la finestra corrente (AD-070, `cancelPairing`) e
+/// restituisce il rapporto dopo l'annullamento: in ascolto chiude le porte e
+/// annulla il record, in attesa della conferma vale «Decline» e il telefono
+/// riceve `cancelled`, in commit non può nulla.
+pub fn cancel() -> Result<PairingStatusReport, PollError> {
+    status_reply(
+        channel::pairing_exchange(AdminMessage::CancelPairing(CancelPairing {}))
+            .map_err(PollError::from)?,
+    )
+}
+
 /// Rifiuta l'associazione in attesa, come fa «Decline»: serve a chiudere la
 /// finestra dell'applicazione mentre un telefono aspetta. È un tentativo senza
 /// chiamante — la finestra è già chiusa — quindi l'esito va soltanto sullo
 /// standard error.
 pub fn decline(pairing_id: &str) {
-    match confirm(pairing_id, false) {
+    match confirm(pairing_id, false, PermissionChoice::NONE) {
         Ok(decision) if decision.accepted => {
             eprintln!("totum-desktop: il rifiuto di {pairing_id} è stato accettato");
         }
@@ -299,6 +345,7 @@ mod tests {
             expires_at_ms: Some(1_765_450_000_000),
             pending: None,
             reason: None,
+            conflict: None,
         };
         assert_eq!(
             status_reply(AdminMessage::PairingStatusReport(report.clone())).expect("rapporto"),

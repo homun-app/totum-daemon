@@ -36,6 +36,7 @@ export const running = (sessions: SessionCounts = noSessions): RunningView => ({
   identity: { state: "present", fingerprint: "0011223344556677" },
   hub: hub(sessions),
   channel: { state: "listening", port: 7777 },
+  buildId: null,
 });
 
 export const activePhone: ControllerEntry = {
@@ -49,6 +50,27 @@ export const activePhone: ControllerEntry = {
   actions: [],
   fingerprint: "a41c9e0733d2f810",
   firstContactMs: Date.UTC(2026, 11, 12, 12),
+  pendingExpiresAtMs: null,
+  localTest: false,
+};
+
+/** Un telefono con i permessi predefiniti del foglio di pairing (AD-071). */
+export const fullPhone: ControllerEntry = { ...activePhone, maxClass: "high", actions: ["startSession"] };
+
+/** Una voce in attesa del telefono (AD-070): associata al commit della
+ * cerimonia, non ancora presentatasi al canale. */
+export const pendingPhone: ControllerEntry = {
+  controllerId: "5b4c3d2e1f00a9b8c7d6e5f4a3b2c1d0",
+  name: "Pixel 8",
+  state: "pending",
+  maxClass: "high",
+  destinations: ["hub"],
+  destinationCount: 1,
+  kinds: ["approval", "input"],
+  actions: ["startSession"],
+  fingerprint: "0123456789abcdef",
+  firstContactMs: null,
+  pendingExpiresAtMs: Date.UTC(2026, 11, 22, 10, 28),
   localTest: false,
 };
 
@@ -63,6 +85,7 @@ export const revokedPhone: ControllerEntry = {
   actions: [],
   fingerprint: "77be0c19a2f45d61",
   firstContactMs: Date.UTC(2026, 11, 3, 12),
+  pendingExpiresAtMs: null,
   localTest: false,
 };
 
@@ -77,5 +100,6 @@ export const localTest: ControllerEntry = {
   actions: [],
   fingerprint: null,
   firstContactMs: null,
+  pendingExpiresAtMs: null,
   localTest: true,
 };

@@ -29,7 +29,11 @@
 //!   (AD-058); dal N7 (AD-059) l'elenco locale dei progetti consentiti si
 //!   legge e si cambia con il daemon acceso — `listLocalProjects` dal thread
 //!   della connessione, `addProject` e `removeProject` dal thread dell'hub
-//!   come la revoca di D14 —;
+//!   come la revoca di D14 —; dal 22 dicembre 2026 `cancelPairing` annulla la finestra di
+//!   pairing dal computer (AD-070) e `setControllerGrants` e `renameController`
+//!   cambiano i permessi e il nome di un telefono con il daemon acceso
+//!   (AD-071), dal thread dell'hub come la revoca; lo `statusReport` porta
+//!   l'identificativo di build del processo (AD-072);
 //! - la lunghezza è validata prima di allocare il corpo: zero e valori oltre
 //!   [`totum_contract::MAX_MESSAGE_BYTES`] sono rifiutati;
 //! - entrambi gli estremi verificano l'account dell'altro: UID del peer su
@@ -127,15 +131,17 @@ pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
+pub use status::{build_id, build_id_of};
 pub use totum_contract::surface_a::{
-    AdapterSummary, AdapterSummaryState, AddProject, ChannelSummary, ControllerError,
-    ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView, ControllerViewState,
-    HubSummary, HubSummaryState, ListControllers, ListLocalProjects, LocalProject,
-    LocalProjectList, LogError, LogErrorCode, LogLevel, LogMinLevel, LogRecord, LogRecords,
-    LogSummary, OpenPairing, PairingConfirm, PairingDecision, PairingError, PairingOpened,
-    PairingPending, PairingPhase, PairingReason, PairingStatus, PairingStatusReport, ProjectAdded,
-    ProjectError, ProjectErrorCode, ProjectRemoved, ReadLog, RemoveProject, RevokeController,
-    SessionCounts, SessionStateCount, ShutdownAccepted,
+    AdapterSummary, AdapterSummaryState, AddProject, CancelPairing, ChannelSummary,
+    ControllerError, ControllerErrorCode, ControllerGrantsSet, ControllerList, ControllerRenamed,
+    ControllerRevoked, ControllerView, ControllerViewState, GrantSet, HubSummary, HubSummaryState,
+    ListControllers, ListLocalProjects, LocalProject, LocalProjectList, LogError, LogErrorCode,
+    LogLevel, LogMinLevel, LogRecord, LogRecords, LogSummary, OpenPairing, PairingConfirm,
+    PairingConflict, PairingDecision, PairingError, PairingOpened, PairingPending, PairingPhase,
+    PairingReason, PairingStatus, PairingStatusReport, ProjectAdded, ProjectError,
+    ProjectErrorCode, ProjectRemoved, ReadLog, RemoveProject, RenameController, RevokeController,
+    SessionCounts, SessionStateCount, SetControllerGrants, ShutdownAccepted,
 };
 pub use totum_contract::{AdminMessage, IdentityState, StatusReport};
 #[cfg(windows)]
@@ -524,8 +530,73 @@ pub(crate) fn respond(
                     expires_at_ms: view.expires_at_ms,
                     pending: view.pending,
                     reason: view.reason,
+                    conflict: view.conflict,
                 }),
             )
+        }
+        // AD-070: la finestra si annulla dal computer; la risposta è il
+        // rapporto dopo l'annullamento.
+        AdminMessage::CancelPairing(_) => {
+            let Some(service) = pairing.service() else {
+                return pairing_error(
+                    &envelope,
+                    PairingReason::Unavailable,
+                    "il processo non serve finestre di pairing",
+                );
+            };
+            let view = service.cancel(now_ms());
+            reply(
+                &envelope,
+                AdminMessage::PairingStatusReport(PairingStatusReport {
+                    phase: view.phase,
+                    pairing_id: view.pairing_id,
+                    expires_at_ms: view.expires_at_ms,
+                    pending: view.pending,
+                    reason: view.reason,
+                    conflict: view.conflict,
+                }),
+            )
+        }
+        // AD-071: i permessi di un telefono, con il daemon acceso. Il
+        // documento diventa il grant del registro e passa al thread dell'hub
+        // come la revoca; la conferma esplicita viaggia nel documento.
+        AdminMessage::SetControllerGrants(request) => {
+            let grants = manage::grants_from_wire(&request.grants);
+            let body = match pairing.manage() {
+                Some(link) => match manage::request_set_grants(
+                    &link,
+                    &request.controller_id,
+                    &grants,
+                    request.confirmed,
+                ) {
+                    Ok(applied) => AdminMessage::ControllerGrantsSet(ControllerGrantsSet {
+                        controller_id: request.controller_id,
+                        changed: applied.changed,
+                        grant_revision: applied.grant_revision,
+                    }),
+                    Err(refusal) => manage::refusal_message(refusal),
+                },
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
+        }
+        // AD-071: il nome di un telefono, con il daemon acceso.
+        AdminMessage::RenameController(request) => {
+            let body = match pairing.manage() {
+                Some(link) => {
+                    match manage::request_rename(&link, &request.controller_id, request.name.trim())
+                    {
+                        Ok(renamed) => AdminMessage::ControllerRenamed(ControllerRenamed {
+                            controller_id: request.controller_id,
+                            changed: renamed.changed,
+                            grant_revision: renamed.grant_revision,
+                        }),
+                        Err(refusal) => manage::refusal_message(refusal),
+                    }
+                }
+                None => manage::refusal_message(unmanaged()),
+            };
+            reply(&envelope, body)
         }
         AdminMessage::PairingConfirm(confirm) => {
             let Some(service) = pairing.service() else {
@@ -535,7 +606,11 @@ pub(crate) fn respond(
                     "il processo non serve finestre di pairing",
                 );
             };
-            match service.confirm(&confirm.pairing_id, confirm.accepted) {
+            // AD-071: i grant viaggiano con la conferma; un rifiuto non li
+            // porta. `accepted` e la presenza dei grant dicono la stessa cosa
+            // (il contratto lo pretende).
+            let grants = confirm.grants.as_ref().map(manage::grants_from_wire);
+            match service.confirm(&confirm.pairing_id, grants.as_ref()) {
                 Ok(decision) => reply(
                     &envelope,
                     AdminMessage::PairingDecision(PairingDecision {

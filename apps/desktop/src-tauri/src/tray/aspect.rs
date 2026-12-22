@@ -195,6 +195,7 @@ mod tests {
                 },
             }),
             channel: Some(ChannelView::Off),
+            build_id: None,
         }
     }
 
@@ -261,6 +262,7 @@ mod tests {
             identity: IdentityView::NotInitialized,
             hub: None,
             channel: None,
+            build_id: None,
         };
         assert_eq!(of(&bare, false), Aspect::Normal);
         assert_eq!(of(&bare, true), Aspect::Attention);

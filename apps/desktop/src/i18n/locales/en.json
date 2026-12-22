@@ -60,7 +60,8 @@
     "hub": {
       "running": "Hub running",
       "faulted": "Hub faulted"
-    }
+    },
+    "build": "build {{build}}"
   },
   "channel": {
     "label": "Phone channel",
@@ -94,7 +95,9 @@
       "unknown_other": "{{count}} unknown",
       "completed_one": "{{count}} completed",
       "completed_other": "{{count}} completed"
-    }
+    },
+    "unobserved_one": "{{count}} no longer observed",
+    "unobserved_other": "{{count}} no longer observed"
   },
   "phones": {
     "label": "Phones",
@@ -107,7 +110,8 @@
     "unavailable": "The list of phones is not available right now.",
     "status": {
       "active": "Active",
-      "revoked": "Revoked"
+      "revoked": "Revoked",
+      "pending": "Waiting for the phone…"
     },
     "localTest": "Local test",
     "column": {
@@ -126,15 +130,22 @@
     },
     "truncated": "Some phones are not shown.",
     "never": "Never",
-    "startSessions": {
-      "allow": "Allow starting sessions…",
-      "withhold": "Don't allow starting sessions…",
-      "allowTitle": "Let “{{name}}” start sessions?",
-      "allowBody": "The phone can start new agent sessions in the folders listed in Projects, among the ones it is allowed to see. Every start counts as a high-risk action.",
-      "allowConfirm": "Allow",
-      "withholdTitle": "Stop “{{name}}” from starting sessions?",
-      "withholdBody": "The phone can no longer start agent sessions from this computer. Sessions already started keep going.",
-      "withholdConfirm": "Don't allow"
+    "pending_one": "{{count}} waiting for the phone",
+    "pending_other": "{{count}} waiting for the phone",
+    "permissions": {
+      "action": "Edit permissions…",
+      "title": "Permissions for “{{name}}”",
+      "body": "Choose what this phone can do on this computer.",
+      "save": "Save",
+      "custom": "This phone has permissions granted from the command line. Saving replaces them with the choice above.",
+      "appliesNow": "Applies right away. The daemon keeps running and the phone reconnects on its own."
+    },
+    "rename": {
+      "action": "Rename…",
+      "title": "Rename “{{name}}”",
+      "body": "The name you see in Totum. The phone keeps its own name on its screen.",
+      "save": "Save",
+      "tooLong": "Use at most 64 characters."
     }
   },
   "permissions": {
@@ -155,7 +166,11 @@
     "kinds": {
       "approval": "approvals",
       "input": "replies"
-    }
+    },
+    "seeAndAnswer": "See and answer my agents",
+    "seeAndAnswerNote": "Sees every session and can approve requests and answer questions, up to high risk.",
+    "startSessionsSwitch": "Also let this phone start new sessions",
+    "startSessionsNote": "Can start agents in the folders listed in Projects. Every start counts as a high-risk action."
   },
   "risk": {
     "low": "low",
@@ -455,7 +470,7 @@
       },
       "stateProtections": {
         "title": "The state folder's permissions are wrong",
-        "body": "Totum needs its state folder open to your account only. Check it with totum doctor from the terminal; Totum won't change the permissions for you."
+        "body": "Totum needs its state folder open to your account only. Fix the folder's permissions yourself: Totum won't change them for you."
       }
     },
     "report": {
@@ -532,7 +547,6 @@
       "code": "Verification code",
       "codeHint": "Your phone should show the same 8 digits.",
       "codeHintDecline": "If they differ, decline.",
-      "permissions": "The phone starts with no permissions: it can't see sessions or approve anything until you grant them from this computer.",
       "decline": "Decline",
       "accept": "Codes match, connect",
       "connecting": "Connecting…",
@@ -542,7 +556,7 @@
       "connected": {
         "title": "{{name}} is connected",
         "titleNoName": "The phone is connected",
-        "body": "You'll find it in Connections. It has no permissions yet: grant them from this computer."
+        "body": "You'll find it in Connections, with the permissions you chose. You can change them there at any time."
       },
       "expired": {
         "title": "The code expired",
@@ -577,10 +591,20 @@
       "newCode": "New code",
       "close": "Close",
       "openConnections": "Open Connections",
-      "done": "Done"
+      "done": "Done",
+      "cancelledHere": {
+        "title": "Pairing cancelled",
+        "body": "The pairing was cancelled from this computer."
+      },
+      "alreadyPaired": {
+        "title": "“{{name}}” is already paired",
+        "titleNoName": "This phone is already paired",
+        "body": "“{{name}}” on this computer has the same key. Revoke it to pair the phone again."
+      },
+      "revokeAndPair": "Revoke and pair again"
     },
     "reason": {
-      "alreadyOpen": "A pairing code is already active",
+      "alreadyOpen": "A pairing is already in progress",
       "unavailable": "Pairing is not available on this daemon",
       "noWindow": "The pairing window is no longer open",
       "wrongPhase": "The phone is no longer waiting for your decision",
@@ -590,9 +614,17 @@
       "controller": "The phone cancelled the pairing",
       "attempts": "Too many wrong codes",
       "linkLost": "The phone disconnected",
-      "internal": "The daemon could not complete the pairing"
+      "internal": "The daemon could not complete the pairing",
+      "alreadyPaired": "This phone is already paired: revoke it from this computer",
+      "cancelled": "The pairing was cancelled from this computer"
     },
-    "region": "Pair a phone"
+    "region": "Pair a phone",
+    "alreadyOpen": {
+      "title": "A pairing is already in progress",
+      "body": "A phone is waiting for a confirmation given elsewhere, or a pairing is being saved.",
+      "hint": "You can cancel it and get a new code.",
+      "replace": "Cancel it and get a new code"
+    }
   },
   "notifications": {
     "daemonStopped": {
@@ -688,6 +720,16 @@
       "label": "Diagnostics",
       "note": "Checks, log and report export",
       "open": "Open"
+    },
+    "cliTool": {
+      "label": "Advanced",
+      "title": "Command line tool",
+      "note": "Optional. Totum works without it: it only adds a totum command to ~/.local/bin for the terminal.",
+      "install": "Install…",
+      "installed": "Installed",
+      "noBundle": "Available in the installed app.",
+      "unsupported": "Not available on this system.",
+      "occupied": "Something else is at {{link}}: Totum won't touch it."
     }
   },
   "errors": {
@@ -728,10 +770,12 @@
     "logUnavailable": "The daemon log can't be read",
     "registry": "The phone registry can't be used",
     "uninstall": "A file couldn't be removed",
-    "agentMissing": "Totum's start-at-login item isn't in this copy of the app. Install Totum again.",
+    "agentMissing": "Start at login needs a copy of Totum signed by its developer. This copy isn't, so start the daemon from Totum.",
     "autostartApproval": "Totum is turned off in System Settings › Login Items",
     "agentSignature": "Totum's signature isn't valid. Install Totum again.",
-    "internal": "Something went wrong"
+    "internal": "Something went wrong",
+    "confirmationRequired": "Confirm the new permissions in this window",
+    "cliToolOccupied": "Something else is at the place of the totum command"
   },
   "common": {
     "empty": "—",

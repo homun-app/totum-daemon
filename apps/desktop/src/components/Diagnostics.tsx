@@ -35,6 +35,7 @@ import type {
   UnexpectedStop,
 } from "../diagnostics/types";
 import type { Page } from "../navigation";
+import { shortBuildId } from "../daemon/format";
 import { canStart } from "./status";
 import { CheckIcon, CloseIcon, ErrorBadgeIcon, StatusDot, WarningIcon } from "./Icons";
 import { ErrorNotice } from "./ErrorNotice";
@@ -143,6 +144,7 @@ export function Diagnostics({
               checkedAtMs={diagnostics.checkedAtMs}
               checking={checking}
               onRunAgain={onRunAgain}
+              build={daemon?.state === "running" ? shortBuildId(daemon.buildId) : null}
             />
           ) : (
             <div className="agents__waiting" role="status">
@@ -238,18 +240,24 @@ export function HeadlineBox({
 }
 
 /** I sei controlli, ciascuno con il suo segno e la sua frase, e in fondo
- * «Checked HH:MM · Run again». */
+ * «Checked HH:MM · Run again». Il controllo del daemon porta, quando il daemon
+ * lo dichiara, l'identificativo di build (AD-072): è ciò che si confronta col
+ * pacchetto, e sta qui accanto allo stato, mai nel report esportato. */
 export function HealthChecks({
   checks,
   checkedAtMs,
   checking,
   onRunAgain,
+  build = null,
   locale,
 }: {
   checks: Checks;
   checkedAtMs: number;
   checking: boolean;
   onRunAgain: () => void;
+  /** Le prime otto cifre dell'identificativo di build del daemon; `null` se
+   * il daemon non lo dichiara. */
+  build?: string | null;
   /** La lingua con cui si scrive l'ora; nelle prove è fissata. */
   locale?: string;
 }) {
@@ -266,7 +274,12 @@ export function HealthChecks({
             <Mark status={checks[name].status} />
           </span>
           <span className="check__name">{checkName(name, t)}</span>
-          <span className="check__detail">{texts[name]}</span>
+          <span className="check__detail">
+            {texts[name]}
+            {name === "daemon" && build !== null && (
+              <span className="table__mono"> · {t("daemon.build", { build })}</span>
+            )}
+          </span>
         </div>
       ))}
       <div className="check__foot">

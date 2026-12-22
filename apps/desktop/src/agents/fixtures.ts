@@ -132,5 +132,6 @@ export function runningWith(adapters: {
     identity: { state: "present", fingerprint: "0011223344556677" },
     hub: { state: "running", adapters: views, sessions: { total: 0, ended: 0, byState: [] } },
     channel: { state: "off" },
+    buildId: null,
   };
 }

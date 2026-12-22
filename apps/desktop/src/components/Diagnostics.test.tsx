@@ -250,7 +250,7 @@ describe("problema in evidenza", () => {
     expect(html).toContain('class="alert alert--error" role="alert"');
     expect(html).toContain("The state folder's permissions are wrong");
     expect(html).toContain(
-      "Totum needs its state folder open to your account only. Check it with totum doctor from the terminal; Totum won't change the permissions for you.",
+      "Totum needs its state folder open to your account only. Fix the folder's permissions yourself: Totum won't change them for you.",
     );
     expect(html).not.toContain("alert__actions");
     for (const absent of ["Start daemon", "Try again", "Open Agents", "Export report…"]) {
@@ -418,5 +418,25 @@ describe("pagina Diagnostics in italiano", () => {
     }
     expect(html).not.toContain(">Settings</button>");
     expect(html).not.toContain("Health checks");
+  });
+});
+
+describe("identificativo di build (AD-072)", () => {
+  const view = diagnostics(healthyChecks);
+
+  it("il controllo del daemon porta l'identificativo quando il daemon lo dichiara", () => {
+    const html = plain(
+      renderToString(
+        <HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} build="e3b0c442" locale="en-GB" />,
+      ),
+    );
+    expect(html).toContain("build e3b0c442");
+    // Sta accanto al controllo del daemon, non in altri.
+    expect(html.match(/build e3b0c442/g)).toHaveLength(1);
+    // Senza identificativo — un daemon più vecchio — non se ne inventa uno.
+    const bare = plain(
+      renderToString(<HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} locale="en-GB" />),
+    );
+    expect(bare).not.toContain("build ");
   });
 });
