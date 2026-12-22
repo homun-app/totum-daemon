@@ -65,6 +65,7 @@ export const pixel: ControllerEntry = {
   actions: [],
   fingerprint: "0123456789abcdef",
   firstContactMs: now - 3_600_000,
+  pendingExpiresAtMs: null,
   localTest: false,
 };
 

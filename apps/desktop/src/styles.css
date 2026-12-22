@@ -2321,6 +2321,115 @@ body[data-window="popover"] {
   color: var(--color-text-secondary);
 }
 
+/* --- permessi di un telefono (AD-071) --------------------------------------- */
+
+/* I due interruttori, nel foglio di pairing come in «Edit permissions»: il
+   testo a sinistra — col suo nome e la nota — e l'interruttore a destra, come
+   le righe delle impostazioni, con meno fiato ai lati. */
+.grants {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-background);
+}
+
+.grants__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.grants__row + .grants__row {
+  border-top: 1px solid var(--color-divider);
+}
+
+.grants__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.grants__note {
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+/* Il foglio dei permessi: l'avviso dei grant su misura, in ambra, e la nota
+   che dice che vale subito. */
+.permissions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+
+.permissions__warning {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--color-attention-soft);
+  color: var(--color-attention-text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.permissions__note {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Il dialogo del nome (AD-071): un campo, l'etichetta sopra. */
+.dialog--rename {
+  text-align: left;
+}
+
+.rename {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rename__label {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rename__input {
+  width: 100%;
+  font-size: 15px;
+}
+
+.rename__hint {
+  margin: 0;
+  color: var(--color-danger);
+  font-size: 12px;
+}
+
+/* I due collegamenti dei permessi e del nome, sotto i permessi di una riga. */
+.table__note--actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+/* Una riga delle impostazioni che avvisa: in ambra. */
+.setting-row__warning {
+  color: var(--color-attention-text);
+}
+
 /* --- avvio al login: le righe sotto l'interruttore (DA5) ------------------- */
 
 /* Ciò che lo stato letto dal sistema aggiunge alla nota: l'impostazione

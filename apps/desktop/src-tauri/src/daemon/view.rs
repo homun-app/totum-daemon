@@ -129,6 +129,9 @@ pub enum ErrorKind {
     /// esplicita (AD-071): l'applicazione conferma sempre dal foglio, quindi
     /// qui c'è un disguido.
     ConfirmationRequired,
+    /// Al posto del collegamento a `totum` c'è qualche cosa d'altro, che
+    /// Totum non tocca: il dettaglio è il percorso.
+    CliToolOccupied,
     /// Un guasto interno o una risposta inattesa.
     Internal,
 }

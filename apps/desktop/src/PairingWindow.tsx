@@ -6,7 +6,8 @@
 // osserva (`usePairing`). Col canale spento la finestra lo accende da sé, con
 // un clic (`useChannel`), e col daemon fermo lo avvia: nessun comando da
 // terminale. Chiudere la finestra — anche con Escape — lo dice al processo,
-// che decide se il rifiuto è dovuto.
+// che decide se il rifiuto è dovuto. Dal 22 dicembre 2026 (AD-071) la conferma
+// porta i permessi scelti nel foglio.
 
 import { useCallback, useEffect, useState } from "react";
 import { startDaemon, openConnections, toCommandError } from "./daemon/api";

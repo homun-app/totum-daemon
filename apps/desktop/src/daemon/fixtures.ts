@@ -49,8 +49,12 @@ export const activePhone: ControllerEntry = {
   actions: [],
   fingerprint: "a41c9e0733d2f810",
   firstContactMs: Date.UTC(2026, 11, 12, 12),
+  pendingExpiresAtMs: null,
   localTest: false,
 };
+
+/** Un telefono con i permessi predefiniti del foglio di pairing (AD-071). */
+export const fullPhone: ControllerEntry = { ...activePhone, maxClass: "high", actions: ["startSession"] };
 
 export const revokedPhone: ControllerEntry = {
   controllerId: "77be0c19a2f45d61ea77be0c19a2f4",
@@ -63,6 +67,7 @@ export const revokedPhone: ControllerEntry = {
   actions: [],
   fingerprint: "77be0c19a2f45d61",
   firstContactMs: Date.UTC(2026, 11, 3, 12),
+  pendingExpiresAtMs: null,
   localTest: false,
 };
 
@@ -77,5 +82,6 @@ export const localTest: ControllerEntry = {
   actions: [],
   fingerprint: null,
   firstContactMs: null,
+  pendingExpiresAtMs: null,
   localTest: true,
 };

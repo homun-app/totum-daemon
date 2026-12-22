@@ -4,7 +4,14 @@ import { Connections } from "./components/Connections";
 import { PhoneRow } from "./components/PhoneRow";
 import { RevokeDialog } from "./components/RevokeDialog";
 import { StopDaemonDialog } from "./components/StopDaemonDialog";
-import { activePhone, localTest, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
+import {
+  activePhone,
+  localTest,
+  revokedPhone,
+  running,
+  stopped,
+  waitingSessions,
+} from "./daemon/fixtures";
 import i18n from "./i18n";
 import { plain } from "./testutils";
 
@@ -19,7 +26,8 @@ const handlers = {
   onRestart: noop,
   onPair: noop,
   onRevoke: async () => true,
-  onStartSessions: async () => true,
+  onSetPermissions: async () => true,
+  onRename: async () => true,
   onNavigate: noop,
   onDismissError: noop,
 };
@@ -151,8 +159,8 @@ describe("Connections", () => {
           phone={activePhone}
           busy={false}
           onRevoke={noop}
-          onAllowStart={noop}
-          onWithholdStart={noop}
+          onEditPermissions={noop}
+          onRename={noop}
           locale="en"
         />,
       ),
@@ -160,6 +168,25 @@ describe("Connections", () => {
     expect(idle.match(/>Revoke<\/button>/g)).toHaveLength(1);
     expect(idle).not.toContain("It loses access");
     expect(idle).not.toContain(">Cancel</button>");
+  });
+
+  it("le sessioni non più osservate non sono aperte e si contano a parte (AD-071)", () => {
+    const stale = {
+      total: 15,
+      ended: 1,
+      byState: [
+        { state: "unknown" as const, count: 13 },
+        { state: "working" as const, count: 1 },
+      ],
+    };
+    const html = plain(renderToString(<Connections view={running(stale)} controllers={null} {...handlers} />));
+
+    expect(html).toContain("1 open · 1 ended");
+    expect(html).toContain("13 no longer observed");
+    expect(html).not.toContain("14 open");
+    // Senza sessioni non più osservate la riga non c'è.
+    const fresh = plain(renderToString(<Connections view={running()} controllers={null} {...handlers} />));
+    expect(fresh).not.toContain("no longer observed");
   });
 
   it("le schede mostrano versione, identità, canale e conteggi delle sessioni", () => {

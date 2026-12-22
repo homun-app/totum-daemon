@@ -60,7 +60,8 @@
     "hub": {
       "running": "Hub attivo",
       "faulted": "Hub bloccato"
-    }
+    },
+    "build": "build {{build}}"
   },
   "channel": {
     "label": "Canale del telefono",
@@ -94,7 +95,9 @@
       "unknown_other": "{{count}} di stato sconosciuto",
       "completed_one": "{{count}} concluse",
       "completed_other": "{{count}} concluse"
-    }
+    },
+    "unobserved_one": "{{count}} non più osservata",
+    "unobserved_other": "{{count}} non più osservate"
   },
   "phones": {
     "label": "Telefoni",
@@ -126,15 +129,20 @@
     },
     "truncated": "Alcuni telefoni non sono mostrati.",
     "never": "Mai",
-    "startSessions": {
-      "allow": "Consenti l'avvio di sessioni…",
-      "withhold": "Non consentire l'avvio di sessioni…",
-      "allowTitle": "Permettere a “{{name}}” di avviare sessioni?",
-      "allowBody": "Il telefono può avviare nuove sessioni degli agenti nelle cartelle elencate in Progetti, fra quelle che può vedere. Ogni avvio conta come azione a rischio alto.",
-      "allowConfirm": "Consenti",
-      "withholdTitle": "Impedire a “{{name}}” di avviare sessioni?",
-      "withholdBody": "Il telefono non può più avviare sessioni degli agenti da questo computer. Le sessioni già avviate continuano.",
-      "withholdConfirm": "Non consentire"
+    "permissions": {
+      "action": "Modifica i permessi…",
+      "title": "Permessi di «{{name}}»",
+      "body": "Scegli cosa può fare questo telefono su questo computer.",
+      "save": "Salva",
+      "custom": "Questo telefono ha permessi concessi dalla riga di comando. Salvare li sostituisce con la scelta qui sopra.",
+      "appliesNow": "Vale subito. Il daemon resta in esecuzione e il telefono si ricollega da solo."
+    },
+    "rename": {
+      "action": "Rinomina…",
+      "title": "Rinomina «{{name}}»",
+      "body": "Il nome che vedi in Totum. Sul suo schermo il telefono resta col suo.",
+      "save": "Salva",
+      "tooLong": "Al massimo 64 caratteri."
     }
   },
   "permissions": {
@@ -155,7 +163,11 @@
     "kinds": {
       "approval": "approvazioni",
       "input": "risposte"
-    }
+    },
+    "seeAndAnswer": "Vedi e rispondi ai miei agenti",
+    "seeAndAnswerNote": "Vede ogni sessione e può approvare le richieste e rispondere alle domande, fino a rischio alto.",
+    "startSessionsSwitch": "Consenti anche a questo telefono di avviare nuove sessioni",
+    "startSessionsNote": "Può avviare agenti nelle cartelle elencate in Progetti. Ogni avvio conta come azione a rischio alto."
   },
   "risk": {
     "low": "basso",
@@ -455,7 +467,7 @@
       },
       "stateProtections": {
         "title": "I permessi della cartella di stato sono sbagliati",
-        "body": "Totum richiede che la sua cartella di stato sia leggibile solo dal tuo account. Verifica con totum doctor dal terminale: Totum non cambia i permessi al posto tuo."
+        "body": "Totum richiede che la sua cartella di stato sia leggibile solo dal tuo account. Correggi tu i permessi della cartella: Totum non li cambia al posto tuo."
       }
     },
     "report": {
@@ -532,7 +544,6 @@
       "code": "Codice di verifica",
       "codeHint": "Il telefono deve mostrare le stesse 8 cifre.",
       "codeHintDecline": "Se sono diverse, rifiuta.",
-      "permissions": "Il telefono parte senza permessi: non vede le sessioni e non può approvare nulla finché non li concedi da questo computer.",
       "decline": "Rifiuta",
       "accept": "I codici coincidono, collega",
       "connecting": "Collegamento…",
@@ -542,7 +553,7 @@
       "connected": {
         "title": "{{name}} è collegato",
         "titleNoName": "Il telefono è collegato",
-        "body": "Lo trovi in Connessioni. Non ha ancora permessi: concediglieli da questo computer."
+        "body": "Lo trovi in Connessioni, coi permessi che hai scelto. Puoi cambiarli da lì quando vuoi."
       },
       "expired": {
         "title": "Il codice è scaduto",
@@ -688,6 +699,16 @@
       "label": "Diagnostica",
       "note": "Controlli, log ed esportazione del report",
       "open": "Apri"
+    },
+    "cliTool": {
+      "label": "Avanzate",
+      "title": "Strumento da riga di comando",
+      "note": "Facoltativo. Totum funziona anche senza: aggiunge soltanto un comando totum in ~/.local/bin per il terminale.",
+      "install": "Installa…",
+      "installed": "Installato",
+      "noBundle": "Disponibile nell'app installata.",
+      "unsupported": "Non disponibile su questo sistema.",
+      "occupied": "Qualcos'altro è in {{link}}: Totum non lo tocca."
     }
   },
   "errors": {
@@ -728,10 +749,12 @@
     "logUnavailable": "Il log del daemon non si può leggere",
     "registry": "Il registro dei telefoni non è utilizzabile",
     "uninstall": "Un file non si è potuto rimuovere",
-    "agentMissing": "L'elemento di avvio di Totum non è in questa copia dell'app. Installa Totum di nuovo.",
+    "agentMissing": "L'avvio all'accesso richiede una copia di Totum firmata dallo sviluppatore. Questa non lo è: avvia il daemon da Totum.",
     "autostartApproval": "Totum è disattivato in Impostazioni di Sistema › Elementi login",
     "agentSignature": "La firma di Totum non è valida. Installa Totum di nuovo.",
-    "internal": "Qualcosa è andato storto"
+    "internal": "Qualcosa è andato storto",
+    "confirmationRequired": "Conferma i nuovi permessi da questa finestra",
+    "cliToolOccupied": "Qualcos'altro occupa il posto del comando totum"
   },
   "common": {
     "empty": "—",

@@ -59,3 +59,18 @@ export type ResetOutcome = {
   /** L'impronta della chiave nuova, in 16 esadecimali. */
   fingerprint: string;
 };
+
+/** Lo stato del collegamento a `totum` nella cartella dell'account (AD-070):
+ * un'azione facoltativa di Settings. */
+export type CliToolView = {
+  /** L'installazione si può fare su questo sistema e da questa esecuzione. */
+  available: boolean;
+  /** Il collegamento c'è già e punta al `totum` di questa applicazione. */
+  installed: boolean;
+  /** Il collegamento, quando si può fare. */
+  link: string | null;
+  /** Il `totum` del pacchetto, com'è il suo percorso su questo computer. */
+  binary: string | null;
+  /** Perché non si può: `unsupported`, `noBundle`, `occupied` oppure `internal`. */
+  reason: "unsupported" | "noBundle" | "occupied" | "internal" | null;
+};

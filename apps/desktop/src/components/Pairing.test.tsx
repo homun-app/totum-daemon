@@ -69,7 +69,7 @@ describe("finestra di pairing", () => {
     expect(html).toContain("Expires in 0:00");
   });
 
-  it("in conferma mostra telefono, impronta e codice, senza il focus sul pulsante", () => {
+  it("in conferma mostra telefono, impronta e codice, e sceglie i permessi (AD-071)", () => {
     const html = pair(awaiting);
 
     expect(html).toContain("“Pixel 8” wants to connect");
@@ -79,9 +79,14 @@ describe("finestra di pairing", () => {
     expect(html).toContain(">4812 0937<");
     expect(html).toContain("Your phone should show the same 8 digits.");
     expect(html).toContain("If they differ, decline.");
-    expect(html).toContain(
-      "The phone starts with no permissions: it can't see sessions or approve anything until you grant them from this computer.",
-    );
+    // La sola scelta dei permessi, col valore predefinito acceso: «See and
+    // answer my agents» e l'interruttore delle sessioni. Nessun secondo
+    // passaggio, nessun foglio dei permessi separato.
+    expect(html).toContain("See and answer my agents");
+    expect(html).toContain("Also let this phone start new sessions");
+    expect(html.match(/role="switch"[^>]*checked=""/g)).toHaveLength(2);
+    expect(html).not.toContain("starts with no permissions");
+    expect(html).not.toContain("totum controllers");
     expect(html).toContain(">Decline</button>");
     expect(html).toContain(">Codes match, connect</button>");
     expect(html).toContain("Expires in 0:58");
@@ -93,10 +98,11 @@ describe("finestra di pairing", () => {
     expect(html).not.toContain("disabled");
   });
 
-  it("mentre la decisione è in corso i pulsanti attendono", () => {
+  it("mentre la decisione è in corso i pulsanti e gli interruttori attendono", () => {
     const html = pair(awaiting, { busy: true });
 
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(2);
+    expect(html.match(/role="switch"[^>]*disabled/g)).toHaveLength(2);
     expect(html).not.toContain("Connecting");
   });
 
@@ -106,15 +112,18 @@ describe("finestra di pairing", () => {
     expect(html).toContain("“Pixel 8” wants to connect");
     expect(html).toContain("Connecting…");
     expect(html.match(/<button[^>]*disabled/g)).toHaveLength(2);
-    // Il codice di verifica non serve più.
+    // Il codice di verifica e la scelta dei permessi non servono più.
     expect(html).not.toContain("4812 0937");
+    expect(html).not.toContain("See and answer my agents");
   });
 
-  it("confermata: il telefono è collegato", () => {
+  it("confermata: il telefono è collegato, coi permessi scelti", () => {
     const html = pair(confirmed);
 
     expect(html).toContain("Pixel 8 is connected");
-    expect(html).toContain("You'll find it in Connections. It has no permissions yet: grant them from this computer.");
+    expect(html).toContain(
+      "You'll find it in Connections, with the permissions you chose. You can change them there at any time.",
+    );
     expect(html).toContain(">Open Connections</button>");
     expect(html).toContain(">Done</button>");
     expect(html).not.toContain(">New code</button>");

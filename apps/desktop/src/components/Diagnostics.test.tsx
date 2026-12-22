@@ -250,7 +250,7 @@ describe("problema in evidenza", () => {
     expect(html).toContain('class="alert alert--error" role="alert"');
     expect(html).toContain("The state folder's permissions are wrong");
     expect(html).toContain(
-      "Totum needs its state folder open to your account only. Check it with totum doctor from the terminal; Totum won't change the permissions for you.",
+      "Totum needs its state folder open to your account only. Fix the folder's permissions yourself: Totum won't change them for you.",
     );
     expect(html).not.toContain("alert__actions");
     for (const absent of ["Start daemon", "Try again", "Open Agents", "Export report…"]) {

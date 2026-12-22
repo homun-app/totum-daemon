@@ -8,6 +8,11 @@
 // contenuto più alto della finestra non se ne va nessun pulsante, e la
 // sfumatura dice quando sotto c'è contenuto non ancora visto.
 //
+// Dal 22 dicembre 2026 (AD-071) i permessi si scelgono dove si conferma il
+// codice: [`GrantsControl`] con «See and answer my agents» acceso e
+// l'interruttore delle sessioni, e il clic su «Codes match, connect» li applica
+// nello stesso commit che crea la voce — nessun secondo passaggio.
+//
 // Da DA5 lo stesso componente sta nel terzo passo del benvenuto, dove non c'è
 // «Close» — la finestra ha già «Skip for now». Col canale del telefono spento
 // (dal 21 dicembre 2026, dal feedback sul primo DMG) il riquadro offre in
@@ -26,7 +31,7 @@
 // del codice da scansionare mostra soltanto il QR e la riga con il codice
 // breve e il tempo che resta, come nella bozza.
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { groupHex } from "../daemon/format";
@@ -34,7 +39,10 @@ import type { CommandError, DaemonView } from "../daemon/types";
 import { countdown, fraction, groupShortCode, outcomeOf, qrSource, remainingMs } from "../pairing/format";
 import type { Outcome } from "../pairing/format";
 import type { PairingOpenedView, PairingView } from "../pairing/types";
+import { DEFAULT_CHOICE } from "../permissions/grants";
+import type { PermissionChoice } from "../permissions/types";
 import { ErrorNotice } from "./ErrorNotice";
+import { GrantsControl } from "./GrantsControl";
 import { DashedCircleIcon, Mascot, PhoneIcon, StatusDot } from "./Icons";
 import { ScrollArea } from "./ScrollArea";
 import { stateLabel, toneOf } from "./status";
@@ -53,7 +61,8 @@ export type PairingProps = {
   now?: number;
   /** Quanto durava la finestra all'apertura: l'anello del conto alla rovescia. */
   totalMs?: number;
-  onAccept: () => void;
+  /** «Codes match, connect», coi permessi scelti (AD-071). */
+  onAccept: (choice: PermissionChoice) => void;
   onDecline: () => void;
   onNewCode: () => void;
   onClose: () => void;
@@ -111,6 +120,15 @@ export function Pairing({
 }: PairingProps) {
   const { t } = useTranslation();
   const title = useConfirmationTitle(status?.state);
+  // I permessi scelti (AD-071): il valore predefinito per ogni telefono nuovo
+  // che si propone, e restano quelli finché la finestra è la stessa.
+  const proposed = status?.state === "awaitingConfirmation" ? status.pending.controllerId : null;
+  const [choice, setChoice] = useState<PermissionChoice>(DEFAULT_CHOICE);
+  useEffect(() => {
+    if (proposed !== null) {
+      setChoice(DEFAULT_CHOICE);
+    }
+  }, [proposed]);
 
   // Ciò che scorre e le azioni, che stanno ferme in fondo: una coppia per
   // ogni stato della finestra. `centered` tiene al centro un contenuto breve.
@@ -189,7 +207,9 @@ export function Pairing({
                 </div>
               </section>
             )}
-            <p className="pairing__detail">{t("pairing.confirm.permissions")}</p>
+            {pending !== null && (
+              <GrantsControl choice={choice} disabled={locked} onChange={setChoice} />
+            )}
             {status.state === "committing" && (
               <p className="pairing__note" role="status">
                 {t("pairing.confirm.connecting")}
@@ -207,7 +227,12 @@ export function Pairing({
             <button type="button" className="button" disabled={locked} onClick={onDecline}>
               {t("pairing.confirm.decline")}
             </button>
-            <button type="button" className="button button--primary" disabled={locked} onClick={onAccept}>
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={locked}
+              onClick={() => onAccept(choice)}
+            >
               {t("pairing.confirm.accept")}
             </button>
           </Actions>

@@ -205,8 +205,8 @@ fn child() {
 
     // Una conferma prima che un telefono si proponga è fuori fase; i permessi
     // sono quelli scelti nel foglio (AD-071).
-    let early =
-        pairing::confirm(&opened.pairing_id, true, PermissionChoice::DEFAULT).expect_err("nessun telefono");
+    let early = pairing::confirm(&opened.pairing_id, true, PermissionChoice::DEFAULT)
+        .expect_err("nessun telefono");
     println!("early confirm: {early:?}");
     assert!(matches!(
         early,

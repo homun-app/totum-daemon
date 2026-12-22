@@ -70,11 +70,14 @@
 
 use std::sync::Arc;
 
+use std::path::{Path, PathBuf};
+
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::agents::{self, Agent, AgentsView, Places};
 use crate::autostart::{self, AutostartView};
+use crate::cli_tool;
 use crate::connections;
 use crate::daemon::{
     self, ChannelConfigView, CommandError, ControllerChangedView, ControllerListView,
@@ -586,6 +589,53 @@ pub async fn rename_controller(
 ) -> Result<ControllerChangedView, CommandError> {
     on_worker(move || daemon::rename(controller_id.trim(), name.trim()).map_err(CommandError::from))
         .await
+}
+
+/// Lo stato del collegamento a `totum` nella cartella dell'account: una
+/// lettura breve del file system, che non smuove nulla. È un'azione facoltativa
+/// di Settings — non serve per usare Totum.
+#[tauri::command]
+pub fn cli_tool_status(app: AppHandle) -> Result<cli_tool::CliToolView, CommandError> {
+    let directory = executable_directory();
+    Ok(cli_tool::status(&home(&app)?, directory.as_deref()))
+}
+
+/// «Install command line tool»: crea `~/.local/bin/totum` verso il `totum` del
+/// pacchetto, senza privilegi d'amministratore; un rifiuto — c'è altro al
+/// posto del collegamento — lo dice con la sua categoria.
+#[tauri::command]
+pub async fn cli_tool_install(app: AppHandle) -> Result<cli_tool::CliToolView, CommandError> {
+    let home = home(&app)?;
+    let directory = executable_directory();
+    on_worker(move || {
+        cli_tool::install(&home, directory.as_deref()).map_err(|reason| {
+            // C'è altro al posto del collegamento: lo dice con la sua
+            // categoria e col percorso, che è dell'utente.
+            match reason {
+                cli_tool::Reason::Occupied => CommandError::new(
+                    ErrorKind::CliToolOccupied,
+                    cli_tool::link_path(&home).display().to_string(),
+                ),
+                other => CommandError::internal(format!("cli: {other:?}")),
+            }
+        })
+    })
+    .await
+}
+
+/// La cartella della casa dell'account, dalle regole di Tauri.
+fn home(app: &AppHandle) -> Result<PathBuf, CommandError> {
+    app.path()
+        .home_dir()
+        .map_err(|error| CommandError::internal(error.to_string()))
+}
+
+/// La cartella dell'eseguibile dell'applicazione, dove DA2 cerca i binari
+/// accanto all'app: `None` se non si legge.
+fn executable_directory() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
 /// Apre la finestra di pairing, dal popover o dall'intestazione di

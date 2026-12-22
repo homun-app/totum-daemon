@@ -5,6 +5,7 @@
 
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { call } from "../daemon/api";
+import type { PermissionChoice } from "../permissions/types";
 import type { PairingDecisionView, PairingOpenedView, PairingView } from "./types";
 
 export const STATUS_EVENT = "pairing-status";
@@ -18,8 +19,10 @@ export const pairingOpen = () => call<PairingOpenedView>("pairing_open");
 export const pairingStatus = () => call<PairingView | null>("pairing_status");
 /** Vero se la finestra è visibile: lo si chiede al caricamento della pagina. */
 export const pairingWindowVisible = () => call<boolean>("pairing_window_visible");
-export const pairingConfirm = (pairingId: string, accepted: boolean) =>
-  call<PairingDecisionView>("pairing_confirm", { pairingId, accepted });
+/** La decisione locale, coi permessi con cui l'associazione nasce (AD-071):
+ * la scelta è obbligatoria con la conferma, ignorata col rifiuto. */
+export const pairingConfirm = (pairingId: string, accepted: boolean, choice?: PermissionChoice) =>
+  call<PairingDecisionView>("pairing_confirm", { pairingId, accepted, choice });
 /** Chiude la finestra: in ascolto la lascia vivere sul daemon, in conferma è «Decline». */
 export const closePairing = () => call<void>("close_pairing");
 

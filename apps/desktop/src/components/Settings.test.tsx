@@ -48,6 +48,9 @@ const handlers: Omit<SettingsProps, "settings"> = {
   onRestart: noop,
   onReset: noop,
   onUninstall: noop,
+  cliTool: null,
+  cliToolBusy: false,
+  onInstallCliTool: noop,
   uninstall: null,
   update: null,
   onUpdateChannel: noop,
@@ -463,7 +466,7 @@ describe("avvio al login nelle impostazioni (DA5)", () => {
 
   it("senza l'agente nel pacchetto lo dice, con la via d'uscita e il dettaglio tecnico, e senza nulla da riparare", () => {
     const html = page(initial, { autostart: agentMissing });
-    expect(html).toContain("Totum's start-at-login item isn't in this copy of the app. Install Totum again.");
+    expect(html).toContain("Start at login needs a copy of Totum signed by its developer.");
     // La riga è quella dell'errore, col dettaglio del processo sotto.
     expect(html).toContain("autostart__line--error");
     expect(html).toContain(
@@ -542,5 +545,48 @@ describe("il permesso delle notifiche nelle impostazioni (DA7e)", () => {
     expect(page(italian, { autostart: legacy })).toContain(
       "L'avvio all'accesso passa ancora dall'elemento di una versione precedente di Totum. «Ripara» lo sostituisce.",
     );
+  });
+});
+
+describe("strumento da riga di comando (AD-070)", () => {
+  it("è un'azione facoltativa: la riga dice che Totum funziona senza e offre «Install…»", () => {
+    const html = page(initial, {
+      cliTool: { available: true, installed: false, link: "/Users/a/.local/bin/totum", binary: "/Apps/Totum.app/Contents/MacOS/totum", reason: null },
+    });
+    expect(html).toContain("Command line tool");
+    expect(html).toContain(
+      "Optional. Totum works without it: it only adds a totum command to ~/.local/bin for the terminal.",
+    );
+    expect(html).toContain(">Install…</button>");
+    // Finché il processo non ha risposto la riga non offre nulla.
+    const unread = page(initial, { cliTool: null });
+    expect(unread).toContain("Command line tool");
+    expect(unread).not.toContain(">Install…</button>");
+  });
+
+  it("installato lo dice; fuori dal pacchetto o con altro al posto del collegamento non si può", () => {
+    const installed = page(initial, {
+      cliTool: { available: true, installed: true, link: "/Users/a/.local/bin/totum", binary: null, reason: null },
+    });
+    expect(installed).toContain(">Installed<");
+    expect(installed).not.toContain(">Install…</button>");
+    const outside = page(initial, {
+      cliTool: { available: false, installed: false, link: null, binary: null, reason: "noBundle" },
+    });
+    expect(outside).toContain("Available in the installed app.");
+    expect(outside).not.toContain(">Install…</button>");
+    const occupied = page(initial, {
+      cliTool: { available: false, installed: false, link: "/Users/a/.local/bin/totum", binary: null, reason: "occupied" },
+    });
+    expect(occupied).toContain("Something else is at /Users/a/.local/bin/totum: Totum won't touch it.");
+    expect(occupied).not.toContain(">Install…</button>");
+  });
+
+  it("mentre installa il pulsante attende", () => {
+    const html = page(initial, {
+      cliTool: { available: true, installed: false, link: "/Users/a/.local/bin/totum", binary: null, reason: null },
+      cliToolBusy: true,
+    });
+    expect(html).toContain('class="button button--small" disabled="">Install…</button>');
   });
 });

@@ -107,6 +107,7 @@
 /// flusso, che li guidano come i comandi Tauri.
 pub mod agents;
 pub mod autostart;
+pub mod cli_tool;
 mod commands;
 mod connections;
 pub mod daemon;
@@ -223,6 +224,8 @@ pub fn run() {
             commands::projects_remove,
             commands::set_controller_permissions,
             commands::rename_controller,
+            commands::cli_tool_status,
+            commands::cli_tool_install,
             commands::open_pairing,
             commands::pairing_open,
             commands::pairing_status,

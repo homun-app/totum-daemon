@@ -8,21 +8,32 @@
 // un foglio sopra la finestra, e non dice «fatto» finché il daemon non ha
 // applicato la revoca.
 //
-// Da N6 (AD-059) la tabella dei telefoni offre a un telefono attivo l'azione
-// `startSession`, che gli permette di avviare sessioni negli agenti: anche
-// questa modifica ferma e riavvia il daemon, e ha il suo dialogo di conferma.
+// Da AD-071 la tabella dei telefoni ha «Edit permissions…» e «Rename…», con
+// lo stesso controllo dei permessi del foglio di pairing: la modifica passa
+// dal canale amministrativo e l'hub la applica subito — il daemon non si
+// ferma mai. E le sessioni «di stato sconosciuto», osservate in una vita
+// precedente, non sono aperte: si contano a parte.
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { CommandError, ControllerList, DaemonView } from "../daemon/types";
-import { agentNote, PILL_KEYS, tileInitial, tileTone } from "../daemon/format";
+import {
+  agentNote,
+  openCount,
+  PILL_KEYS,
+  tileInitial,
+  tileTone,
+  unobservedCount,
+} from "../daemon/format";
 import type { Page } from "../navigation";
+import type { PermissionChoice } from "../permissions/types";
 import { ErrorNotice } from "./ErrorNotice";
+import { PermissionsDialog } from "./PermissionsDialog";
 import { PhoneRow } from "./PhoneRow";
+import { RenameDialog } from "./RenameDialog";
 import { RevokeDialog } from "./RevokeDialog";
 import { Shell } from "./Shell";
 import { StatusDot } from "./Icons";
-import { StartSessionsDialog } from "./StartSessionsDialog";
 import { StopDaemonDialog } from "./StopDaemonDialog";
 import { agentName, agentNoteText, agentStatus } from "./summaries";
 import { canStart, stateLabel, toneOf } from "./status";
@@ -40,9 +51,11 @@ export type ConnectionsProps = {
   onPair: () => void;
   /** Vero se la revoca è stata applicata o lo era già. */
   onRevoke: (controllerId: string) => Promise<boolean>;
-  /** Concede a un telefono l'avvio delle sessioni, o glielo toglie (N6): vero
-   * se la modifica è stata scritta. */
-  onStartSessions: (controllerId: string, allowed: boolean) => Promise<boolean>;
+  /** Cambia i permessi di un telefono a caldo (AD-071): vero se l'hub li ha
+   * applicati. */
+  onSetPermissions: (controllerId: string, choice: PermissionChoice) => Promise<boolean>;
+  /** Cambia il nome di un telefono (AD-071): vero se è scritto. */
+  onRename: (controllerId: string, name: string) => Promise<boolean>;
   /** La barra laterale passa a un'altra pagina della finestra. */
   onNavigate: (page: Page) => void;
   onDismissError: () => void;
@@ -62,18 +75,20 @@ export function Connections({
   onRestart,
   onPair,
   onRevoke,
-  onStartSessions,
+  onSetPermissions,
+  onRename,
   onNavigate,
   onDismissError,
   unseen = false,
 }: ConnectionsProps) {
   const { t } = useTranslation();
-  // La revoca di un telefono, l'arresto del daemon e l'avvio delle sessioni di
-  // un telefono — concesso o tolto — attendono ciascuno la conferma in un
-  // dialogo sopra la finestra.
+  // La revoca di un telefono, l'arresto del daemon, i permessi di un telefono
+  // e il suo nome attendono ciascuno la conferma in un dialogo sopra la
+  // finestra.
   const [askingRevoke, setAskingRevoke] = useState<string | null>(null);
   const [askingStop, setAskingStop] = useState(false);
-  const [askingStart, setAskingStart] = useState<string | null>(null);
+  const [editingPermissions, setEditingPermissions] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
   const stopTrigger = useRef<HTMLButtonElement>(null);
   const running = view?.state === "running" ? view : null;
   const hub = running?.hub ?? null;
@@ -86,7 +101,8 @@ export function Connections({
     if (view?.state !== "running") {
       setAskingRevoke(null);
       setAskingStop(false);
-      setAskingStart(null);
+      setEditingPermissions(null);
+      setRenaming(null);
     }
   }, [view]);
 
@@ -110,10 +126,13 @@ export function Connections({
     onStop();
   };
 
-  // Il telefono di cui si chiede l'avvio delle sessioni, con l'azione che ha
-  // ora: il foglio concede oppure toglie; e quello di cui si chiede la revoca.
-  const starting = controllers?.controllers.find((phone) => phone.controllerId === askingStart) ?? null;
-  const revoking = controllers?.controllers.find((phone) => phone.controllerId === askingRevoke) ?? null;
+  // Il telefono del foglio dei permessi, quello del nome e quello di cui si
+  // chiede la revoca.
+  const of = (id: string | null) =>
+    controllers?.controllers.find((phone) => phone.controllerId === id) ?? null;
+  const editing = of(editingPermissions);
+  const named = of(renaming);
+  const revoking = of(askingRevoke);
 
   let dialog = null;
   if (askingStop) {
@@ -129,19 +148,33 @@ export function Connections({
         onCancel={() => setAskingRevoke(null)}
       />
     );
-  } else if (starting !== null) {
-    const allowed = starting.actions.includes("startSession");
+  } else if (editing !== null) {
     dialog = (
-      <StartSessionsDialog
-        phone={starting}
-        withholding={allowed}
-        running={running !== null}
+      <PermissionsDialog
+        phone={editing}
         busy={busy}
-        onConfirm={() => {
-          setAskingStart(null);
-          void onStartSessions(starting.controllerId, !allowed);
+        onConfirm={(choice) => {
+          const id = editing.controllerId;
+          setEditingPermissions(null);
+          void onSetPermissions(id, choice);
         }}
-        onCancel={() => setAskingStart(null)}
+        onCancel={() => setEditingPermissions(null)}
+      />
+    );
+  } else if (named !== null) {
+    dialog = (
+      <RenameDialog
+        phone={named}
+        busy={busy}
+        error={error}
+        onCancel={() => setRenaming(null)}
+        onConfirm={(name) => {
+          void onRename(named.controllerId, name).then((written) => {
+            if (written) {
+              setRenaming(null);
+            }
+          });
+        }}
       />
     );
   }
@@ -160,7 +193,9 @@ export function Connections({
     .filter(Boolean)
     .join(", ");
 
-  const open = hub ? hub.sessions.total - hub.sessions.ended : null;
+  // Le sessioni aperte non contano quelle non più osservate (AD-071).
+  const open = hub ? openCount(hub.sessions) : null;
+  const unobserved = hub ? unobservedCount(hub.sessions) : 0;
   const identity =
     running?.identity.state === "present"
       ? t("daemon.identity.present", { fingerprint: running.identity.fingerprint })
@@ -282,6 +317,9 @@ export function Connections({
                       ))}
                     </div>
                   )}
+                  {unobserved > 0 && (
+                    <div className="card__note">{t("sessions.unobserved", { count: unobserved })}</div>
+                  )}
                   <div className="card__note">{t("sessions.note")}</div>
                 </>
               ) : (
@@ -334,8 +372,8 @@ export function Connections({
                       phone={phone}
                       busy={busy}
                       onRevoke={() => setAskingRevoke(phone.controllerId)}
-                      onAllowStart={() => setAskingStart(phone.controllerId)}
-                      onWithholdStart={() => setAskingStart(phone.controllerId)}
+                      onEditPermissions={() => setEditingPermissions(phone.controllerId)}
+                      onRename={() => setRenaming(phone.controllerId)}
                     />
                   ))}
               </tbody>

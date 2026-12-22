@@ -2,10 +2,10 @@
 // permessi, quando è stato associato e «Revoke», che apre il foglio di
 // conferma sopra la finestra (`RevokeDialog`).
 //
-// Da N6 (AD-059) fra i permessi c'è anche l'azione `startSession`, e un
-// telefono attivo che non è il controller di prova può riceverla o perderla: la
-// conferma sta nel foglio che la finestra apre, perché entrambe le modifiche
-// fermano e riavviano il daemon.
+// Da AD-071 i permessi si cambiano a caldo con «Edit permissions…» — lo
+// stesso controllo del foglio di pairing — e il nome con «Rename…», senza
+// fermare il daemon. Il controller di prova locale non è un telefono: ai suoi grant e al
+// suo nome fissi non si tocca nulla, e non si revoca col daemon acceso.
 
 import { useTranslation } from "react-i18next";
 import type { ControllerEntry } from "../daemon/types";
@@ -17,10 +17,10 @@ export type PhoneRowProps = {
   busy: boolean;
   /** «Revoke»: apre il foglio di conferma. */
   onRevoke: () => void;
-  /** Apre il foglio che concede al telefono l'avvio delle sessioni. */
-  onAllowStart: () => void;
-  /** Apre il foglio che glielo toglie. */
-  onWithholdStart: () => void;
+  /** «Edit permissions…»: apre il foglio dei permessi (AD-071). */
+  onEditPermissions: () => void;
+  /** «Rename…»: apre il dialogo del nome (AD-071). */
+  onRename: () => void;
   /** La lingua con cui si scrivono le date; nelle prove è fissata. */
   locale?: string;
 };
@@ -29,17 +29,15 @@ export function PhoneRow({
   phone,
   busy,
   onRevoke,
-  onAllowStart,
-  onWithholdStart,
+  onEditPermissions,
+  onRename,
   locale,
 }: PhoneRowProps) {
   const { t, i18n } = useTranslation();
   const revoked = phone.state === "revoked";
-  // Il controller di prova locale non è un telefono e non si revoca con il
-  // daemon acceso: il daemon lo rifiuterebbe. Ai suoi grant fissi non si
-  // tocca un'azione, come a quelli di un telefono revocato.
-  const revocable = !revoked && !phone.localTest;
-  const starting = phone.actions.includes("startSession");
+  // Il controller di prova locale non è un telefono e non si amministra con
+  // il daemon acceso: il daemon lo rifiuterebbe.
+  const manageable = !revoked && !phone.localTest;
   const permissions = revoked ? null : tablePermissions(phone, t);
 
   return (
@@ -67,15 +65,18 @@ export function PhoneRow({
           <>
             <div>{permissions.headline}</div>
             {permissions.detail !== "" && <div className="table__note">{permissions.detail}</div>}
-            {revocable && (
-              <div className="table__note">
+            {manageable && (
+              <div className="table__note table__note--actions">
                 <button
                   type="button"
                   className="linkbutton linkbutton--accent"
                   disabled={busy}
-                  onClick={starting ? onWithholdStart : onAllowStart}
+                  onClick={onEditPermissions}
                 >
-                  {starting ? t("phones.startSessions.withhold") : t("phones.startSessions.allow")}
+                  {t("phones.permissions.action")}
+                </button>
+                <button type="button" className="linkbutton" disabled={busy} onClick={onRename}>
+                  {t("phones.rename.action")}
                 </button>
               </div>
             )}
@@ -88,7 +89,7 @@ export function PhoneRow({
           : formatFirstContact(phone.firstContactMs, locale ?? i18n.language)}
       </td>
       <td className="table__actions">
-        {revocable && (
+        {manageable && (
           <button
             type="button"
             className="button button--small button--danger"

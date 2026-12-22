@@ -6,8 +6,10 @@ import {
   countByState,
   formatFirstContact,
   groupHex,
+  openCount,
   scopeOf,
   tileTone,
+  unobservedCount,
   waitingCount,
 } from "./format";
 
@@ -27,6 +29,24 @@ describe("letture dei dati del daemon", () => {
     expect(countByState(counts, "error")).toBe(0);
     // Approvazioni e domande; il lavoro e gli errori no.
     expect(waitingCount(counts)).toBe(3);
+  });
+
+  it("le sessioni non più osservate non contano fra le aperte (AD-071)", () => {
+    expect(unobservedCount(counts)).toBe(0);
+    expect(openCount(counts)).toBe(5);
+    // Le tredici sessioni del feedback: sconosciute, non aperte.
+    const stale: SessionCounts = {
+      total: 15,
+      ended: 1,
+      byState: [
+        { state: "unknown", count: 13 },
+        { state: "working", count: 1 },
+      ],
+    };
+    expect(unobservedCount(stale)).toBe(13);
+    expect(openCount(stale)).toBe(1);
+    // Un elenco incoerente non dà numeri negativi.
+    expect(openCount({ total: 1, ended: 1, byState: [{ state: "unknown", count: 3 }] })).toBe(0);
   });
 
   it("raggruppano l'impronta a quattro caratteri", () => {

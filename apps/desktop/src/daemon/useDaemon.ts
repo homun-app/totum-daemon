@@ -10,9 +10,10 @@ import {
   fetchStatus,
   onDaemonStatus,
   onWindowShown,
+  renameController,
   restartDaemon,
   revokePhone,
-  setControllerAction,
+  setControllerPermissions,
   startDaemon,
   stopDaemon,
   toCommandError,
@@ -20,6 +21,7 @@ import {
 } from "./api";
 import type { CommandError, ControllerList, DaemonView } from "./types";
 import { onControllersChanged } from "../pairing/api";
+import type { PermissionChoice } from "../permissions/types";
 
 /** La fase di una vista: cambia da `stopped` a `running`, non quando
  * cambiano i conteggi. */
@@ -45,9 +47,11 @@ export type DaemonState = {
   restart: () => Promise<void>;
   /** Vero se la revoca è stata applicata o lo era già. */
   revoke: (controllerId: string) => Promise<boolean>;
-  /** Concede a un telefono l'avvio delle sessioni, o glielo toglie (N6): vero
-   * se la modifica è stata scritta e il daemon è ripartito. */
-  setStartSessions: (controllerId: string, allowed: boolean) => Promise<boolean>;
+  /** Cambia i permessi di un telefono a caldo (AD-071), senza fermare il
+   * daemon: vero se l'hub li ha applicati. */
+  setPermissions: (controllerId: string, choice: PermissionChoice) => Promise<boolean>;
+  /** Cambia il nome di un telefono (AD-071), a caldo: vero se è scritto. */
+  rename: (controllerId: string, name: string) => Promise<boolean>;
   refreshControllers: () => Promise<void>;
   dismissError: () => void;
 };
@@ -193,15 +197,15 @@ export function useDaemon(): DaemonState {
 
   const dismissError = useCallback(() => setError(null), []);
 
-  const setStartSessions = useCallback(
-    async (controllerId: string, allowed: boolean) => {
-      setBusy("action");
+  // I permessi e il nome si cambiano a caldo (AD-071): il thread dell'hub
+  // scrive il registro e applica il cambio, il daemon non si ferma e la vista
+  // non cambia — l'elenco lo si ricarica dall'esito.
+  const change = useCallback(
+    async (action: DaemonAction, job: () => Promise<unknown>) => {
+      setBusy(action);
       setError(null);
       try {
-        await setControllerAction(controllerId, "startSession", allowed);
-        // La modifica non cambia subito la vista — il daemon riparte e la
-        // vista lo dice —: l'elenco lo si ricarica da qui, e ancora quando la
-        // vista cambia.
+        await job();
         await refreshControllers();
         return true;
       } catch (failure: unknown) {
@@ -212,6 +216,18 @@ export function useDaemon(): DaemonState {
       }
     },
     [refreshControllers],
+  );
+
+  const setPermissions = useCallback(
+    (controllerId: string, choice: PermissionChoice) =>
+      change("permissions", () => setControllerPermissions(controllerId, choice)),
+    [change],
+  );
+
+  const rename = useCallback(
+    (controllerId: string, name: string) =>
+      change("rename", () => renameController(controllerId, name)),
+    [change],
   );
 
   useEffect(() => {
@@ -257,7 +273,8 @@ export function useDaemon(): DaemonState {
     stop,
     restart,
     revoke,
-    setStartSessions,
+    setPermissions,
+    rename,
     refreshControllers,
     dismissError,
   };

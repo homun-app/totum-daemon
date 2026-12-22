@@ -63,6 +63,8 @@ import type { Channel } from "./updates/types";
 import { useUpdate } from "./updates/useUpdate";
 import {
   fetchChannelConfig,
+  fetchCliTool,
+  installCliTool,
   resetIdentity,
   setChannel as changeChannel,
   showWelcome,
@@ -70,6 +72,7 @@ import {
 import type {
   Appearance,
   ChannelConfig,
+  CliToolView,
   Language,
   NotificationPreferences,
   ResetOutcome,
@@ -147,6 +150,10 @@ export function ConnectionsWindow() {
   // processo non lo ha detto, e allora la riga offre soltanto «Allow…».
   const [permission, setPermission] = useState<NotificationPermission | null>(null);
   const [permissionBusy, setPermissionBusy] = useState(false);
+  // Lo strumento da riga di comando (AD-070): un'azione facoltativa di
+  // Settings, letta all'apertura; `null` finché il processo non l'ha detto.
+  const [cliTool, setCliTool] = useState<CliToolView | null>(null);
+  const [cliToolBusy, setCliToolBusy] = useState(false);
 
   const failed = useCallback((failure: unknown) => console.error(failure), []);
 
@@ -335,6 +342,31 @@ export function ConnectionsWindow() {
     }
   }, []);
 
+  // Lo stato del collegamento a `totum`, letto senza smuovere nulla: una
+  // lettura che non riesce non è un errore della pagina, la riga non lo dice.
+  const readCliTool = useCallback(async () => {
+    try {
+      setCliTool(await fetchCliTool());
+    } catch {
+      setCliTool(null);
+    }
+  }, []);
+
+  // «Install…» crea il collegamento al `totum` del pacchetto; al ritorno lo
+  // stato riletto dice com'è andata, e un rifiuto lo dice la pagina.
+  const installCommandLineTool = async () => {
+    setCliToolBusy(true);
+    setPageError(null);
+    try {
+      setCliTool(await installCliTool());
+    } catch (failure: unknown) {
+      setPageError(toCommandError(failure));
+      await readCliTool();
+    } finally {
+      setCliToolBusy(false);
+    }
+  };
+
   // «Allow…» fa la vera domanda di sistema, una volta sola; lo stato che ne
   // segue è quello che la riga mostra.
   const allowNotifications = async () => {
@@ -389,6 +421,7 @@ export function ConnectionsWindow() {
       void readAgents();
       void readAutostart();
       void readPermission();
+      void readCliTool();
     };
     onWindowShown(shown).then(keep, failed);
     shown();
@@ -404,6 +437,7 @@ export function ConnectionsWindow() {
     readAgents,
     readAutostart,
     readPermission,
+    readCliTool,
     refreshDiagnostics,
     openWhatsNew,
     readProjects,
@@ -774,6 +808,9 @@ export function ConnectionsWindow() {
         onOpenNotificationSettings={notificationSettings}
         onChannel={(enabled) => void applyChannel(enabled)}
         onRestart={() => void daemon.restart()}
+        cliTool={cliTool}
+        cliToolBusy={cliToolBusy}
+        onInstallCliTool={() => void installCommandLineTool()}
         onReset={() => void reset()}
         onUninstall={() => void openUninstall()}
         update={update.view}
@@ -824,7 +861,8 @@ export function ConnectionsWindow() {
       onRestart={() => void daemon.restart()}
       onPair={() => void showPairingWindow()}
       onRevoke={daemon.revoke}
-      onStartSessions={daemon.setStartSessions}
+      onSetPermissions={daemon.setPermissions}
+      onRename={daemon.rename}
       onNavigate={navigate}
       onDismissError={daemon.dismissError}
       unseen={settings.whatsNewUnseen}

@@ -20,6 +20,7 @@ import {
   pairingStatus,
   pairingWindowVisible,
 } from "./api";
+import type { PermissionChoice } from "../permissions/types";
 import { isTerminal } from "./format";
 import type { PairingOpenedView, PairingView } from "./types";
 
@@ -51,8 +52,8 @@ export type PairingController = {
   now: number;
   /** Quanto durava la finestra all'apertura: l'anello del conto alla rovescia. */
   totalMs: number;
-  /** «Codes match, connect». */
-  accept: () => void;
+  /** «Codes match, connect», coi permessi scelti nel foglio (AD-071). */
+  accept: (choice: PermissionChoice) => void;
   /** «Decline». */
   decline: () => void;
   /** «New code»: una finestra nuova, un codice nuovo. */
@@ -171,14 +172,14 @@ export function usePairing(resume: boolean): PairingController {
   }, [failed, resume]);
 
   const decide = useCallback(
-    async (accepted: boolean) => {
+    async (accepted: boolean, choice?: PermissionChoice) => {
       if (status === null || status.state !== "awaitingConfirmation" || busy !== null) {
         return;
       }
       setBusy("deciding");
       setError(null);
       try {
-        await pairingConfirm(status.pairingId, accepted);
+        await pairingConfirm(status.pairingId, accepted, choice);
         setDecided(true);
       } catch (failure: unknown) {
         setError(toCommandError(failure));
@@ -197,7 +198,7 @@ export function usePairing(resume: boolean): PairingController {
     error,
     now,
     totalMs,
-    accept: () => void decide(true),
+    accept: (choice) => void decide(true, choice),
     decline: () => void decide(false),
     newCode: () => void open(),
   };
