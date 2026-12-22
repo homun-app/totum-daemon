@@ -313,6 +313,18 @@ fn lock_with_patience(root: VerifiedRoot) -> Result<platform::LockedRoot, Daemon
     }
 }
 
+/// Attende che il daemon appena fermato rilasci il lock della radice di
+/// stato: l'endpoint sparisce prima che il processo esca, e un avvio subito
+/// dopo troverebbe il lock ancora preso e uscirebbe prima di essere pronto.
+/// Il lock preso per la prova si rilascia subito; una radice assente o un
+/// daemon che resta acceso oltre la pazienza non sono un errore qui: l'avvio
+/// dirà il suo.
+pub(crate) fn await_released() {
+    if let Ok(Some(root)) = open_state_root() {
+        let _ = lock_with_patience(root);
+    }
+}
+
 /// Il percorso nominale della radice di stato dell'account, risolto come fa il
 /// daemon.
 pub fn state_root() -> Result<PathBuf, DaemonError> {

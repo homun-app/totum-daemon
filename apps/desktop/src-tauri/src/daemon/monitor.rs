@@ -301,6 +301,9 @@ pub fn start_with(monitor: &Monitor, binary: &Binary) -> Result<DaemonView, Daem
 pub fn stop(monitor: &Monitor) -> Result<DaemonView, DaemonError> {
     monitor.publish(DaemonView::Stopping);
     let outcome = shutdown(STOP_TIMEOUT);
+    if outcome.is_ok() {
+        super::offline::await_released();
+    }
     let settled = monitor.settle();
     outcome.map(|_| settled)
 }

@@ -283,7 +283,7 @@ fn installed_package() -> bool {
 /// L'eseguibile gira dentro un'AppImage: il suo runtime mette nell'ambiente
 /// `APPIMAGE`, il percorso dell'immagine, e montandola esegue l'applicazione
 /// da una cartella `.mount_…` della cartella temporanea.
-fn app_image() -> bool {
+pub(crate) fn app_image() -> bool {
     if std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty()) {
         return true;
     }

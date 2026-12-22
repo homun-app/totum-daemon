@@ -566,11 +566,17 @@ impl Administration {
     ) -> Result<RegistryApplied, AdminError> {
         let mut registry = load_registry(self.root())?;
         if let Some(existing) = registry.get(id) {
-            let intact = existing.state == ControllerState::Pending
-                && existing.name == name
+            // La stessa voce scritta da un commit precedente dello stesso
+            // record — ancora in attesa, con qualsiasi scadenza, o già attiva
+            // dopo il primo contatto — è il commit già applicato: la
+            // riconciliazione non la tratta come un conflitto.
+            let intact = matches!(
+                existing.state,
+                ControllerState::Pending | ControllerState::Active
+            ) && existing.name == name
                 && existing.grants == *grants
-                && existing.public_key.as_deref() == public_key
-                && existing.pending_expires_at_ms == Some(pending_expires_at_ms);
+                && existing.public_key.as_deref() == public_key;
+            let _ = pending_expires_at_ms;
             if intact {
                 return Ok(RegistryApplied {
                     change: Change {

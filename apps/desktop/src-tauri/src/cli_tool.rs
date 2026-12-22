@@ -71,8 +71,21 @@ pub fn link_path(home: &Path) -> PathBuf {
 
 /// Il `totum` del pacchetto: accanto all'eseguibile dell'applicazione, dove
 /// lo mette DA7a. `None` se non c'è.
+///
+/// Dentro un'AppImage l'eseguibile vive in un montaggio temporaneo che sparisce
+/// alla chiusura: un collegamento persistente lì punterebbe a una cartella
+/// temporanea che altri possono ricreare, quindi l'azione non è offerta.
 pub fn bundled_binary(executable_directory: Option<&Path>) -> Option<PathBuf> {
     let directory = executable_directory?;
+    let temporary = directory.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".mount_"))
+    });
+    if temporary || crate::uninstall::app_image() {
+        return None;
+    }
     #[cfg(windows)]
     let binary = directory.join("totum.exe");
     #[cfg(not(windows))]
