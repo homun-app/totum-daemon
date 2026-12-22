@@ -12,7 +12,16 @@
 //! non aperto perché l'apertura è fallita. Lo decide il processo, che lo
 //! collega al canale all'avvio: un rapporto di un processo senza log non
 //! dichiara nulla.
+//!
+//! Da AD-072 porta l'identificativo di build del processo: l'impronta
+//! SHA-256 del suo eseguibile, calcolata una volta all'avvio
+//! ([`build_id`](crate::admin::build_id)). Due build diverse hanno quasi
+//! sempre due binari diversi; due binari identici hanno lo stesso
+//! identificativo. È ciò che l'applicazione confronta con il `totum-daemon`
+//! del proprio pacchetto per sapere se il daemon in esecuzione è quello del
+//! pacchetto.
 
+use sha2::{Digest, Sha256};
 use totum_contract::surface_a::{ChannelSummary, LogSummary};
 use totum_contract::{
     ADMIN_SURFACE_VERSION, AdminMessage, Body, CorrelationId, Envelope, Fingerprint, IdentityState,
@@ -24,11 +33,39 @@ use crate::resident::SummaryCell;
 
 use super::error::AdminError;
 
+/// Identificativo di build del processo (AD-072): l'impronta SHA-256 del suo
+/// eseguibile, 64 esadecimali minuscoli; `None` se l'eseguibile non si legge,
+/// e allora il rapporto non lo dichiara.
+pub fn build_id() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    build_id_of(&path).ok()
+}
+
+/// L'impronta SHA-256 di un file, 64 esadecimali minuscoli. È la stessa
+/// funzione con cui l'applicazione legge l'identificativo del `totum-daemon`
+/// del suo pacchetto: un solo modo di calcolarlo, nei due processi.
+pub fn build_id_of(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(crate::controller_registry::hex_lower(&hasher.finalize()))
+}
+
 /// Versione del daemon e stato dell'identità riportati ai client.
 #[derive(Clone, Debug)]
 pub struct Status {
     hub_version: &'static str,
     identity: IdentityState,
+    /// Identificativo di build del processo (AD-072).
+    build_id: Option<String>,
     /// Riepilogo dell'hub residente: la sola memoria condivisa fra il thread
     /// dell'hub e questo canale. L'istanza è clonata in ogni thread di servizio
     /// e tutte leggono la stessa cella.
@@ -49,8 +86,14 @@ impl Status {
         Self {
             hub_version: env!("CARGO_PKG_VERSION"),
             identity,
+            build_id: build_id(),
             summary: SummaryCell::new(),
         }
+    }
+
+    /// Identificativo di build del processo (AD-072).
+    pub fn build_id(&self) -> Option<&str> {
+        self.build_id.as_deref()
     }
 
     /// Versione del daemon riportata.
@@ -96,6 +139,7 @@ impl Status {
                 hub,
                 channel,
                 log,
+                build_id: self.build_id.clone(),
             })),
         })
     }

@@ -368,6 +368,7 @@ mod tests {
                 },
             }),
             channel: Some(ChannelView::Listening { port: 7777 }),
+            build_id: None,
         }
     }
 
@@ -547,6 +548,7 @@ mod tests {
             identity: IdentityView::NotInitialized,
             hub: None,
             channel: None,
+            build_id: None,
         };
         assert!(on_daemon_change(&bare, &after, &ALL).is_empty());
         assert!(on_daemon_change(&after, &bare, &ALL).is_empty());

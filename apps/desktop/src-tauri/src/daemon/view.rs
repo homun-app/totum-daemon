@@ -8,6 +8,9 @@
 //! il daemon espone: niente è inventato e un campo che il rapporto non ha resta
 //! assente (`null`), invece di diventare uno zero o uno stato presunto.
 //!
+//! Da AD-072 la vista `running` porta l'identificativo di build del daemon, che
+//! l'applicazione confronta con quello del `totum-daemon` del proprio pacchetto.
+//!
 //! [`reconcile`] decide se un'osservazione sostituisce la vista corrente: è
 //! la funzione pura con cui il thread di osservazione emette soltanto sui
 //! cambiamenti e lascia a un comando in corso — avvio o arresto — la propria
@@ -146,6 +149,9 @@ pub enum DaemonView {
         hub: Option<HubView>,
         /// `None` per un rapporto che non dichiara il canale.
         channel: Option<ChannelView>,
+        /// Identificativo di build del daemon (AD-072): l'impronta del suo
+        /// eseguibile; `None` per un rapporto che non lo dichiara.
+        build_id: Option<String>,
     },
     /// L'endpoint c'è ma non dà uno stato chiaro, oppure la radice manca.
     Error { kind: ErrorKind, message: String },
@@ -238,6 +244,7 @@ impl From<&StatusReport> for DaemonView {
             identity: IdentityView::from(&report.identity),
             hub: report.hub.as_ref().map(HubView::from),
             channel: report.channel.map(ChannelView::from),
+            build_id: report.build_id.clone(),
         }
     }
 }
@@ -528,6 +535,8 @@ mod tests {
         AdapterState, ChannelView, ControllerEntry, ControllerListView, ControllerState,
         DaemonView, ErrorKind, HubState, IdentityView, phase, reconcile,
     };
+
+    const BUILD_ID: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     use totum_contract::surface_b::ControllerAction;
 
     fn identity() -> IdentityState {
@@ -570,6 +579,7 @@ mod tests {
             }),
             channel: Some(ChannelSummary::Listening { port: 7777 }),
             log: None,
+            build_id: Some(BUILD_ID.to_owned()),
         }
     }
 
@@ -606,10 +616,12 @@ mod tests {
             identity,
             hub,
             channel,
+            build_id,
         } = &view
         else {
             panic!("un rapporto valido è un daemon in esecuzione: {view:?}");
         };
+        assert_eq!(build_id.as_deref(), Some(BUILD_ID));
         assert_eq!(hub_version, "0.1.0");
         assert_eq!(
             identity,
@@ -643,6 +655,23 @@ mod tests {
             "l'ordine del rapporto è conservato"
         );
         assert_eq!(channel, &Some(ChannelView::Listening { port: 7777 }));
+    }
+
+    /// AD-072: l'identificativo di build viaggia com'è, e un rapporto senza
+    /// resta valido senza inventarlo.
+    #[test]
+    fn the_build_id_travels_as_reported() {
+        let json =
+            serde_json::to_value(DaemonView::from(&running_report())).expect("serializzabile");
+        assert_eq!(json["buildId"], BUILD_ID);
+        let mut report = running_report();
+        report.build_id = None;
+        let DaemonView::Running { build_id, .. } = DaemonView::from(&report) else {
+            panic!("un rapporto valido è un daemon in esecuzione");
+        };
+        assert_eq!(build_id, None);
+        let json = serde_json::to_value(DaemonView::from(&report)).expect("serializzabile");
+        assert_eq!(json["buildId"], serde_json::Value::Null);
     }
 
     #[test]

@@ -70,6 +70,11 @@ pub struct StatusReport {
     /// rapporto senza il campo resta valido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<LogSummary>,
+    /// Identificativo di build del daemon (AD-072): l'impronta SHA-256 del suo
+    /// eseguibile, 64 esadecimali minuscoli. Facoltativo come `hub`: un
+    /// rapporto senza il campo resta valido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
 }
 
 impl StatusReport {
@@ -80,6 +85,7 @@ impl StatusReport {
             hub: reader.take_optional("hub")?,
             channel: reader.take_optional("channel")?,
             log: reader.take_optional("log")?,
+            build_id: reader.take_optional("buildId")?,
         })
     }
 
@@ -90,6 +96,14 @@ impl StatusReport {
         }
         if let Some(channel) = &self.channel {
             channel.validate()?;
+        }
+        if let Some(build_id) = &self.build_id
+            && !is_lower_hex(build_id, 64)
+        {
+            return Err(ValidationError::invalid(
+                "buildId",
+                "must contain 64 lowercase hexadecimal characters",
+            ));
         }
         Ok(())
     }

@@ -127,6 +127,7 @@ pub use error::AdminError;
 #[cfg(unix)]
 pub use server::Listener;
 pub use status::Status;
+pub use status::{build_id, build_id_of};
 pub use totum_contract::surface_a::{
     AdapterSummary, AdapterSummaryState, AddProject, ChannelSummary, ControllerError,
     ControllerErrorCode, ControllerList, ControllerRevoked, ControllerView, ControllerViewState,

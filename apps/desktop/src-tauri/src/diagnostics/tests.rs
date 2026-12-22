@@ -91,6 +91,7 @@ pub(super) fn sample() -> Inputs {
             },
             hub: Some(hub),
             channel: Some(ChannelView::Listening { port: 7777 }),
+            build_id: None,
         },
         start_failure: None,
         state_folder: StateFolder::Checked(protected()),
@@ -246,6 +247,7 @@ fn without_a_summary_or_without_adapters_the_agents_are_not_counted() {
         identity: IdentityView::NotInitialized,
         hub: None,
         channel: None,
+        build_id: None,
     };
     let diagnostics = compose(&inputs);
     assert_eq!(
@@ -269,6 +271,7 @@ fn without_a_summary_or_without_adapters_the_agents_are_not_counted() {
     inputs.view = DaemonView::Running {
         hub_version: "0.1.0".to_owned(),
         identity: IdentityView::NotInitialized,
+        build_id: None,
         hub: Some(HubView {
             state: HubState::Running,
             adapters: Vec::new(),
@@ -1144,6 +1147,7 @@ fn an_adapter_summary_of_the_contract_keeps_its_short_state_in_the_report() {
         identity: IdentityView::NotInitialized,
         hub: Some(crate::daemon::HubView::from(&report)),
         channel: None,
+        build_id: None,
     };
     let json = serde_json::to_value(compose(&inputs).report()).expect("serializzabile");
     assert_eq!(
