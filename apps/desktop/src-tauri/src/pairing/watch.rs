@@ -332,10 +332,13 @@ fn announce(app: &AppHandle, change: &Change) {
         notifications::show(app, &notice);
     }
     tray::refresh(app);
-    if change.next.is_terminal()
-        && let Err(error) = app.emit(CONTROLLERS_EVENT, ())
-    {
-        eprintln!("totum-desktop: {error}");
+    if change.next.is_terminal() {
+        if let Err(error) = app.emit(CONTROLLERS_EVENT, ()) {
+            eprintln!("totum-desktop: {error}");
+        }
+        // AD-072: una cerimonia conclusa libera il riavvio del daemon che
+        // l'identificativo di build stava aspettando.
+        crate::daemon::build::supervise(app);
     }
 }
 

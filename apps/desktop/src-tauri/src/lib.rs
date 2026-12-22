@@ -283,6 +283,19 @@ pub fn run() {
             // il registro dice da dove si parte.
             eprintln!("totum-desktop: daemon {}", describe(&monitor.current()));
             app.manage(Arc::clone(&monitor));
+            // AD-072: l'identificativo di build del `totum-daemon` del
+            // pacchetto, letto una volta all'avvio.
+            let build = daemon::build::shared();
+            eprintln!(
+                "totum-desktop: identificativo di build del pacchetto: {}",
+                build
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .bundle()
+                    .unwrap_or("sconosciuto")
+            );
+            app.manage(build);
+
             // Le preferenze prima del menu e dei titoli: i testi nativi
             // nascono già nella lingua in uso. Il documento è quello
             // dell'applicazione, non del daemon: valori iniziali se manca.
@@ -340,7 +353,13 @@ pub fn run() {
             // daemon attendono — e dopo l'icona, così i cambi di vista che
             // provocano trovano tutto al suo posto.
             let resumed = Arc::clone(&monitor);
-            tauri::async_runtime::spawn_blocking(move || autostart::resume(&consumed, &resumed));
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                autostart::resume(&consumed, &resumed);
+                // AD-072: il daemon che ha trovato acceso è di questa build?
+                // Dopo l'avvio al login, che può averlo ripartito da solo.
+                daemon::build::supervise(&handle);
+            });
 
             // Il primo avvio (DA5): finché il benvenuto è in attesa, ogni
             // avvio lo mostra — anche se la volta prima è stato chiuso a
@@ -527,6 +546,11 @@ fn announce(app: &tauri::AppHandle, previous: &DaemonView, next: &DaemonView) {
         .map_or(Default::default(), |store| store.current().notifications);
     for notice in notifications::on_daemon_change(previous, next, &preferences) {
         notifications::show(app, &notice);
+    }
+    // AD-072: ogni volta che il daemon risponde è confrontato col pacchetto —
+    // all'avvio e ogni volta che torna a rispondere.
+    if matches!(next, DaemonView::Running { .. }) {
+        daemon::build::supervise(app);
     }
 }
 

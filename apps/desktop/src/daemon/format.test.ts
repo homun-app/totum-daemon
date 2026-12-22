@@ -8,6 +8,7 @@ import {
   groupHex,
   openCount,
   scopeOf,
+  shortBuildId,
   tileTone,
   unobservedCount,
   waitingCount,
@@ -47,6 +48,11 @@ describe("letture dei dati del daemon", () => {
     expect(openCount(stale)).toBe(1);
     // Un elenco incoerente non dà numeri negativi.
     expect(openCount({ total: 1, ended: 1, byState: [{ state: "unknown", count: 3 }] })).toBe(0);
+  });
+
+  it("mostrano dell'identificativo di build soltanto le prime otto cifre", () => {
+    expect(shortBuildId("e3b0c44298fc1c149afbf4c8996fb924")).toBe("e3b0c442");
+    expect(shortBuildId(null)).toBeNull();
   });
 
   it("raggruppano l'impronta a quattro caratteri", () => {

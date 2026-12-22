@@ -215,6 +215,20 @@ describe("Connections", () => {
     expect(fresh).not.toContain("no longer observed");
   });
 
+  it("la scheda del daemon porta l'identificativo di build quando il daemon lo dichiara (AD-072)", () => {
+    const base = running();
+    if (base.state !== "running") {
+      throw new Error("la fixture è una vista in esecuzione");
+    }
+    const withBuild = { ...base, buildId: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" };
+    const html = plain(renderToString(<Connections view={withBuild} controllers={null} {...handlers} />));
+    expect(html).toContain("Version 0.1.0");
+    expect(html).toContain("build e3b0c442");
+    // Senza identificativo — un daemon più vecchio — non se ne inventa uno.
+    const bare = plain(renderToString(<Connections view={base} controllers={null} {...handlers} />));
+    expect(bare).not.toContain("build ");
+  });
+
   it("le schede mostrano versione, identità, canale e conteggi delle sessioni", () => {
     const html = plain(
       renderToString(<Connections view={running(waitingSessions)} controllers={null} {...handlers} />),

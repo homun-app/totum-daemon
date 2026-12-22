@@ -15,7 +15,10 @@
 //!   del controller, azzeramento dell'identità e voci di `adapters.json`
 //!   (DA4b) —, le letture senza lock e, da DA6, i telefoni associati letti dal
 //!   registro e la loro revoca a daemon fermo;
-//! - [`error`]: gli errori tipizzati dei comandi.
+//! - [`error`]: gli errori tipizzati dei comandi;
+//! - [`build`]: l'identificativo di build del daemon (AD-072), confrontato con
+//!   quello del `totum-daemon` del pacchetto: diverso, il daemon riparte dal
+//!   pacchetto — mai durante una cerimonia di pairing.
 //!
 //! Da AD-071 i permessi e il nome di un telefono si cambiano a caldo, col
 //! daemon acceso ([`set_permissions`], [`rename`]): mai fermandolo.
@@ -26,6 +29,7 @@
 //! diagnostica e la disinstallazione (DA6) sono in [`super::diagnostics`] e
 //! [`super::uninstall`].
 
+pub(crate) mod build;
 pub(crate) mod channel;
 pub(crate) mod error;
 mod monitor;
@@ -35,6 +39,7 @@ mod view;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub use build::{Check as BuildCheck, Decision as BuildDecision, RECHECK as BUILD_RECHECK, decide};
 pub use channel::Presence;
 pub use error::{CommandError, DaemonError, Step};
 pub use monitor::{

@@ -43,6 +43,12 @@ export function openCount(counts: SessionCounts): number {
   return Math.max(0, counts.total - counts.ended - unobservedCount(counts));
 }
 
+/** L'identificativo di build del daemon (AD-072), corto: le prime otto cifre
+ * dell'impronta. `null` senza identificativo. */
+export function shortBuildId(buildId: string | null): string | null {
+  return buildId === null ? null : buildId.slice(0, 8);
+}
+
 /** `a41c9e0733d2f810` diventa `a41c 9e07 33d2 f810`. */
 export function groupHex(value: string): string {
   return value.replace(/(.{4})(?=.)/g, "$1 ");

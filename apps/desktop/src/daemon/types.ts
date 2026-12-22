@@ -70,6 +70,9 @@ export type DaemonView =
       hub: HubView | null;
       /** `null` quando il rapporto non dichiara il canale. */
       channel: ChannelView | null;
+      /** L'identificativo di build del daemon (AD-072): l'impronta del suo
+       * eseguibile; `null` quando il rapporto non lo dichiara. */
+      buildId: string | null;
     }
   | { state: "error"; kind: ErrorKind; message: string };
 

@@ -420,3 +420,23 @@ describe("pagina Diagnostics in italiano", () => {
     expect(html).not.toContain("Health checks");
   });
 });
+
+describe("identificativo di build (AD-072)", () => {
+  const view = diagnostics(healthyChecks);
+
+  it("il controllo del daemon porta l'identificativo quando il daemon lo dichiara", () => {
+    const html = plain(
+      renderToString(
+        <HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} build="e3b0c442" locale="en-GB" />,
+      ),
+    );
+    expect(html).toContain("build e3b0c442");
+    // Sta accanto al controllo del daemon, non in altri.
+    expect(html.match(/build e3b0c442/g)).toHaveLength(1);
+    // Senza identificativo — un daemon più vecchio — non se ne inventa uno.
+    const bare = plain(
+      renderToString(<HealthChecks checks={view.checks} checkedAtMs={view.checkedAtMs} checking={false} onRunAgain={noop} locale="en-GB" />),
+    );
+    expect(bare).not.toContain("build ");
+  });
+});

@@ -36,6 +36,7 @@ export const running = (sessions: SessionCounts = noSessions): RunningView => ({
   identity: { state: "present", fingerprint: "0011223344556677" },
   hub: hub(sessions),
   channel: { state: "listening", port: 7777 },
+  buildId: null,
 });
 
 export const activePhone: ControllerEntry = {

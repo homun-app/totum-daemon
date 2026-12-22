@@ -22,6 +22,7 @@ import {
   agentNote,
   openCount,
   PILL_KEYS,
+  shortBuildId,
   tileInitial,
   tileTone,
   unobservedCount,
@@ -201,6 +202,7 @@ export function Connections({
   // Le sessioni aperte non contano quelle non più osservate (AD-071).
   const open = hub ? openCount(hub.sessions) : null;
   const unobserved = hub ? unobservedCount(hub.sessions) : 0;
+  const build = running !== null ? shortBuildId(running.buildId) : null;
   const identity =
     running?.identity.state === "present"
       ? t("daemon.identity.present", { fingerprint: running.identity.fingerprint })
@@ -240,6 +242,7 @@ export function Connections({
               {running !== null && (
                 <div className="card__detail">
                   {t("daemon.version", { version: running.hubVersion })}
+                  {build !== null && <span className="table__mono"> · {t("daemon.build", { build })}</span>}
                   {identity !== null && <span className="table__mono"> · {identity}</span>}
                 </div>
               )}

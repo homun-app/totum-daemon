@@ -32,7 +32,7 @@ use std::fmt;
 
 use serde::Serialize;
 use totum_contract::surface_a::{
-    CancelPairing, PairingDecision, PairingOpened, PairingReason, PairingStatusReport,
+    CancelPairing, PairingDecision, PairingOpened, PairingPhase, PairingReason, PairingStatusReport,
 };
 use totum_contract::{AdminMessage, OpenPairing, PairingConfirm, PairingStatus};
 
@@ -204,6 +204,16 @@ pub fn status() -> Result<PairingStatusReport, PollError> {
     status_reply(
         channel::pairing_exchange(AdminMessage::PairingStatus(PairingStatus {}))
             .map_err(PollError::from)?,
+    )
+}
+
+/// Vero se un rapporto dichiara una finestra viva: in ascolto, in attesa della
+/// conferma o in commit. È ciò che l'identificativo di build (AD-072) guarda
+/// prima di fermare il daemon: una cerimonia in corso non si interrompe.
+pub fn window_alive(report: &PairingStatusReport) -> bool {
+    matches!(
+        report.phase,
+        PairingPhase::Listening | PairingPhase::AwaitingConfirmation | PairingPhase::Committing
     )
 }
 

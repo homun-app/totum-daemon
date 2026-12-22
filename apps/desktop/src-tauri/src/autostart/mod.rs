@@ -686,6 +686,11 @@ impl fmt::Display for Error {
 /// è riportato allo stato di prima — acceso se il segnaposto lo dice o se
 /// rispondeva, spento altrimenti — con l'avvio di DA2 o con «Stop daemon». Il
 /// piano è [`startup::plan`], pura, e le azioni sono quelle del processo.
+///
+/// Un pacchetto sostituito a mano — un DMG nuovo trascinato in Applicazioni —
+/// non passa dal segnaposto di DA7d; che il daemon acceso sia quello del
+/// pacchetto lo decide l'identificativo di build ([`crate::daemon::build`],
+/// AD-072), che il processo confronta dopo questo passo.
 pub fn resume(after: &crate::updater::pending::Consumed, monitor: &Monitor) {
     let found = startup::found(after.after_update(), after.restart_daemon());
     let binary = crate::daemon::daemon_binary;
@@ -695,7 +700,7 @@ pub fn resume(after: &crate::updater::pending::Consumed, monitor: &Monitor) {
             binary: &binary,
         },
     };
-    startup::run(&found, &mut actions, &mut |line| {
+    startup::run(&found, &mut actions, &mut |line: &str| {
         eprintln!("totum-desktop: autostart: {line}");
     });
 }

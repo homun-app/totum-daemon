@@ -41,6 +41,7 @@ export function running(list: AdapterView[] = adapters, counts: SessionCounts = 
     identity: { state: "present", fingerprint: "0011223344556677" },
     hub: { state: "running", adapters: list, sessions: counts },
     channel: { state: "listening", port: 7777 },
+    buildId: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   };
 }
 
