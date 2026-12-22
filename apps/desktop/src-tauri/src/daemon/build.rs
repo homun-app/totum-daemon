@@ -47,16 +47,21 @@ pub enum Decision {
 /// l'identificativo `bundle` del pacchetto. `replaced` dice che quel
 /// identificativo è già stato sostituito una volta; `ceremony` che il daemon
 /// ha una finestra di pairing viva.
+///
+/// Un daemon che non riporta alcun identificativo è di prima di AD-072, quindi
+/// certamente di un'altra build: è il caso dell'aggiornamento, e va
+/// sostituito come uno diverso. Senza l'identificativo del pacchetto invece
+/// non si può confrontare nulla.
 pub fn decide(
     daemon: Option<&str>,
     bundle: Option<&str>,
     replaced: bool,
     ceremony: bool,
 ) -> Decision {
-    let (Some(daemon), Some(bundle)) = (daemon, bundle) else {
+    let Some(bundle) = bundle else {
         return Decision::Leave;
     };
-    if daemon == bundle || replaced {
+    if daemon == Some(bundle) || replaced {
         return Decision::Leave;
     }
     if ceremony {
@@ -73,6 +78,11 @@ pub fn bundled() -> Option<String> {
     let binary = crate::daemon::daemon_binary().ok()?;
     totum_daemon::admin::build_id_of(&binary).ok()
 }
+
+/// La chiave con cui si ricorda di aver già sostituito un daemon senza
+/// identificativo: se anche quello ripartito non ne riporta, non si ritenta
+/// all'infinito.
+const LEGACY: &str = "";
 
 /// Ciò che il processo ricorda fra un controllo e l'altro.
 #[derive(Debug, Default)]
@@ -108,9 +118,8 @@ impl Check {
         decide(
             build_id.as_deref(),
             self.bundle.as_deref(),
-            build_id
-                .as_deref()
-                .is_some_and(|id| self.replaced.contains(id)),
+            self.replaced
+                .contains(build_id.as_deref().unwrap_or(LEGACY)),
             ceremony,
         )
     }
@@ -189,11 +198,8 @@ fn run(monitor: Arc<crate::daemon::Monitor>, check: Shared) {
             }
         }
         Decision::Restart => {
-            if let DaemonView::Running {
-                build_id: Some(id), ..
-            } = &view
-            {
-                locked(&check).replaced(id);
+            if let DaemonView::Running { build_id, .. } = &view {
+                locked(&check).replaced(build_id.as_deref().unwrap_or(LEGACY));
             }
             eprintln!(
                 "totum-desktop: il daemon in esecuzione è di un'altra build: riparte dal pacchetto"
@@ -214,7 +220,7 @@ fn locked(check: &Shared) -> std::sync::MutexGuard<'_, Check> {
 mod tests {
     use std::io::Write;
 
-    use super::{Check, Decision, decide};
+    use super::{Check, Decision, LEGACY, decide};
 
     const BUNDLE: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const OTHER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -231,7 +237,8 @@ mod tests {
 
     /// AD-072: stesso identificativo non fa nulla, uno diverso senza cerimonia
     /// riavvia, con la cerimonia aspetta, lo stesso già sostituito non si
-    /// ritenta, e senza identificativi non si sa nulla.
+    /// ritenta, un daemon senza identificativo (di prima di AD-072) è
+    /// un'altra build, e senza l'identificativo del pacchetto non si sa nulla.
     #[test]
     fn the_decision_follows_the_build_ids_and_the_ceremony() {
         assert_eq!(
@@ -255,7 +262,13 @@ mod tests {
             decide(Some(OTHER), Some(BUNDLE), true, true),
             Decision::Leave
         );
-        assert_eq!(decide(None, Some(BUNDLE), false, false), Decision::Leave);
+        assert_eq!(
+            decide(None, Some(BUNDLE), false, false),
+            Decision::Restart,
+            "un daemon di prima di AD-072 si sostituisce"
+        );
+        assert_eq!(decide(None, Some(BUNDLE), false, true), Decision::Wait);
+        assert_eq!(decide(None, Some(BUNDLE), true, false), Decision::Leave);
         assert_eq!(decide(Some(OTHER), None, false, false), Decision::Leave);
         assert_eq!(decide(None, None, false, false), Decision::Leave);
     }
@@ -281,7 +294,13 @@ mod tests {
             check.decision(&crate::daemon::DaemonView::Stopped, false),
             Decision::Leave
         );
-        assert_eq!(check.decision(&running(None), false), Decision::Leave);
+        assert_eq!(check.decision(&running(None), false), Decision::Restart);
+        check.replaced(LEGACY);
+        assert_eq!(
+            check.decision(&running(None), false),
+            Decision::Leave,
+            "un daemon senza identificativo si sostituisce una volta sola"
+        );
 
         check.replaced(OTHER);
         assert_eq!(
