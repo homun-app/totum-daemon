@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { running, stopped } from "../daemon/fixtures";
 import type { DaemonView } from "../daemon/types";
 import i18n from "../i18n";
-import { awaiting, committing, confirmed, ended, opened, openedAt } from "../pairing/fixtures";
+import { awaiting, committing, confirmed, conflict, ended, opened, openedAt } from "../pairing/fixtures";
 import type { PairingView } from "../pairing/types";
 import { Pairing } from "./Pairing";
 import { plain } from "../testutils";
@@ -146,6 +146,29 @@ describe("finestra di pairing", () => {
     expect(html).not.toContain(">Done</button>");
   });
 
+  it("il conflitto con un telefono già attivo lo nomina e offre «Revoke and pair again» (AD-070)", () => {
+    const clashing = ended("failed", "alreadyPaired", "Pixel 8", conflict);
+    const html = pair(clashing, { onRevokeAndPair: noop });
+
+    expect(html).toContain("“Pixel 8” is already paired");
+    expect(html).toContain("“Fabio's iPhone” on this computer has the same key. Revoke it to pair the phone again.");
+    expect(html).toContain(">Revoke and pair again</button>");
+    expect(html).toContain(">Close</button>");
+    expect(html).not.toContain(">New code</button>");
+    // Senza una via per revocare resta il codice nuovo.
+    const plain = pair(clashing);
+    expect(plain).toContain("“Pixel 8” is already paired");
+    expect(plain).toContain(">New code</button>");
+    expect(plain).not.toContain("Revoke and pair again");
+    // Senza la voce che lo causa il conflitto non si fa vedere.
+    expect(pair(ended("failed", "alreadyPaired", "Pixel 8"))).toContain("Pairing failed");
+    // Annullata da questo computer.
+    const here = pair(ended("cancelled", "cancelled"));
+    expect(here).toContain("Pairing cancelled");
+    expect(here).toContain("The pairing was cancelled from this computer.");
+    expect(here).toContain(">New code</button>");
+  });
+
   it("ogni fine della finestra ha il suo motivo in parole", () => {
     const cases: [PairingView, string, string | null][] = [
       [ended("cancelled", "localConfirmation", "Pixel 8"), "You declined “Pixel 8”", "No phone was paired."],
@@ -281,14 +304,39 @@ describe("prima dell'apertura", () => {
 
   it("un rifiuto dell'apertura si legge dal suo motivo", () => {
     const html = gate(running(), {
-      error: { kind: "pairing", reason: "alreadyOpen", message: "una finestra di pairing è già viva" },
+      error: { kind: "pairing", reason: "unavailable", message: "servizio non disponibile" },
     });
 
-    expect(html).toContain("A pairing code is already active");
-    expect(html).toContain("una finestra di pairing è già viva");
+    expect(html).toContain("Pairing is not available on this daemon");
+    expect(html).toContain("servizio non disponibile");
     expect(html).toContain(">New code</button>");
     expect(html).toContain(">Close</button>");
     expect(html).toContain('role="alert"');
+  });
+
+  it("una finestra già aperta non blocca mai: si annulla e si apre una nuova (AD-070)", () => {
+    const html = gate(running(), {
+      error: { kind: "pairing", reason: "alreadyOpen", message: "una finestra di pairing è già viva" },
+      onReplace: noop,
+    });
+
+    expect(html).toContain("A pairing is already in progress");
+    expect(html).toContain(
+      "A phone is waiting for a confirmation given elsewhere, or a pairing is being saved.",
+    );
+    expect(html).toContain("You can cancel it and get a new code.");
+    expect(html).toContain(">Cancel it and get a new code</button>");
+    // Il «New code» tornerebbe lo stesso rifiuto: non c'è.
+    expect(html).not.toContain(">New code</button>");
+    // Il riquadro, non l'avviso in alto: l'errore non si corregge, si aggira.
+    expect(html).not.toContain('role="alert"');
+    // Senza un modo per annullare resta l'avviso col suo motivo.
+    const stuck = gate(running(), {
+      error: { kind: "pairing", reason: "alreadyOpen", message: "una finestra di pairing è già viva" },
+    });
+    expect(stuck).toContain("A pairing is already in progress");
+    expect(stuck).toContain('role="alert"');
+    expect(stuck).not.toContain("Cancel it and get a new code");
   });
 });
 

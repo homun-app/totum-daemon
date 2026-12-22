@@ -691,6 +691,17 @@ pub async fn pairing_confirm(
     .await
 }
 
+/// Annulla dal computer la finestra di pairing che il daemon tiene e ne apre
+/// una nuova (AD-070): la via d'uscita da «una finestra di pairing è già
+/// aperta» quando non è quella che questa applicazione segue.
+#[tauri::command]
+pub async fn pairing_replace(
+    watcher: State<'_, Arc<Watcher>>,
+) -> Result<PairingOpenedView, CommandError> {
+    let watcher = watcher.inner().clone();
+    on_worker(move || watcher.replace().map_err(CommandError::from)).await
+}
+
 /// Chiude la finestra di pairing. In ascolto la finestra del daemon resta
 /// aperta fino alla scadenza; durante la conferma chiudere equivale a
 /// «Decline».

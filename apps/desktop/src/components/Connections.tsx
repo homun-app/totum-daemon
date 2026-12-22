@@ -11,8 +11,9 @@
 // Da AD-071 la tabella dei telefoni ha «Edit permissions…» e «Rename…», con
 // lo stesso controllo dei permessi del foglio di pairing: la modifica passa
 // dal canale amministrativo e l'hub la applica subito — il daemon non si
-// ferma mai. E le sessioni «di stato sconosciuto», osservate in una vita
-// precedente, non sono aperte: si contano a parte.
+// ferma mai. Da AD-070 una voce `pending` — in attesa del telefono — non conta
+// fra gli attivi e si mostra a parte; e le sessioni «di stato sconosciuto»,
+// osservate in una vita precedente, non sono aperte: si contano a parte.
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -179,15 +180,19 @@ export function Connections({
     );
   }
 
-  // Prima i telefoni attivi, poi quelli revocati: ciascun gruppo nell'ordine
-  // del registro.
+  // Prima i telefoni attivi, poi quelli in attesa, poi quelli revocati:
+  // ciascun gruppo nell'ordine del registro. Una voce in attesa (AD-070) non
+  // conta fra gli attivi.
+  const rank = { active: 0, pending: 1, revoked: 2 } as const;
   const phones = [...(controllers?.controllers ?? [])].sort(
-    (first, second) => Number(first.state === "revoked") - Number(second.state === "revoked"),
+    (first, second) => rank[first.state] - rank[second.state],
   );
   const active = phones.filter((phone) => phone.state === "active").length;
-  const revoked = phones.length - active;
+  const pending = phones.filter((phone) => phone.state === "pending").length;
+  const revoked = phones.length - active - pending;
   const summary = [
     active > 0 ? t("phones.active", { count: active }) : "",
+    pending > 0 ? t("phones.pending", { count: pending }) : "",
     revoked > 0 ? t("phones.revoked", { count: revoked }) : "",
   ]
     .filter(Boolean)

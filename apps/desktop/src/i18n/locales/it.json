@@ -60,8 +60,7 @@
     "hub": {
       "running": "Hub attivo",
       "faulted": "Hub bloccato"
-    },
-    "build": "build {{build}}"
+    }
   },
   "channel": {
     "label": "Canale del telefono",
@@ -110,7 +109,8 @@
     "unavailable": "L'elenco dei telefoni non è disponibile adesso.",
     "status": {
       "active": "Attivo",
-      "revoked": "Revocato"
+      "revoked": "Revocato",
+      "pending": "In attesa del telefono…"
     },
     "localTest": "Prova locale",
     "column": {
@@ -129,6 +129,8 @@
     },
     "truncated": "Alcuni telefoni non sono mostrati.",
     "never": "Mai",
+    "pending_one": "{{count}} in attesa del telefono",
+    "pending_other": "{{count}} in attesa del telefono",
     "permissions": {
       "action": "Modifica i permessi…",
       "title": "Permessi di «{{name}}»",
@@ -588,10 +590,20 @@
       "newCode": "Nuovo codice",
       "close": "Chiudi",
       "openConnections": "Apri Connessioni",
-      "done": "Fatto"
+      "done": "Fatto",
+      "cancelledHere": {
+        "title": "Associazione annullata",
+        "body": "L'associazione è stata annullata da questo computer."
+      },
+      "alreadyPaired": {
+        "title": "«{{name}}» è già associato",
+        "titleNoName": "Questo telefono è già associato",
+        "body": "«{{name}}» su questo computer ha la stessa chiave. Revocalo per associare il telefono di nuovo."
+      },
+      "revokeAndPair": "Revoca e associa di nuovo"
     },
     "reason": {
-      "alreadyOpen": "Un codice di associazione è già attivo",
+      "alreadyOpen": "Un'associazione è già in corso",
       "unavailable": "L'associazione non è disponibile su questo daemon",
       "noWindow": "La finestra di associazione non è più aperta",
       "wrongPhase": "Il telefono non aspetta più la tua decisione",
@@ -601,9 +613,17 @@
       "controller": "Il telefono ha annullato l'associazione",
       "attempts": "Troppi codici errati",
       "linkLost": "Il telefono si è disconnesso",
-      "internal": "Il daemon non ha potuto completare l'associazione"
+      "internal": "Il daemon non ha potuto completare l'associazione",
+      "alreadyPaired": "Questo telefono è già associato: revocalo da questo computer",
+      "cancelled": "L'associazione è stata annullata da questo computer"
     },
-    "region": "Associa un telefono"
+    "region": "Associa un telefono",
+    "alreadyOpen": {
+      "title": "Un'associazione è già in corso",
+      "body": "Un telefono aspetta una conferma data altrove, oppure un'associazione si sta salvando.",
+      "hint": "Puoi annullarla e ottenere un codice nuovo.",
+      "replace": "Annulla e ottieni un codice nuovo"
+    }
   },
   "notifications": {
     "daemonStopped": {

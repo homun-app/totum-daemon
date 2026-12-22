@@ -118,7 +118,8 @@ export type ControllerAction = "startSession";
 export type ControllerEntry = {
   controllerId: string;
   name: string;
-  state: "active" | "revoked";
+  /** `pending` (AD-070): associato, in attesa del primo contatto del telefono. */
+  state: "active" | "pending" | "revoked";
   maxClass: "low" | "medium" | "high";
   /** `hub`, `project:<id>` oppure `session:<id>`. */
   destinations: string[];

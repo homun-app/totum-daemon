@@ -69,11 +69,27 @@ pub fn channel_port(qr: &str) -> Option<u16> {
     value.parse::<u16>().ok().filter(|port| *port >= 1024)
 }
 
+/// Porta del percorso manuale dichiarata dal QR (`addr=<host>%3A<porta>`):
+/// la porta della finestra corrente, quella che il telefono raggiunge. È la
+/// stessa lettura stretta di [`channel_port`]: un valore fuori forma non è una
+/// porta. Il primo indirizzo basta: portano tutti la stessa porta.
+pub fn manual_port(qr: &str) -> Option<u16> {
+    let value = qr.split("&addr=").nth(1)?.split('&').next()?;
+    let port = value.rsplit_once("%3A")?.1;
+    if port.is_empty()
+        || (port.len() > 1 && port.starts_with('0'))
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|port| *port >= 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use qrcodegen::QrCode;
 
-    use super::{ECC, QUIET_MODULES, channel_port, svg};
+    use super::{ECC, QUIET_MODULES, channel_port, manual_port, svg};
 
     /// Un URI come quelli del residente, con tutte le parti del contratto.
     const URI: &str = "totum://pair/1?id=0f1e2d3c4b5a69788796a5b4c3d2e1f0&code=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&salt=0011223344556677&exp=1765450000000&pin=d73d0b2c7769d779ff29d823f91f29b75226421952241e8e332b3785dff9010e&name=MacBook%20Pro&tls=7777&addr=192.0.2.10%3A5000";
@@ -287,5 +303,32 @@ mod tests {
         );
         // Il parametro `tls` non è mai il primo: il QR comincia da `id`.
         assert_eq!(channel_port("totum://pair/1?tls=7777"), None);
+    }
+
+    /// La porta del percorso manuale è quella dell'indirizzo del QR, letta
+    /// com'è codificata; senza indirizzi o fuori forma non c'è.
+    #[test]
+    fn the_manual_port_is_read_from_the_qr_address() {
+        assert_eq!(manual_port(URI), Some(5000));
+        // IPv6, com'è codificato: `%5B…%5D%3A<porta>`.
+        assert_eq!(
+            manual_port("totum://pair/1&id=00&addr=%5Bfe80%3A%3A1%5D%3A52101"),
+            Some(52101)
+        );
+        // Il primo indirizzo basta: portano tutti la stessa porta.
+        assert_eq!(
+            manual_port("totum://pair/1&id=00&addr=127.0.0.1%3A5000&addr=10.0.0.1%3A5001"),
+            Some(5000)
+        );
+        assert_eq!(manual_port("totum://pair/1?id=00"), None);
+        assert_eq!(manual_port("totum://pair/1?id=00&addr=10.0.0.1%3A0"), None);
+        assert_eq!(
+            manual_port("totum://pair/1?id=00&addr=10.0.0.1%3A0500"),
+            None
+        );
+        assert_eq!(
+            manual_port("totum://pair/1&id=00&addr=10.0.0.1%3Aporta"),
+            None
+        );
     }
 }

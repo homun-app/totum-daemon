@@ -1,9 +1,15 @@
-//! Prova d'integrazione della finestra di pairing (DA3) con il vero
+//! Prova d'integrazione della finestra di pairing (DA3, AD-070) con il vero
 //! `totum-daemon` del workspace: l'apertura restituisce l'URI del QR, il codice
-//! breve e la scadenza; lo stato è `listening` con lo stesso identificativo;
-//! una seconda apertura ritrova la stessa finestra (AD-070); una conferma
-//! prima che un telefono si proponga è rifiutata come fuori fase, e la conferma
-//! porta i permessi scelti (AD-071).
+//! breve e la scadenza; lo stato è `listening` con lo stesso identificativo.
+//!
+//! Il QR che l'applicazione mostra è quello della finestra davvero aperta
+//! (dal feedback del 22 dicembre 2026): la seconda apertura — il benvenuto e
+//! «Pair a phone» — riceve la stessa finestra, lo stesso codice; dopo un
+//! riavvio del daemon il codice di prima non vale più — la sua porta è chiusa
+//! — e l'apertura dà una finestra nuova; `cancelPairing` chiude quella
+//! orfana e la richiesta successiva apre una nuova. Una conferma prima che un
+//! telefono si proponga è rifiutata come fuori fase, e una conferma porta i
+//! permessi della scelta (AD-071).
 //!
 //! La radice di stato nasce da `HOME`, letta a ogni chiamata: la prova si
 //! esegue di nuovo come figlio con una `HOME` temporanea — sotto `/tmp`,
@@ -23,6 +29,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::net::TcpStream;
+
+use totum_contract::GrantSet;
 use totum_contract::surface_a::{PairingPhase, PairingReason};
 use totum_desktop::daemon::{self, DaemonError, DaemonView, Monitor, phase};
 use totum_desktop::pairing::{self, PairingOpenedView, qr};
@@ -32,7 +41,7 @@ const CHILD: &str = "TOTUM_DA3_PAIRING_CHILD";
 const REQUIRED: &str = "TOTUM_REQUIRE_DAEMON_FLOW";
 
 #[test]
-fn a_window_opens_is_listened_to_and_refuses_a_second_opening() {
+fn the_shown_code_is_the_open_window_and_an_open_window_never_blocks() {
     if std::env::var_os(CHILD).is_some() {
         child();
         return;
@@ -44,7 +53,7 @@ fn a_window_opens_is_listened_to_and_refuses_a_second_opening() {
     let output = Command::new(std::env::current_exe().expect("prova corrente"))
         .args([
             "--exact",
-            "a_window_opens_is_listened_to_and_refuses_a_second_opening",
+            "the_shown_code_is_the_open_window_and_an_open_window_never_blocks",
             "--nocapture",
             "--test-threads=1",
         ])
@@ -64,7 +73,9 @@ fn a_window_opens_is_listened_to_and_refuses_a_second_opening() {
         output.status.code()
     );
     // La sequenza, nell'ordine: radice mai usata, nessuna finestra, apertura,
-    // ascolto, seconda apertura e conferma rifiutate, arresto.
+    // ascolto, la seconda apertura ritrova la stessa finestra, la conferma
+    // fuori fase, il riavvio del daemon chiude la porta di prima e dà un
+    // codice nuovo, l'annullamento e la finestra nuova, l'arresto.
     let expected = [
         "observed: error(StateAbsent)",
         "before: no window",
@@ -74,6 +85,12 @@ fn a_window_opens_is_listened_to_and_refuses_a_second_opening() {
         "second open: same window, same code: true",
         "early confirm: Pairing { reason: WrongPhase",
         "stop: stopped",
+        "open with the daemon gone: true",
+        "restarted: new window, new code: true",
+        "the old port is closed: true",
+        "cancel: Cancelled",
+        "open after the cancel: new window: true",
+        "final stop: stopped",
     ];
     let mut position = 0;
     for line in expected {
@@ -194,7 +211,7 @@ fn child() {
 
     // AD-070: una seconda apertura — il benvenuto e «Pair a phone» — ritrova
     // la stessa finestra: lo stesso identificativo, lo stesso QR e lo stesso
-    // codice breve.
+    // codice breve, così nessuno scansiona un codice che non vale.
     let again = pairing::open().expect("la stessa finestra");
     let same = again.pairing_id == opened.pairing_id
         && again.qr == opened.qr
@@ -203,8 +220,7 @@ fn child() {
     println!("second open: same window, same code: {same}");
     assert!(same, "la finestra in ascolto è la stessa per chi la chiede");
 
-    // Una conferma prima che un telefono si proponga è fuori fase; i permessi
-    // sono quelli scelti nel foglio (AD-071).
+    // Una conferma prima che un telefono si proponga è fuori fase.
     let early = pairing::confirm(&opened.pairing_id, true, PermissionChoice::DEFAULT)
         .expect_err("nessun telefono");
     println!("early confirm: {early:?}");
@@ -216,8 +232,63 @@ fn child() {
         }
     ));
 
+    // Un riavvio del daemon chiude la finestra: con il daemon fermo non c'è
+    // nulla da aprire, e quella che si apre dopo è un'altra — un altro codice,
+    // un'altra porta — e la porta di prima non ascolta più.
+    let first = opened;
+    let first_port = qr::manual_port(&first.qr).expect("la porta del QR");
     let stopped = daemon::stop(&monitor).expect("arresto");
     println!("stop: {}", phase(&stopped));
+    assert_eq!(stopped, DaemonView::Stopped);
+    let gone = pairing::open().is_err();
+    println!("open with the daemon gone: {gone}");
+    assert!(gone, "senza daemon nessuna finestra si apre");
+    let started = daemon::start(&monitor, &binary).expect("secondo avvio");
+    assert!(matches!(started, DaemonView::Running { .. }));
+    let second = pairing::open().expect("finestra dopo il riavvio");
+    let fresh = second.pairing_id != first.pairing_id
+        && second.short_code != first.short_code
+        && qr::manual_port(&second.qr) != Some(first_port);
+    println!("restarted: new window, new code: {fresh}");
+    assert!(
+        fresh,
+        "il codice di prima non è quello della finestra nuova"
+    );
+    let report = pairing::status().expect("stato");
+    assert_eq!(
+        report.pairing_id.as_deref(),
+        Some(second.pairing_id.as_str())
+    );
+    assert_eq!(report.phase, PairingPhase::Listening);
+    let closed = TcpStream::connect(("127.0.0.1", first_port)).is_err();
+    println!("the old port is closed: {closed}");
+    assert!(closed, "la porta della finestra di prima non ascolta più");
+
+    // Una finestra orfana non blocca mai: `cancelPairing` la chiude dal
+    // computer e la richiesta successiva apre una finestra nuova.
+    let cancelled = pairing::cancel().expect("annullamento");
+    println!("cancel: {:?}", cancelled.phase);
+    assert_eq!(cancelled.phase, PairingPhase::Cancelled);
+    assert_eq!(
+        cancelled.reason,
+        Some(PairingReason::Cancelled),
+        "annullata da questo computer"
+    );
+    let third = pairing::open().expect("finestra dopo l'annullamento");
+    let another = third.pairing_id != second.pairing_id;
+    println!("open after the cancel: new window: {another}");
+    assert!(another);
+
+    // AD-071: i permessi della scelta sono quelli del contratto.
+    let grants: GrantSet = PermissionChoice::DEFAULT.grants();
+    println!(
+        "the choice of the sheet: {:?}, {:?}, {:?}, {:?}",
+        grants.max_class, grants.destinations, grants.kinds, grants.actions
+    );
+    assert_eq!(grants.destinations, ["hub"]);
+
+    let stopped = daemon::stop(&monitor).expect("arresto");
+    println!("final stop: {}", phase(&stopped));
     assert_eq!(stopped, DaemonView::Stopped);
     println!(
         "announced: {:?}",

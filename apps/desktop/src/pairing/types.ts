@@ -14,7 +14,11 @@ export type PairingReason =
   | "controller"
   | "attempts"
   | "linkLost"
-  | "internal";
+  | "internal"
+  /** AD-070: il telefono porta la chiave di una voce già attiva. */
+  | "alreadyPaired"
+  /** AD-070: la finestra è stata annullata da questo computer. */
+  | "cancelled";
 
 /** Come si è chiusa una finestra senza associazione. */
 export type EndPhase = "expired" | "cancelled" | "failed" | "interrupted";
@@ -29,6 +33,13 @@ export type PendingView = {
   controllerId: string;
 };
 
+/** Il telefono già attivo che porta la stessa chiave di quello che si stava
+ * associando (AD-070): la finestra è finita e il foglio offre di revocarlo. */
+export type PairingConflict = {
+  controllerId: string;
+  name: string;
+};
+
 export type PairingView =
   | { state: "listening"; pairingId: string; expiresAtMs: number }
   | {
@@ -39,7 +50,15 @@ export type PairingView =
     }
   | { state: "committing"; pairingId: string; name: string | null }
   | { state: "confirmed"; pairingId: string; name: string | null }
-  | { state: "ended"; phase: EndPhase; reason: PairingReason | null; name: string | null };
+  | {
+      state: "ended";
+      phase: EndPhase;
+      reason: PairingReason | null;
+      name: string | null;
+      /** La voce attiva con la stessa chiave (AD-070), soltanto con
+       * `reason: "alreadyPaired"`. */
+      conflict?: PairingConflict | null;
+    };
 
 /** La finestra appena aperta: il QR è un SVG, l'URI resta nel processo Rust. */
 export type PairingOpenedView = {

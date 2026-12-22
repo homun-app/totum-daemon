@@ -6,11 +6,15 @@
 // osserva (`usePairing`). Col canale spento la finestra lo accende da sé, con
 // un clic (`useChannel`), e col daemon fermo lo avvia: nessun comando da
 // terminale. Chiudere la finestra — anche con Escape — lo dice al processo,
-// che decide se il rifiuto è dovuto. Dal 22 dicembre 2026 (AD-071) la conferma
-// porta i permessi scelti nel foglio.
+// che decide se il rifiuto è dovuto.
+//
+// Dal 22 dicembre 2026 (AD-070) una finestra aperta altrove non blocca: il
+// riquadro offre di annullarla e aprire una nuova; e il conflitto con un
+// telefono già attivo offre «Revoke and pair again» — la revoca di D14, poi un
+// codice nuovo.
 
 import { useCallback, useEffect, useState } from "react";
-import { startDaemon, openConnections, toCommandError } from "./daemon/api";
+import { startDaemon, openConnections, revokePhone, toCommandError } from "./daemon/api";
 import type { CommandError } from "./daemon/types";
 import { closePairing } from "./pairing/api";
 import { useChannel } from "./pairing/useChannel";
@@ -57,6 +61,19 @@ export function PairingWindow() {
       .catch((failure: unknown) => setCommandError(toCommandError(failure)));
   }, []);
 
+  // «Revoke and pair again» (AD-070): la revoca applicata dal daemon, poi una
+  // finestra nuova. La revoca non dice «fatto» finché il daemon non l'ha
+  // applicata: l'errore resta nel riquadro.
+  const revokeAndPair = useCallback(
+    (controllerId: string) => {
+      setCommandError(null);
+      void revokePhone(controllerId)
+        .then(() => pairing.newCode())
+        .catch((failure: unknown) => setCommandError(toCommandError(failure)));
+    },
+    [pairing],
+  );
+
   return (
     <Pairing
       daemon={pairing.view}
@@ -71,6 +88,8 @@ export function PairingWindow() {
       onNewCode={pairing.newCode}
       onClose={close}
       onOpenConnections={openConnectionsThenClose}
+      onReplace={pairing.replace}
+      onRevokeAndPair={revokeAndPair}
       onEnableChannel={channel.turnOn}
       channelBusy={channel.busy}
       channelError={channel.error}

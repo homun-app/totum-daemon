@@ -7,6 +7,7 @@ import { StopDaemonDialog } from "./components/StopDaemonDialog";
 import {
   activePhone,
   localTest,
+  pendingPhone,
   revokedPhone,
   running,
   stopped,
@@ -168,6 +169,31 @@ describe("Connections", () => {
     expect(idle.match(/>Revoke<\/button>/g)).toHaveLength(1);
     expect(idle).not.toContain("It loses access");
     expect(idle).not.toContain(">Cancel</button>");
+  });
+
+  it("una voce in attesa del telefono non conta fra gli attivi e lo dice (AD-070)", () => {
+    const html = plain(
+      renderToString(
+        <Connections
+          view={running()}
+          controllers={{ grantRevision: 4, controllers: [revokedPhone, pendingPhone, activePhone], truncated: false }}
+          {...handlers}
+        />,
+      ),
+    );
+
+    // Attivi, poi in attesa, poi revocati; e la voce in attesa non è «attiva».
+    expect(html.indexOf("Fabio's iPhone")).toBeLessThan(html.indexOf("Pixel 8"));
+    expect(html.indexOf("Pixel 8")).toBeLessThan(html.indexOf("Old iPad"));
+    expect(html).toContain("1 active, 1 waiting for the phone, 1 revoked");
+    expect(html).toContain("Waiting for the phone…");
+    expect(html.match(/>Active</g)).toHaveLength(1);
+    // La voce in attesa ha già i permessi scelti alla conferma, e mai il giorno
+    // del primo contatto.
+    expect(html).toContain("Approves up to high risk");
+    expect(html).toContain("Can start sessions");
+    // Si può revocare anche se il telefono non si è mai presentato.
+    expect(html.match(/>Revoke<\/button>/g)).toHaveLength(2);
   });
 
   it("le sessioni non più osservate non sono aperte e si contano a parte (AD-071)", () => {

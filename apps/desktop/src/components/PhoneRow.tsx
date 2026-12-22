@@ -2,14 +2,18 @@
 // permessi, quando è stato associato e «Revoke», che apre il foglio di
 // conferma sopra la finestra (`RevokeDialog`).
 //
-// Da AD-071 i permessi si cambiano a caldo con «Edit permissions…» — lo
-// stesso controllo del foglio di pairing — e il nome con «Rename…», senza
-// fermare il daemon. Il controller di prova locale non è un telefono: ai suoi grant e al
+// Da AD-070 una voce può essere `pending` — associata al commit della
+// cerimonia, in attesa che il telefono si presenti al canale — e si mostra
+// «Waiting for the phone…»: non è un telefono attivo, e scade da sola. Da
+// AD-071 i permessi si cambiano a caldo con «Edit permissions…» — lo stesso
+// controllo del foglio di pairing — e il nome con «Rename…», senza fermare il
+// daemon. Il controller di prova locale non è un telefono: ai suoi grant e al
 // suo nome fissi non si tocca nulla, e non si revoca col daemon acceso.
 
 import { useTranslation } from "react-i18next";
 import type { ControllerEntry } from "../daemon/types";
 import { formatFirstContact, groupHex } from "../daemon/format";
+import { StatusDot } from "./Icons";
 import { tablePermissions } from "./summaries";
 
 export type PhoneRowProps = {
@@ -35,19 +39,25 @@ export function PhoneRow({
 }: PhoneRowProps) {
   const { t, i18n } = useTranslation();
   const revoked = phone.state === "revoked";
+  const pending = phone.state === "pending";
   // Il controller di prova locale non è un telefono e non si amministra con
   // il daemon acceso: il daemon lo rifiuterebbe.
   const manageable = !revoked && !phone.localTest;
   const permissions = revoked ? null : tablePermissions(phone, t);
 
   return (
-    <tr className={revoked ? "table__row table__row--muted" : "table__row"}>
+    <tr className={revoked || pending ? "table__row table__row--muted" : "table__row"}>
       <th scope="row">{phone.name}</th>
       <td>
         {revoked ? (
           t("phones.status.revoked")
         ) : phone.localTest ? (
           <span className="badge">{t("phones.localTest")}</span>
+        ) : pending ? (
+          <span className="state state--pending">
+            <StatusDot tone="pending" />
+            {t("phones.status.pending")}
+          </span>
         ) : (
           <span className="state state--active">
             <span className="dot dot--running" aria-hidden="true" />

@@ -217,6 +217,11 @@ impl Tracker {
         &self.view
     }
 
+    /// L'identificativo della finestra seguita.
+    pub fn pairing_id(&self) -> &str {
+        &self.pairing_id
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.view.is_terminal()
     }

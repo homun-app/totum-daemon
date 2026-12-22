@@ -1,7 +1,7 @@
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { Popover } from "./components/Popover";
-import { activePhone, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
+import { activePhone, pendingPhone, revokedPhone, running, stopped, waitingSessions } from "./daemon/fixtures";
 import type { ControllerEntry } from "./daemon/types";
 import i18n from "./i18n";
 import { plain } from "./testutils";
@@ -146,6 +146,21 @@ describe("Popover", () => {
     expect(html).toContain("View only · whole hub");
     // Un telefono revocato non è fra quelli accoppiati.
     expect(html).not.toContain("Old iPad");
+  });
+
+  it("una voce in attesa del telefono si mostra con la sua attesa, non con i permessi (AD-070)", () => {
+    const html = plain(
+      renderToString(
+        <Popover view={running()} controllers={[activePhone, pendingPhone]} {...handlers} />,
+      ),
+    );
+
+    expect(html).toContain("Fabio's iPhone");
+    expect(html).toContain("Approves up to medium risk · whole hub");
+    expect(html).toContain("Pixel 8");
+    expect(html.match(/Waiting for the phone…/g)).toHaveLength(1);
+    // I permessi della voce in attesa non si riassumono: non è un telefono attivo.
+    expect(html).not.toContain("Approves up to high risk");
   });
 
   it("mostra l'errore di un'azione con il suo dettaglio", () => {

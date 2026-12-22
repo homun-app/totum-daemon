@@ -14,9 +14,14 @@
 //! Chiudere la finestra dell'applicazione durante l'ascolto la lascia vivere
 //! fino alla scadenza; durante la conferma equivale a «Decline».
 //!
-//! Da AD-071 la conferma porta i permessi con cui l'associazione nasce
-//! ([`crate::permissions`]); da AD-070 una finestra conclusa per il conflitto
-//! con un telefono già attivo nomina quella voce ([`pairing::view`]).
+//! Da AD-070 una finestra aperta non blocca mai: `openPairing` su una finestra
+//! in ascolto restituisce la stessa — stesso codice —, e su una che aspetta la
+//! conferma o è in commit rifiuta con `alreadyOpen`; allora [`Watcher::open`]
+//! riprende quella che questa applicazione segue, e [`Watcher::replace`]
+//! annulla dal computer — `cancelPairing`, che in attesa della conferma vale
+//! «Decline» — la finestra orfana e apre una finestra nuova. Da AD-071 la
+//! conferma porta i permessi con cui l'associazione nasce
+//! ([`crate::permissions`]).
 
 pub mod qr;
 pub(crate) mod view;
@@ -27,7 +32,7 @@ use std::fmt;
 
 use serde::Serialize;
 use totum_contract::surface_a::{
-    PairingDecision, PairingOpened, PairingReason, PairingStatusReport,
+    CancelPairing, PairingDecision, PairingOpened, PairingReason, PairingStatusReport,
 };
 use totum_contract::{AdminMessage, OpenPairing, PairingConfirm, PairingStatus};
 
@@ -133,6 +138,16 @@ impl fmt::Display for PollError {
     }
 }
 
+impl From<PollError> for DaemonError {
+    fn from(error: PollError) -> Self {
+        match error {
+            PollError::Admin(error) => Self::Admin(error),
+            PollError::Refused { reason, detail } => Self::Pairing { reason, detail },
+            PollError::Unexpected { found } => Self::UnexpectedReply { found },
+        }
+    }
+}
+
 impl From<DaemonError> for PollError {
     fn from(error: DaemonError) -> Self {
         match error {
@@ -188,6 +203,17 @@ pub fn status_reply(reply: AdminMessage) -> Result<PairingStatusReport, PollErro
 pub fn status() -> Result<PairingStatusReport, PollError> {
     status_reply(
         channel::pairing_exchange(AdminMessage::PairingStatus(PairingStatus {}))
+            .map_err(PollError::from)?,
+    )
+}
+
+/// Annulla dal computer la finestra corrente (AD-070, `cancelPairing`) e
+/// restituisce il rapporto dopo l'annullamento: in ascolto chiude le porte e
+/// annulla il record, in attesa della conferma vale «Decline» e il telefono
+/// riceve `cancelled`, in commit non può nulla.
+pub fn cancel() -> Result<PairingStatusReport, PollError> {
+    status_reply(
+        channel::pairing_exchange(AdminMessage::CancelPairing(CancelPairing {}))
             .map_err(PollError::from)?,
     )
 }

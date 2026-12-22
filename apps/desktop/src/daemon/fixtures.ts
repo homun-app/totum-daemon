@@ -56,6 +56,23 @@ export const activePhone: ControllerEntry = {
 /** Un telefono con i permessi predefiniti del foglio di pairing (AD-071). */
 export const fullPhone: ControllerEntry = { ...activePhone, maxClass: "high", actions: ["startSession"] };
 
+/** Una voce in attesa del telefono (AD-070): associata al commit della
+ * cerimonia, non ancora presentatasi al canale. */
+export const pendingPhone: ControllerEntry = {
+  controllerId: "5b4c3d2e1f00a9b8c7d6e5f4a3b2c1d0",
+  name: "Pixel 8",
+  state: "pending",
+  maxClass: "high",
+  destinations: ["hub"],
+  destinationCount: 1,
+  kinds: ["approval", "input"],
+  actions: ["startSession"],
+  fingerprint: "0123456789abcdef",
+  firstContactMs: null,
+  pendingExpiresAtMs: Date.UTC(2026, 11, 22, 10, 28),
+  localTest: false,
+};
+
 export const revokedPhone: ControllerEntry = {
   controllerId: "77be0c19a2f45d61ea77be0c19a2f4",
   name: "Old iPad",

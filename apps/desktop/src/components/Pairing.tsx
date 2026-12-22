@@ -11,7 +11,10 @@
 // Dal 22 dicembre 2026 (AD-071) i permessi si scelgono dove si conferma il
 // codice: [`GrantsControl`] con «See and answer my agents» acceso e
 // l'interruttore delle sessioni, e il clic su «Codes match, connect» li applica
-// nello stesso commit che crea la voce — nessun secondo passaggio.
+// nello stesso commit che crea la voce — nessun secondo passaggio. Da AD-070
+// il foglio mostra gli stati veri: il conflitto con un telefono già attivo —
+// «Revoke and pair again» — e una finestra già aperta altrove, che si annulla
+// con un clic anziché bloccare.
 //
 // Da DA5 lo stesso componente sta nel terzo passo del benvenuto, dove non c'è
 // «Close» — la finestra ha già «Skip for now». Col canale del telefono spento
@@ -67,6 +70,13 @@ export type PairingProps = {
   onNewCode: () => void;
   onClose: () => void;
   onOpenConnections: () => void;
+  /** Annulla dal computer la finestra che il daemon tiene e ne apre una nuova
+   * (AD-070): la via d'uscita da «una finestra di pairing è già aperta».
+   * Assente, il riquadro lo dice e offre soltanto «Close». */
+  onReplace?: (() => void) | null;
+  /** «Revoke and pair again» (AD-070): revoca il telefono già attivo con la
+   * stessa chiave e apre una finestra nuova. */
+  onRevokeAndPair?: ((controllerId: string) => void) | null;
   /** L'utente ha premuto «Turn on phone channel»: il percorso delle
    * impostazioni (DA4), senza un'altra conferma — il riquadro ha già detto
    * che il daemon riavvia. Assente, il riquadro lo dice e non offre nulla. */
@@ -111,6 +121,8 @@ export function Pairing({
   onNewCode,
   onClose,
   onOpenConnections,
+  onReplace = null,
+  onRevokeAndPair = null,
   onEnableChannel = null,
   channelBusy = false,
   channelError = null,
@@ -129,6 +141,7 @@ export function Pairing({
       setChoice(DEFAULT_CHOICE);
     }
   }, [proposed]);
+  const replaceBusy = busy;
 
   // Ciò che scorre e le azioni, che stanno ferme in fondo: una coppia per
   // ogni stato della finestra. `centered` tiene al centro un contenuto breve.
@@ -137,8 +150,38 @@ export function Pairing({
   let centered = false;
   // La conferma locale ha più aria attorno, nella pila e nella barra.
   let confirming = false;
+  // AD-070: una finestra aperta altrove ha il suo riquadro, non l'avviso in
+  // alto — non è un errore da correggere, è una situazione con una via d'uscita.
+  const alreadyBox =
+    opened === null &&
+    error !== null &&
+    error.kind === "pairing" &&
+    error.reason === "alreadyOpen" &&
+    onReplace !== null;
   if (opened === null) {
-    if (error !== null) {
+    if (alreadyBox) {
+      // AD-070: una finestra aperta altrove — una conferma data da un'altra
+      // esecuzione, un telefono che aspetta — non blocca mai: si annulla dal
+      // computer e si apre una nuova, con un clic.
+      centered = true;
+      content = (
+        <section className="pairing__box" aria-labelledby="pairing-already-title">
+          <h1 className="pairing__boxTitle" id="pairing-already-title">
+            <DashedCircleIcon className="icon icon--warning" />
+            {t("pairing.alreadyOpen.title")}
+          </h1>
+          <p className="pairing__detail">{t("pairing.alreadyOpen.body")}</p>
+          <p className="pairing__detail">{t("pairing.alreadyOpen.hint")}</p>
+        </section>
+      );
+      actions = (
+        <Actions>
+          <button type="button" className="button button--primary" disabled={replaceBusy} onClick={onReplace}>
+            {t("pairing.alreadyOpen.replace")}
+          </button>
+        </Actions>
+      );
+    } else if (error !== null) {
       // Senza finestra aperta e con un rifiuto: lo dice l'avviso in alto, e
       // restano le due vie.
       content = null;
@@ -245,6 +288,10 @@ export function Pairing({
         // il motivo si legge in parole.
         const outcome = outcomeOf(status);
         const connected = outcome.key === "connected";
+        // AD-070: il conflitto con un telefono già attivo ha la sua via
+        // d'uscita — revocarlo e associare di nuovo — quando c'è chi lo fa.
+        const target = outcome.key === "alreadyPaired" ? outcome.conflict : null;
+        const revoke = target != null && onRevokeAndPair !== null;
         centered = true;
         content = (
           <>
@@ -258,7 +305,7 @@ export function Pairing({
           </>
         );
         actions = (
-          <Actions compact={connected} ended={!connected}>
+          <Actions compact={connected || revoke} ended={!connected && !revoke}>
             {connected ? (
               <>
                 <button type="button" className="button" onClick={onOpenConnections}>
@@ -266,6 +313,22 @@ export function Pairing({
                 </button>
                 <button type="button" className="button button--primary" onClick={onClose}>
                   {t("pairing.outcome.done")}
+                </button>
+              </>
+            ) : revoke && target !== null ? (
+              <>
+                {closable && (
+                  <button type="button" className="button" onClick={onClose}>
+                    {t("pairing.outcome.close")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button button--primary"
+                  disabled={busy}
+                  onClick={() => onRevokeAndPair?.(target.controllerId)}
+                >
+                  {t("pairing.outcome.revokeAndPair")}
                 </button>
               </>
             ) : (
@@ -337,7 +400,7 @@ export function Pairing({
 
   return (
     <main className="pairing">
-      {error !== null && <ErrorNotice error={error} />}
+      {error !== null && !alreadyBox && <ErrorNotice error={error} />}
       <ScrollArea
         className={`pairing__stack${centered ? " pairing__stack--center" : ""}`}
         center={centered}
@@ -368,6 +431,12 @@ export function outcomeTitle(t: TFunction, outcome: Outcome): string {
       return name === null
         ? t("pairing.outcome.cancelled.titleNoName")
         : t("pairing.outcome.cancelled.title", { name });
+    case "cancelledHere":
+      return t("pairing.outcome.cancelledHere.title");
+    case "alreadyPaired":
+      return name === null
+        ? t("pairing.outcome.alreadyPaired.titleNoName")
+        : t("pairing.outcome.alreadyPaired.title", { name });
     case "expired":
       return t("pairing.outcome.expired.title");
     case "attempts":
@@ -390,6 +459,12 @@ export function outcomeText(t: TFunction, outcome: Outcome): string {
       return t("pairing.outcome.declined.body");
     case "cancelled":
       return t("pairing.outcome.cancelled.body");
+    case "cancelledHere":
+      return t("pairing.outcome.cancelledHere.body");
+    case "alreadyPaired":
+      return t("pairing.outcome.alreadyPaired.body", {
+        name: outcome.conflict?.name ?? t("common.empty"),
+      });
     case "expired":
       return t("pairing.outcome.expired.body");
     case "attempts":

@@ -2418,6 +2418,11 @@ body[data-window="popover"] {
   font-size: 12px;
 }
 
+/* Una voce in attesa del telefono (AD-070): il punto ambra e il testo delle note. */
+.state--pending {
+  color: var(--color-text-secondary);
+}
+
 /* I due collegamenti dei permessi e del nome, sotto i permessi di una riga. */
 .table__note--actions {
   display: flex;

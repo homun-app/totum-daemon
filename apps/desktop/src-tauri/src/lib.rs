@@ -230,6 +230,7 @@ pub fn run() {
             commands::pairing_open,
             commands::pairing_status,
             commands::pairing_confirm,
+            commands::pairing_replace,
             commands::close_pairing,
             commands::pairing_window_visible,
             commands::diagnostics_view,

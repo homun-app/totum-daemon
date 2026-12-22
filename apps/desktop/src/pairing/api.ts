@@ -23,6 +23,9 @@ export const pairingWindowVisible = () => call<boolean>("pairing_window_visible"
  * la scelta è obbligatoria con la conferma, ignorata col rifiuto. */
 export const pairingConfirm = (pairingId: string, accepted: boolean, choice?: PermissionChoice) =>
   call<PairingDecisionView>("pairing_confirm", { pairingId, accepted, choice });
+/** Annulla dal computer la finestra orfana e ne apre una nuova (AD-070): la via
+ * d'uscita da «una finestra di pairing è già aperta». */
+export const pairingReplace = () => call<PairingOpenedView>("pairing_replace");
 /** Chiude la finestra: in ascolto la lascia vivere sul daemon, in conferma è «Decline». */
 export const closePairing = () => call<void>("close_pairing");
 

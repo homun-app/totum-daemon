@@ -54,6 +54,10 @@ describe("letture della finestra di pairing", () => {
       [{ state: "ended", phase: "cancelled", reason: "attempts", name: null }, "attempts"],
       [{ state: "ended", phase: "cancelled", reason: "linkLost", name: null }, "linkLost"],
       [{ state: "ended", phase: "failed", reason: "internal", name: "Pixel 8" }, "failed"],
+      // Annullata da questo computer (AD-070).
+      [{ state: "ended", phase: "cancelled", reason: "cancelled", name: null }, "cancelledHere"],
+      // Il conflitto senza la voce che lo causa non si fa vedere.
+      [{ state: "ended", phase: "failed", reason: "alreadyPaired", name: "Pixel 8" }, "failed"],
       // Un motivo che non si riconosce è un guasto, non una storia inventata.
       [{ state: "ended", phase: "cancelled", reason: "internal", name: null }, "failed"],
       [{ state: "ended", phase: "cancelled", reason: null, name: null }, "failed"],
@@ -64,5 +68,10 @@ describe("letture della finestra di pairing", () => {
     }
     // Il nome del telefono resta con l'esito.
     expect(outcomeOf({ state: "ended", phase: "cancelled", reason: "localConfirmation", name: "Pixel 8" }).name).toBe("Pixel 8");
+    // Il conflitto con una voce attiva la nomina (AD-070).
+    const conflict = { controllerId: "1f2e3d4c5b6a79881f2e3d4c5b6a7988", name: "Fabio's iPhone" };
+    expect(
+      outcomeOf({ state: "ended", phase: "failed", reason: "alreadyPaired", name: "Pixel 8", conflict }),
+    ).toEqual({ key: "alreadyPaired", name: "Pixel 8", conflict });
   });
 });

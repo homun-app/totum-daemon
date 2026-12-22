@@ -60,8 +60,7 @@
     "hub": {
       "running": "Hub running",
       "faulted": "Hub faulted"
-    },
-    "build": "build {{build}}"
+    }
   },
   "channel": {
     "label": "Phone channel",
@@ -110,7 +109,8 @@
     "unavailable": "The list of phones is not available right now.",
     "status": {
       "active": "Active",
-      "revoked": "Revoked"
+      "revoked": "Revoked",
+      "pending": "Waiting for the phone…"
     },
     "localTest": "Local test",
     "column": {
@@ -129,6 +129,8 @@
     },
     "truncated": "Some phones are not shown.",
     "never": "Never",
+    "pending_one": "{{count}} waiting for the phone",
+    "pending_other": "{{count}} waiting for the phone",
     "permissions": {
       "action": "Edit permissions…",
       "title": "Permissions for “{{name}}”",
@@ -588,10 +590,20 @@
       "newCode": "New code",
       "close": "Close",
       "openConnections": "Open Connections",
-      "done": "Done"
+      "done": "Done",
+      "cancelledHere": {
+        "title": "Pairing cancelled",
+        "body": "The pairing was cancelled from this computer."
+      },
+      "alreadyPaired": {
+        "title": "“{{name}}” is already paired",
+        "titleNoName": "This phone is already paired",
+        "body": "“{{name}}” on this computer has the same key. Revoke it to pair the phone again."
+      },
+      "revokeAndPair": "Revoke and pair again"
     },
     "reason": {
-      "alreadyOpen": "A pairing code is already active",
+      "alreadyOpen": "A pairing is already in progress",
       "unavailable": "Pairing is not available on this daemon",
       "noWindow": "The pairing window is no longer open",
       "wrongPhase": "The phone is no longer waiting for your decision",
@@ -601,9 +613,17 @@
       "controller": "The phone cancelled the pairing",
       "attempts": "Too many wrong codes",
       "linkLost": "The phone disconnected",
-      "internal": "The daemon could not complete the pairing"
+      "internal": "The daemon could not complete the pairing",
+      "alreadyPaired": "This phone is already paired: revoke it from this computer",
+      "cancelled": "The pairing was cancelled from this computer"
     },
-    "region": "Pair a phone"
+    "region": "Pair a phone",
+    "alreadyOpen": {
+      "title": "A pairing is already in progress",
+      "body": "A phone is waiting for a confirmation given elsewhere, or a pairing is being saved.",
+      "hint": "You can cancel it and get a new code.",
+      "replace": "Cancel it and get a new code"
+    }
   },
   "notifications": {
     "daemonStopped": {

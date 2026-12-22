@@ -6,7 +6,7 @@
 
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { activePhone, fullPhone, localTest, revokedPhone } from "../daemon/fixtures";
+import { activePhone, fullPhone, localTest, pendingPhone, revokedPhone } from "../daemon/fixtures";
 import type { ControllerEntry } from "../daemon/types";
 import i18n from "../i18n";
 import { plain } from "../testutils";
@@ -43,6 +43,8 @@ describe("permessi e nome di un telefono", () => {
     expect(count(html, ">Edit permissions…</button>")).toBe(1);
     expect(count(html, ">Rename…</button>")).toBe(1);
     expect(html).toContain(">Revoke</button>");
+    // Anche una voce in attesa del telefono: i permessi scelti si possono già cambiare.
+    expect(row(pendingPhone)).toContain(">Edit permissions…</button>");
   });
 
   it("un telefono revocato e il controller di prova locale non li offrono", () => {
